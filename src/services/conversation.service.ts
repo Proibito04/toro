@@ -220,6 +220,22 @@ export class ConversationService {
     return rows.reverse();
   }
 
+  /** Deletes stored messages for one conversation (FTS synced by trigger) without touching the chat itself. */
+  clearConversationMessages(conversationId: string): number {
+    const res = this.database.db
+      .delete(messages)
+      .where(eq(messages.conversationId, conversationId))
+      .run();
+    if (res.changes > 0) {
+      this.database.db
+        .update(conversations)
+        .set({ summary: null, updatedAt: nowIso() })
+        .where(eq(conversations.id, conversationId))
+        .run();
+    }
+    return res.changes;
+  }
+
   getRecentMessagesAcrossAll(limit: number = 30): ConversationSearchHit[] {
     const stmt = this.database.sqlite.prepare(`
       SELECT

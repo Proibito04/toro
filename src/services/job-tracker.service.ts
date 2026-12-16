@@ -308,6 +308,7 @@ export function formatJobsReport(input: {
   recent: TrackedJob[];
   pendingTriageWindows?: PendingTriageWindowSummary[];
   pendingApprovalsCount?: number;
+  activeProjectSlug?: string | null;
   now?: number;
 }): string {
   const now = input.now ?? Date.now();
@@ -315,6 +316,9 @@ export function formatJobsReport(input: {
   const pendingApprovals = input.pendingApprovalsCount ?? 0;
 
   const sections: string[] = ["### Toro Activity & Jobs"];
+  if (input.activeProjectSlug) {
+    sections.push(`📂 **Project mode:** \`${input.activeProjectSlug}\` (\`/project\` status · \`/exit\` to leave)`);
+  }
 
   if (input.active.length === 0) {
     sections.push("", "All clear — no active jobs running right now.");

@@ -15,6 +15,14 @@ import { AttachmentService } from "../src/services/attachment.service.js";
 import { ProjectModeService } from "../src/services/project-mode.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService } from "../src/services/brain.service.js";
+import { formatJobsReport } from "../src/services/job-tracker.service.js";
+import {
+  PROJECT_MODE_BUTTONS,
+  PendingAttachmentBuffer,
+  buildProjectModeKeyboard,
+  formatProjectInputPlaceholder,
+  parseProjectModeShortcut,
+} from "../src/bot/project-mode.helpers.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
 
 function setup(tmpDir: string) {
@@ -314,5 +322,149 @@ describe("Telegram project mode", () => {
       })
     ).rejects.toThrow("Attachment not found");
     expect(s.codexService.listSessions({ projectSlug: "shop-app" })).toHaveLength(0);
+  });
+
+  it("persists pinned banner message IDs and renders compact status headlines for the pinned bar", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-project-mode-"));
+    const s = setup(tmpDir);
+    database = s.database;
+
+    const res = s.projectModeService.resolveProject("shop-app");
+    if (res.status !== "found") throw new Error("project not resolved");
+    const project = res.project;
+
+    s.projectModeService.enter(42, project);
+    expect(s.projectModeService.getState(42)?.pinnedMessageId).toBeUndefined();
+
+    s.projectModeService.setPinnedMessageId(42, 9876);
+    expect(s.projectModeService.getState(42)?.pinnedMessageId).toBe(9876);
+
+    // Clean git repo headline
+    const cleanSnap = await s.projectModeService.getStatusSnapshot(project);
+    expect(cleanSnap.git?.changedFiles).toBe(0);
+    const cleanSummary = await s.projectModeService.describeForEntry(project, { snapshot: cleanSnap });
+    const cleanFirstLine = cleanSummary.split("\n")[0];
+    expect(cleanFirstLine).toContain("📂 **shop-app**");
+    expect(cleanFirstLine).toContain("clean");
+
+    // Dirty git repo + waiting attachments headline
+    fs.writeFileSync(path.join(s.shopRoot, "src", "checkout.ts"), "export const total = 2;\n");
+    const dirtySnap = await s.projectModeService.getStatusSnapshot(project, { waitingAttachments: 2 });
+    expect(dirtySnap.git?.changedFiles).toBe(1);
+    const dirtyHeadline = s.projectModeService.formatStatusHeadline(dirtySnap);
+    expect(dirtyHeadline).toContain("1 changed");
+    expect(dirtyHeadline).toContain("📎 2 files");
+
+    // Exit returns the persisted pinnedMessageId so the bot can unpin it even after restarts
+    const prev = s.projectModeService.exit(42);
+    expect(prev?.pinnedMessageId).toBe(9876);
+    expect(s.projectModeService.getState(42)).toBeNull();
+  });
+
+  it("builds persistent bottom keyboard, bounded input placeholder, shortcut parsing, and jobs header", () => {
+    const shortPlaceholder = formatProjectInputPlaceholder("toro", "main");
+    expect(shortPlaceholder).toBe("📂 toro (main) · /exit");
+    expect(shortPlaceholder.length).toBeLessThanOrEqual(64);
+
+    const noBranch = formatProjectInputPlaceholder("toro");
+    expect(noBranch).toBe("📂 toro · /exit");
+
+    const longBranch = formatProjectInputPlaceholder(
+      "my-awesome-project",
+      "feature/very-long-branch-name-that-exceeds-telegram-limit-easily"
+    );
+    expect(longBranch.length).toBeLessThanOrEqual(64);
+    expect(longBranch).toContain("my-awesome-project");
+    expect(longBranch.endsWith(" · /exit")).toBe(true);
+
+    const longSlug = formatProjectInputPlaceholder("a".repeat(80), "main");
+    expect(longSlug.length).toBeLessThanOrEqual(64);
+    expect(longSlug.endsWith(" · /exit")).toBe(true);
+
+    const kb = buildProjectModeKeyboard("toro", "main");
+    expect(kb.is_persistent).toBe(true);
+    expect(kb.resize_keyboard).toBe(true);
+    expect(kb.input_field_placeholder).toBe("📂 toro (main) · /exit");
+    expect(kb.keyboard).toHaveLength(1);
+    expect(kb.keyboard[0].map((b) => (typeof b === "string" ? b : b.text))).toEqual([
+      PROJECT_MODE_BUTTONS.status,
+      PROJECT_MODE_BUTTONS.switchProject,
+      PROJECT_MODE_BUTTONS.exit,
+    ]);
+
+    expect(parseProjectModeShortcut(PROJECT_MODE_BUTTONS.status)).toBe("status");
+    expect(parseProjectModeShortcut(PROJECT_MODE_BUTTONS.switchProject)).toBe("switch");
+    expect(parseProjectModeShortcut(PROJECT_MODE_BUTTONS.exit)).toBe("exit");
+    expect(parseProjectModeShortcut("status")).toBeNull();
+    expect(parseProjectModeShortcut("exit")).toBeNull();
+
+    const buf = new PendingAttachmentBuffer();
+    expect(buf.count(42)).toBe(0);
+    buf.add(42, [
+      { path: "/tmp/a.png", fileName: "a.png", kind: "image", mimeType: "image/png", sizeBytes: 10, savedAt: "" },
+    ]);
+    expect(buf.count(42)).toBe(1);
+    buf.take(42);
+    expect(buf.count(42)).toBe(0);
+
+    const jobsText = formatJobsReport({ active: [], recent: [], activeProjectSlug: "toro" });
+    expect(jobsText).toContain("📂 **Project mode:** `toro`");
+  });
+
+  it("clears one conversation's messages and FTS entries without touching other chats or memories", () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-project-mode-"));
+    const s = setup(tmpDir);
+    database = s.database;
+
+    const normalConv = s.conversationService.getOrCreateConversation({
+      source: "telegram_bot",
+      externalId: "42",
+      chatType: "bot",
+      title: "Toro Private Bot",
+    });
+    const projectConv = s.conversationService.getOrCreateConversation({
+      source: "telegram_bot",
+      externalId: s.projectModeService.conversationExternalId(42, "shop-app"),
+      chatType: "bot",
+      title: "Project shop-app",
+    });
+
+    s.conversationService.appendMessage({
+      conversationId: normalConv.id,
+      role: "user",
+      content: "Keep this normal chat message about groceries",
+    });
+    s.conversationService.appendMessage({
+      conversationId: projectConv.id,
+      role: "user",
+      content: "Old checkout debugging thread",
+    });
+    s.conversationService.appendMessage({
+      conversationId: projectConv.id,
+      role: "assistant",
+      content: "Investigated Stripe webhook timeout",
+    });
+    s.memoryService.saveMemory({
+      title: "Keep memory",
+      content: "Saved memories survive /clear",
+    });
+
+    expect(s.conversationService.getMessages(projectConv.id)).toHaveLength(2);
+    expect(
+      s.conversationService.searchConversations("Stripe", { conversationId: projectConv.id })
+    ).toHaveLength(1);
+
+    const removed = s.conversationService.clearConversationMessages(projectConv.id);
+    expect(removed).toBe(2);
+    expect(s.conversationService.getMessages(projectConv.id)).toHaveLength(0);
+    expect(
+      s.conversationService.searchConversations("Stripe", { conversationId: projectConv.id })
+    ).toHaveLength(0);
+    // Calling again on an empty conversation returns 0
+    expect(s.conversationService.clearConversationMessages(projectConv.id)).toBe(0);
+
+    // Other conversation and saved memories remain untouched
+    expect(s.conversationService.getMessages(normalConv.id)).toHaveLength(1);
+    expect(s.memoryService.listMemories({ limit: 10 }).map((m) => m.title)).toContain("Keep memory");
   });
 });

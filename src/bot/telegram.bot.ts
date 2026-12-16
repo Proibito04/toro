@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Bot, InlineKeyboard } from "grammy";
+import { Bot, InlineKeyboard, Keyboard } from "grammy";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { PendingActionRow, ReminderRow } from "../db/schema.js";
@@ -39,8 +39,10 @@ import {
   MediaGroupCollector,
   PendingAttachmentBuffer,
   TELEGRAM_MAX_DOWNLOAD_BYTES,
+  buildProjectModeKeyboard,
   createWorkerProgressReporter,
   downloadTelegramFile,
+  parseProjectModeShortcut,
   type IncomingTelegramFile,
 } from "./project-mode.helpers.js";
 import {
@@ -96,6 +98,7 @@ export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: st
   { command: "cancel", description: "Cancel a running job (/cancel [job_id])" },
   { command: "project", description: "Enter project mode (/project <name>)" },
   { command: "exit", description: "Leave project mode" },
+  { command: "clear", description: "Clear Toro's chat context (keeps Telegram messages)" },
   { command: "briefing", description: "Reminders, goals, unread emails, Codex sessions" },
   { command: "pending", description: "Pending permission requests" },
   { command: "codex", description: "Run Codex (/codex <project> <prompt>)" },
@@ -197,6 +200,11 @@ export class TelegramBotService {
     this.deps.telegramUserService.setIgnoredBotUserId(this.botUserId);
     await this.syncCommandMenu(bot);
 
+    const ownerChatId = this.getOwnerChatId();
+    if (ownerChatId && this.deps.projectModeService?.getActiveProject(ownerChatId)) {
+      void this.syncPinnedProjectBanner(ownerChatId);
+    }
+
     this.running = true;
     void bot.start({
       onStart: () => {
@@ -216,28 +224,32 @@ export class TelegramBotService {
   async sendMarkdown(
     chatId: number | string,
     markdownText: string,
-    keyboard?: InlineKeyboard
-  ): Promise<void> {
-    if (!this.bot) return;
+    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true }
+  ): Promise<number | null> {
+    if (!this.bot) return null;
     const chunks = chunkTelegramMessage(markdownText);
+    let firstMessageId: number | null = null;
     for (let i = 0; i < chunks.length; i++) {
       const isLast = i === chunks.length - 1;
       const html = markdownToTelegramHtml(chunks[i]);
       try {
-        await this.bot.api.sendMessage(chatId, html, {
+        const sent = await this.bot.api.sendMessage(chatId, html, {
           parse_mode: "HTML",
-          reply_markup: isLast ? keyboard : undefined,
+          reply_markup: isLast ? replyMarkup : undefined,
         });
+        if (firstMessageId === null) firstMessageId = sent.message_id;
       } catch (err) {
         this.deps.logger.warn(
           { err },
           "Telegram HTML parse failed; falling back to plain text for chunk"
         );
-        await this.bot.api.sendMessage(chatId, chunks[i], {
-          reply_markup: isLast ? keyboard : undefined,
+        const sent = await this.bot.api.sendMessage(chatId, chunks[i], {
+          reply_markup: isLast ? replyMarkup : undefined,
         });
+        if (firstMessageId === null) firstMessageId = sent.message_id;
       }
     }
+    return firstMessageId;
   }
 
   async sendOwnerMessage(text: string, keyboard?: InlineKeyboard): Promise<void> {
@@ -540,7 +552,7 @@ export class TelegramBotService {
           "",
           "**Project mode:** `/project <name>` scopes the chat to one project (its code, memories, linked chats, Codex workers; send screenshots/files too). `/exit` to leave.",
           "",
-          "_(Optional shortcuts: `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/emails`, `/reminders`, `/goals`, `/sessions`, `/pending`)_",
+          "_(Optional shortcuts: `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/emails`, `/reminders`, `/goals`, `/sessions`, `/pending`)_",
         ].join("\n")
       );
     });
@@ -570,12 +582,56 @@ export class TelegramBotService {
     bot.command("help", async (ctx) => {
       await this.sendMarkdown(
         ctx.chat.id,
-        "Send any normal message to chat with Toro (it automatically picks the right tools). Use `/jobs` anytime to see what Toro is currently doing and `/cancel` to stop a stuck job. `/project <name>` enters project mode (chat scoped to one project, Codex workers, attachments), `/exit` leaves it. Shortcuts: `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/link`, `/links`, `/codex`, `/reply`, `/sessions`, `/emails`, `/reminders`, `/goals`, `/memory`, `/pending`."
+        "Send any normal message to chat with Toro (it automatically picks the right tools). Use `/clear` to reset Toro's conversation context without deleting your Telegram messages, `/jobs` to see what Toro is doing, and `/cancel` to stop a stuck job. `/project <name>` enters project mode (chat scoped to one project, Codex workers, attachments), `/exit` leaves it. Shortcuts: `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/link`, `/links`, `/codex`, `/reply`, `/sessions`, `/emails`, `/reminders`, `/goals`, `/memory`, `/pending`."
+      );
+    });
+
+    bot.command("clear", async (ctx) => {
+      const chatId = ctx.chat.id;
+      const project = this.deps.projectModeService?.getActiveProject(chatId) ?? null;
+      const target = this.brainTurnTarget(chatId, project);
+      const conv = this.deps.conversationService.getConversationByExternalId(
+        "telegram_bot",
+        target.externalId
+      );
+      const clearedMessages = conv
+        ? this.deps.conversationService.clearConversationMessages(conv.id)
+        : 0;
+      const clearedAttachments = this.pendingAttachments.take(chatId).length;
+
+      if (project && clearedAttachments > 0) {
+        void this.syncPinnedProjectBanner(chatId);
+      }
+
+      if (clearedMessages === 0 && clearedAttachments === 0) {
+        await this.sendMarkdown(
+          chatId,
+          project
+            ? `Conversation context for **${project.slug}** is already empty.`
+            : "Conversation context is already empty."
+        );
+        return;
+      }
+
+      const clearedParts = [
+        clearedMessages > 0
+          ? `${clearedMessages} message${clearedMessages === 1 ? "" : "s"}`
+          : null,
+        clearedAttachments > 0
+          ? `${clearedAttachments} waiting attachment${clearedAttachments === 1 ? "" : "s"}`
+          : null,
+      ].filter(Boolean);
+
+      await this.sendMarkdown(
+        chatId,
+        project
+          ? `🧹 Cleared conversation context for **${project.slug}** (${clearedParts.join(", ")}). Your Telegram messages, project memories, and Codex sessions are untouched.`
+          : `🧹 Cleared conversation context (${clearedParts.join(", ")}). Your Telegram messages and saved memories are untouched.`
       );
     });
 
     bot.command("jobs", async (ctx) => {
-      const { text, keyboard } = this.buildJobsView();
+      const { text, keyboard } = this.buildJobsView(ctx.chat.id);
       await this.sendMarkdown(ctx.chat.id, text, keyboard);
     });
 
@@ -597,7 +653,7 @@ export class TelegramBotService {
           );
           return;
         }
-        const { text, keyboard } = this.buildJobsView();
+        const { text, keyboard } = this.buildJobsView(ctx.chat.id);
         await this.sendMarkdown(
           ctx.chat.id,
           `Multiple jobs are running. Pick one to cancel or run \`/cancel <job_id>\`:\n\n${text}`,
@@ -1134,6 +1190,100 @@ export class TelegramBotService {
     });
   }
 
+  /** Silently edits the pinned project-mode status banner without sending a fallback message. */
+  private async editPinnedProjectBanner(
+    chatId: number | string,
+    messageId: number,
+    markdownText: string
+  ): Promise<boolean> {
+    if (!this.bot) return false;
+    try {
+      await this.bot.api.editMessageText(chatId, messageId, markdownToTelegramHtml(markdownText), {
+        parse_mode: "HTML",
+      });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("message is not modified")) return true;
+      try {
+        await this.bot.api.editMessageText(chatId, messageId, markdownText);
+        return true;
+      } catch (err2) {
+        const msg2 = err2 instanceof Error ? err2.message : String(err2);
+        if (msg2.toLowerCase().includes("message is not modified")) return true;
+        return false;
+      }
+    }
+  }
+
+  private async unpinProjectBanner(chatId: number | string, messageId?: number): Promise<void> {
+    if (!this.bot || !messageId) return;
+    await this.bot.api.unpinChatMessage(chatId, messageId).catch(() => undefined);
+  }
+
+  private async pinProjectBanner(
+    chatId: number | string,
+    messageId: number,
+    previousPinnedId?: number
+  ): Promise<boolean> {
+    if (!this.bot) return false;
+    if (previousPinnedId && previousPinnedId !== messageId) {
+      await this.unpinProjectBanner(chatId, previousPinnedId);
+    }
+    try {
+      await this.bot.api.pinChatMessage(chatId, messageId, { disable_notification: true });
+      return true;
+    } catch (err) {
+      this.deps.logger.warn({ err, chatId: String(chatId) }, "Could not pin project mode banner");
+      return false;
+    }
+  }
+
+  /** Refreshes the pinned top status bar in place if this chat is in project mode. */
+  private async syncPinnedProjectBanner(chatId: number | string): Promise<void> {
+    const pms = this.deps.projectModeService;
+    if (!pms || !this.bot) return;
+    const state = pms.getState(chatId);
+    const project = pms.getActiveProject(chatId);
+    if (!state?.pinnedMessageId || !project) return;
+    try {
+      const snapshot = await pms.getStatusSnapshot(project, {
+        waitingAttachments: this.pendingAttachments.count(chatId),
+      });
+      const text = await pms.describeForEntry(project, { snapshot });
+      await this.editPinnedProjectBanner(chatId, state.pinnedMessageId, text);
+    } catch (err) {
+      this.deps.logger.debug({ err }, "Skipping pinned project banner refresh");
+    }
+  }
+
+  /** Shows fresh project status in chat, updates the pinned top bar, and refreshes the bottom bar. */
+  private async showProjectStatus(chatId: number | string, project: ProjectRow): Promise<void> {
+    const pms = this.deps.projectModeService;
+    if (!pms) return;
+    const state = pms.getState(chatId);
+    const snapshot = await pms.getStatusSnapshot(project, {
+      waitingAttachments: this.pendingAttachments.count(chatId),
+    });
+    const summary = await pms.describeForEntry(project, { snapshot });
+    const keyboard = buildProjectModeKeyboard(project.slug, snapshot.git?.branch);
+
+    const sentId = await this.sendMarkdown(chatId, summary, keyboard);
+
+    if (state?.pinnedMessageId) {
+      const edited = await this.editPinnedProjectBanner(chatId, state.pinnedMessageId, summary);
+      if (!edited && sentId !== null) {
+        if (await this.pinProjectBanner(chatId, sentId)) {
+          pms.setPinnedMessageId(chatId, sentId);
+        }
+      }
+    } else if (sentId !== null) {
+      if (await this.pinProjectBanner(chatId, sentId)) {
+        pms.setPinnedMessageId(chatId, sentId);
+      }
+    }
+  }
+
   private async enterProjectMode(
     chatId: number | string,
     query: string,
@@ -1159,15 +1309,23 @@ export class TelegramBotService {
     }
 
     if (resolved.status !== "found") {
+      const active = pms.getActiveProject(chatId);
       const options = resolved.options.slice(0, 20);
       const kb = new InlineKeyboard();
       options.forEach((o, i) => {
-        kb.text(`${o.registered ? "" : "+ "}${o.slug}`, `prj:${o.slug}`.slice(0, 64));
+        const prefix = active?.slug === o.slug ? "📂 " : o.registered ? "" : "+ ";
+        kb.text(`${prefix}${o.slug}`, `prj:${o.slug}`.slice(0, 64));
         if (i % 2 === 1) kb.row();
       });
+      if (active) {
+        if (options.length % 2 === 1) kb.row();
+        kb.text("🚪 Exit project mode", "prj_exit");
+      }
       const intro = !query.trim()
         ? options.length > 0
-          ? "Which project do you want to work on?"
+          ? active
+            ? `Currently in **${active.slug}**. Pick a project to switch to:`
+            : "Which project do you want to work on?"
           : "No projects found. Register a folder with `/project <name> <path>`."
         : resolved.status === "ambiguous"
           ? `More than one project matches "${query}". Which one?`
@@ -1175,24 +1333,39 @@ export class TelegramBotService {
       await this.sendMarkdown(
         chatId,
         `${intro}${options.some((o) => !o.registered) ? "\n_(+ = folder not registered yet: it gets registered when you pick it)_" : ""}`,
-        options.length > 0 ? kb : undefined
+        options.length > 0 || active ? kb : undefined
       );
       return;
     }
 
     const { project, newlyRegistered } = resolved;
     const previous = pms.getState(chatId);
+    if (!newlyRegistered && previous?.projectSlug === project.slug && previous.pinnedMessageId) {
+      await this.showProjectStatus(chatId, project);
+      return;
+    }
+
     pms.enter(chatId, project);
-    const summary = await pms.describeForEntry(project);
+    const snapshot = await pms.getStatusSnapshot(project, {
+      waitingAttachments: this.pendingAttachments.count(chatId),
+    });
     const notes = [
       newlyRegistered ? `_Registered \`${project.rootPath}\` as project \`${project.slug}\`._` : null,
-      previous && previous.projectSlug !== project.slug ? `_Left project mode for \`${previous.projectSlug}\`._` : null,
-    ].filter(Boolean);
-    await this.sendMarkdown(
-      chatId,
-      [...notes, ...(notes.length > 0 ? [""] : []), summary].join("\n"),
-      new InlineKeyboard().text("Exit project mode", "prj_exit")
-    );
+      previous && previous.projectSlug !== project.slug
+        ? `_Switched from \`${previous.projectSlug}\`._`
+        : null,
+    ].filter((n): n is string => Boolean(n));
+    const summary = await pms.describeForEntry(project, { snapshot, notes });
+    const keyboard = buildProjectModeKeyboard(project.slug, snapshot.git?.branch);
+
+    const sentId = await this.sendMarkdown(chatId, summary, keyboard);
+    if (sentId !== null) {
+      if (await this.pinProjectBanner(chatId, sentId, previous?.pinnedMessageId)) {
+        pms.setPinnedMessageId(chatId, sentId);
+      }
+    } else if (previous?.pinnedMessageId) {
+      await this.unpinProjectBanner(chatId, previous.pinnedMessageId);
+    }
   }
 
   /** `/codex <prompt>` in project mode: worker on the active project, with any waiting files. */
@@ -1220,13 +1393,15 @@ export class TelegramBotService {
       `Starting a Codex worker on **${project.slug}**${attachments.length > 0 ? ` with ${attachments.length} attachment(s)` : ""}...`
     );
 
-    void this.deps.codexService
-      .startSession({
-        projectSlug: project.slug,
-        prompt,
-        attachments: attachments.map((a) => a.path),
-        onProgress: (u) => progress.update(label, u),
-      })
+    const sessionPromise = this.deps.codexService.startSession({
+      projectSlug: project.slug,
+      prompt,
+      attachments: attachments.map((a) => a.path),
+      onProgress: (u) => progress.update(label, u),
+    });
+    void this.syncPinnedProjectBanner(chatId);
+
+    void sessionPromise
       .finally(() => progress.finish(label))
       .then(async (res) => {
         this.recordWorkerResult(conv.id, label, res);
@@ -1235,20 +1410,55 @@ export class TelegramBotService {
           chatId,
           `**Codex finished** (${label}, session \`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`
         );
+        void this.syncPinnedProjectBanner(chatId);
       })
       .catch(async (err) => {
         await ctx.reply(`Codex error on "${project.slug}": ${err instanceof Error ? err.message : String(err)}`);
+        void this.syncPinnedProjectBanner(chatId);
       });
   }
 
   private async leaveProjectMode(chatId: number | string): Promise<void> {
     const prev = this.deps.projectModeService?.exit(chatId) ?? null;
+    if (prev?.pinnedMessageId) {
+      await this.unpinProjectBanner(chatId, prev.pinnedMessageId);
+    }
     await this.sendMarkdown(
       chatId,
       prev
         ? `Left project mode for **${prev.projectSlug}**. Back to the normal assistant.`
-        : "You are not in project mode. Use `/project <name>` to enter it."
+        : "You are not in project mode. Use `/project <name>` to enter it.",
+      { remove_keyboard: true }
     );
+  }
+
+  /** Handles taps on the persistent project-mode bottom bar buttons before normal chat routing. */
+  private async handleProjectModeShortcut(chatId: number | string, text: string): Promise<boolean> {
+    const action = parseProjectModeShortcut(text);
+    if (!action) return false;
+    const pms = this.deps.projectModeService;
+    if (!pms) return false;
+
+    if (action === "exit") {
+      await this.leaveProjectMode(chatId);
+      return true;
+    }
+    if (action === "switch") {
+      await this.enterProjectMode(chatId, "");
+      return true;
+    }
+    // action === "status"
+    const active = pms.getActiveProject(chatId);
+    if (!active) {
+      await this.sendMarkdown(
+        chatId,
+        "You are not in project mode. Use `/project <name>` to enter it.",
+        { remove_keyboard: true }
+      );
+      return true;
+    }
+    await this.showProjectStatus(chatId, active);
+    return true;
   }
 
   private registerProjectModeCommands(bot: Bot): void {
@@ -1263,11 +1473,7 @@ export class TelegramBotService {
       if (parts.length === 0) {
         const active = pms.getActiveProject(ctx.chat.id);
         if (active) {
-          await this.sendMarkdown(
-            ctx.chat.id,
-            await pms.describeForEntry(active),
-            new InlineKeyboard().text("Exit project mode", "prj_exit")
-          );
+          await this.showProjectStatus(ctx.chat.id, active);
           return;
         }
         await this.enterProjectMode(ctx.chat.id, ""); // no name: project picker
@@ -1373,9 +1579,10 @@ export class TelegramBotService {
       chatId,
       `📎 Saved ${saved.map((a) => `\`${a.fileName}\``).join(", ")}${where}. Tell me what to do with ${waiting.length > 1 ? `these ${waiting.length} files` : "it"}.`
     );
+    if (project) void this.syncPinnedProjectBanner(chatId);
   }
 
-  private buildJobsView(): { text: string; keyboard: InlineKeyboard } {
+  private buildJobsView(chatId?: number | string): { text: string; keyboard: InlineKeyboard } {
     const active = this.jobTracker.listActive();
     const recent = this.jobTracker.listRecent(5);
     let pendingTriageWindows: PendingTriageWindowSummary[] = [];
@@ -1395,11 +1602,16 @@ export class TelegramBotService {
         }));
     }
     const pendingApprovalsCount = this.deps.approvalService.listPendingActions(20).length;
+    const activeProjectSlug =
+      chatId !== undefined
+        ? (this.deps.projectModeService?.getActiveProject(chatId)?.slug ?? null)
+        : null;
     const text = formatJobsReport({
       active,
       recent,
       pendingTriageWindows,
       pendingApprovalsCount,
+      activeProjectSlug,
     });
 
     const kb = new InlineKeyboard().text("🔄 Refresh", "jobs:refresh");
@@ -1429,7 +1641,7 @@ export class TelegramBotService {
     }
 
     if (!chatId) return;
-    const { text, keyboard } = this.buildJobsView();
+    const { text, keyboard } = this.buildJobsView(chatId);
     if (messageId) {
       await this.editMarkdown(chatId, messageId, text, keyboard);
     } else {
@@ -1441,6 +1653,7 @@ export class TelegramBotService {
     bot.on("message:text", async (ctx) => {
       const text = ctx.message.text.trim();
       if (!text || text.startsWith("/")) return;
+      if (await this.handleProjectModeShortcut(ctx.chat.id, text)) return;
       // Dispatch asynchronously so grammY stays responsive to `/jobs`, `/cancel`,
       // and inline buttons while a brain turn is thinking or running tools.
       this.enqueueBrainTurn(ctx, text);
@@ -1569,6 +1782,7 @@ export class TelegramBotService {
     const turn = this.brainTurnTarget(chatId, project);
     // Files sent earlier without a caption ride along with this message.
     const attachments = [...this.pendingAttachments.take(chatId), ...newAttachments];
+    if (project && attachments.length > 0) void this.syncPinnedProjectBanner(chatId);
     const progress = project ? createWorkerProgressReporter(ctx.api, chatId) : null;
 
     const typingInterval = setInterval(() => {
@@ -1692,6 +1906,7 @@ export class TelegramBotService {
         chatId,
         project ? `📂 **${project.slug}**\n${result.reply}` : result.reply
       );
+      if (project) void this.syncPinnedProjectBanner(chatId);
 
       if (result.pendingActions.length > 1 && result.pendingGroupId) {
         await this.sendGroupedPendingActionsPrompt(
@@ -1717,12 +1932,14 @@ export class TelegramBotService {
             const diff = res.gitDiffStat ? `\n\n**Git summary:**\n\`\`\`\n${res.gitDiffStat}\n\`\`\`` : "";
             const msg = `**Codex finished** (${task.label}, session \`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`;
             await this.sendMarkdown(chatId, msg);
+            if (project) void this.syncPinnedProjectBanner(chatId);
           })
           .catch(async (err) => {
             await ctx.api.sendMessage(
               chatId,
               `Codex failed (${task.label}): ${err instanceof Error ? err.message : String(err)}`
             );
+            if (project) void this.syncPinnedProjectBanner(chatId);
           });
       }
     } catch (err) {

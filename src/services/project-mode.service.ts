@@ -4,7 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
-import type { ProjectRow } from "../db/schema.js";
+import type { CodexSessionRow, ProjectRow } from "../db/schema.js";
 import { nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
 import type { ApprovalService } from "./approval.service.js";
@@ -38,6 +38,21 @@ const DOC_CANDIDATES = ["AGENTS.md", "CLAUDE.md", "README.md", "readme.md", "REA
 export interface ProjectModeState {
   projectSlug: string;
   enteredAt: string;
+  pinnedMessageId?: number;
+}
+
+export interface ProjectStatusSnapshot {
+  project: ProjectRow;
+  git: {
+    branch: string;
+    changedFiles: number;
+    status: string;
+    log: string;
+  } | null;
+  runningWorkers: number;
+  recentSessions: CodexSessionRow[];
+  linkedChats: string[];
+  waitingAttachments: number;
 }
 
 export interface ProjectOption {
@@ -117,6 +132,19 @@ export class ProjectModeService {
     this.deps.database.setSetting(`${SETTING_PREFIX}${chatId}`, JSON.stringify(state));
     this.deps.logger.info({ chatId: String(chatId), project: project.slug }, "Entered project mode");
     return state;
+  }
+
+  /** Stores (or clears) the Telegram message ID of the pinned project status banner. */
+  setPinnedMessageId(chatId: number | string, messageId: number | null): ProjectModeState | null {
+    const state = this.getState(chatId);
+    if (!state) return null;
+    const next: ProjectModeState = {
+      projectSlug: state.projectSlug,
+      enteredAt: state.enteredAt,
+      ...(messageId !== null ? { pinnedMessageId: messageId } : {}),
+    };
+    this.deps.database.setSetting(`${SETTING_PREFIX}${chatId}`, JSON.stringify(next));
+    return next;
   }
 
   exit(chatId: number | string): ProjectModeState | null {
@@ -255,34 +283,93 @@ export class ProjectModeService {
     return { branch, status, log };
   }
 
-  /** One-message summary shown when entering project mode. */
-  async describeForEntry(project: ProjectRow): Promise<string> {
+  /** Live status snapshot for the pinned banner, `/project`, and input placeholder. */
+  async getStatusSnapshot(
+    project: ProjectRow,
+    opts: { waitingAttachments?: number } = {}
+  ): Promise<ProjectStatusSnapshot> {
     const git = await this.getGitSnapshot(project.rootPath);
-    const sessions = this.deps.codexService.listSessions({ projectSlug: project.slug, limit: 3 });
+    const allRecent = this.deps.codexService.listSessions({ projectSlug: project.slug, limit: 10 });
+    const runningWorkers = allRecent.filter((s) => s.status === "running").length;
     const links = this.deps.conversationService
       .listProjectLinks()
       .filter((l) => l.project.id === project.id);
 
-    const lines = [
-      `**Project mode: ${project.slug}**${project.name !== project.slug ? ` (${project.name})` : ""}`,
-      `Path: \`${project.rootPath}\``,
-    ];
+    return {
+      project,
+      git: git
+        ? {
+            ...git,
+            changedFiles: git.status ? git.status.split("\n").length : 0,
+          }
+        : null,
+      runningWorkers,
+      recentSessions: allRecent.slice(0, 3),
+      linkedChats: links.map((l) => l.conversation?.title ?? l.link.conversationId ?? l.link.id),
+      waitingAttachments: opts.waitingAttachments ?? 0,
+    };
+  }
+
+  /**
+   * Compact single-line headline shown as line 1 of the pinned message
+   * (Telegram displays this line directly in the pinned bar at the top of the chat).
+   */
+  formatStatusHeadline(snapshot: ProjectStatusSnapshot): string {
+    const parts = [`📂 **${snapshot.project.slug}**`];
+    if (snapshot.git) {
+      parts.push(snapshot.git.branch);
+      parts.push(snapshot.git.changedFiles > 0 ? `${snapshot.git.changedFiles} changed` : "clean");
+    }
+    if (snapshot.runningWorkers > 0) {
+      parts.push(`⚙️ ${snapshot.runningWorkers} worker${snapshot.runningWorkers === 1 ? "" : "s"}`);
+    }
+    if (snapshot.waitingAttachments > 0) {
+      parts.push(`📎 ${snapshot.waitingAttachments} file${snapshot.waitingAttachments === 1 ? "" : "s"}`);
+    }
+    return parts.join(" · ");
+  }
+
+  /** One-message status card shown when entering project mode or checking `/project`. */
+  async describeForEntry(
+    project: ProjectRow,
+    opts: {
+      waitingAttachments?: number;
+      snapshot?: ProjectStatusSnapshot;
+      notes?: string[];
+    } = {}
+  ): Promise<string> {
+    const snapshot =
+      opts.snapshot ?? (await this.getStatusSnapshot(project, { waitingAttachments: opts.waitingAttachments }));
+
+    const lines = [this.formatStatusHeadline(snapshot)];
+    if (opts.notes && opts.notes.length > 0) {
+      lines.push(...opts.notes);
+    }
+    if (project.name !== project.slug) {
+      lines.push(`Project: ${project.name}`);
+    }
+    lines.push(`Path: \`${project.rootPath}\``);
     if (project.description) lines.push(project.description);
-    if (git) {
-      const changed = git.status ? git.status.split("\n").length : 0;
-      lines.push(`Git: \`${git.branch}\`${changed > 0 ? `, ${changed} changed file(s)` : ", clean"}`);
+    if (snapshot.git) {
+      lines.push(
+        `Git: \`${snapshot.git.branch}\`${snapshot.git.changedFiles > 0 ? `, ${snapshot.git.changedFiles} changed file(s)` : ", clean"}`
+      );
     }
-    if (links.length > 0) {
-      lines.push(`Linked chats: ${links.map((l) => l.conversation?.title ?? l.link.conversationId).join(", ")}`);
+    if (snapshot.waitingAttachments > 0) {
+      lines.push(
+        `Waiting attachments: ${snapshot.waitingAttachments} file(s) ready for your next message`
+      );
     }
-    if (sessions.length > 0) {
+    if (snapshot.linkedChats.length > 0) {
+      lines.push(`Linked chats: ${snapshot.linkedChats.join(", ")}`);
+    }
+    if (snapshot.recentSessions.length > 0) {
       lines.push("", "Recent Codex workers:");
-      for (const s of sessions) lines.push(`- \`${s.id}\` (${s.status}) ${s.title}`);
+      for (const s of snapshot.recentSessions) lines.push(`- \`${s.id}\` (${s.status}) ${s.title}`);
     }
     lines.push(
       "",
-      "From now on I only talk about this project. Send messages, screenshots or files; I can start Codex workers on it.",
-      "`/project` shows the status, `/exit` goes back to normal mode."
+      "Scoped to this project — send messages, screenshots or files, or use the buttons below (`/project` status, `/exit` to leave)."
     );
     return lines.join("\n");
   }
