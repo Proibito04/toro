@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "email_mcp": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "email-mcp"],
+      "env": {},
+      "allowTools": [],
+      "denyTools": [],
+      "requireApprovalTools": ["send_email", "delete_email"]
+    },
+    "remote_example": {
+      "enabled": false,
+      "transport": "http",
+      "url": "https://example.com/mcp",
+      "headers": {},
+      "allowTools": [],
+      "denyTools": [],
+      "requireApprovalTools": []
+    }
+  }
+}

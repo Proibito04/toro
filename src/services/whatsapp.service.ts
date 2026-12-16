@@ -1,0 +1,519 @@
+import fs from "node:fs";
+import path from "node:path";
+import pino from "pino";
+import {
+  Browsers,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  isJidGroup,
+  makeWASocket,
+  useMultiFileAuthState,
+  type WAMessage,
+  type WASocket,
+} from "@whiskeysockets/baileys";
+import type { AppConfig } from "../config/env.js";
+import type { Logger } from "../utils/logger.js";
+import type { ChatType, ConversationService } from "./conversation.service.js";
+import type { TriageService } from "./triage.service.js";
+
+export interface WhatsAppChatSummary {
+  externalId: string; // JID, e.g. 120363...@g.us or 39333...@s.whatsapp.net
+  conversationId: string;
+  title: string;
+  chatType: ChatType;
+  linkedProjects: string[];
+}
+
+export interface ReadWhatsAppChatResult {
+  found: boolean;
+  chat: WhatsAppChatSummary | null;
+  messages: Array<{
+    id: string;
+    externalMsgId: string | null;
+    senderName: string | null;
+    role: string;
+    content: string;
+    sentAt: string;
+  }>;
+  linkedProjects: Array<{
+    slug: string;
+    name: string;
+    rootPath: string;
+    description: string;
+    triageInstructions: string | null;
+  }>;
+  otherMatches: Array<{ externalId: string; title: string; chatType: ChatType }>;
+}
+
+export function extractWhatsAppMessageText(msg: WAMessage): string {
+  let content = msg.message;
+  if (!content) return "";
+
+  // Unwrap ephemeral / view-once containers
+  if (content.ephemeralMessage?.message) {
+    content = content.ephemeralMessage.message;
+  }
+  if (content.viewOnceMessage?.message) {
+    content = content.viewOnceMessage.message;
+  }
+  if (content.viewOnceMessageV2?.message) {
+    content = content.viewOnceMessageV2.message;
+  }
+
+  const text =
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.imageMessage?.caption ||
+    content.videoMessage?.caption ||
+    content.documentMessage?.caption ||
+    content.buttonsResponseMessage?.selectedDisplayText ||
+    content.listResponseMessage?.title ||
+    "";
+
+  return text.trim();
+}
+
+function jidToFallbackTitle(jid: string): string {
+  return jid.replace(/@s\.whatsapp\.net$|@g\.us$|@lid$/i, "");
+}
+
+export class WhatsAppService {
+  private sock: WASocket | null = null;
+  private connected = false;
+  private stopping = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private readonly groupNameCache = new Map<string, string>();
+  private readonly contactNameCache = new Map<string, string>();
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly conversationService: ConversationService,
+    private readonly triageService: TriageService,
+    private readonly logger: Logger
+  ) {}
+
+  isConnected(): boolean {
+    return this.connected && this.sock !== null;
+  }
+
+  hasSavedAuth(): boolean {
+    return fs.existsSync(path.join(this.config.resolvedWhatsAppAuthDir, "creds.json"));
+  }
+
+  async start(): Promise<boolean> {
+    if (!this.config.WHATSAPP_ENABLED) {
+      this.logger.info("WhatsApp integration disabled via WHATSAPP_ENABLED=false.");
+      return false;
+    }
+    if (!this.hasSavedAuth()) {
+      this.logger.warn(
+        "WhatsApp not linked yet. Run `npm run cli -- whatsapp login` to scan the QR code."
+      );
+      return false;
+    }
+
+    this.stopping = false;
+    await this.connectSocket();
+    return true;
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.sock) {
+      try {
+        this.sock.end(undefined);
+      } catch {
+        // ignore close errors
+      }
+      this.sock = null;
+      this.connected = false;
+    }
+  }
+
+  /**
+   * Interactive QR login flow used by `npm run cli -- whatsapp login`.
+   */
+  async loginInteractive(onQr: (qr: string) => void): Promise<void> {
+    fs.mkdirSync(this.config.resolvedWhatsAppAuthDir, { recursive: true });
+    this.stopping = false;
+
+    await new Promise<void>((resolve, reject) => {
+      const attempt = async () => {
+        try {
+          const { state, saveCreds } = await useMultiFileAuthState(
+            this.config.resolvedWhatsAppAuthDir
+          );
+          const { version } = await fetchLatestBaileysVersion();
+          const sock = makeWASocket({
+            version,
+            auth: state,
+            browser: Browsers.ubuntu("Toro"),
+            logger: pino({ level: "silent" }),
+            syncFullHistory: false,
+            markOnlineOnConnect: false,
+          });
+          this.sock = sock;
+
+          sock.ev.on("creds.update", saveCreds);
+
+          sock.ev.on("connection.update", (update) => {
+            if (update.qr) {
+              onQr(update.qr);
+            }
+            if (update.connection === "open") {
+              this.connected = true;
+              // Give Baileys a brief moment to finish writing creds & initial groups
+              setTimeout(async () => {
+                await this.refreshGroupMetadata(sock).catch(() => undefined);
+                try {
+                  sock.end(undefined);
+                } catch {
+                  // ignore
+                }
+                this.sock = null;
+                this.connected = false;
+                resolve();
+              }, 2500);
+            } else if (update.connection === "close") {
+              const statusCode = (
+                update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
+              )?.output?.statusCode;
+
+              if (statusCode === DisconnectReason.restartRequired) {
+                // Standard WhatsApp flow immediately after scanning QR
+                void attempt();
+              } else if (statusCode === DisconnectReason.loggedOut) {
+                reject(new Error("WhatsApp logged out during login. Delete data/whatsapp-auth and retry."));
+              } else if (!this.connected) {
+                void attempt();
+              }
+            }
+          });
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      void attempt();
+    });
+  }
+
+  listChats(limit: number = 40): WhatsAppChatSummary[] {
+    const convs = this.conversationService.listConversations({ source: "whatsapp", limit });
+    return convs.map((c) => ({
+      externalId: c.externalId,
+      conversationId: c.id,
+      title: c.title,
+      chatType: c.chatType as ChatType,
+      linkedProjects: this.conversationService
+        .getLinkedProjectsForConversation(c.id)
+        .map((l) => l.project.slug),
+    }));
+  }
+
+  findChatsByQuery(query: string, limit: number = 10): WhatsAppChatSummary[] {
+    const q = query.trim().toLowerCase();
+    const chats = this.listChats(100);
+    if (!q) return chats.slice(0, limit);
+
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored = chats
+      .map((c) => {
+        const hayTitle = c.title.toLowerCase();
+        const hayId = c.externalId.toLowerCase();
+        let score = 0;
+        if (hayId === q || hayTitle === q) score += 100;
+        else if (hayTitle.includes(q) || hayId.includes(q)) score += 60;
+        else {
+          const hits = tokens.filter((t) => hayTitle.includes(t) || hayId.includes(t));
+          if (hits.length > 0) score += (hits.length / tokens.length) * 40;
+        }
+        return { chat: c, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    return scored.slice(0, limit).map((x) => x.chat);
+  }
+
+  readChatByQuery(query: string, options?: { limit?: number }): ReadWhatsAppChatResult {
+    const matches = this.findChatsByQuery(query, 6);
+    if (matches.length === 0) {
+      return {
+        found: false,
+        chat: null,
+        messages: [],
+        linkedProjects: [],
+        otherMatches: [],
+      };
+    }
+
+    const best = matches[0];
+    const msgs = this.conversationService.getMessages(best.conversationId, options?.limit ?? 25);
+    const linked = this.conversationService.getLinkedProjectsForConversation(best.conversationId);
+
+    return {
+      found: true,
+      chat: best,
+      messages: msgs.map((m) => ({
+        id: m.id,
+        externalMsgId: m.externalMsgId,
+        senderName: m.senderName,
+        role: m.role,
+        content: m.content,
+        sentAt: m.sentAt,
+      })),
+      linkedProjects: linked.map((l) => ({
+        slug: l.project.slug,
+        name: l.project.name,
+        rootPath: l.project.rootPath,
+        description: l.project.description,
+        triageInstructions: l.link.triageInstructions,
+      })),
+      otherMatches: matches.slice(1).map((m) => ({
+        externalId: m.externalId,
+        title: m.title,
+        chatType: m.chatType,
+      })),
+    };
+  }
+
+  async sendMessage(input: {
+    jid: string;
+    text: string;
+  }): Promise<{ jid: string; messageId: string; sent: true }> {
+    if (!this.sock || !this.connected) {
+      throw new Error(
+        "WhatsApp is not connected. Run `npm run cli -- whatsapp login` and ensure Toro daemon is running."
+      );
+    }
+
+    const result = await this.sock.sendMessage(input.jid, { text: input.text });
+    const msgId = result?.key?.id ?? "";
+    const resolvedTitle = this.resolveChatTitle(input.jid);
+    const conv = this.conversationService.getOrCreateConversation({
+      source: "whatsapp",
+      externalId: input.jid,
+      chatType: isJidGroup(input.jid) ? "group" : "dm",
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+    });
+
+    this.conversationService.appendMessage({
+      conversationId: conv.id,
+      externalMsgId: msgId || null,
+      role: "user",
+      senderName: "Me",
+      content: input.text,
+      metadata: { sentByToroApproved: true },
+    });
+
+    this.logger.info({ jid: input.jid, msgId }, "Sent approved message via WhatsApp");
+    return { jid: input.jid, messageId: msgId, sent: true };
+  }
+
+  /**
+   * Public ingestion helper (also makes unit testing clean without a live WhatsApp socket).
+   */
+  ingestMessage(msg: WAMessage, triggerTriage: boolean): boolean {
+    const jid = msg.key?.remoteJid;
+    if (!jid || jid === "status@broadcast" || jid.endsWith("@broadcast")) {
+      return false;
+    }
+
+    const text = extractWhatsAppMessageText(msg);
+    if (!text) return false;
+
+    const isGroup = Boolean(isJidGroup(jid));
+    const fromMe = Boolean(msg.key.fromMe);
+    const senderJid = msg.key.participant || jid;
+    const senderName = fromMe
+      ? "Me"
+      : msg.pushName || this.contactNameCache.get(senderJid) || jidToFallbackTitle(senderJid);
+
+    if (!isGroup && !fromMe && msg.pushName) {
+      this.contactNameCache.set(jid, msg.pushName);
+    }
+
+    const title = this.resolveChatTitle(
+      jid,
+      !isGroup && !fromMe ? (msg.pushName ?? undefined) : undefined
+    );
+
+    const conv = this.conversationService.getOrCreateConversation({
+      source: "whatsapp",
+      externalId: jid,
+      chatType: isGroup ? "group" : "dm",
+      ...(title ? { title } : {}),
+    });
+
+    const rawTs = msg.messageTimestamp;
+    const tsSeconds =
+      typeof rawTs === "number"
+        ? rawTs
+        : typeof rawTs === "bigint"
+          ? Number(rawTs)
+          : rawTs && typeof rawTs === "object" && "toNumber" in rawTs
+            ? (rawTs as { toNumber(): number }).toNumber()
+            : Math.floor(Date.now() / 1000);
+    const sentAt = new Date(tsSeconds * 1000).toISOString();
+
+    const { message, inserted } = this.conversationService.appendMessage({
+      conversationId: conv.id,
+      externalMsgId: msg.key.id ?? null,
+      role: fromMe ? "user" : "member",
+      senderId: senderJid,
+      senderName,
+      content: text,
+      sentAt,
+    });
+
+    if (inserted && triggerTriage && !fromMe) {
+      const linked = this.conversationService.getLinkedProjectsForConversation(conv.id);
+      for (const item of linked) {
+        if (!item.link.autoTriage) continue;
+        this.triageService.enqueueMessage({
+          conversation: conv,
+          project: item.project,
+          link: item.link,
+          message,
+        });
+      }
+    }
+
+    return inserted;
+  }
+
+  private async connectSocket(): Promise<void> {
+    fs.mkdirSync(this.config.resolvedWhatsAppAuthDir, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(this.config.resolvedWhatsAppAuthDir);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+      version,
+      auth: state,
+      browser: Browsers.ubuntu("Toro"),
+      logger: pino({ level: "silent" }),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+    });
+    this.sock = sock;
+
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", (update) => {
+      if (update.connection === "open") {
+        this.connected = true;
+        this.logger.info("Connected to personal WhatsApp account (Baileys Linked Device)");
+        void this.refreshGroupMetadata(sock).catch((err) => {
+          this.logger.debug({ err }, "Could not refresh WhatsApp group metadata");
+        });
+      } else if (update.connection === "close") {
+        this.connected = false;
+        const statusCode = (
+          update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
+        )?.output?.statusCode;
+
+        if (this.stopping) return;
+        if (statusCode === DisconnectReason.loggedOut) {
+          this.logger.warn(
+            "WhatsApp session logged out. Run `npm run cli -- whatsapp login` to re-link."
+          );
+          return;
+        }
+
+        this.logger.warn({ statusCode }, "WhatsApp disconnected; reconnecting in 5s...");
+        this.reconnectTimer = setTimeout(() => {
+          void this.connectSocket().catch((err) => {
+            this.logger.error({ err }, "WhatsApp reconnect failed");
+          });
+        }, 5000);
+      }
+    });
+
+    sock.ev.on("contacts.upsert", (contacts) => {
+      for (const c of contacts) {
+        const name = c.name || c.notify || c.verifiedName;
+        if (c.id && name) {
+          this.contactNameCache.set(c.id, name);
+        }
+      }
+    });
+
+    sock.ev.on("groups.update", (updates) => {
+      for (const g of updates) {
+        if (g.id && g.subject) {
+          this.groupNameCache.set(g.id, g.subject);
+          this.conversationService.getOrCreateConversation({
+            source: "whatsapp",
+            externalId: g.id,
+            chatType: "group",
+            title: g.subject,
+          });
+        }
+      }
+    });
+
+    sock.ev.on("messaging-history.set", ({ chats, contacts, messages: histMsgs }) => {
+      for (const c of contacts ?? []) {
+        const name = c.name || c.notify || c.verifiedName;
+        if (c.id && name) this.contactNameCache.set(c.id, name);
+      }
+      for (const chat of chats ?? []) {
+        if (!chat.id || chat.id === "status@broadcast") continue;
+        const isGrp = Boolean(isJidGroup(chat.id));
+        const name = chat.name || this.contactNameCache.get(chat.id) || jidToFallbackTitle(chat.id);
+        if (isGrp && chat.name) this.groupNameCache.set(chat.id, chat.name);
+        this.conversationService.getOrCreateConversation({
+          source: "whatsapp",
+          externalId: chat.id,
+          chatType: isGrp ? "group" : "dm",
+          title: name,
+        });
+      }
+      let synced = 0;
+      for (const m of histMsgs ?? []) {
+        if (this.ingestMessage(m, false)) synced++;
+      }
+      if (synced > 0) {
+        this.logger.info({ synced }, "Synced WhatsApp message history into SQLite");
+      }
+    });
+
+    sock.ev.on("messages.upsert", ({ messages: upserted, type }) => {
+      const isLive = type === "notify";
+      for (const m of upserted) {
+        try {
+          this.ingestMessage(m, isLive);
+        } catch (err) {
+          this.logger.error({ err }, "Failed ingesting WhatsApp message");
+        }
+      }
+    });
+  }
+
+  private async refreshGroupMetadata(sock: WASocket): Promise<void> {
+    const groups = await sock.groupFetchAllParticipating();
+    for (const [jid, meta] of Object.entries(groups)) {
+      if (meta.subject) {
+        this.groupNameCache.set(jid, meta.subject);
+        this.conversationService.getOrCreateConversation({
+          source: "whatsapp",
+          externalId: jid,
+          chatType: "group",
+          title: meta.subject,
+        });
+      }
+    }
+  }
+
+  private resolveChatTitle(jid: string, pushName?: string): string | undefined {
+    if (isJidGroup(jid)) {
+      return this.groupNameCache.get(jid);
+    }
+    return this.contactNameCache.get(jid) || pushName;
+  }
+}

@@ -1,0 +1,313 @@
+import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const conversations = sqliteTable(
+  "conversations",
+  {
+    id: text("id").primaryKey(),
+    source: text("source").notNull(), // telegram_user | telegram_bot | api | mcp | codex
+    externalId: text("external_id").notNull(),
+    chatType: text("chat_type").notNull().default("dm"), // dm | group | supergroup | channel | bot | codex
+    title: text("title").notNull().default(""),
+    username: text("username"),
+    triageEnabled: integer("triage_enabled", { mode: "boolean" }).notNull().default(false),
+    lastSyncedMsgId: text("last_synced_msg_id"),
+    summary: text("summary"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [uniqueIndex("conversations_source_ext_idx").on(table.source, table.externalId)]
+);
+
+export const messages = sqliteTable("messages", {
+  id: text("id").primaryKey(),
+  conversationId: text("conversation_id")
+    .notNull()
+    .references(() => conversations.id, { onDelete: "cascade" }),
+  externalMsgId: text("external_msg_id"),
+  role: text("role").notNull(), // user | assistant | member | system | tool
+  senderId: text("sender_id"),
+  senderName: text("sender_name"),
+  content: text("content").notNull(),
+  metadataJson: text("metadata_json"),
+  sentAt: text("sent_at").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const projects = sqliteTable("projects", {
+  id: text("id").primaryKey(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  rootPath: text("root_path").notNull(),
+  description: text("description").notNull().default(""),
+  defaultSandbox: text("default_sandbox").notNull().default("danger-full-access"), // read-only | workspace-write | danger-full-access
+  defaultWorktree: integer("default_worktree", { mode: "boolean" }).notNull().default(false),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const projectLinks = sqliteTable("project_links", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  conversationId: text("conversation_id").references(() => conversations.id, {
+    onDelete: "cascade",
+  }),
+  emailFilter: text("email_filter"),
+  autoTriage: integer("auto_triage", { mode: "boolean" }).notNull().default(true),
+  triageInstructions: text("triage_instructions"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const triageQueue = sqliteTable(
+  "triage_queue",
+  {
+    linkId: text("link_id")
+      .notNull()
+      .references(() => projectLinks.id, { onDelete: "cascade" }),
+    messageId: text("message_id")
+      .notNull()
+      .references(() => messages.id, { onDelete: "cascade" }),
+    enqueuedAt: text("enqueued_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.linkId, table.messageId] })]
+);
+
+export const triageRuns = sqliteTable("triage_runs", {
+  id: text("id").primaryKey(),
+  linkId: text("link_id")
+    .notNull()
+    .references(() => projectLinks.id, { onDelete: "cascade" }),
+  messageCount: integer("message_count").notNull(),
+  verdict: text("verdict").notNull(), // ignore | notify_only | propose_actions | error
+  summary: text("summary").notNull().default(""),
+  reason: text("reason").notNull().default(""),
+  groupId: text("group_id"),
+  windowStartedAt: text("window_started_at").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const linkRequests = sqliteTable("link_requests", {
+  id: text("id").primaryKey(),
+  sourceConversationId: text("source_conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  chatQuery: text("chat_query").notNull().default(""),
+  projectQuery: text("project_query").notNull().default(""),
+  platform: text("platform").notNull().default("any"), // any | telegram | whatsapp
+  chatCandidatesJson: text("chat_candidates_json").notNull().default("[]"),
+  projectCandidatesJson: text("project_candidates_json").notNull().default("[]"),
+  chosenConversationId: text("chosen_conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  chosenProjectJson: text("chosen_project_json"),
+  autoTriage: integer("auto_triage", { mode: "boolean" }).notNull().default(true),
+  notes: text("notes"),
+  status: text("status").notNull().default("open"), // open | completed | cancelled | superseded
+  resultLinkId: text("result_link_id"),
+  expiresAt: text("expires_at").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const memories = sqliteTable("memories", {
+  id: text("id").primaryKey(),
+  category: text("category").notNull().default("context"), // fact | preference | context | decision | person | project
+  title: text("title").notNull(),
+  content: text("content").notNull(),
+  tagsJson: text("tags_json").notNull().default("[]"),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+  sourceConversationId: text("source_conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  pinned: integer("pinned", { mode: "boolean" }).notNull().default(false),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const goals = sqliteTable("goals", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  description: text("description").notNull().default(""),
+  status: text("status").notNull().default("active"), // active | paused | completed | archived
+  priority: text("priority").notNull().default("medium"), // low | medium | high
+  targetDate: text("target_date"),
+  progressNotes: text("progress_notes").notNull().default(""),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const reminders = sqliteTable("reminders", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  notes: text("notes").notNull().default(""),
+  dueAt: text("due_at").notNull(),
+  status: text("status").notNull().default("pending"), // pending | notified | done | cancelled
+  recurrence: text("recurrence").notNull().default("none"), // none | daily | weekly | monthly
+  goalId: text("goal_id").references(() => goals.id, { onDelete: "set null" }),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+  sourceConversationId: text("source_conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  notifiedAt: text("notified_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const emailAccounts = sqliteTable("email_accounts", {
+  id: text("id").primaryKey(),
+  slug: text("slug").notNull().unique(),
+  emailAddress: text("email_address").notNull(),
+  displayName: text("display_name").notNull().default(""),
+  imapHost: text("imap_host").notNull(),
+  imapPort: integer("imap_port").notNull().default(993),
+  imapSecure: integer("imap_secure", { mode: "boolean" }).notNull().default(true),
+  smtpHost: text("smtp_host").notNull(),
+  smtpPort: integer("smtp_port").notNull().default(465),
+  smtpSecure: integer("smtp_secure", { mode: "boolean" }).notNull().default(true),
+  username: text("username").notNull(),
+  password: text("password").notNull(),
+  smtpUsername: text("smtp_username"),
+  smtpPassword: text("smtp_password"),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  lastSyncAt: text("last_sync_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const emailCache = sqliteTable(
+  "email_cache",
+  {
+    id: text("id").primaryKey(),
+    accountId: text("account_id")
+      .notNull()
+      .references(() => emailAccounts.id, { onDelete: "cascade" }),
+    mailbox: text("mailbox").notNull().default("INBOX"),
+    uid: integer("uid").notNull(),
+    messageId: text("message_id"),
+    fromAddr: text("from_addr").notNull().default(""),
+    toAddrs: text("to_addrs").notNull().default(""),
+    subject: text("subject").notNull().default(""),
+    snippet: text("snippet").notNull().default(""),
+    textBody: text("text_body").notNull().default(""),
+    sentAt: text("sent_at").notNull(),
+    isRead: integer("is_read", { mode: "boolean" }).notNull().default(false),
+    isFlagged: integer("is_flagged", { mode: "boolean" }).notNull().default(false),
+    fetchedAt: text("fetched_at").notNull(),
+  },
+  (table) => [uniqueIndex("email_cache_acct_box_uid_idx").on(table.accountId, table.mailbox, table.uid)]
+);
+
+export const codexSessions = sqliteTable("codex_sessions", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+  cwd: text("cwd").notNull(),
+  codexThreadId: text("codex_thread_id"),
+  title: text("title").notNull().default(""),
+  status: text("status").notNull().default("idle"), // running | idle | completed | failed
+  sandboxMode: text("sandbox_mode").notNull().default("danger-full-access"),
+  useWorktree: integer("use_worktree", { mode: "boolean" }).notNull().default(false),
+  worktreePath: text("worktree_path"),
+  lastPrompt: text("last_prompt").notNull().default(""),
+  lastResponse: text("last_response").notNull().default(""),
+  conversationId: text("conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const codexRuns = sqliteTable("codex_runs", {
+  id: text("id").primaryKey(),
+  sessionId: text("session_id")
+    .notNull()
+    .references(() => codexSessions.id, { onDelete: "cascade" }),
+  prompt: text("prompt").notNull(),
+  responseText: text("response_text").notNull().default(""),
+  eventsSummaryJson: text("events_summary_json"),
+  gitDiffStat: text("git_diff_stat"),
+  exitCode: integer("exit_code"),
+  durationMs: integer("duration_ms"),
+  startedAt: text("started_at").notNull(),
+  finishedAt: text("finished_at"),
+});
+
+export const pendingActions = sqliteTable("pending_actions", {
+  id: text("id").primaryKey(),
+  groupId: text("group_id"),
+  actionType: text("action_type").notNull(), // save_memory | create_reminder | create_goal | start_codex_session | continue_codex_session | send_email
+  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+  sourceConversationId: text("source_conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  payloadJson: text("payload_json").notNull(),
+  previewText: text("preview_text").notNull(),
+  status: text("status").notNull().default("pending"), // pending | approved | rejected | expired | executed | failed
+  requestedBy: text("requested_by").notNull().default("brain"), // triage | brain | api | mcp
+  expiresAt: text("expires_at").notNull(),
+  resolvedAt: text("resolved_at"),
+  resultJson: text("result_json"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const oauthClients = sqliteTable("oauth_clients", {
+  clientId: text("client_id").primaryKey(),
+  clientSecretHash: text("client_secret_hash"),
+  clientName: text("client_name").notNull().default(""),
+  redirectUrisJson: text("redirect_uris_json").notNull(),
+  grantTypesJson: text("grant_types_json").notNull(),
+  tokenEndpointAuthMethod: text("token_endpoint_auth_method").notNull(),
+  scope: text("scope").notNull().default("mcp"),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const oauthAuthCodes = sqliteTable("oauth_auth_codes", {
+  codeHash: text("code_hash").primaryKey(),
+  clientId: text("client_id")
+    .notNull()
+    .references(() => oauthClients.clientId, { onDelete: "cascade" }),
+  redirectUri: text("redirect_uri").notNull(),
+  codeChallenge: text("code_challenge").notNull(),
+  codeChallengeMethod: text("code_challenge_method").notNull(),
+  scope: text("scope").notNull(),
+  resource: text("resource"),
+  familyId: text("family_id").notNull(),
+  used: integer("used").notNull().default(0),
+  expiresAt: integer("expires_at").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const oauthTokens = sqliteTable("oauth_tokens", {
+  tokenHash: text("token_hash").primaryKey(),
+  tokenType: text("token_type").notNull(), // access | refresh
+  clientId: text("client_id")
+    .notNull()
+    .references(() => oauthClients.clientId, { onDelete: "cascade" }),
+  scope: text("scope").notNull(),
+  resource: text("resource"),
+  familyId: text("family_id").notNull(),
+  revoked: integer("revoked").notNull().default(0),
+  expiresAt: integer("expires_at").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export type ConversationRow = typeof conversations.$inferSelect;
+export type MessageRow = typeof messages.$inferSelect;
+export type ProjectRow = typeof projects.$inferSelect;
+export type ProjectLinkRow = typeof projectLinks.$inferSelect;
+export type LinkRequestRow = typeof linkRequests.$inferSelect;
+export type MemoryRow = typeof memories.$inferSelect;
+export type GoalRow = typeof goals.$inferSelect;
+export type ReminderRow = typeof reminders.$inferSelect;
+export type EmailAccountRow = typeof emailAccounts.$inferSelect;
+export type EmailCacheRow = typeof emailCache.$inferSelect;
+export type CodexSessionRow = typeof codexSessions.$inferSelect;
+export type CodexRunRow = typeof codexRuns.$inferSelect;
+export type PendingActionRow = typeof pendingActions.$inferSelect;
+export type TriageRunRow = typeof triageRuns.$inferSelect;

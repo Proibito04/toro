@@ -1,0 +1,606 @@
+import type { AppConfig } from "../config/env.js";
+import type { PendingActionRow } from "../db/schema.js";
+import type { AiProvider } from "../providers/ai-provider.js";
+import type {
+  SpawnedCodexTask,
+  ToolExecutionContext,
+  ToolRegistry,
+} from "../tools/registry.js";
+import { formatLocalNow } from "../utils/ids.js";
+import type { Logger } from "../utils/logger.js";
+import type { ApprovalService } from "./approval.service.js";
+import type { CodexService } from "./codex.service.js";
+import type { ConversationService, ConversationSource } from "./conversation.service.js";
+import type { EmailService } from "./email.service.js";
+import {
+  describeLinkRequestForAi,
+  platformLabel,
+  platformOfSource,
+  type LinkRequestView,
+  type LinkService,
+} from "./link.service.js";
+import type { MemoryService } from "./memory.service.js";
+import type { ProjectRow } from "../db/schema.js";
+import type { StoredAttachment } from "./attachment.service.js";
+import type { JobHandle, JobTrackerService } from "./job-tracker.service.js";
+import { describeToolCall, extractToolTarget } from "../bot/tool-status.js";
+
+export type BrainStatusEvent =
+  | { type: "context_start"; projectSlug?: string }
+  | { type: "thinking"; step: number; maxSteps: number; afterTools: boolean }
+  | { type: "tool_start"; step: number; name: string; args: unknown }
+  | { type: "tool_end"; step: number; name: string; ok: boolean; durationMs: number; error?: string }
+  | { type: "finalizing" };
+
+export interface BrainProjectMode {
+  project: ProjectRow;
+  /** Builds the project context block (git, docs, memories, workers, attachments...). */
+  buildContext: (args: { conversationId: string; query: string }) => Promise<string>;
+}
+
+function formatAttachmentsForHistory(attachments: StoredAttachment[]): string {
+  if (attachments.length === 0) return "";
+  return `\n[Attached: ${attachments.map((a) => `${a.fileName} (${a.path})`).join(", ")}]`;
+}
+
+function formatAttachmentsForPrompt(attachments: StoredAttachment[]): string {
+  if (attachments.length === 0) return "";
+  return [
+    "",
+    "",
+    "=== ATTACHMENTS SENT WITH THE LATEST MESSAGE ===",
+    ...attachments.map(
+      (a) =>
+        `- path="${a.path}" kind=${a.kind} mime=${a.mimeType} size=${a.sizeBytes}B${a.kind === "image" ? " (this image is attached to you: look at it)" : ""}`
+    ),
+    "To give them to a Codex worker, pass these paths in the `attachments` argument of start_codex_session / continue_codex_session / propose_codex_session.",
+  ].join("\n");
+}
+
+export interface BrainToolCallRecord {
+  name: string;
+  arguments: unknown;
+  ok: boolean;
+  resultPreview: string;
+}
+
+export interface BrainTurnResult {
+  conversationId: string;
+  reply: string;
+  toolCallsExecuted: BrainToolCallRecord[];
+  pendingActions: PendingActionRow[];
+  pendingGroupId: string | null;
+  spawnedCodexTasks: SpawnedCodexTask[];
+  /** Open chat<->project link requests touched this turn, awaiting Edoardo's pick */
+  linkRequests: LinkRequestView[];
+}
+
+interface BrainStepOutput {
+  action: "call_tools" | "respond";
+  thought: string;
+  tool_calls: Array<{
+    name: string;
+    arguments_json: string;
+  }>;
+  reply: string;
+}
+
+export const BRAIN_STEP_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["action", "thought", "tool_calls", "reply"],
+  properties: {
+    action: {
+      type: "string",
+      enum: ["call_tools", "respond"],
+    },
+    thought: {
+      type: "string",
+    },
+    tool_calls: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "arguments_json"],
+        properties: {
+          name: { type: "string" },
+          arguments_json: { type: "string" },
+        },
+      },
+    },
+    reply: {
+      type: "string",
+    },
+  },
+};
+
+const MAX_TOOL_ITERATIONS = 6;
+
+export class BrainService {
+  constructor(
+    private readonly config: AppConfig,
+    private readonly aiProvider: AiProvider,
+    private readonly toolRegistry: ToolRegistry,
+    private readonly conversationService: ConversationService,
+    private readonly memoryService: MemoryService,
+    private readonly emailService: EmailService,
+    private readonly codexService: CodexService,
+    private readonly approvalService: ApprovalService,
+    private readonly logger: Logger,
+    private readonly linkService?: LinkService,
+    private readonly jobTracker?: JobTrackerService
+  ) {}
+
+  async handleMessage(input: {
+    source: ConversationSource;
+    externalId: string;
+    text: string;
+    senderName?: string;
+    title?: string;
+    onToolStart?: (toolNames: string[]) => void;
+    /** Granular lifecycle updates (context, thinking, tool start/end, finalizing). */
+    onStatus?: (event: BrainStatusEvent) => void;
+    /** Optional abort signal to cancel an in-flight brain turn. */
+    signal?: AbortSignal;
+    /** Optional pre-created job handle (e.g. queued Telegram turn). */
+    jobHandle?: JobHandle;
+    /** Telegram project mode: the whole turn is scoped to this project. */
+    projectMode?: BrainProjectMode;
+    /** Files sent with this message, already saved on disk. */
+    attachments?: StoredAttachment[];
+    /** Live progress of Codex workers started in this turn. */
+    onCodexProgress?: (label: string, update: string) => void;
+  }): Promise<BrainTurnResult> {
+    const conv = this.conversationService.getOrCreateConversation({
+      source: input.source,
+      externalId: input.externalId,
+      chatType: input.source === "telegram_bot" ? "bot" : "dm",
+      title: input.title ?? (input.source === "telegram_bot" ? "Toro Private Bot" : input.externalId),
+    });
+
+    const attachments = input.attachments ?? [];
+    this.conversationService.appendMessage({
+      conversationId: conv.id,
+      role: "user",
+      senderName: input.senderName ?? "Edoardo",
+      content: `${input.text}${formatAttachmentsForHistory(attachments)}`,
+      metadata:
+        attachments.length > 0 ? { attachments: attachments.map((a) => a.path) } : undefined,
+    });
+
+    const recentMessages = this.conversationService.getMessages(conv.id, 14);
+    const project = input.projectMode?.project ?? null;
+
+    const internalAbort = !input.signal ? new AbortController() : null;
+    const signal = input.signal ?? internalAbort?.signal;
+    const ownedJob = !input.jobHandle && Boolean(this.jobTracker);
+    const job: JobHandle | undefined =
+      input.jobHandle ??
+      this.jobTracker?.startJob({
+        kind: "brain",
+        title: project
+          ? `[${project.slug}] ${input.text}`
+          : `Chat: ${input.text}`,
+        phase: project ? `Loading ${project.slug} context…` : "Thinking…",
+        meta: {
+          conversationId: conv.id,
+          projectSlug: project?.slug,
+        },
+        cancel: internalAbort ? () => internalAbort.abort() : undefined,
+      });
+
+    const checkCancelled = () => {
+      if (signal?.aborted) {
+        throw new Error("Request cancelled.");
+      }
+    };
+
+    try {
+      checkCancelled();
+
+      const systemPrompt = project
+        ? this.buildProjectSystemPrompt(project)
+        : this.buildSystemPrompt();
+
+      if (input.projectMode) {
+        input.onStatus?.({ type: "context_start", projectSlug: project?.slug });
+        job?.setPhase(`Loading ${project?.slug ?? "project"} context…`, "running");
+      }
+
+      const baseUserPrompt = input.projectMode
+        ? await this.buildProjectSituationalPrompt(input.projectMode, input.text, recentMessages, conv.id, attachments)
+        : `${this.buildSituationalPrompt(input.text, recentMessages, conv.id)}${formatAttachmentsForPrompt(attachments)}`;
+
+      // In project mode the brain itself runs inside the project root (read-only sandbox),
+      // so it can inspect files before answering or briefing a Codex worker.
+      const providerExtras = {
+        cwd: project?.rootPath,
+        imagePaths: attachments.filter((a) => a.kind === "image").map((a) => a.path),
+        signal,
+      };
+      const stepTimeoutMs = project ? 240_000 : 120_000;
+
+      const ctx: ToolExecutionContext = {
+        source: "brain",
+        conversationId: conv.id,
+        createdPendingActions: [],
+        spawnedCodexTasks: [],
+        linkRequestIds: [],
+        projectScope: project
+          ? { id: project.id, slug: project.slug, rootPath: project.rootPath }
+          : undefined,
+        onCodexProgress: input.onCodexProgress,
+      };
+
+      const toolCallsExecuted: BrainToolCallRecord[] = [];
+      const scratchpad: string[] = [];
+      let finalReply = "";
+
+      for (let step = 1; step <= MAX_TOOL_ITERATIONS; step++) {
+        checkCancelled();
+
+        const afterTools = step > 1;
+        input.onStatus?.({
+          type: "thinking",
+          step,
+          maxSteps: MAX_TOOL_ITERATIONS,
+          afterTools,
+        });
+        job?.setPhase(
+          afterTools ? `Analyzing results (step ${step})…` : "Thinking…",
+          "running"
+        );
+
+        const promptWithScratchpad =
+          scratchpad.length === 0
+            ? baseUserPrompt
+            : `${baseUserPrompt}\n\n=== TOOL EXECUTION TRACE SO FAR ===\n${scratchpad.join("\n\n")}\n\nNow decide whether to call more tools (action='call_tools') or give your final concise reply (action='respond').`;
+
+        const stepOut = await this.aiProvider.completeStructured<BrainStepOutput>({
+          systemPrompt,
+          userPrompt: promptWithScratchpad,
+          jsonSchema: BRAIN_STEP_JSON_SCHEMA,
+          schemaName: "brain_step",
+          timeoutMs: stepTimeoutMs,
+          ...providerExtras,
+        });
+
+        this.logger.debug(
+          {
+            step,
+            action: stepOut.action,
+            thought: stepOut.thought,
+            tools: stepOut.tool_calls.map((t) => t.name),
+          },
+          "Brain step decision"
+        );
+
+        if (stepOut.action === "respond" || stepOut.tool_calls.length === 0) {
+          finalReply = stepOut.reply.trim() || "Done.";
+          break;
+        }
+
+        if (input.onToolStart) {
+          input.onToolStart(stepOut.tool_calls.map((t) => t.name));
+        }
+
+        const stepResults: string[] = [];
+        for (const call of stepOut.tool_calls) {
+          checkCancelled();
+
+          let parsedArgs: unknown = {};
+          let parseError: string | null = null;
+          if (call.arguments_json && call.arguments_json.trim()) {
+            try {
+              parsedArgs = JSON.parse(call.arguments_json);
+            } catch (err) {
+              parseError = `Malformed JSON in arguments_json: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          }
+
+          const target = extractToolTarget(parsedArgs);
+          const activeLabel = describeToolCall(call.name, "active", target);
+          const doneLabel = describeToolCall(call.name, "done", target);
+          input.onStatus?.({ type: "tool_start", step, name: call.name, args: parsedArgs });
+          job?.setPhase(`${activeLabel}…`, "running");
+          const stepIdx = job ? job.startStep(doneLabel) : -1;
+
+          const toolStarted = Date.now();
+          const outcome = parseError
+            ? ({ ok: false as const, error: parseError })
+            : await this.toolRegistry.invoke(call.name, parsedArgs, ctx);
+          const durationMs = Date.now() - toolStarted;
+
+          input.onStatus?.({
+            type: "tool_end",
+            step,
+            name: call.name,
+            ok: outcome.ok,
+            durationMs,
+            error: outcome.ok ? undefined : outcome.error,
+          });
+          if (job && stepIdx >= 0) {
+            job.finishStep(
+              stepIdx,
+              outcome.ok ? "done" : "failed",
+              outcome.ok ? undefined : outcome.error
+            );
+          }
+
+          const serialized = outcome.ok
+            ? JSON.stringify(outcome.data)
+            : JSON.stringify({ error: outcome.error });
+          const clipped =
+            serialized.length > 6000
+              ? `${serialized.slice(0, 6000)}... [truncated ${serialized.length - 6000} chars]`
+              : serialized;
+
+          toolCallsExecuted.push({
+            name: call.name,
+            arguments: parsedArgs,
+            ok: outcome.ok,
+            resultPreview: clipped.slice(0, 300),
+          });
+
+          stepResults.push(`Tool ${call.name}(${call.arguments_json || "{}"}) => ${clipped}`);
+        }
+
+        scratchpad.push(`Step ${step}:\n${stepResults.join("\n")}`);
+
+        if (step === MAX_TOOL_ITERATIONS) {
+          checkCancelled();
+          input.onStatus?.({ type: "finalizing" });
+          job?.setPhase("Writing final reply…", "running");
+          // Force a final response summarizing what was executed
+          const forced = await this.aiProvider.completeStructured<BrainStepOutput>({
+            systemPrompt: `${systemPrompt}\nIMPORTANT: Tool iteration limit reached. You MUST set action='respond' and provide your final reply now.`,
+            userPrompt: `${baseUserPrompt}\n\n=== TOOL EXECUTION TRACE ===\n${scratchpad.join("\n\n")}`,
+            jsonSchema: BRAIN_STEP_JSON_SCHEMA,
+            schemaName: "brain_step_final",
+            timeoutMs: project ? 180_000 : 90_000,
+            ...providerExtras,
+          });
+          finalReply = forced.reply.trim() || "Completed the requested actions.";
+        }
+      }
+
+      let pendingGroupId: string | null = null;
+      if (ctx.createdPendingActions.length > 1) {
+        pendingGroupId = this.approvalService.assignGroupToActions(
+          ctx.createdPendingActions.map((a) => a.id)
+        );
+        for (const act of ctx.createdPendingActions) {
+          act.groupId = pendingGroupId;
+        }
+      }
+
+      this.conversationService.appendMessage({
+        conversationId: conv.id,
+        role: "assistant",
+        senderName: "Toro",
+        content: finalReply,
+        metadata:
+          toolCallsExecuted.length > 0
+            ? { tools: toolCallsExecuted.map((t) => ({ name: t.name, ok: t.ok })) }
+            : undefined,
+      });
+
+      const linkRequests: LinkRequestView[] = [];
+      if (this.linkService) {
+        for (const id of new Set(ctx.linkRequestIds ?? [])) {
+          const view = this.linkService.getRequestView(id);
+          if (view && view.status === "open") linkRequests.push(view);
+        }
+      }
+
+      if (ownedJob) job?.complete();
+
+      return {
+        conversationId: conv.id,
+        reply: finalReply,
+        toolCallsExecuted,
+        pendingActions: ctx.createdPendingActions,
+        pendingGroupId,
+        spawnedCodexTasks: ctx.spawnedCodexTasks,
+        linkRequests,
+      };
+    } catch (err) {
+      if (ownedJob && job && !job.isFinished()) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (signal?.aborted) job.cancel("Cancelled");
+        else job.fail(msg);
+      }
+      throw err;
+    }
+  }
+
+  private buildProjectSystemPrompt(project: ProjectRow): string {
+    return [
+      `You are Toro, Edoardo's personal AI assistant, in PROJECT MODE for the project "${project.slug}" (${project.name}), in a private 1-on-1 Telegram chat.`,
+      `Project root: ${project.rootPath}`,
+      "",
+      "=== PROJECT MODE RULES ===",
+      `1. SCOPE: Talk ONLY about "${project.slug}": its code, bugs, features, architecture, deployment, tasks, deadlines and the chats/people linked to it. If Edoardo asks for something unrelated to this project, do not do it: in one short sentence remind him that project mode for "${project.slug}" is active and that /exit returns to the normal assistant.`,
+      `2. GROUNDED ANSWERS: The PROJECT CONTEXT below has git state, file layout, doc excerpts, project memories, Codex workers and linked chats. You also run INSIDE the project root with READ-ONLY access: before answering questions about the code, inspect the relevant files yourself (rg, ls, cat, git log/diff/show). Never guess about code you can read. You cannot modify anything yourself.`,
+      `3. CODEX WORKERS: For anything that changes files, runs builds/tests/installs/migrations, or needs a long investigation, start a Codex worker with \`start_codex_session\` (project_slug is fixed to "${project.slug}"; omit it). Write a self-contained prompt: the goal, the relevant files/paths and findings you already have, constraints, acceptance criteria (e.g. tests that must pass) and what to report back. Start several workers in parallel (one call each) only for independent tasks that do not touch the same files. Follow-ups on an existing worker go to \`continue_codex_session\` with its session_id (see CODEX WORKERS). For risky or destructive work (deleting data, force-push, deploys, production changes), or when Edoardo asks you to propose rather than do, use \`propose_codex_session\` so he can approve with a button.`,
+      "4. ATTACHMENTS: Files Edoardo sent are listed with absolute paths (latest message, and earlier ones for this project). Images of the latest message are attached to you: look at them. When a worker needs them (bug screenshots, mockups, specs, logs, data files), pass their paths in the `attachments` argument of the Codex tool and mention in the prompt what each file is.",
+      "5. PROJECT MEMORY: Save decisions, conventions and important facts about this project with `save_memory` (automatically linked to this project). Deadlines and follow-ups → `create_reminder`; milestones → `create_goal`.",
+      "6. LINKED CHATS: Chats linked to this project are part of its context: read them (`read_telegram_chat` / `read_whatsapp_chat`) when Edoardo asks about news, requests or bugs from the team. Messages to them always go through `propose_send_*` first.",
+      "7. CONVERSATIONAL APPROVAL: If Edoardo approves or rejects something listed under PENDING APPROVALS ('yes', 'go', 'no, cancel'), call `approve_pending_action` / `reject_pending_action` with its action_id or group_id.",
+      "8. Every tool_call's `arguments_json` MUST be a valid JSON object string matching that tool's parameters. Convert relative times to ISO-8601 UTC using Current Local Time.",
+      "9. When ready to answer, set `action: \"respond\"`, `tool_calls: []`, and write a concise, concrete `reply` in Edoardo's language (Italian or English). Mention file paths and session ids when useful.",
+      "",
+      "=== AVAILABLE TOOLS ===",
+      this.toolRegistry.renderToolCatalogForPrompt({ projectMode: true }),
+    ].join("\n");
+  }
+
+  private async buildProjectSituationalPrompt(
+    projectMode: BrainProjectMode,
+    currentMessage: string,
+    recentMessages: Array<{ role: string; senderName: string | null; content: string; sentAt: string }>,
+    conversationId: string,
+    attachments: StoredAttachment[]
+  ): Promise<string> {
+    const context = await projectMode.buildContext({ conversationId, query: currentMessage });
+    return [
+      `Current Local Time: ${formatLocalNow(this.config.TZ)}`,
+      "",
+      "=== PROJECT CONTEXT ===",
+      context,
+      "",
+      "=== RECENT PROJECT CHAT HISTORY ===",
+      recentMessages.map((m) => `[${m.sentAt}] ${m.senderName ?? m.role}: ${m.content}`).join("\n") ||
+        "(new conversation)",
+      formatAttachmentsForPrompt(attachments),
+      "",
+      "=== LATEST USER MESSAGE ===",
+      currentMessage,
+    ].join("\n");
+  }
+
+  private buildSystemPrompt(): string {
+    return [
+      "You are Toro, Edoardo's personal AI assistant and second brain in a natural 1-on-1 Telegram conversation (no slash commands required).",
+      "You automatically decide which context(s) and tool(s) to use across Edoardo's personal Telegram chats & groups, personal WhatsApp chats & groups, multiple IMAP/SMTP email accounts, second-brain memories/reminders/goals, and Codex CLI for managing coding projects and running commands on Edoardo's computer.",
+      "",
+      "=== MULTI-CONTEXT & TOOL CALLING RULES ===",
+      "1. AUTOMATIC CONTEXT GATHERING: Never guess when information lives in Telegram chats, WhatsApp chats, emails, memories, goals, reminders, or Codex sessions. Call the relevant read/search tool(s) FIRST — and combine MULTIPLE contexts in parallel when relevant (for example: call `read_telegram_chat`, `read_whatsapp_chat`, `search_emails`, `search_memories`, and `list_codex_sessions`).",
+      "2. READING TELEGRAM & WHATSAPP GROUPS/CHATS: When Edoardo mentions a Telegram group/person call `read_telegram_chat(chat_query=...)`. When Edoardo mentions WhatsApp (or a chat listed under Known Personal WhatsApp Chats) call `read_whatsapp_chat(chat_query=...)`. If unsure which platform a chat is on, check both or call `search_conversations`!",
+      "3. PROACTIVE NEXT STEPS WITH PERMISSION: When Edoardo asks you to read/check a group or email and it contains something actionable (like a question needing a reply or a bug/feature for a project), summarize clearly what you read AND proactively propose concrete next steps by calling:",
+      "   - `propose_send_telegram_message` to draft a reply to that Telegram group/DM as Edoardo,",
+      "   - `propose_send_whatsapp_message` to draft a reply to that WhatsApp group/DM as Edoardo,",
+      "   - `propose_send_email` to draft an email reply,",
+      "   - `propose_codex_session` to propose working on the relevant Codex project (or host computer).",
+      "   These queue safe permission requests with Telegram buttons so Edoardo can approve or decline before anything is sent or executed!",
+      "4. DIRECT COMMANDS VS PROPOSALS: If Edoardo explicitly commands you to run Codex right now (e.g. 'run Codex on shop-app to fix X' or 'check docker containers on my PC'), use `start_codex_session` (or `continue_codex_session`). Sending Telegram, WhatsApp, or email messages ALWAYS goes through the `propose_send_*` tools first.",
+      "5. CONVERSATIONAL APPROVAL: Check 'Pending Permission Requests' in LIVE INVENTORY. If Edoardo replies in chat approving or rejecting them (e.g. 'yes, do both', 'approve all', 'send the message, skip codex', 'no cancel'), call `approve_pending_action` / `reject_pending_action` with the matching action_id or group_id!",
+      "6. SECOND BRAIN & DATES: Convert relative times ('tomorrow at 9am', 'in 30 minutes') into exact ISO-8601 UTC timestamps using Current Local Time. Save important facts/decisions with `save_memory`.",
+      "7. Every tool_call's `arguments_json` MUST be a valid JSON object string matching that tool's parameters.",
+      "8. CHAT <-> PROJECT LINKS: When Edoardo asks to link/connect/associate ('collega', 'associa') a chat or group with a project, call `link_chat_to_project` with `chat_query` and `project_query` set to the names he used (set `platform` only if he named Telegram or WhatsApp). If it returns status='needs_choice' you are NOT sure: never pick yourself — reply with ONE short question (e.g. 'Ho trovato \"famiglia\" sia su Telegram che su WhatsApp, quale intendi?'); the numbered list with tap-able buttons is sent right after your reply, so do not repeat it. When he answers in chat ('la 2', 'quella su WhatsApp', 'il progetto shopdemo'), call `resolve_link_request` with the matching option number. Saved links are listed under 'Chat <-> Project Links': whenever Edoardo talks about a project, treat its linked chats as that project's context (read them for news, bugs, requests) and vice versa, without asking which chat he means.",
+      "9. When ready to answer Edoardo, set `action: \"respond\"`, `tool_calls: []`, and write a clear, concise, helpful `reply` in the same language Edoardo used (e.g. Italian or English).",
+      "",
+      "=== AVAILABLE TOOLS ===",
+      this.toolRegistry.renderToolCatalogForPrompt(),
+    ].join("\n");
+  }
+
+  private buildSituationalPrompt(
+    currentMessage: string,
+    recentMessages: Array<{ role: string; senderName: string | null; content: string; sentAt: string }>,
+    conversationId?: string
+  ): string {
+    const projects = this.codexService.listProjects();
+    const accounts = this.emailService.listAccounts();
+    const links = this.conversationService.listProjectLinks();
+    const tgChats = this.conversationService.listConversations({
+      source: "telegram_user",
+      limit: 15,
+    });
+    const waChats = this.conversationService.listConversations({
+      source: "whatsapp",
+      limit: 15,
+    });
+    const sessions = this.codexService.listSessions({ limit: 8 });
+    const pending = this.approvalService.listPendingActions(10);
+    const digest = this.memoryService.buildContextDigest(currentMessage);
+    const openLinkRequests = this.linkService?.listOpenRequests(conversationId) ?? [];
+
+    const sections: string[] = [
+      `Current Local Time: ${formatLocalNow(this.config.TZ)}`,
+      "",
+      "=== LIVE INVENTORY ===",
+      "Registered Projects:",
+      projects.length > 0
+        ? projects
+            .map(
+              (p) =>
+                `- slug="${p.slug}" (${p.name}) path="${p.rootPath}" sandbox="${p.defaultSandbox}"${p.description ? ` — ${p.description}` : ""}`
+            )
+            .join("\n")
+        : "- (none yet; you can still use project_slug=\"host\" for general computer tasks)",
+      "",
+      "Known Personal Telegram Chats & Groups:",
+      tgChats.length > 0
+        ? tgChats
+            .map((c) => {
+              const linkedSlugs = links
+                .filter((l) => l.link.conversationId === c.id)
+                .map((l) => l.project.slug);
+              const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
+              return `- externalId="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}`;
+            })
+            .join("\n")
+        : "- (none cached yet; call read_telegram_chat or list_telegram_chats to fetch live dialogs)",
+      "",
+      "Known Personal WhatsApp Chats & Groups:",
+      waChats.length > 0
+        ? waChats
+            .map((c) => {
+              const linkedSlugs = links
+                .filter((l) => l.link.conversationId === c.id)
+                .map((l) => l.project.slug);
+              const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
+              return `- jid="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}`;
+            })
+            .join("\n")
+        : "- (none synced yet; run `npm run cli -- whatsapp login` to link WhatsApp)",
+      "",
+      "Chat <-> Project Links (saved by Edoardo; a project's linked chats are its context):",
+      links.length > 0
+        ? links
+            .map((l) => {
+              const c = l.conversation;
+              const platform = c ? platformOfSource(c.source) : null;
+              const chatStr = c
+                ? `${platform ? platformLabel(platform) : c.source} "${c.title}" (${c.chatType}, externalId="${c.externalId}", conversation_id="${c.id}")`
+                : `conversation_id="${l.link.conversationId}"`;
+              const notes = l.link.triageInstructions ? ` notes="${l.link.triageInstructions}"` : "";
+              return `- link_id="${l.link.id}" project="${l.project.slug}" <-> ${chatStr} auto_triage=${l.link.autoTriage ? "on" : "off"}${notes}`;
+            })
+            .join("\n")
+        : "- (none yet)",
+      "",
+      "Open Link Requests (waiting for Edoardo to pick an option; answer with resolve_link_request):",
+      openLinkRequests.length > 0
+        ? openLinkRequests.map((r) => `- ${JSON.stringify(describeLinkRequestForAi(r))}`).join("\n")
+        : "- (none)",
+      "",
+      "Email Accounts:",
+      accounts.length > 0
+        ? accounts.map((a) => `- slug="${a.slug}" (${a.emailAddress})`).join("\n")
+        : "- (none configured yet)",
+      "",
+      "Pending Permission Requests (can be approved/rejected via tools if user says yes/no):",
+      pending.length > 0
+        ? pending
+            .map(
+              (a) =>
+                `- action_id="${a.id}"${a.groupId ? ` group_id="${a.groupId}"` : ""} type="${a.actionType}" preview="${a.previewText.replace(/\n/g, " | ").slice(0, 180)}"`
+            )
+            .join("\n")
+        : "- (none)",
+      "",
+      "Recent Codex Sessions:",
+      sessions.length > 0
+        ? sessions
+            .map((s) => `- id="${s.id}" project="${s.projectSlug}" status="${s.status}" title="${s.title}"`)
+            .join("\n")
+        : "- (none yet)",
+      "",
+      "=== SECOND BRAIN CONTEXT ===",
+      digest,
+      "",
+      "=== RECENT CHAT HISTORY ===",
+      recentMessages
+        .map((m) => `[${m.sentAt}] ${m.senderName ?? m.role}: ${m.content}`)
+        .join("\n"),
+      "",
+      "=== LATEST USER MESSAGE ===",
+      currentMessage,
+    ];
+
+    return sections.join("\n");
+  }
+}

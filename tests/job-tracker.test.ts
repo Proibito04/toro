@@ -1,0 +1,358 @@
+import { describe, expect, it, afterEach, vi } from "vitest";
+import {
+  JobTrackerService,
+  formatDuration,
+  formatJobsReport,
+} from "../src/services/job-tracker.service.js";
+import {
+  describeToolCall,
+  extractToolTarget,
+  formatTurnStatus,
+} from "../src/bot/tool-status.js";
+import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { loadConfig } from "../src/config/env.js";
+import { createLogger } from "../src/utils/logger.js";
+import { ConversationService } from "../src/services/conversation.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { EmailService } from "../src/services/email.service.js";
+import { CodexService } from "../src/services/codex.service.js";
+import { ToolRegistry } from "../src/tools/registry.js";
+import { BrainService, type BrainStatusEvent } from "../src/services/brain.service.js";
+import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+
+describe("JobTrackerService & /jobs formatting", () => {
+  it("tracks lifecycle, steps, cancellation, and recent history", () => {
+    const tracker = new JobTrackerService();
+    let cancelled = false;
+
+    const job = tracker.startJob({
+      id: "job_test1",
+      kind: "brain",
+      title: 'Chat: Check WhatsApp "famiglia"',
+      phase: "Thinking…",
+      cancel: () => {
+        cancelled = true;
+      },
+    });
+
+    expect(tracker.listActive()).toHaveLength(1);
+    expect(tracker.listActive()[0].phase).toBe("Thinking…");
+
+    const stepIdx = job.startStep("Read WhatsApp chat (famiglia)");
+    job.setPhase("Reading WhatsApp chat (famiglia)…");
+    job.finishStep(stepIdx, "done");
+    job.setPhase("Analyzing results (step 2)…");
+
+    const active = tracker.listActive();
+    expect(active).toHaveLength(1);
+    expect(active[0].phase).toBe("Analyzing results (step 2)…");
+    expect(active[0].steps[0]).toMatchObject({
+      label: "Read WhatsApp chat (famiglia)",
+      status: "done",
+    });
+
+    const cancelRes = tracker.cancelJob("job_test1");
+    expect(cancelRes.ok).toBe(true);
+    expect(cancelled).toBe(true);
+    expect(tracker.listActive()).toHaveLength(0);
+    expect(tracker.listRecent(5)).toHaveLength(1);
+    expect(tracker.listRecent(5)[0].status).toBe("cancelled");
+  });
+
+  it("renders active jobs, waiting triage windows, recent jobs, and pending approvals", () => {
+    const now = 1_700_000_100_000;
+    const report = formatJobsReport({
+      now,
+      active: [
+        {
+          id: "job_abc123",
+          kind: "brain",
+          title: "Chat: Check famiglia on WhatsApp",
+          status: "running",
+          phase: "Analyzing results (step 2)…",
+          steps: [
+            {
+              label: "Read WhatsApp chat (famiglia)",
+              status: "done",
+              startedAt: now - 14_000,
+              finishedAt: now - 13_500,
+            },
+          ],
+          startedAt: now - 20_000,
+          phaseStartedAt: now - 13_500,
+          updatedAt: now - 13_500,
+          canCancel: true,
+        },
+      ],
+      recent: [
+        {
+          id: "job_old999",
+          kind: "codex",
+          title: "Codex [toro]: Fix bug",
+          status: "completed",
+          phase: "Done",
+          steps: [],
+          startedAt: now - 90_000,
+          phaseStartedAt: now - 30_000,
+          updatedAt: now - 30_000,
+          finishedAt: now - 30_000,
+          canCancel: false,
+        },
+      ],
+      pendingTriageWindows: [
+        {
+          projectSlug: "toro",
+          chatTitle: "Work Group",
+          platform: "WhatsApp",
+          messageCount: 3,
+          nextCheckAt: new Date(now + 125_000).toISOString(),
+        },
+      ],
+      pendingApprovalsCount: 2,
+    });
+
+    expect(report).toContain("Active (1)");
+    expect(report).toContain("job_abc123");
+    expect(report).toContain("Analyzing results (step 2)… (13s)");
+    expect(report).toContain("✓ Read WhatsApp chat (famiglia)");
+    expect(report).toContain("Waiting for triage (1)");
+    expect(report).toContain("Work Group");
+    expect(report).toContain("Recently finished (1)");
+    expect(report).toContain("2 pending approval(s)");
+    expect(report).toContain("/cancel <job_id>");
+    expect(formatDuration(125_000)).toBe("2m 5s");
+  });
+
+  it("renders an all-clear message when nothing is running", () => {
+    const report = formatJobsReport({ active: [], recent: [] });
+    expect(report).toContain("All clear — no active jobs running right now.");
+  });
+});
+
+describe("Live turn status formatting", () => {
+  it("shows thinking, then tool running with target, then tool done + analyzing results", () => {
+    const t0 = 1_700_000_000_000;
+    expect(extractToolTarget({ chat_query: "famiglia", limit: 20 })).toBe("famiglia");
+    expect(describeToolCall("read_whatsapp_chat", "active", "famiglia")).toBe(
+      "Reading WhatsApp chat (famiglia)"
+    );
+
+    const initial = formatTurnStatus(
+      {
+        phaseIcon: "🤔",
+        phase: "Thinking…",
+        phaseStartedAt: t0,
+        turnStartedAt: t0,
+        steps: [],
+      },
+      t0
+    );
+    expect(initial).toBe("🤔 Thinking…");
+
+    const runningTool = formatTurnStatus(
+      {
+        phaseIcon: "🤔",
+        phase: "Thinking…",
+        phaseStartedAt: t0,
+        turnStartedAt: t0,
+        steps: [
+          {
+            toolName: "read_whatsapp_chat",
+            target: "famiglia",
+            status: "running",
+            startedAt: t0 + 2000,
+          },
+        ],
+      },
+      t0 + 8000
+    );
+    expect(runningTool).toContain("💬 Reading WhatsApp chat <i>(famiglia)</i>… <i>(6s)</i>");
+
+    const afterTool = formatTurnStatus(
+      {
+        phaseIcon: "🤔",
+        phase: "Analyzing results (step 2)…",
+        phaseStartedAt: t0 + 9000,
+        turnStartedAt: t0,
+        steps: [
+          {
+            toolName: "read_whatsapp_chat",
+            target: "famiglia",
+            status: "done",
+            startedAt: t0 + 2000,
+            finishedAt: t0 + 2100,
+          },
+        ],
+      },
+      t0 + 20_000
+    );
+    expect(afterTool).toContain("✓ Read WhatsApp chat <i>(famiglia)</i>");
+    expect(afterTool).toContain("🤔 Analyzing results (step 2)… <i>(11s)</i>");
+    expect(afterTool).toContain("Working 20s · /jobs for details");
+  });
+});
+
+describe("BrainService lifecycle events, job tracking, and cancellation", () => {
+  let database: ToroDatabase;
+
+  afterEach(() => {
+    database?.close();
+  });
+
+  it("emits thinking -> tool_start -> tool_end -> thinking(afterTools) and updates JobTracker", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:" });
+    const logger = createLogger("silent");
+    const jobTracker = new JobTrackerService();
+
+    const convSvc = new ConversationService(database);
+    const memSvc = new MemoryService(database);
+    const approvalSvc = new ApprovalService(database);
+    const emailSvc = new EmailService(database, approvalSvc, logger);
+    const codexSvc = new CodexService(database, convSvc, config, logger, jobTracker);
+    const registry = new ToolRegistry({
+      conversationService: convSvc,
+      memoryService: memSvc,
+      emailService: emailSvc,
+      codexService: codexSvc,
+      approvalService: approvalSvc,
+    });
+
+    let stepNum = 0;
+    let phaseDuringStep2 = "";
+    const aiMock: AiProvider = {
+      name: "mock-lifecycle",
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      completeStructured: vi.fn(async (_params: StructuredCompletionParams) => {
+        stepNum++;
+        if (stepNum === 1) {
+          return {
+            action: "call_tools",
+            thought: "Read WhatsApp chat",
+            tool_calls: [
+              {
+                name: "read_whatsapp_chat",
+                arguments_json: JSON.stringify({ chat_query: "famiglia" }),
+              },
+            ],
+            reply: "",
+          };
+        }
+        phaseDuringStep2 = jobTracker.listActive()[0]?.phase ?? "";
+        return {
+          action: "respond",
+          thought: "Done",
+          tool_calls: [],
+          reply: "No messages found in famiglia.",
+        };
+      }) as unknown as AiProvider["completeStructured"],
+    };
+
+    const brain = new BrainService(
+      config,
+      aiMock,
+      registry,
+      convSvc,
+      memSvc,
+      emailSvc,
+      codexSvc,
+      approvalSvc,
+      logger,
+      undefined,
+      jobTracker
+    );
+
+    const events: BrainStatusEvent[] = [];
+    const res = await brain.handleMessage({
+      source: "telegram_bot",
+      externalId: "42",
+      text: "Check famiglia on WhatsApp",
+      onStatus: (e) => events.push(e),
+    });
+
+    expect(res.reply).toContain("famiglia");
+    expect(events.map((e) => e.type)).toEqual([
+      "thinking",
+      "tool_start",
+      "tool_end",
+      "thinking",
+    ]);
+    expect(events[0]).toMatchObject({ type: "thinking", step: 1, afterTools: false });
+    expect(events[1]).toMatchObject({ type: "tool_start", name: "read_whatsapp_chat" });
+    expect(events[2]).toMatchObject({ type: "tool_end", name: "read_whatsapp_chat", ok: true });
+    expect(events[3]).toMatchObject({ type: "thinking", step: 2, afterTools: true });
+    expect(phaseDuringStep2).toBe("Analyzing results (step 2)…");
+
+    // Job finished cleanly and moved to recent
+    expect(jobTracker.listActive()).toHaveLength(0);
+    expect(jobTracker.listRecent(5)).toHaveLength(1);
+    expect(jobTracker.listRecent(5)[0].status).toBe("completed");
+  });
+
+  it("aborts an in-flight brain turn when cancelled via JobTracker", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:" });
+    const logger = createLogger("silent");
+    const jobTracker = new JobTrackerService();
+
+    const convSvc = new ConversationService(database);
+    const memSvc = new MemoryService(database);
+    const approvalSvc = new ApprovalService(database);
+    const emailSvc = new EmailService(database, approvalSvc, logger);
+    const codexSvc = new CodexService(database, convSvc, config, logger, jobTracker);
+    const registry = new ToolRegistry({
+      conversationService: convSvc,
+      memoryService: memSvc,
+      emailService: emailSvc,
+      codexService: codexSvc,
+      approvalService: approvalSvc,
+    });
+
+    const aiMock: AiProvider = {
+      name: "mock-hanging",
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      completeStructured: vi.fn(
+        (params: StructuredCompletionParams) =>
+          new Promise((_resolve, reject) => {
+            params.signal?.addEventListener("abort", () => reject(new Error("Request cancelled.")), {
+              once: true,
+            });
+          })
+      ) as unknown as AiProvider["completeStructured"],
+    };
+
+    const brain = new BrainService(
+      config,
+      aiMock,
+      registry,
+      convSvc,
+      memSvc,
+      emailSvc,
+      codexSvc,
+      approvalSvc,
+      logger,
+      undefined,
+      jobTracker
+    );
+
+    const promise = brain.handleMessage({
+      source: "api",
+      externalId: "test-cancel",
+      text: "Long running question",
+    });
+
+    // Give handleMessage a tick to register the job and call aiMock
+    await new Promise((r) => setTimeout(r, 10));
+    const active = jobTracker.listActive();
+    expect(active).toHaveLength(1);
+    expect(active[0].canCancel).toBe(true);
+
+    const cancelled = jobTracker.cancelJob(active[0].id);
+    expect(cancelled.ok).toBe(true);
+
+    await expect(promise).rejects.toThrow("Request cancelled.");
+    expect(jobTracker.listActive()).toHaveLength(0);
+    expect(jobTracker.listRecent(5)[0].status).toBe("cancelled");
+  });
+});

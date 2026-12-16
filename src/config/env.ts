@@ -1,0 +1,100 @@
+import { config as loadDotenv } from "dotenv";
+import path from "node:path";
+import os from "node:os";
+import { z } from "zod";
+
+loadDotenv();
+
+const emptyToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((v) => (typeof v === "string" && v.trim() === "" ? undefined : v), schema);
+
+const boolString = z.preprocess((v) => {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "string") {
+    const normalized = v.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(normalized)) return true;
+    if (["0", "false", "no", "off", ""].includes(normalized)) return false;
+  }
+  return v;
+}, z.boolean());
+
+const envSchema = z.object({
+  TORO_HOST: z.string().default("127.0.0.1"),
+  TORO_PORT: z.coerce.number().int().min(1).max(65535).default(3456),
+  TORO_DB_PATH: z.string().default("./data/toro.db"),
+  TORO_MCP_SERVERS_PATH: z.string().default("./mcp-servers.json"),
+  TORO_PUBLIC_URL: emptyToUndefined(z.string().optional()),
+  TORO_API_KEY: emptyToUndefined(z.string().optional()),
+
+  // OAuth 2.1 Authorization Server (for ChatGPT MCP connectors & other MCP clients)
+  TORO_OAUTH_ENABLED: boolString.default(true),
+  // Owner password shown on the /authorize consent screen (falls back to TORO_API_KEY)
+  TORO_OAUTH_PASSWORD: emptyToUndefined(z.string().optional()),
+  TORO_OAUTH_ACCESS_TOKEN_TTL_SEC: z.coerce.number().int().min(60).default(3600),
+  TORO_OAUTH_REFRESH_TOKEN_TTL_SEC: z.coerce.number().int().min(300).default(2592000),
+
+  TELEGRAM_BOT_TOKEN: emptyToUndefined(z.string().optional()),
+  TELEGRAM_OWNER_CHAT_ID: emptyToUndefined(z.string().optional()),
+
+  TELEGRAM_API_ID: emptyToUndefined(z.coerce.number().int().positive().optional()),
+  TELEGRAM_API_HASH: emptyToUndefined(z.string().optional()),
+  TELEGRAM_SESSION_STRING: emptyToUndefined(z.string().optional()),
+
+  WHATSAPP_ENABLED: boolString.default(true),
+  WHATSAPP_AUTH_DIR: z.string().default("./data/whatsapp-auth"),
+
+  CODEX_BIN: z.string().default("codex"),
+  CODEX_BRAIN_MODEL: emptyToUndefined(z.string().optional()),
+  CODEX_BRAIN_REASONING_EFFORT: emptyToUndefined(
+    z.enum(["low", "medium", "high", "xhigh"]).optional()
+  ).default("low"),
+  CODEX_WORK_MODEL: emptyToUndefined(z.string().optional()),
+  CODEX_DEFAULT_SANDBOX: z
+    .enum(["read-only", "workspace-write", "danger-full-access"])
+    .default("danger-full-access"),
+  CODEX_BYPASS_SANDBOX: boolString.default(false),
+  CODEX_DEFAULT_CWD: z.string().default(os.homedir()),
+  // Comma-separated folders whose subfolders can be linked as projects by name (default: ~/projects)
+  TORO_PROJECTS_DIRS: z.string().default(""),
+  CODEX_TIMEOUT_MS: z.coerce.number().int().min(5000).default(600000),
+
+  // Monitored chats: messages stack up for this long (fixed window from the first one), then get triaged together
+  TRIAGE_WINDOW_MS: z.coerce.number().int().min(500).default(300000),
+  REMINDER_POLL_INTERVAL_MS: z.coerce.number().int().min(5000).default(30000),
+  TZ: z.string().default("Europe/Rome"),
+  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+});
+
+export type AppConfig = z.infer<typeof envSchema> & {
+  resolvedDbPath: string;
+  resolvedWhatsAppAuthDir: string;
+  resolvedMcpServersPath: string;
+  resolvedProjectsDirs: string[];
+};
+
+export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfig {
+  const parsed = envSchema.parse({ ...process.env, ...overrides });
+  const resolvedDbPath =
+    parsed.TORO_DB_PATH === ":memory:"
+      ? ":memory:"
+      : path.resolve(process.cwd(), parsed.TORO_DB_PATH);
+  const resolvedWhatsAppAuthDir = path.resolve(process.cwd(), parsed.WHATSAPP_AUTH_DIR);
+  const resolvedMcpServersPath = path.resolve(process.cwd(), parsed.TORO_MCP_SERVERS_PATH);
+
+  const resolvedProjectsDirs = (
+    parsed.TORO_PROJECTS_DIRS.trim()
+      ? parsed.TORO_PROJECTS_DIRS.split(",")
+      : [path.join(os.homedir(), "projects")]
+  )
+    .map((d) => d.trim())
+    .filter(Boolean)
+    .map((d) => path.resolve(process.cwd(), d.replace(/^~(?=$|\/)/, os.homedir())));
+
+  return {
+    ...parsed,
+    resolvedDbPath,
+    resolvedWhatsAppAuthDir,
+    resolvedMcpServersPath,
+    resolvedProjectsDirs,
+  };
+}

@@ -1,0 +1,369 @@
+import type Database from "better-sqlite3";
+
+const BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  chat_type TEXT NOT NULL DEFAULT 'dm',
+  title TEXT NOT NULL DEFAULT '',
+  username TEXT,
+  triage_enabled INTEGER NOT NULL DEFAULT 0,
+  last_synced_msg_id TEXT,
+  summary TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS conversations_source_ext_idx
+  ON conversations (source, external_id);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  external_msg_id TEXT,
+  role TEXT NOT NULL,
+  sender_id TEXT,
+  sender_name TEXT,
+  content TEXT NOT NULL,
+  metadata_json TEXT,
+  sent_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_conv_sent_idx
+  ON messages (conversation_id, sent_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_conv_ext_msg_idx
+  ON messages (conversation_id, external_msg_id)
+  WHERE external_msg_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  root_path TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  default_sandbox TEXT NOT NULL DEFAULT 'danger-full-access',
+  default_worktree INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_links (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+  email_filter TEXT,
+  auto_triage INTEGER NOT NULL DEFAULT 1,
+  triage_instructions TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS project_links_proj_conv_idx
+  ON project_links (project_id, conversation_id)
+  WHERE conversation_id IS NOT NULL;
+
+-- Natural-language chat<->project link requests awaiting Edoardo's choice (ambiguous chat or project)
+CREATE TABLE IF NOT EXISTS link_requests (
+  id TEXT PRIMARY KEY,
+  source_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  chat_query TEXT NOT NULL DEFAULT '',
+  project_query TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL DEFAULT 'any',
+  chat_candidates_json TEXT NOT NULL DEFAULT '[]',
+  project_candidates_json TEXT NOT NULL DEFAULT '[]',
+  chosen_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  chosen_project_json TEXT,
+  auto_triage INTEGER NOT NULL DEFAULT 1,
+  notes TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  result_link_id TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS link_requests_status_idx
+  ON link_requests (status, expires_at);
+
+-- Smart Triage monitoring: messages of monitored chats waiting for their 5-minute window to close
+-- (persisted so a restart never loses a half-filled window)
+CREATE TABLE IF NOT EXISTS triage_queue (
+  link_id TEXT NOT NULL REFERENCES project_links(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  enqueued_at TEXT NOT NULL,
+  PRIMARY KEY (link_id, message_id)
+);
+
+-- One row per evaluated window (what the monitor saw and decided)
+CREATE TABLE IF NOT EXISTS triage_runs (
+  id TEXT PRIMARY KEY,
+  link_id TEXT NOT NULL REFERENCES project_links(id) ON DELETE CASCADE,
+  message_count INTEGER NOT NULL,
+  verdict TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  group_id TEXT,
+  window_started_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS triage_runs_link_idx
+  ON triage_runs (link_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL DEFAULT 'context',
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  source_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  priority TEXT NOT NULL DEFAULT 'medium',
+  target_date TEXT,
+  progress_notes TEXT NOT NULL DEFAULT '',
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reminders (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  due_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  recurrence TEXT NOT NULL DEFAULT 'none',
+  goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  source_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  notified_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reminders_status_due_idx
+  ON reminders (status, due_at);
+
+CREATE TABLE IF NOT EXISTS email_accounts (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  email_address TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  imap_host TEXT NOT NULL,
+  imap_port INTEGER NOT NULL DEFAULT 993,
+  imap_secure INTEGER NOT NULL DEFAULT 1,
+  smtp_host TEXT NOT NULL,
+  smtp_port INTEGER NOT NULL DEFAULT 465,
+  smtp_secure INTEGER NOT NULL DEFAULT 1,
+  username TEXT NOT NULL,
+  password TEXT NOT NULL,
+  smtp_username TEXT,
+  smtp_password TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_sync_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS email_cache (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+  mailbox TEXT NOT NULL DEFAULT 'INBOX',
+  uid INTEGER NOT NULL,
+  message_id TEXT,
+  from_addr TEXT NOT NULL DEFAULT '',
+  to_addrs TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  snippet TEXT NOT NULL DEFAULT '',
+  text_body TEXT NOT NULL DEFAULT '',
+  sent_at TEXT NOT NULL,
+  is_read INTEGER NOT NULL DEFAULT 0,
+  is_flagged INTEGER NOT NULL DEFAULT 0,
+  fetched_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS email_cache_acct_box_uid_idx
+  ON email_cache (account_id, mailbox, uid);
+
+CREATE TABLE IF NOT EXISTS codex_sessions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  cwd TEXT NOT NULL,
+  codex_thread_id TEXT,
+  title TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'idle',
+  sandbox_mode TEXT NOT NULL DEFAULT 'danger-full-access',
+  use_worktree INTEGER NOT NULL DEFAULT 0,
+  worktree_path TEXT,
+  last_prompt TEXT NOT NULL DEFAULT '',
+  last_response TEXT NOT NULL DEFAULT '',
+  conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS codex_runs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES codex_sessions(id) ON DELETE CASCADE,
+  prompt TEXT NOT NULL,
+  response_text TEXT NOT NULL DEFAULT '',
+  events_summary_json TEXT,
+  git_diff_stat TEXT,
+  exit_code INTEGER,
+  duration_ms INTEGER,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pending_actions (
+  id TEXT PRIMARY KEY,
+  group_id TEXT,
+  action_type TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  source_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  payload_json TEXT NOT NULL,
+  preview_text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  requested_by TEXT NOT NULL DEFAULT 'brain',
+  expires_at TEXT NOT NULL,
+  resolved_at TEXT,
+  result_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_actions_status_idx
+  ON pending_actions (status, group_id);
+
+-- OAuth 2.1 Authorization Server storage (secrets, codes and tokens are stored as SHA-256 hashes)
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id TEXT PRIMARY KEY,
+  client_secret_hash TEXT,
+  client_name TEXT NOT NULL DEFAULT '',
+  redirect_uris_json TEXT NOT NULL,
+  grant_types_json TEXT NOT NULL,
+  token_endpoint_auth_method TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'mcp',
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+  code_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  code_challenge_method TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  resource TEXT,
+  family_id TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+  token_hash TEXT PRIMARY KEY,
+  token_type TEXT NOT NULL,
+  client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  scope TEXT NOT NULL,
+  resource TEXT,
+  family_id TEXT NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS oauth_tokens_family_idx ON oauth_tokens (family_id);
+
+-- FTS5 Full-Text Search virtual tables (standalone with sync triggers)
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  message_id UNINDEXED,
+  conversation_id UNINDEXED,
+  sender_name,
+  content
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts (message_id, conversation_id, sender_name, content)
+  VALUES (new.id, new.conversation_id, COALESCE(new.sender_name, ''), new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE message_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, sender_name ON messages BEGIN
+  DELETE FROM messages_fts WHERE message_id = old.id;
+  INSERT INTO messages_fts (message_id, conversation_id, sender_name, content)
+  VALUES (new.id, new.conversation_id, COALESCE(new.sender_name, ''), new.content);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+  memory_id UNINDEXED,
+  category,
+  title,
+  content,
+  tags
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+  INSERT INTO memories_fts (memory_id, category, title, content, tags)
+  VALUES (new.id, new.category, new.title, new.content, new.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+  DELETE FROM memories_fts WHERE memory_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF category, title, content, tags_json ON memories BEGIN
+  DELETE FROM memories_fts WHERE memory_id = old.id;
+  INSERT INTO memories_fts (memory_id, category, title, content, tags)
+  VALUES (new.id, new.category, new.title, new.content, new.tags_json);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS email_cache_fts USING fts5(
+  email_id UNINDEXED,
+  account_id UNINDEXED,
+  from_addr,
+  to_addrs,
+  subject,
+  text_body
+);
+
+CREATE TRIGGER IF NOT EXISTS email_cache_ai AFTER INSERT ON email_cache BEGIN
+  INSERT INTO email_cache_fts (email_id, account_id, from_addr, to_addrs, subject, text_body)
+  VALUES (new.id, new.account_id, new.from_addr, new.to_addrs, new.subject, new.text_body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS email_cache_ad AFTER DELETE ON email_cache BEGIN
+  DELETE FROM email_cache_fts WHERE email_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS email_cache_au AFTER UPDATE OF from_addr, to_addrs, subject, text_body ON email_cache BEGIN
+  DELETE FROM email_cache_fts WHERE email_id = old.id;
+  INSERT INTO email_cache_fts (email_id, account_id, from_addr, to_addrs, subject, text_body)
+  VALUES (new.id, new.account_id, new.from_addr, new.to_addrs, new.subject, new.text_body);
+END;
+`;
+
+export function bootstrapDatabase(sqlite: Database.Database): void {
+  sqlite.exec(BOOTSTRAP_SQL);
+
+  // Additive column migrations for existing local databases
+  const emailCols = sqlite.prepare(`PRAGMA table_info(email_accounts)`).all() as Array<{
+    name: string;
+  }>;
+  const colNames = new Set(emailCols.map((c) => c.name));
+  if (!colNames.has("smtp_username")) {
+    sqlite.exec(`ALTER TABLE email_accounts ADD COLUMN smtp_username TEXT`);
+  }
+  if (!colNames.has("smtp_password")) {
+    sqlite.exec(`ALTER TABLE email_accounts ADD COLUMN smtp_password TEXT`);
+  }
+}

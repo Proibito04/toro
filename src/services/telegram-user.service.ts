@@ -1,0 +1,480 @@
+import { TelegramClient } from "telegram";
+import { StringSession } from "telegram/sessions/index.js";
+import { NewMessage, type NewMessageEvent } from "telegram/events/index.js";
+import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js";
+import type { AppConfig } from "../config/env.js";
+import type { ToroDatabase } from "../db/client.js";
+import type { Logger } from "../utils/logger.js";
+import type { ChatType, ConversationService } from "./conversation.service.js";
+import type { TriageService } from "./triage.service.js";
+
+export interface TelegramDialogSummary {
+  externalId: string;
+  conversationId: string;
+  title: string;
+  chatType: ChatType;
+  username: string | null;
+  linkedProjects: string[];
+}
+
+export interface ReadTelegramChatResult {
+  found: boolean;
+  chat: TelegramDialogSummary | null;
+  syncedLive: boolean;
+  messages: Array<{
+    id: string;
+    externalMsgId: string | null;
+    senderName: string | null;
+    role: string;
+    content: string;
+    sentAt: string;
+  }>;
+  linkedProjects: Array<{
+    slug: string;
+    name: string;
+    rootPath: string;
+    description: string;
+    triageInstructions: string | null;
+  }>;
+  otherMatches: Array<{ externalId: string; title: string; chatType: ChatType }>;
+}
+
+export class TelegramUserService {
+  private client: TelegramClient | null = null;
+  private connected = false;
+  private selfUserId: string | null = null;
+  private ignoredBotUserId: string | null = null;
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly database: ToroDatabase,
+    private readonly conversationService: ConversationService,
+    private readonly triageService: TriageService,
+    private readonly logger: Logger
+  ) {}
+
+  setIgnoredBotUserId(botUserId: string | null): void {
+    this.ignoredBotUserId = botUserId;
+  }
+
+  isConnected(): boolean {
+    return this.connected && this.client !== null;
+  }
+
+  getSessionString(): string | null {
+    return (
+      this.config.TELEGRAM_SESSION_STRING ||
+      this.database.getSetting("telegram_session_string") ||
+      null
+    );
+  }
+
+  async start(): Promise<boolean> {
+    const apiId = this.config.TELEGRAM_API_ID;
+    const apiHash = this.config.TELEGRAM_API_HASH;
+    const sessionStr = this.getSessionString();
+
+    if (!apiId || !apiHash) {
+      this.logger.warn(
+        "TELEGRAM_API_ID / TELEGRAM_API_HASH not set; Telegram personal account listener disabled."
+      );
+      return false;
+    }
+    if (!sessionStr) {
+      this.logger.warn(
+        "Telegram personal account not logged in yet. Run `npm run cli -- telegram login` to connect your personal account."
+      );
+      return false;
+    }
+
+    const client = new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
+      connectionRetries: 5,
+      baseLogger: new GramJsLogger(LogLevel.ERROR),
+    });
+
+    await client.connect();
+    const isAuthorized = await client.isUserAuthorized();
+    if (!isAuthorized) {
+      this.logger.warn(
+        "Saved Telegram session is no longer authorized. Run `npm run cli -- telegram login` again."
+      );
+      await client.disconnect().catch(() => undefined);
+      return false;
+    }
+
+    const me = await client.getMe();
+    this.selfUserId = me?.id ? String(me.id) : null;
+    this.client = client;
+    this.connected = true;
+
+    client.addEventHandler(
+      (event: NewMessageEvent) => {
+        void this.handleIncomingMessage(event).catch((err) => {
+          this.logger.error({ err }, "Error handling incoming personal Telegram message");
+        });
+      },
+      new NewMessage({})
+    );
+
+    this.logger.info(
+      { userId: this.selfUserId, username: (me as { username?: string })?.username },
+      "Connected to personal Telegram account (MTProto read-only listener)"
+    );
+    return true;
+  }
+
+  async stop(): Promise<void> {
+    if (this.client) {
+      await this.client.disconnect().catch(() => undefined);
+      this.client = null;
+      this.connected = false;
+    }
+  }
+
+  async listDialogs(limit: number = 40): Promise<TelegramDialogSummary[]> {
+    if (!this.client || !this.connected) {
+      // Return locally cached telegram_user conversations if offline
+      const cached = this.conversationService.listConversations({
+        source: "telegram_user",
+        limit,
+      });
+      return cached.map((c) => ({
+        externalId: c.externalId,
+        conversationId: c.id,
+        title: c.title,
+        chatType: c.chatType as ChatType,
+        username: c.username,
+        linkedProjects: this.conversationService
+          .getLinkedProjectsForConversation(c.id)
+          .map((l) => l.project.slug),
+      }));
+    }
+
+    const dialogs = await this.client.getDialogs({ limit });
+    const results: TelegramDialogSummary[] = [];
+
+    for (const d of dialogs) {
+      const externalId = d.id ? String(d.id) : "";
+      if (!externalId) continue;
+      if (this.ignoredBotUserId && externalId === this.ignoredBotUserId) continue;
+
+      const chatType: ChatType = d.isChannel
+        ? d.isGroup
+          ? "supergroup"
+          : "channel"
+        : d.isGroup
+          ? "group"
+          : "dm";
+      const entity = d.entity as { username?: string } | undefined;
+      const title = d.title || d.name || entity?.username || externalId;
+
+      const conv = this.conversationService.getOrCreateConversation({
+        source: "telegram_user",
+        externalId,
+        chatType,
+        title,
+        username: entity?.username ?? null,
+      });
+
+      results.push({
+        externalId,
+        conversationId: conv.id,
+        title: conv.title,
+        chatType,
+        username: conv.username,
+        linkedProjects: this.conversationService
+          .getLinkedProjectsForConversation(conv.id)
+          .map((l) => l.project.slug),
+      });
+    }
+
+    return results;
+  }
+
+  async syncChatHistory(
+    externalChatId: string,
+    limit: number = 50
+  ): Promise<{ conversationId: string; title: string; syncedCount: number }> {
+    if (!this.client || !this.connected) {
+      throw new Error("Personal Telegram client is not connected. Run `npm run cli -- telegram login`.");
+    }
+
+    const entity = await this.client.getEntity(externalChatId);
+    const e = entity as {
+      title?: string;
+      firstName?: string;
+      lastName?: string;
+      username?: string;
+      megagroup?: boolean;
+      broadcast?: boolean;
+      className?: string;
+    };
+
+    const title =
+      e.title ||
+      [e.firstName, e.lastName].filter(Boolean).join(" ").trim() ||
+      e.username ||
+      externalChatId;
+
+    let chatType: ChatType = "dm";
+    if (e.className === "Chat") chatType = "group";
+    else if (e.className === "Channel") chatType = e.megagroup ? "supergroup" : "channel";
+
+    const conv = this.conversationService.getOrCreateConversation({
+      source: "telegram_user",
+      externalId: externalChatId,
+      chatType,
+      title,
+      username: e.username ?? null,
+    });
+
+    const msgs = await this.client.getMessages(entity, { limit });
+    let insertedCount = 0;
+
+    for (const msg of [...msgs].reverse()) {
+      const text = (msg.message ?? "").trim();
+      if (!text) continue;
+
+      const sender = (await msg.getSender().catch(() => null)) as {
+        id?: unknown;
+        firstName?: string;
+        lastName?: string;
+        username?: string;
+        title?: string;
+      } | null;
+
+      const senderId = sender?.id ? String(sender.id) : msg.senderId ? String(msg.senderId) : null;
+      const senderName =
+        [sender?.firstName, sender?.lastName].filter(Boolean).join(" ").trim() ||
+        sender?.title ||
+        sender?.username ||
+        (msg.out ? "Me" : "Unknown");
+
+      const sentAt = msg.date ? new Date(msg.date * 1000).toISOString() : undefined;
+      const { inserted } = this.conversationService.appendMessage({
+        conversationId: conv.id,
+        externalMsgId: String(msg.id),
+        role: msg.out ? "user" : "member",
+        senderId,
+        senderName,
+        content: text,
+        sentAt,
+      });
+      if (inserted) insertedCount++;
+    }
+
+    return { conversationId: conv.id, title: conv.title, syncedCount: insertedCount };
+  }
+
+  async findChatsByQuery(query: string, limit: number = 10): Promise<TelegramDialogSummary[]> {
+    const q = query.trim().toLowerCase();
+    const dialogs = await this.listDialogs(80);
+    if (!q) return dialogs.slice(0, limit);
+
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored = dialogs
+      .map((d) => {
+        const hayTitle = d.title.toLowerCase();
+        const hayUser = (d.username ?? "").toLowerCase();
+        const hayId = d.externalId.toLowerCase();
+        let score = 0;
+        if (hayId === q || hayTitle === q || hayUser === q) score += 100;
+        else if (hayTitle.includes(q) || hayUser.includes(q)) score += 60;
+        else {
+          const matchedTokens = tokens.filter(
+            (t) => hayTitle.includes(t) || hayUser.includes(t) || hayId.includes(t)
+          );
+          if (matchedTokens.length > 0) {
+            score += (matchedTokens.length / tokens.length) * 40;
+          }
+        }
+        return { dialog: d, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    return scored.slice(0, limit).map((x) => x.dialog);
+  }
+
+  async readChatByQuery(
+    query: string,
+    options?: { syncLatest?: boolean; limit?: number }
+  ): Promise<ReadTelegramChatResult> {
+    const matches = await this.findChatsByQuery(query, 6);
+    if (matches.length === 0) {
+      return {
+        found: false,
+        chat: null,
+        syncedLive: false,
+        messages: [],
+        linkedProjects: [],
+        otherMatches: [],
+      };
+    }
+
+    const best = matches[0];
+    const limit = options?.limit ?? 25;
+    let syncedLive = false;
+
+    if (options?.syncLatest !== false && this.isConnected()) {
+      try {
+        await this.syncChatHistory(best.externalId, Math.max(limit, 30));
+        syncedLive = true;
+      } catch (err) {
+        this.logger.warn({ err, externalId: best.externalId }, "Live chat sync failed; using cached messages");
+      }
+    }
+
+    const msgs = this.conversationService.getMessages(best.conversationId, limit);
+    const linked = this.conversationService.getLinkedProjectsForConversation(best.conversationId);
+
+    return {
+      found: true,
+      chat: best,
+      syncedLive,
+      messages: msgs.map((m) => ({
+        id: m.id,
+        externalMsgId: m.externalMsgId,
+        senderName: m.senderName,
+        role: m.role,
+        content: m.content,
+        sentAt: m.sentAt,
+      })),
+      linkedProjects: linked.map((l) => ({
+        slug: l.project.slug,
+        name: l.project.name,
+        rootPath: l.project.rootPath,
+        description: l.project.description,
+        triageInstructions: l.link.triageInstructions,
+      })),
+      otherMatches: matches.slice(1).map((m) => ({
+        externalId: m.externalId,
+        title: m.title,
+        chatType: m.chatType,
+      })),
+    };
+  }
+
+  async sendMessage(input: {
+    externalChatId: string;
+    text: string;
+    replyToMsgId?: string;
+  }): Promise<{ externalChatId: string; messageId: string; sent: true }> {
+    if (!this.client || !this.connected) {
+      throw new Error("Personal Telegram client is not connected. Run `npm run cli -- telegram login`.");
+    }
+
+    const entity = await this.client.getEntity(input.externalChatId);
+    const replyTo = input.replyToMsgId ? Number(input.replyToMsgId) : undefined;
+    const sentMsg = await this.client.sendMessage(entity, {
+      message: input.text,
+      replyTo: replyTo && !Number.isNaN(replyTo) ? replyTo : undefined,
+    });
+
+    const conv = this.conversationService.getOrCreateConversation({
+      source: "telegram_user",
+      externalId: input.externalChatId,
+    });
+    this.conversationService.appendMessage({
+      conversationId: conv.id,
+      externalMsgId: sentMsg?.id ? String(sentMsg.id) : null,
+      role: "user",
+      senderId: this.selfUserId,
+      senderName: "Me",
+      content: input.text,
+      metadata: { sentByToroApproved: true },
+    });
+
+    this.logger.info(
+      { externalChatId: input.externalChatId, msgId: sentMsg?.id },
+      "Sent approved message via personal Telegram account"
+    );
+
+    return {
+      externalChatId: input.externalChatId,
+      messageId: sentMsg?.id ? String(sentMsg.id) : "",
+      sent: true,
+    };
+  }
+
+  private async handleIncomingMessage(event: NewMessageEvent): Promise<void> {
+    const msg = event.message;
+    const text = (msg?.message ?? "").trim();
+    if (!text) return;
+
+    const chatId = msg.chatId ? String(msg.chatId) : event.chatId ? String(event.chatId) : null;
+    if (!chatId) return;
+
+    // Never process messages in the private chat with our own Toro Bot (handled by grammY)
+    if (this.ignoredBotUserId && chatId === this.ignoredBotUserId) {
+      return;
+    }
+
+    const chat = (await msg.getChat().catch(() => null)) as {
+      title?: string;
+      firstName?: string;
+      lastName?: string;
+      username?: string;
+      megagroup?: boolean;
+      className?: string;
+    } | null;
+
+    const title =
+      chat?.title ||
+      [chat?.firstName, chat?.lastName].filter(Boolean).join(" ").trim() ||
+      chat?.username ||
+      chatId;
+
+    let chatType: ChatType = "dm";
+    if (chat?.className === "Chat") chatType = "group";
+    else if (chat?.className === "Channel") chatType = chat.megagroup ? "supergroup" : "channel";
+
+    const sender = (await msg.getSender().catch(() => null)) as {
+      id?: unknown;
+      firstName?: string;
+      lastName?: string;
+      username?: string;
+      title?: string;
+    } | null;
+
+    const senderId = sender?.id ? String(sender.id) : msg.senderId ? String(msg.senderId) : null;
+    const senderName =
+      [sender?.firstName, sender?.lastName].filter(Boolean).join(" ").trim() ||
+      sender?.title ||
+      sender?.username ||
+      (msg.out ? "Me" : "Unknown");
+
+    const conv = this.conversationService.getOrCreateConversation({
+      source: "telegram_user",
+      externalId: chatId,
+      chatType,
+      title,
+      username: chat?.username ?? null,
+    });
+
+    const sentAt = msg.date ? new Date(msg.date * 1000).toISOString() : new Date().toISOString();
+    const { message, inserted } = this.conversationService.appendMessage({
+      conversationId: conv.id,
+      externalMsgId: String(msg.id),
+      role: msg.out ? "user" : "member",
+      senderId,
+      senderName,
+      content: text,
+      sentAt,
+    });
+
+    if (!inserted) return;
+
+    // Check if this conversation is linked to any project with auto-triage enabled
+    const linked = this.conversationService.getLinkedProjectsForConversation(conv.id);
+    for (const item of linked) {
+      if (!item.link.autoTriage) continue;
+      this.triageService.enqueueMessage({
+        conversation: conv,
+        project: item.project,
+        link: item.link,
+        message,
+      });
+    }
+  }
+}

@@ -1,0 +1,159 @@
+import { z, type ZodRawShape, type ZodTypeAny } from "zod";
+
+function jsonPropertyToZod(prop: Record<string, unknown>): ZodTypeAny {
+  const description = typeof prop.description === "string" ? prop.description : undefined;
+  let schema: ZodTypeAny;
+
+  if (Array.isArray(prop.enum) && prop.enum.length > 0 && prop.enum.every((v) => typeof v === "string")) {
+    schema = z.enum(prop.enum as [string, ...string[]]);
+  } else {
+    switch (prop.type) {
+      case "string":
+        schema = z.string();
+        break;
+      case "number":
+      case "integer":
+        schema = z.number();
+        break;
+      case "boolean":
+        schema = z.boolean();
+        break;
+      case "array": {
+        const items =
+          prop.items && typeof prop.items === "object"
+            ? jsonPropertyToZod(prop.items as Record<string, unknown>)
+            : z.unknown();
+        schema = z.array(items);
+        break;
+      }
+      case "object":
+        schema = z.record(z.unknown());
+        break;
+      default:
+        schema = z.unknown();
+        break;
+    }
+  }
+
+  return description ? schema.describe(description) : schema;
+}
+
+/**
+ * Converts a JSON Schema object (as returned by external MCP `listTools()`) into a ZodRawShape
+ * suitable for `McpServer.tool(name, desc, shape, handler)`.
+ */
+export function jsonSchemaToZodShape(inputSchema: Record<string, unknown>): ZodRawShape {
+  const shape: ZodRawShape = {};
+  const properties =
+    inputSchema.properties && typeof inputSchema.properties === "object"
+      ? (inputSchema.properties as Record<string, Record<string, unknown>>)
+      : {};
+  const requiredSet = new Set<string>(
+    Array.isArray(inputSchema.required)
+      ? inputSchema.required.filter((x): x is string => typeof x === "string")
+      : []
+  );
+
+  for (const [key, prop] of Object.entries(properties)) {
+    const base = jsonPropertyToZod(prop ?? {});
+    shape[key] = requiredSet.has(key) ? base : base.optional();
+  }
+  return shape;
+}
+
+/**
+ * Summarizes an external MCP JSON Schema into a concise parameter signature for LLM prompts.
+ */
+export function summarizeJsonSchemaParams(inputSchema: Record<string, unknown>): string {
+  const properties =
+    inputSchema.properties && typeof inputSchema.properties === "object"
+      ? (inputSchema.properties as Record<string, Record<string, unknown>>)
+      : {};
+  const requiredSet = new Set<string>(
+    Array.isArray(inputSchema.required)
+      ? inputSchema.required.filter((x): x is string => typeof x === "string")
+      : []
+  );
+
+  return Object.entries(properties)
+    .map(([key, prop]) => {
+      const opt = requiredSet.has(key) ? "" : "?";
+      const typeStr = Array.isArray(prop?.enum)
+        ? prop.enum.map((v) => JSON.stringify(v)).join(" | ")
+        : String(prop?.type ?? "any");
+      const desc = typeof prop?.description === "string" ? ` /* ${prop.description} */` : "";
+      return `${key}${opt}: ${typeStr}${desc}`;
+    })
+    .join(", ");
+}
+
+/**
+ * Converts a ZodRawShape into an OpenAPI 3.1 / JSON Schema object for Custom GPT Actions.
+ */
+export function zodShapeToJsonSchema(shape: ZodRawShape): Record<string, unknown> {
+  const properties: Record<string, Record<string, unknown>> = {};
+  const required: string[] = [];
+
+  for (const [key, zodType] of Object.entries(shape)) {
+    const { jsonProp, optional } = unwrapZodToJsonProp(zodType);
+    properties[key] = jsonProp;
+    if (!optional) required.push(key);
+  }
+
+  return {
+    type: "object",
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+  };
+}
+
+function unwrapZodToJsonProp(schema: ZodTypeAny): {
+  jsonProp: Record<string, unknown>;
+  optional: boolean;
+} {
+  let current = schema;
+  let optional = false;
+  let description = schema.description;
+
+  while (true) {
+    const def = (current as { _def?: Record<string, unknown> })._def;
+    const typeName = String(def?.typeName ?? "");
+    if (typeName === "ZodOptional" || typeName === "ZodDefault") {
+      optional = true;
+      current = def!.innerType as ZodTypeAny;
+      description = description ?? current.description;
+      continue;
+    }
+    if (typeName === "ZodNullable") {
+      current = def!.innerType as ZodTypeAny;
+      description = description ?? current.description;
+      continue;
+    }
+    break;
+  }
+
+  const def = (current as { _def?: Record<string, unknown> })._def;
+  const typeName = String(def?.typeName ?? "");
+  let jsonProp: Record<string, unknown>;
+
+  if (typeName === "ZodString") {
+    jsonProp = { type: "string" };
+  } else if (typeName === "ZodNumber") {
+    jsonProp = { type: "number" };
+  } else if (typeName === "ZodBoolean") {
+    jsonProp = { type: "boolean" };
+  } else if (typeName === "ZodEnum") {
+    jsonProp = { type: "string", enum: (def?.values as string[]) ?? [] };
+  } else if (typeName === "ZodArray") {
+    const inner = unwrapZodToJsonProp(def!.type as ZodTypeAny);
+    jsonProp = { type: "array", items: inner.jsonProp };
+  } else {
+    jsonProp = { type: "string" };
+  }
+
+  if (description) {
+    jsonProp.description = description;
+  }
+
+  return { jsonProp, optional };
+}

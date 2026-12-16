@@ -1,0 +1,246 @@
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { promisify } from "node:util";
+import type { AppConfig } from "../config/env.js";
+import type { Logger } from "../utils/logger.js";
+import type { AiProvider, StructuredCompletionParams } from "./ai-provider.js";
+
+const execFileAsync = promisify(execFile);
+
+export class CodexCliProvider implements AiProvider {
+  readonly name = "codex-cli-subscription";
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly logger: Logger
+  ) {}
+
+  async healthCheck(): Promise<{ ok: boolean; details: string }> {
+    try {
+      const { stdout } = await execFileAsync(this.config.CODEX_BIN, ["--version"], {
+        timeout: 5000,
+      });
+      const ver = stdout.trim() || "codex CLI available";
+      const modelInfo = this.config.CODEX_BRAIN_MODEL || "codex-default";
+      const effortInfo = this.config.CODEX_BRAIN_REASONING_EFFORT || "codex-default";
+      return { ok: true, details: `${ver} (brain=${modelInfo}, effort=${effortInfo})` };
+    } catch (err) {
+      return {
+        ok: false,
+        details: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async completeStructured<T>(params: StructuredCompletionParams): Promise<T> {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-codex-"));
+    const id = crypto.randomBytes(4).toString("hex");
+    const schemaPath = path.join(tmpDir, `${params.schemaName}-${id}.schema.json`);
+    const outPath = path.join(tmpDir, `${params.schemaName}-${id}.out.json`);
+
+    try {
+      fs.writeFileSync(schemaPath, JSON.stringify(params.jsonSchema, null, 2), "utf8");
+
+      // `--image` takes several values; keeping it before the other flags ends the list.
+      const imageArgs = (params.imagePaths ?? []).flatMap((p) => ["--image", p]);
+      const runCwd = params.cwd && fs.existsSync(params.cwd) ? params.cwd : os.tmpdir();
+
+      const args = [
+        "exec",
+        ...imageArgs,
+        "-C",
+        runCwd,
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "--color",
+        "never",
+        "--output-schema",
+        schemaPath,
+        "-o",
+        outPath,
+      ];
+
+      const model = params.model ?? this.config.CODEX_BRAIN_MODEL;
+      if (model) {
+        args.push("-m", model);
+      }
+      if (this.config.CODEX_BRAIN_REASONING_EFFORT) {
+        args.push("-c", `model_reasoning_effort=${this.config.CODEX_BRAIN_REASONING_EFFORT}`);
+      }
+      args.push("-");
+
+      const combinedPrompt = [
+        "=== SYSTEM INSTRUCTIONS ===",
+        params.systemPrompt.trim(),
+        "",
+        "=== USER REQUEST & CONTEXT ===",
+        params.userPrompt.trim(),
+        "",
+        "Return ONLY valid JSON conforming strictly to the provided output schema.",
+      ].join("\n");
+
+      const timeoutMs = params.timeoutMs ?? 120_000;
+      const { stdout, stderr, exitCode, timedOut, aborted } = await this.spawnCodex(
+        args,
+        combinedPrompt,
+        timeoutMs,
+        runCwd,
+        params.signal
+      );
+
+      if (aborted) {
+        throw new Error("Request cancelled.");
+      }
+
+      if (timedOut) {
+        const secs = Math.round(timeoutMs / 1000);
+        throw new Error(`Codex CLI timed out after ${secs}s.`);
+      }
+
+      if (exitCode !== 0) {
+        throw new Error(
+          `Codex CLI structured completion failed (exit ${exitCode}): ${stderr.trim() || stdout.trim()}`
+        );
+      }
+
+      let rawJson = "";
+      if (fs.existsSync(outPath)) {
+        rawJson = fs.readFileSync(outPath, "utf8").trim();
+      }
+      if (!rawJson) {
+        rawJson = stdout.trim();
+      }
+      if (!rawJson) {
+        throw new Error("Codex CLI returned empty structured output");
+      }
+
+      try {
+        return JSON.parse(rawJson) as T;
+      } catch {
+        // Fallback: extract outermost JSON object if wrapped in markdown fences
+        const match = rawJson.match(/\{[\s\S]*\}/);
+        if (match) {
+          return JSON.parse(match[0]) as T;
+        }
+        throw new Error(`Failed to parse Codex JSON output: ${rawJson.slice(0, 300)}`);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  private spawnCodex(
+    args: string[],
+    stdinText: string,
+    timeoutMs: number,
+    cwd: string,
+    signal?: AbortSignal
+  ): Promise<{
+    stdout: string;
+    stderr: string;
+    exitCode: number;
+    timedOut: boolean;
+    aborted: boolean;
+  }> {
+    if (signal?.aborted) {
+      return Promise.resolve({ stdout: "", stderr: "Aborted", exitCode: 1, timedOut: false, aborted: true });
+    }
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.config.CODEX_BIN, args, {
+        cwd,
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      let aborted = false;
+      let settled = false;
+      let killTimer: NodeJS.Timeout | null = null;
+
+      const terminateChild = (reason: "timeout" | "abort") => {
+        if (settled) return;
+        if (reason === "timeout") {
+          timedOut = true;
+          stderr += `\nTimed out after ${timeoutMs}ms`;
+        } else {
+          aborted = true;
+          stderr += "\nCancelled by user";
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore if already exited
+        }
+        // Escalate to SIGKILL if child ignores SIGTERM or leaves stdio open.
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            if (!settled) {
+              settled = true;
+              cleanup();
+              resolve({ stdout, stderr, exitCode: 1, timedOut, aborted });
+            }
+          }, 4000);
+          killTimer.unref?.();
+        }
+      };
+
+      const onAbort = () => terminateChild("abort");
+
+      const timer = setTimeout(() => terminateChild("timeout"), timeoutMs);
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        signal?.removeEventListener("abort", onAbort);
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.logger.error({ err }, "Failed spawning codex CLI");
+        reject(err);
+      });
+
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ stdout, stderr, exitCode: code ?? 1, timedOut, aborted });
+      });
+
+      child.stdin.write(stdinText);
+      child.stdin.end();
+    });
+  }
+}

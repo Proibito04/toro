@@ -1,0 +1,228 @@
+import { describe, expect, it, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { loadConfig } from "../src/config/env.js";
+import { createLogger } from "../src/utils/logger.js";
+import { ConversationService } from "../src/services/conversation.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { EmailService } from "../src/services/email.service.js";
+import { CodexService } from "../src/services/codex.service.js";
+import { BrainService } from "../src/services/brain.service.js";
+import { McpHubService } from "../src/mcp/hub.service.js";
+import { ToolRegistry } from "../src/tools/registry.js";
+import { createToroMcpServer } from "../src/mcp/server.js";
+import { createApiServer } from "../src/api/server.js";
+import type { AiProvider } from "../src/providers/ai-provider.js";
+
+describe("McpHubService Aggregator + Unified MCP + OpenAPI 3.1", () => {
+  let database: ToroDatabase;
+  let tmpDir: string;
+
+  afterEach(() => {
+    database?.close();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("merges upstream MCP servers into Toro MCP, Telegram ToolRegistry, approval gate, and OpenAPI", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-hub-test-"));
+    const cfgPath = path.join(tmpDir, "mcp-servers.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        mcpServers: {
+          extcal: {
+            enabled: true,
+            transport: "stdio",
+            command: "mock",
+            denyTools: ["secret_internal"],
+            requireApprovalTools: ["delete_event"],
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    // 1. Create a real upstream MCP server
+    const upstreamServer = new McpServer({ name: "upstream-cal", version: "1.0.0" });
+    const deletedEvents: string[] = [];
+
+    upstreamServer.tool(
+      "list_events",
+      "List calendar events for a date",
+      { date: z.string().describe("YYYY-MM-DD") },
+      async ({ date }) => ({
+        content: [{ type: "text", text: JSON.stringify({ date, events: ["Standup 10:00"] }) }],
+      })
+    );
+    upstreamServer.tool(
+      "delete_event",
+      "Delete a calendar event",
+      { event_id: z.string() },
+      async ({ event_id }) => {
+        deletedEvents.push(event_id);
+        return { content: [{ type: "text", text: JSON.stringify({ deleted: event_id }) }] };
+      }
+    );
+    upstreamServer.tool("secret_internal", "Should be hidden", {}, async () => ({
+      content: [{ type: "text", text: "secret" }],
+    }));
+
+    const [hubClientTransport, upstreamServerTransport] = InMemoryTransport.createLinkedPair();
+    await upstreamServer.connect(upstreamServerTransport);
+
+    // 2. Boot Toro services + McpHubService wired to upstreamServer
+    database = createDatabase(":memory:");
+    const config = loadConfig({
+      TORO_DB_PATH: ":memory:",
+      TORO_MCP_SERVERS_PATH: cfgPath,
+      TORO_API_KEY: "",
+      TORO_PUBLIC_URL: "",
+    });
+    const logger = createLogger("silent");
+
+    const conversationService = new ConversationService(database);
+    const memoryService = new MemoryService(database);
+    const approvalService = new ApprovalService(database);
+    const emailService = new EmailService(database, approvalService, logger);
+    const codexService = new CodexService(database, conversationService, config, logger);
+
+    const mcpHub = new McpHubService(cfgPath, logger, approvalService, () => ({
+      transportType: "stdio",
+      transport: hubClientTransport,
+    }));
+    await mcpHub.start();
+
+    const servers = mcpHub.listServers();
+    expect(servers).toHaveLength(1);
+    expect(servers[0].status).toBe("connected");
+    expect(servers[0].tools).toEqual(["extcal__list_events", "extcal__delete_event"]);
+
+    const toolRegistry = new ToolRegistry({
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      approvalService,
+      mcpHub,
+    });
+
+    // Verify Brain prompt catalog includes aggregated external tools
+    const catalog = toolRegistry.renderToolCatalogForPrompt();
+    expect(catalog).toContain("extcal__list_events");
+    expect(catalog).not.toContain("secret_internal");
+
+    // 3. Verify downstream MCP client connected to Toro sees BOTH native + aggregated tools!
+    const toroMcp = createToroMcpServer({
+      toolRegistry,
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+    });
+    const [downstreamClientTransport, toroServerTransport] = InMemoryTransport.createLinkedPair();
+    await toroMcp.connect(toroServerTransport);
+
+    const downstreamClient = new Client({ name: "chatgpt-sim", version: "1.0.0" });
+    await downstreamClient.connect(downstreamClientTransport);
+
+    const listed = await downstreamClient.listTools();
+    const names = listed.tools.map((t) => t.name);
+    expect(names).toContain("search_conversations");
+    expect(names).toContain("extcal__list_events");
+    expect(names).not.toContain("extcal__secret_internal");
+
+    // Call aggregated tool through Toro's unified MCP server
+    const callRes = await downstreamClient.callTool({
+      name: "extcal__list_events",
+      arguments: { date: "2026-12-16" },
+    });
+    expect((callRes.content as Array<{ text: string }>)[0].text).toContain("Standup 10:00");
+
+    // 4. Verify requireApprovalTools queues permission instead of executing immediately
+    const ctx = {
+      source: "brain" as const,
+      createdPendingActions: [],
+      spawnedCodexTasks: [],
+    };
+    const delRes = await toolRegistry.invoke(
+      "extcal__delete_event",
+      { event_id: "evt_42" },
+      ctx
+    );
+    expect(delRes.ok).toBe(true);
+    expect(deletedEvents).toHaveLength(0);
+    expect(ctx.createdPendingActions).toHaveLength(1);
+
+    await approvalService.approveAction(ctx.createdPendingActions[0].id);
+    expect(deletedEvents).toEqual(["evt_42"]);
+
+    // 5. Verify OpenAPI 3.1 spec + /api/tools/:toolName for Custom GPT Actions
+    const aiProvider: AiProvider = {
+      name: "mock",
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      completeStructured: async () => ({
+        action: "respond",
+        thought: "",
+        tool_calls: [],
+        reply: "ok",
+      }) as never,
+    };
+    const brainService = new BrainService(
+      config,
+      aiProvider,
+      toolRegistry,
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      approvalService,
+      logger
+    );
+    const app = createApiServer({
+      config,
+      logger,
+      aiProvider,
+      conversationService,
+      memoryService,
+      approvalService,
+      emailService,
+      codexService,
+      brainService,
+      toolRegistry,
+      mcpHub,
+    });
+
+    const specRes = await app.inject({
+      method: "GET",
+      url: "/openapi.json",
+      headers: { host: "toro.example.com", "x-forwarded-proto": "https" },
+    });
+    expect(specRes.statusCode).toBe(200);
+    const spec = specRes.json();
+    expect(spec.openapi).toBe("3.1.0");
+    expect(spec.servers[0].url).toBe("https://toro.example.com");
+    expect(spec.paths["/api/tools/extcal__list_events"]).toBeDefined();
+    expect(spec.paths["/api/tools/read_whatsapp_chat"]).toBeDefined();
+
+    const apiToolRes = await app.inject({
+      method: "POST",
+      url: "/api/tools/extcal__list_events",
+      payload: { date: "2026-12-17" },
+    });
+    expect(apiToolRes.statusCode).toBe(200);
+    expect(apiToolRes.json().data.events).toContain("Standup 10:00");
+
+    await app.close();
+    await downstreamClient.close();
+    await toroMcp.close();
+    await mcpHub.stop();
+    await upstreamServer.close();
+  });
+});
