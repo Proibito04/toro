@@ -9,11 +9,12 @@ import { createLogger } from "../src/utils/logger.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ApprovalService } from "../src/services/approval.service.js";
-import { EmailService } from "../src/services/email.service.js";
+import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
 import { AttachmentService } from "../src/services/attachment.service.js";
 import { ProjectModeService } from "../src/services/project-mode.service.js";
 import {
+  ALERTS_TOPIC_NAME,
   GENERAL_TOPIC_NAME,
   JOBS_TOPIC_NAME,
   REMINDERS_TOPIC_NAME,
@@ -235,20 +236,24 @@ describe("TelegramTopicsService", () => {
     expect(synced.general.created).toBe(true);
     expect(synced.general.topic.name).toBe(GENERAL_TOPIC_NAME);
     expect(synced.reminders.created).toBe(false);
+    expect(synced.alerts.created).toBe(true);
+    expect(synced.alerts.topic.name).toBe(ALERTS_TOPIC_NAME);
     expect(synced.jobs.created).toBe(true);
     expect(synced.jobs.topic.name).toBe(JOBS_TOPIC_NAME);
     expect(synced.projects).toHaveLength(1);
     expect(synced.projects[0].created).toBe(true);
     expect(synced.projects[0].topic.name).toBe("📂 Shop App");
 
-    // Reverse lookup by thread ID + sorted listing (General, Reminders, Jobs, then projects)
+    // Reverse lookup by thread ID + sorted listing (General, Reminders, Alerts, Jobs, then projects)
     expect(service.getTopicByThreadId(42, 51)?.kind).toBe("reminders");
     expect(service.getTopicByThreadId(42, 52)?.kind).toBe("general");
-    expect(service.getTopicByThreadId(42, 53)?.kind).toBe("jobs");
-    expect(service.getTopicByThreadId(42, 54)?.projectSlug).toBe("shop-app");
+    expect(service.getTopicByThreadId(42, 53)?.kind).toBe("alerts");
+    expect(service.getTopicByThreadId(42, 54)?.kind).toBe("jobs");
+    expect(service.getTopicByThreadId(42, 55)?.projectSlug).toBe("shop-app");
     expect(service.listTopics(42).map((t) => t.topicKey)).toEqual([
       "general",
       "reminders",
+      "alerts",
       "jobs",
       "project:shop-app",
     ]);
@@ -257,15 +262,15 @@ describe("TelegramTopicsService", () => {
     // Recreate replaces stale thread ID
     const fresh = await service.recreateRemindersTopic(api, 42);
     expect(fresh.created).toBe(true);
-    expect(fresh.topic.threadId).toBe(55);
-    expect(service.getRemindersTopic(42)?.threadId).toBe(55);
+    expect(fresh.topic.threadId).toBe(56);
+    expect(service.getRemindersTopic(42)?.threadId).toBe(56);
     expect(service.getTopicByThreadId(42, 51)).toBeNull();
     expect(service.getRemindersTopic(42)?.name).toBe(REMINDERS_TOPIC_NAME);
 
     // Explicit delete removes both Telegram topic and DB row
     const deleted = await service.deleteTopic(api, 42, projectTopicKey("shop-app"));
     expect(deleted?.projectSlug).toBe("shop-app");
-    expect(deleteForumTopic).toHaveBeenCalledWith(42, 54);
+    expect(deleteForumTopic).toHaveBeenCalledWith(42, 55);
     expect(service.getProjectTopic(42, "shop-app")).toBeNull();
   });
 });
@@ -285,6 +290,7 @@ describe("TelegramBotService subtopics integration", () => {
     initialTopicsEnabled?: boolean;
     allowSetMySettings?: boolean;
     staleThreadIds?: Set<number>;
+    emailTransport?: EmailTransportAdapter;
   } = {}) {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-topics-"));
     const projectsDir = path.join(tmpDir, "projects");
@@ -304,7 +310,7 @@ describe("TelegramBotService subtopics integration", () => {
     const conversationService = new ConversationService(database);
     const memoryService = new MemoryService(database);
     const approvalService = new ApprovalService(database);
-    const emailService = new EmailService(database, approvalService, logger);
+    const emailService = new EmailService(database, approvalService, logger, opts.emailTransport);
     const codexService = new CodexService(database, conversationService, config, logger);
     const attachmentService = new AttachmentService(path.join(tmpDir, "attachments"));
     const projectModeService = new ProjectModeService({
@@ -368,6 +374,7 @@ describe("TelegramBotService subtopics integration", () => {
       conversationService,
       memoryService,
       approvalService,
+      emailService,
       codexService,
       projectModeService,
       topicsService,
@@ -379,6 +386,70 @@ describe("TelegramBotService subtopics integration", () => {
       otherRoot,
     };
   }
+
+  it("triages the opted-in mailbox locally and shows its alerts only in a requested briefing", async () => {
+    let read = false;
+    const sendMessage = vi.fn();
+    const s = setupBot({
+      emailTransport: {
+        testConnection: vi.fn(),
+        sendMessage,
+        fetchMessages: async (account) => {
+          const mail = {
+            uid: 7, fromAddr: "team@example.test", toAddrs: account.emailAddress,
+            subject: "Review", textBody: "Puoi verificare il preventivo?",
+            sentAt: "2026-03-02T10:00:00Z", isRead: read, isFlagged: false,
+          };
+          if (account.slug !== "fifth") return [mail];
+          return [
+            { ...mail, subject: "Approval", sentAt: "2026-03-01T10:00:00Z" },
+            { ...mail, uid: 8, subject: "Scadenza", textBody: "" },
+            { ...mail, uid: 9, subject: "Flagged", textBody: "", isFlagged: true },
+            { ...mail, uid: 10, subject: "Newsletter", textBody: "News" },
+          ];
+        },
+      },
+    });
+    for (const slug of ["one", "two", "three", "four", "fifth"]) {
+      s.emailService.addAccount({
+        slug, emailAddress: slug + "@example.test", username: slug,
+        imapHost: "imap.example.test", smtpHost: "smtp.example.test", password: "fixture",
+      });
+    }
+    s.emailService.setBriefingTriage("fifth", true);
+    await s.botService.start();
+    await flushAsync();
+    s.calls.length = 0;
+    const results = await s.emailService.syncAllAccounts();
+    expect(results).toHaveLength(5);
+    expect(results.every((r) => !("error" in r))).toBe(true);
+    await s.emailService.syncAccount("fifth");
+    const alerts = s.emailService.listBriefingEmails().filter((m) => m.priority);
+    expect(alerts.map((m) => m.subject).sort()).toEqual(["Approval", "Flagged", "Scadenza"]);
+    expect(alerts.every((m) => m.accountSlug === "fifth")).toBe(true);
+    expect(s.emailService.listEmails()).toHaveLength(8);
+    expect(s.calls.filter(isSendCall)).toHaveLength(0);
+
+    await s.bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 11, date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Test" },
+        from: { id: 42, is_bot: false, first_name: "Test" },
+        text: "/briefing", entities: [{ type: "bot_command", offset: 0, length: 9 }],
+      },
+    });
+    const briefing = s.calls.filter(isSendCall).map(callText).join("");
+    expect(briefing).toContain("🔔 [fifth]");
+    expect(briefing).toContain("Approval");
+    expect(briefing).not.toContain("preventivo");
+    read = true;
+    await s.emailService.syncAccount("fifth");
+    expect(s.emailService.listBriefingEmails().some((m) => m.priority)).toBe(false);
+    expect(s.brainCalls).toHaveLength(0);
+    expect(sendMessage).not.toHaveBeenCalled();
+    await s.botService.stop();
+  });
 
   it("auto-enables topics, opens Reminders + followed project topics, routes notifications, and scopes messages inside project topics", async () => {
     const s = setupBot({ initialTopicsEnabled: false, allowSetMySettings: true });
@@ -416,6 +487,7 @@ describe("TelegramBotService subtopics integration", () => {
     ).toBe(true);
     const generalTopic = s.topicsService.getGeneralTopic(42)!;
     const remindersTopic = s.topicsService.getRemindersTopic(42)!;
+    const alertsTopic = s.topicsService.getAlertsTopic(42)!;
     const jobsTopic = s.topicsService.getJobsTopic(42)!;
     const shopTopic = s.topicsService.getProjectTopic(42, "shop-app")!;
     expect(generalTopic).not.toBeNull();
@@ -424,6 +496,7 @@ describe("TelegramBotService subtopics integration", () => {
     expect(shopTopic).not.toBeNull();
     expect(generalTopic.name).toBe(GENERAL_TOPIC_NAME);
     expect(remindersTopic.name).toBe(REMINDERS_TOPIC_NAME);
+    expect(alertsTopic.name).toBe(ALERTS_TOPIC_NAME);
     expect(jobsTopic.name).toBe(JOBS_TOPIC_NAME);
     expect(jobsTopic.pinnedMessageId).not.toBeNull();
     expect(shopTopic.name).toBe("📂 Shop App");
@@ -452,7 +525,7 @@ describe("TelegramBotService subtopics integration", () => {
 
     // 1. Scheduled reminder alert -> Reminders subtopic
     s.calls.length = 0;
-    const reminder = s.memoryService.createReminder({
+    const reminder = s.memoryService.reminders.create({
       title: "Pay invoice",
       dueAt: new Date().toISOString(),
     });
@@ -460,7 +533,7 @@ describe("TelegramBotService subtopics integration", () => {
     const remSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Pay invoice"));
     expect(remSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
 
-    // 2. Attention follow-up alert -> Reminders subtopic
+    // 2. Attention follow-up alert -> Alerts subtopic
     s.calls.length = 0;
     await s.botService.sendAttentionNotification({
       itemId: "att_1",
@@ -474,9 +547,9 @@ describe("TelegramBotService subtopics integration", () => {
       waitingMs: 3600_000,
     });
     const attSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Still unanswered"));
-    expect(attSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
+    expect(attSend?.payload.message_thread_id).toBe(alertsTopic.threadId);
 
-    // 3. Context alert / proposed reminder -> Reminders subtopic
+    // 3. Context alert -> Alerts subtopic
     s.calls.length = 0;
     await s.botService.sendContextNotification({
       conversation: waConv,
@@ -504,7 +577,7 @@ describe("TelegramBotService subtopics integration", () => {
       attentionItemId: null,
     });
     const ctxSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Deadline Friday"));
-    expect(ctxSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
+    expect(ctxSend?.payload.message_thread_id).toBe(alertsTopic.threadId);
 
     // 4. Project triage notification -> Shop App subtopic
     s.calls.length = 0;
@@ -755,7 +828,7 @@ describe("TelegramBotService subtopics integration", () => {
     staleThreadIds.add(original.threadId);
     s.calls.length = 0;
 
-    const reminder = s.memoryService.createReminder({
+    const reminder = s.memoryService.reminders.create({
       title: "Call dentist",
       dueAt: new Date().toISOString(),
     });
@@ -890,7 +963,7 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.topicsService.listTopics(42)).toEqual([]);
 
     s.calls.length = 0;
-    const reminder = s.memoryService.createReminder({
+    const reminder = s.memoryService.reminders.create({
       title: "Fallback reminder",
       dueAt: new Date().toISOString(),
     });

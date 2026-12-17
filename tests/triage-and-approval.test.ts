@@ -172,7 +172,7 @@ describe("Smart Triage & Permission Queue", () => {
     expect(results).toHaveLength(2);
     expect(results.every((r) => r.executed)).toBe(true);
     expect(memSvc.listMemories()).toHaveLength(1);
-    expect(memSvc.listReminders()).toHaveLength(1);
+    expect(memSvc.reminders.list()).toHaveLength(1);
     expect(startCodexSpy).not.toHaveBeenCalled();
 
     // Re-approving same group does nothing (idempotent)

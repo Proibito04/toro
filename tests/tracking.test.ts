@@ -295,7 +295,7 @@ describe("Chat context for every tracked chat", () => {
 
     // Approving the proposal creates the reminder
     await t.approvalSvc.approveGroup(t.notes[0].groupId!);
-    expect(t.memSvc.listReminders({}).map((r) => r.title)).toContain("Esame");
+    expect(t.memSvc.reminders.list({}).map((r) => r.title)).toContain("Esame");
 
     // The alert that needs an answer gets the 1h reminder
     expect(t.notes[0].attentionItemId).toBeTruthy();

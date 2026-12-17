@@ -15,6 +15,7 @@ export const TOPIC_BUTTONS = {
   reminders: "⏰ Reminders",
   goals: "🎯 Goals",
   // Project
+  todo: "✅ TODO",
   status: "📊 Status",
   sessions: "🤖 Sessions",
   clear: "🧹 Clear",
@@ -27,6 +28,7 @@ export type TopicShortcut =
   | "pending"
   | "reminders"
   | "goals"
+  | "todo"
   | "status"
   | "sessions"
   | "clear";
@@ -54,7 +56,16 @@ export function buildRemindersTopicKeyboard(): Keyboard {
     .text(TOPIC_BUTTONS.briefing)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder("⏰ Reminders · es. \"ricordami domani alle 9...\""));
+    .placeholder(clipPlaceholder("⏰ Scrivi un TODO · es. chiamare Rossi domani 15"));
+}
+
+export function buildAlertsTopicKeyboard(): Keyboard {
+  return new Keyboard()
+    .text(TOPIC_BUTTONS.reminders)
+    .text(TOPIC_BUTTONS.briefing)
+    .resized()
+    .persistent()
+    .placeholder(clipPlaceholder("🔔 Alerts · messaggi da non perdere"));
 }
 
 export function buildJobsTopicKeyboard(): Keyboard {
@@ -72,6 +83,7 @@ export function buildProjectTopicKeyboard(projectSlug: string, branch?: string |
   const placeholder = b ? `📂 ${projectSlug} (${b})` : `📂 ${projectSlug}`;
   return new Keyboard()
     .text(TOPIC_BUTTONS.status)
+    .text(TOPIC_BUTTONS.todo)
     .text(TOPIC_BUTTONS.sessions)
     .text(TOPIC_BUTTONS.clear)
     .resized()
@@ -85,6 +97,7 @@ export function buildKeyboardForTopic(
 ): Keyboard {
   if (topic.kind === "general") return buildGeneralTopicKeyboard();
   if (topic.kind === "reminders") return buildRemindersTopicKeyboard();
+  if (topic.kind === "alerts") return buildAlertsTopicKeyboard();
   if (topic.kind === "jobs") return buildJobsTopicKeyboard();
   return buildProjectTopicKeyboard(topic.projectSlug ?? "project", opts?.branch);
 }
@@ -98,6 +111,7 @@ export function parseTopicShortcut(text: string): TopicShortcut | null {
   if (trimmed === TOPIC_BUTTONS.pending) return "pending";
   if (trimmed === TOPIC_BUTTONS.reminders) return "reminders";
   if (trimmed === TOPIC_BUTTONS.goals) return "goals";
+  if (trimmed === TOPIC_BUTTONS.todo) return "todo";
   if (trimmed === TOPIC_BUTTONS.status) return "status";
   if (trimmed === TOPIC_BUTTONS.sessions) return "sessions";
   if (trimmed === TOPIC_BUTTONS.clear) return "clear";

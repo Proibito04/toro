@@ -1,0 +1,589 @@
+import { createHash, randomUUID } from "node:crypto";
+import ICAL from "ical.js";
+
+/**
+ * iCalendar (VTODO / VEVENT) and vCard helpers on top of ical.js.
+ * Updates edit the stored item in place, so properties Toro does not know
+ * (alarms, Apple/Google extensions, attendees, photos) survive a round trip.
+ */
+
+type Component = InstanceType<typeof ICAL.Component>;
+type Time = InstanceType<typeof ICAL.Time>;
+
+const PRODID = "-//Toro//Personal assistant//IT";
+
+export type TaskStatus = "open" | "completed" | "cancelled";
+export type SimpleRecurrence = "none" | "daily" | "weekly" | "monthly";
+
+export interface TaskData {
+  uid: string;
+  title: string;
+  notes: string;
+  /** ISO-8601; for a date-only DUE, 09:00 local time of that day */
+  due: string | null;
+  /** DUE is a date without time (all-day task) */
+  dueIsDate: boolean;
+  /** Date-only DUE as YYYY-MM-DD */
+  dueDate: string | null;
+  status: TaskStatus;
+  completedAt: string | null;
+  /** 1 (highest) .. 9 (lowest); null = none */
+  priority: number | null;
+  /** daily / weekly / monthly when the RRULE is a plain one, else "none" (see rrule) */
+  recurrence: SimpleRecurrence;
+  rrule: string | null;
+  categories: string[];
+  lastModified: string | null;
+  /** X-TORO-REMINDER-ID: the Toro reminder this task mirrors */
+  toroReminderId: string | null;
+}
+
+export interface TaskChanges {
+  title?: string;
+  notes?: string;
+  /** ISO-8601 date-time, "YYYY-MM-DD" for an all-day task, or null to remove */
+  due?: string | null;
+  status?: TaskStatus;
+  priority?: number | null;
+  recurrence?: SimpleRecurrence;
+  categories?: string[];
+  toroReminderId?: string | null;
+}
+
+export interface EventOccurrence {
+  uid: string;
+  title: string;
+  description: string;
+  location: string;
+  /** ISO-8601; YYYY-MM-DD for all-day events */
+  start: string;
+  /** ISO-8601; YYYY-MM-DD (exclusive) for all-day events */
+  end: string;
+  allDay: boolean;
+  recurring: boolean;
+  /** Recurrence rule of the series (RRULE) */
+  rrule: string | null;
+  status: string | null;
+}
+
+export interface EventChanges {
+  title?: string;
+  description?: string;
+  location?: string;
+  /** ISO-8601 date-time, or YYYY-MM-DD for all-day */
+  start?: string;
+  /** ISO-8601 date-time, or YYYY-MM-DD (exclusive) for all-day */
+  end?: string;
+  recurrence?: SimpleRecurrence;
+}
+
+export interface ContactValue {
+  value: string;
+  types: string[];
+}
+
+export interface ContactData {
+  uid: string;
+  fullName: string;
+  givenName: string;
+  familyName: string;
+  emails: ContactValue[];
+  phones: ContactValue[];
+  organization: string;
+  birthday: string | null;
+  note: string;
+  addresses: string[];
+}
+
+export interface ContactChanges {
+  fullName?: string;
+  givenName?: string;
+  familyName?: string;
+  emails?: ContactValue[];
+  phones?: ContactValue[];
+  organization?: string;
+  birthday?: string | null;
+  note?: string;
+}
+
+// ---------------------------------------------------------------- shared
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseComponent(text: string): Component {
+  return new ICAL.Component(ICAL.parse(text) as unknown as unknown[]);
+}
+
+/** Registers the VTIMEZONEs of a calendar so TZID times convert correctly. */
+function registerTimezones(calendar: Component): void {
+  for (const vtz of calendar.getAllSubcomponents("vtimezone")) {
+    const tzid = vtz.getFirstPropertyValue("tzid");
+    if (typeof tzid === "string" && !ICAL.TimezoneService.has(tzid)) {
+      ICAL.TimezoneService.register(vtz);
+    }
+  }
+}
+
+function stringValue(comp: Component, name: string): string {
+  const v = comp.getFirstPropertyValue(name);
+  return v === null || v === undefined ? "" : String(v);
+}
+
+function timeValue(comp: Component, name: string): Time | null {
+  const v = comp.getFirstPropertyValue(name);
+  return v instanceof ICAL.Time ? v : null;
+}
+
+function pad(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function dateString(t: Time): string {
+  return `${t.year}-${pad(t.month)}-${pad(t.day)}`;
+}
+
+/** 09:00 local time of an all-day date: when a reminder for that day fires. */
+export function morningOf(date: Time | string): string {
+  const [y, m, d] =
+    typeof date === "string" ? date.split("-").map(Number) : [date.year, date.month, date.day];
+  return new Date(y!, m! - 1, d!, 9, 0, 0, 0).toISOString();
+}
+
+function toIso(t: Time): string {
+  return t.toJSDate().toISOString();
+}
+
+function utcTime(iso: string): Time {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) throw new Error(`Invalid date-time: ${iso}`);
+  return ICAL.Time.fromJSDate(d, true);
+}
+
+function timeFromInput(value: string): Time {
+  return DATE_ONLY.test(value) ? ICAL.Time.fromDateString(value) : utcTime(value);
+}
+
+function nowUtc(): Time {
+  return ICAL.Time.fromJSDate(new Date(), true);
+}
+
+function setText(comp: Component, name: string, value: string | undefined): void {
+  if (value === undefined) return;
+  if (value.trim() === "") comp.removeAllProperties(name);
+  else comp.updatePropertyWithValue(name, value);
+}
+
+function simpleRecurrence(rrule: InstanceType<typeof ICAL.Recur> | null): SimpleRecurrence {
+  if (!rrule) return "none";
+  const interval = rrule.interval ?? 1;
+  const parts = rrule.toString().split(";").map((p) => p.split("=")[0]);
+  const plain = parts.every((p) => ["FREQ", "INTERVAL", "WKST"].includes(p ?? ""));
+  if (interval !== 1 || !plain) return "none";
+  if (rrule.freq === "DAILY") return "daily";
+  if (rrule.freq === "WEEKLY") return "weekly";
+  if (rrule.freq === "MONTHLY") return "monthly";
+  return "none";
+}
+
+function setRecurrence(comp: Component, recurrence: SimpleRecurrence | undefined): void {
+  if (recurrence === undefined) return;
+  comp.removeAllProperties("rrule");
+  if (recurrence !== "none") {
+    comp.addPropertyWithValue("rrule", ICAL.Recur.fromString(`FREQ=${recurrence.toUpperCase()}`));
+  }
+}
+
+function newCalendar(): Component {
+  const cal = new ICAL.Component(["vcalendar", [], []]);
+  cal.updatePropertyWithValue("prodid", PRODID);
+  cal.updatePropertyWithValue("version", "2.0");
+  return cal;
+}
+
+/** The master component (no RECURRENCE-ID) of the first item of a kind. */
+function masterOf(calendar: Component, kind: "vtodo" | "vevent"): Component | null {
+  const all = calendar.getAllSubcomponents(kind);
+  return all.find((c) => !c.hasProperty("recurrence-id")) ?? all[0] ?? null;
+}
+
+function touch(comp: Component): void {
+  const now = nowUtc();
+  comp.updatePropertyWithValue("dtstamp", now);
+  comp.updatePropertyWithValue("last-modified", now);
+  const seq = Number(comp.getFirstPropertyValue("sequence") ?? 0);
+  comp.updatePropertyWithValue("sequence", Number.isFinite(seq) ? seq + 1 : 1);
+}
+
+/** Safe object file name for a UID. */
+export function objectFileName(uid: string, extension: "ics" | "vcf"): string {
+  const safe = uid.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+  return `${safe || randomUUID()}.${extension}`;
+}
+
+// ---------------------------------------------------------------- tasks
+
+export function parseTask(text: string): TaskData | null {
+  const calendar = parseComponent(text);
+  registerTimezones(calendar);
+  const todo = masterOf(calendar, "vtodo");
+  if (!todo) return null;
+
+  const due = timeValue(todo, "due");
+  const statusRaw = stringValue(todo, "status").toUpperCase();
+  const completed = timeValue(todo, "completed");
+  const status: TaskStatus =
+    statusRaw === "COMPLETED" || (completed && statusRaw !== "NEEDS-ACTION" && statusRaw !== "IN-PROCESS")
+      ? "completed"
+      : statusRaw === "CANCELLED"
+        ? "cancelled"
+        : "open";
+  const rruleValue = todo.getFirstPropertyValue("rrule");
+  const rrule = rruleValue instanceof ICAL.Recur ? rruleValue : null;
+  const priorityRaw = Number(todo.getFirstPropertyValue("priority") ?? 0);
+  const lastModified = timeValue(todo, "last-modified") ?? timeValue(todo, "dtstamp");
+
+  return {
+    uid: stringValue(todo, "uid"),
+    title: stringValue(todo, "summary"),
+    notes: stringValue(todo, "description"),
+    due: due ? (due.isDate ? morningOf(due) : toIso(due)) : null,
+    dueIsDate: Boolean(due?.isDate),
+    dueDate: due?.isDate ? dateString(due) : null,
+    status,
+    completedAt: completed ? toIso(completed) : null,
+    priority: Number.isFinite(priorityRaw) && priorityRaw > 0 ? priorityRaw : null,
+    recurrence: simpleRecurrence(rrule),
+    rrule: rrule ? rrule.toString() : null,
+    categories: todo
+      .getAllProperties("categories")
+      .flatMap((p) => p.getValues().map(String))
+      .filter(Boolean),
+    lastModified: lastModified ? toIso(lastModified) : null,
+    toroReminderId: stringValue(todo, "x-toro-reminder-id") || null,
+  };
+}
+
+/** New VTODO (existing = null) or the stored one with the changes applied. */
+export function buildTask(existing: string | null, uid: string, changes: TaskChanges): string {
+  const calendar = existing ? parseComponent(existing) : newCalendar();
+  let todo = masterOf(calendar, "vtodo");
+  if (!todo) {
+    todo = new ICAL.Component("vtodo");
+    todo.updatePropertyWithValue("uid", uid);
+    todo.updatePropertyWithValue("created", nowUtc());
+    calendar.addSubcomponent(todo);
+  }
+
+  if (changes.title !== undefined) todo.updatePropertyWithValue("summary", changes.title);
+  setText(todo, "description", changes.notes);
+
+  if (changes.due !== undefined) {
+    const current = timeValue(todo, "due");
+    if (changes.due === null) {
+      todo.removeAllProperties("due");
+    } else if (current?.isDate && !DATE_ONLY.test(changes.due) && morningOf(current) === new Date(changes.due).toISOString()) {
+      // Unchanged all-day task: keep it date-only instead of turning it into 09:00
+    } else {
+      todo.removeAllProperties("due");
+      todo.addPropertyWithValue("due", timeFromInput(changes.due));
+      // DTSTART after DUE is invalid: drop a stale one
+      const start = timeValue(todo, "dtstart");
+      if (start && start.compare(timeFromInput(changes.due)) > 0) todo.removeAllProperties("dtstart");
+    }
+  }
+
+  if (changes.status !== undefined) {
+    todo.removeAllProperties("completed");
+    todo.removeAllProperties("percent-complete");
+    if (changes.status === "completed") {
+      todo.updatePropertyWithValue("status", "COMPLETED");
+      todo.updatePropertyWithValue("completed", nowUtc());
+      todo.updatePropertyWithValue("percent-complete", 100);
+    } else if (changes.status === "cancelled") {
+      todo.updatePropertyWithValue("status", "CANCELLED");
+    } else {
+      todo.updatePropertyWithValue("status", "NEEDS-ACTION");
+    }
+  }
+
+  if (changes.priority !== undefined) {
+    if (changes.priority === null || changes.priority === 0) todo.removeAllProperties("priority");
+    else todo.updatePropertyWithValue("priority", Math.min(9, Math.max(1, Math.round(changes.priority))));
+  }
+
+  if (changes.categories !== undefined) {
+    todo.removeAllProperties("categories");
+    if (changes.categories.length > 0) {
+      const prop = new ICAL.Property("categories");
+      prop.setValues(changes.categories);
+      todo.addProperty(prop);
+    }
+  }
+
+  setRecurrence(todo, changes.recurrence);
+
+  if (changes.toroReminderId !== undefined) {
+    if (changes.toroReminderId) todo.updatePropertyWithValue("x-toro-reminder-id", changes.toroReminderId);
+    else todo.removeAllProperties("x-toro-reminder-id");
+  }
+
+  touch(todo);
+  return calendar.toString() + "\r\n";
+}
+
+// ---------------------------------------------------------------- events
+
+function occurrenceFrom(
+  event: InstanceType<typeof ICAL.Event>,
+  start: Time,
+  end: Time,
+  recurring: boolean,
+  rrule: string | null
+): EventOccurrence {
+  const allDay = start.isDate;
+  return {
+    uid: event.uid ?? "",
+    title: event.summary ?? "",
+    description: event.description ?? "",
+    location: event.location ?? "",
+    start: allDay ? dateString(start) : toIso(start),
+    end: allDay ? dateString(end) : toIso(end),
+    allDay,
+    recurring,
+    rrule,
+    status: stringValue(event.component, "status") || null,
+  };
+}
+
+/** Occurrences of the events of one calendar object that overlap [rangeStart, rangeEnd). */
+export function expandEvents(text: string, rangeStart: Date, rangeEnd: Date, maxOccurrences = 500): EventOccurrence[] {
+  const calendar = parseComponent(text);
+  registerTimezones(calendar);
+  const vevents = calendar.getAllSubcomponents("vevent");
+  const master = vevents.find((c) => !c.hasProperty("recurrence-id"));
+  const out: EventOccurrence[] = [];
+  const startMs = rangeStart.getTime();
+  const endMs = rangeEnd.getTime();
+  const overlaps = (s: Time, e: Time) => s.toJSDate().getTime() < endMs && e.toJSDate().getTime() > startMs;
+
+  if (!master) {
+    // Only overridden instances were returned
+    for (const comp of vevents) {
+      const ev = new ICAL.Event(comp);
+      if (overlaps(ev.startDate, ev.endDate)) out.push(occurrenceFrom(ev, ev.startDate, ev.endDate, true, null));
+    }
+    return out;
+  }
+
+  const event = new ICAL.Event(master);
+  for (const comp of vevents) {
+    if (comp !== master) event.relateException(comp);
+  }
+
+  if (!event.isRecurring()) {
+    const end = event.endDate ?? event.startDate;
+    if (overlaps(event.startDate, end)) out.push(occurrenceFrom(event, event.startDate, end, false, null));
+    return out;
+  }
+
+  const rruleValue = master.getFirstPropertyValue("rrule");
+  const rrule = rruleValue instanceof ICAL.Recur ? rruleValue.toString() : null;
+  const iterator = event.iterator();
+  let next: Time | null;
+  let guard = 0;
+  while ((next = iterator.next()) && guard++ < 5000) {
+    if (next.toJSDate().getTime() >= endMs) break;
+    const details = event.getOccurrenceDetails(next);
+    if (overlaps(details.startDate, details.endDate)) {
+      out.push(occurrenceFrom(details.item, details.startDate, details.endDate, true, rrule));
+      if (out.length >= maxOccurrences) break;
+    }
+  }
+  return out;
+}
+
+export function buildEvent(existing: string | null, uid: string, changes: EventChanges): string {
+  const calendar = existing ? parseComponent(existing) : newCalendar();
+  let vevent = masterOf(calendar, "vevent");
+  if (!vevent) {
+    if (!changes.start) throw new Error("A new event needs a start");
+    vevent = new ICAL.Component("vevent");
+    vevent.updatePropertyWithValue("uid", uid);
+    vevent.updatePropertyWithValue("created", nowUtc());
+    calendar.addSubcomponent(vevent);
+  }
+
+  if (changes.title !== undefined) vevent.updatePropertyWithValue("summary", changes.title);
+  setText(vevent, "description", changes.description);
+  setText(vevent, "location", changes.location);
+
+  if (changes.start !== undefined || changes.end !== undefined) {
+    const oldStart = timeValue(vevent, "dtstart");
+    const oldEnd = timeValue(vevent, "dtend");
+    const start = changes.start !== undefined ? timeFromInput(changes.start) : oldStart;
+    if (!start) throw new Error("The event has no start");
+    let end: Time;
+    if (changes.end !== undefined) {
+      end = timeFromInput(changes.end);
+    } else if (oldStart && oldEnd && oldStart.isDate === start.isDate) {
+      // Moving the start keeps the duration
+      end = start.clone();
+      end.addDuration(oldEnd.subtractDate(oldStart));
+    } else {
+      end = start.clone();
+      if (start.isDate) end.day += 1;
+      else end.hour += 1;
+    }
+    if (start.isDate !== end.isDate) throw new Error("Start and end must both be dates (all-day) or both date-times");
+    if (end.compare(start) <= 0) throw new Error("The event must end after it starts");
+    vevent.removeAllProperties("dtstart");
+    vevent.removeAllProperties("dtend");
+    vevent.removeAllProperties("duration");
+    vevent.addPropertyWithValue("dtstart", start);
+    vevent.addPropertyWithValue("dtend", end);
+  }
+
+  setRecurrence(vevent, changes.recurrence);
+  touch(vevent);
+  return calendar.toString() + "\r\n";
+}
+
+// ---------------------------------------------------------------- contacts
+
+function typesOf(prop: InstanceType<typeof ICAL.Property>): string[] {
+  const raw = prop.getParameter("type");
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return list
+    .flatMap((t) => String(t).split(","))
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t && t !== "internet" && t !== "pref" && t !== "voice");
+}
+
+export function parseContact(text: string): ContactData | null {
+  let card: Component;
+  try {
+    card = parseComponent(text);
+  } catch {
+    return null;
+  }
+  if (card.name !== "vcard") return null;
+  const n = card.getFirstPropertyValue("n");
+  const nParts = Array.isArray(n) ? n.map((p) => (Array.isArray(p) ? p.join(" ") : String(p ?? ""))) : [];
+  const org = card.getFirstPropertyValue("org");
+  const bday = card.getFirstPropertyValue("bday");
+  const fullName =
+    stringValue(card, "fn") || [nParts[1], nParts[0]].filter(Boolean).join(" ").trim() || "(senza nome)";
+
+  return {
+    uid: stringValue(card, "uid"),
+    fullName,
+    givenName: nParts[1] ?? "",
+    familyName: nParts[0] ?? "",
+    emails: card
+      .getAllProperties("email")
+      .map((p) => ({ value: String(p.getFirstValue() ?? "").trim(), types: typesOf(p) }))
+      .filter((e) => e.value),
+    phones: card
+      .getAllProperties("tel")
+      .map((p) => ({ value: String(p.getFirstValue() ?? "").replace(/^tel:/i, "").trim(), types: typesOf(p) }))
+      .filter((e) => e.value),
+    organization: Array.isArray(org) ? org.filter(Boolean).join(", ") : org ? String(org) : "",
+    birthday: bday ? String(bday).slice(0, 10) : null,
+    note: stringValue(card, "note"),
+    addresses: card
+      .getAllProperties("adr")
+      .map((p) => {
+        const v = p.getFirstValue();
+        const parts = Array.isArray(v) ? v.flat().map(String) : [String(v ?? "")];
+        return parts.filter((s) => s.trim()).join(", ");
+      })
+      .filter(Boolean),
+  };
+}
+
+export function buildContact(existing: string | null, uid: string, changes: ContactChanges): string {
+  let card: Component;
+  if (existing) {
+    card = parseComponent(existing);
+  } else {
+    card = new ICAL.Component("vcard");
+    card.updatePropertyWithValue("version", "3.0");
+    card.updatePropertyWithValue("prodid", PRODID);
+    card.updatePropertyWithValue("uid", uid);
+  }
+
+  if (changes.givenName !== undefined || changes.familyName !== undefined || !card.hasProperty("n")) {
+    const current = card.getFirstPropertyValue("n");
+    const parts = Array.isArray(current) ? current.map((p) => String(p ?? "")) : ["", "", "", "", ""];
+    while (parts.length < 5) parts.push("");
+    if (changes.familyName !== undefined) parts[0] = changes.familyName;
+    if (changes.givenName !== undefined) parts[1] = changes.givenName;
+    if (!parts[0] && !parts[1] && changes.fullName) {
+      const words = changes.fullName.trim().split(/\s+/);
+      parts[1] = words.slice(0, -1).join(" ") || words[0] || "";
+      parts[0] = words.length > 1 ? words[words.length - 1]! : "";
+    }
+    card.removeAllProperties("n");
+    const prop = new ICAL.Property("n", card);
+    prop.setValue(parts as unknown as string);
+    card.addProperty(prop);
+  }
+
+  const fullName =
+    changes.fullName ??
+    (changes.givenName !== undefined || changes.familyName !== undefined
+      ? [changes.givenName, changes.familyName].filter(Boolean).join(" ")
+      : undefined);
+  if (fullName !== undefined && fullName.trim()) card.updatePropertyWithValue("fn", fullName.trim());
+  if (!card.hasProperty("fn")) card.updatePropertyWithValue("fn", "(senza nome)");
+
+  const setValues = (name: "email" | "tel", values: ContactValue[] | undefined) => {
+    if (values === undefined) return;
+    card.removeAllProperties(name);
+    for (const v of values) {
+      if (!v.value.trim()) continue;
+      const prop = new ICAL.Property(name, card);
+      prop.setValue(v.value.trim());
+      const types = v.types.map((t) => t.toUpperCase()).filter(Boolean);
+      if (name === "email") types.unshift("INTERNET");
+      if (types.length > 0) prop.setParameter("type", types.length === 1 ? types[0]! : types);
+      card.addProperty(prop);
+    }
+  };
+  setValues("email", changes.emails);
+  setValues("tel", changes.phones);
+
+  setText(card, "org", changes.organization);
+  setText(card, "note", changes.note);
+  if (changes.birthday !== undefined) {
+    card.removeAllProperties("bday");
+    if (changes.birthday) card.updatePropertyWithValue("bday", changes.birthday);
+  }
+  card.updatePropertyWithValue("rev", nowUtc().toString().replace(/[-:]/g, ""));
+  return card.toString() + "\r\n";
+}
+
+/** Splits a multi-contact .vcf export (e.g. Google Contacts) into single vCards. */
+export function splitVcards(text: string): string[] {
+  const unix = text.replace(/\r\n/g, "\n");
+  const out: string[] = [];
+  const re = /^BEGIN:VCARD\s*$[\s\S]*?^END:VCARD\s*$/gim;
+  for (const match of unix.matchAll(re)) out.push(match[0].replace(/\n/g, "\r\n") + "\r\n");
+  return out;
+}
+
+/**
+ * Gives a vCard a UID when it has none. The UID is derived from the content, so
+ * importing the same export twice overwrites instead of duplicating.
+ */
+export function ensureContactUid(vcard: string): { uid: string; vcard: string } {
+  const existing = /^UID[;:](?:[^:\r\n]*:)?(.+)$/im.exec(vcard)?.[1]?.trim();
+  if (existing) return { uid: existing, vcard };
+  const uid = `toro-${createHash("sha1").update(vcard).digest("hex").slice(0, 24)}`;
+  return { uid, vcard: vcard.replace(/^END:VCARD\s*$/im, `UID:${uid}\r\nEND:VCARD`) };
+}
+
+/** Digits of a phone number without the leading international prefix noise, for matching. */
+export function phoneDigits(value: string): string {
+  return value.replace(/\D/g, "").replace(/^00/, "");
+}

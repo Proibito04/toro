@@ -13,6 +13,7 @@ import type { Logger } from "../utils/logger.js";
 import { formatClock, formatDuration } from "../utils/time.js";
 import type { ConversationService } from "./conversation.service.js";
 import { platformLabel, platformOfSource } from "./link.service.js";
+import { ASK_PATTERN } from "./attention-patterns.js";
 import { ImportanceRulesStore } from "./importance-rules.js";
 
 /**
@@ -70,13 +71,6 @@ const ATTENTION_JSON_SCHEMA: Record<string, unknown> = {
     summary: { type: "string" },
   },
 };
-
-/**
- * Cheap gate before asking the AI about a private message: a question mark, or the usual
- * Italian/English ways of asking for something or proposing to meet.
- */
-const ASK_PATTERN =
-  /\?|\b(puoi|potresti|riesci|riusciresti|ti va|ti andrebbe|sei liber[oa]|hai tempo|ci vediamo|vediamoci|ci sentiamo|sentiamoci|possiamo|facciamo|mi fai|mi faresti|mi mandi|mi dici|mi aiuti|quando sei|dove sei|can you|could you|would you|are you free|do you have time|let'?s meet|shall we|can we)\b/i;
 
 const RANK: Record<AttentionReason, number> = { question: 1, context: 1, mention: 2, monitored: 2, vip: 3 };
 const SWEEP_INTERVAL_MS = 10_000;

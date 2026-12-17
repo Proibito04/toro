@@ -1,0 +1,413 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
+import type { Context, InlineKeyboard } from "grammy";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ReminderBoardController, splitTodoLines, type ReminderBoardPort } from "../src/bot/reminder-board.js";
+import { datePresets, formatDue, renderBoard } from "../src/bot/reminder-board.view.js";
+import { loadConfig } from "../src/config/env.js";
+import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { CodexService } from "../src/services/codex.service.js";
+import { ConversationService } from "../src/services/conversation.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
+import { ReminderListCatalog } from "../src/services/reminder-lists.js";
+import {
+  ReminderInputError,
+  reminderInputFromPayload,
+  type ReminderChange,
+} from "../src/services/reminder.service.js";
+import { buildReminderTools } from "../src/tools/reminder.tools.js";
+import { createLogger } from "../src/utils/logger.js";
+
+const logger = createLogger("silent");
+
+describe("ReminderService (TODOs)", () => {
+  let database: ToroDatabase | undefined;
+  afterEach(() => database?.close());
+
+  function setup() {
+    database = createDatabase(":memory:");
+    const conv = new ConversationService(database);
+    const codex = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
+    const memory = new MemoryService(database);
+    return { reminders: memory.reminders, codex };
+  }
+
+  it("keeps TODOs with and without a date, ordered dated first", () => {
+    const { reminders } = setup();
+    const later = reminders.create({ title: "Later", dueAt: "2030-01-02T09:00:00Z" });
+    const undated = reminders.create({ title: "Someday" });
+    const soon = reminders.create({ title: "Soon", dueAt: "2030-01-01T09:00:00Z" });
+    expect(undated.dueAt).toBeNull();
+    expect(reminders.list({ status: "open" }).map((r) => r.title)).toEqual(["Soon", "Later", "Someday"]);
+    expect(reminders.list({ dated: false }).map((r) => r.id)).toEqual([undated.id]);
+    expect(reminders.getDue("2030-01-01T10:00:00Z").map((r) => r.id)).toEqual([soon.id]);
+    expect(later.status).toBe("pending");
+    expect(() => reminders.create({ title: "  " })).toThrow(ReminderInputError);
+    expect(() => reminders.create({ title: "x", dueAt: "not a date" })).toThrow(ReminderInputError);
+  });
+
+  it("puts a project's TODOs in its list and announces every change", () => {
+    const { reminders, codex } = setup();
+    const project = codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const changes: ReminderChange[] = [];
+    reminders.onChange((c) => changes.push(c));
+
+    const r = reminders.create({ title: "Fix checkout", projectId: project.id });
+    expect(r.listSlug).toBe("project-shop");
+    const moved = reminders.create({ title: "By list", listSlug: "project-shop" });
+    expect(moved.projectId).toBe(project.id);
+
+    reminders.update(r.id, { title: "Fix checkout bug" });
+    reminders.delete(r.id);
+    expect(reminders.require(r.id).status).toBe("cancelled");
+    reminders.reopen(r.id);
+    expect(reminders.require(r.id).status).toBe("pending");
+    expect(changes.map((c) => c.kind)).toEqual(["created", "created", "updated", "deleted", "restored"]);
+    expect(changes.every((c) => c.origin === "local")).toBe(true);
+  });
+
+  it("completes a recurring TODO into its next occurrence, which takes over the phone task", () => {
+    const { reminders } = setup();
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const r = reminders.create({ title: "Standup", dueAt: past, recurrence: "daily" });
+    reminders.markNotified(r.id);
+    const res = reminders.complete(r.id);
+    expect(res.completed.status).toBe("done");
+    expect(res.completed.completedAt).not.toBeNull();
+    expect(res.nextReminder?.status).toBe("pending");
+    expect(new Date(res.nextReminder!.dueAt!).getTime()).toBeGreaterThan(Date.now());
+    expect(reminders.list({ status: "done" }).map((x) => x.id)).toEqual([r.id]);
+
+    // Moving the date of a pinged TODO makes it ping again
+    const pinged = reminders.create({ title: "Call", dueAt: past });
+    reminders.markNotified(pinged.id);
+    const moved = reminders.update(pinged.id, { dueAt: new Date(Date.now() + 3600_000).toISOString() });
+    expect(moved.status).toBe("pending");
+    expect(reminders.update(pinged.id, { dueAt: null }).dueAt).toBeNull();
+  });
+
+  it("builds TODO proposals from chat payloads with their source", () => {
+    const input = reminderInputFromPayload({
+      title: "Esame",
+      dueAt: null,
+      source: "whatsapp",
+      sourceLabel: "WhatsApp · Uni",
+    });
+    expect(input).toMatchObject({ title: "Esame", dueAt: null, source: "whatsapp", sourceLabel: "WhatsApp · Uni" });
+  });
+});
+
+describe("reminders table migration", () => {
+  let dir: string | undefined;
+  afterEach(() => {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("makes due_at optional and adds the list/source columns, keeping existing rows", () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-rem-mig-"));
+    const file = path.join(dir, "toro.db");
+    const old = new Database(file);
+    old.exec(`
+      CREATE TABLE reminders (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending', recurrence TEXT NOT NULL DEFAULT 'none',
+        goal_id TEXT, project_id TEXT, source_conversation_id TEXT, notified_at TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO reminders (id, title, due_at, status, created_at, updated_at)
+        VALUES ('rem_old', 'Old one', '2026-12-20T09:00:00.000Z', 'pending', '2026-12-01', '2026-12-01'),
+               ('rem_done', 'Done one', '2026-12-02T09:00:00.000Z', 'done', '2026-12-01', '2026-12-02');
+    `);
+    old.close();
+
+    const db = createDatabase(file);
+    try {
+      const memory = new MemoryService(db);
+      expect(memory.reminders.require("rem_old")).toMatchObject({ title: "Old one", source: "me", listSlug: null });
+      expect(memory.reminders.require("rem_done").completedAt).toBe("2026-12-02");
+      expect(memory.reminders.create({ title: "No date" }).dueAt).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+});
+
+interface Sent {
+  messageId: number;
+  html: string;
+  keyboard?: InlineKeyboard;
+  threadId?: number;
+  where: "reminders" | "here";
+}
+
+function buttons(kb?: InlineKeyboard): Array<{ text: string; data: string }> {
+  return (kb?.inline_keyboard ?? []).flat().map((b) => ({ text: b.text, data: "callback_data" in b ? String(b.callback_data) : "" }));
+}
+
+describe("Reminders board (Telegram, no AI)", () => {
+  let database: ToroDatabase | undefined;
+  afterEach(() => database?.close());
+
+  function setup() {
+    database = createDatabase(":memory:");
+    const conv = new ConversationService(database);
+    const codex = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
+    const memory = new MemoryService(database);
+    const approvals = new ApprovalService(database);
+    approvals.registerHandler("create_reminder", async (p) => memory.reminders.create(reminderInputFromPayload(p)));
+    const lists = new ReminderListCatalog(memory.reminders, { defaultSlug: "toro" });
+
+    let nextId = 100;
+    const sent: Sent[] = [];
+    const edits = new Map<number, { html: string; keyboard?: InlineKeyboard }>();
+    let pinned: number | null = null;
+    const port: ReminderBoardPort = {
+      ownerChatId: () => "42",
+      sendToReminders: async (html, keyboard) => {
+        const messageId = ++nextId;
+        sent.push({ messageId, html, keyboard, threadId: 7, where: "reminders" });
+        return { messageId, threadId: 7 };
+      },
+      sendHtml: async (_chat, html, keyboard, threadId) => {
+        const messageId = ++nextId;
+        sent.push({ messageId, html, keyboard, threadId, where: "here" });
+        return messageId;
+      },
+      editHtml: async (_chat, messageId, html, keyboard) => {
+        edits.set(messageId, { html, keyboard });
+        return true;
+      },
+      deleteMessage: vi.fn(async () => undefined),
+      pin: vi.fn(async () => true),
+      getPinnedBoardId: () => pinned,
+      setPinnedBoardId: (_chat, id) => {
+        pinned = id;
+      },
+      askText: vi.fn(async () => ++nextId),
+      projectOfThread: () => null,
+    };
+    const board = new ReminderBoardController({
+      reminderService: memory.reminders,
+      reminderLists: lists,
+      approvalService: approvals,
+      codexService: codex,
+      logger,
+      port,
+    });
+
+    const tap = async (messageId: number, data: string) => {
+      const answer = vi.fn(async () => true);
+      const ctx = {
+        callbackQuery: { data, message: { message_id: messageId } },
+        chat: { id: 42 },
+        from: { id: 42 },
+        answerCallbackQuery: answer,
+      } as unknown as Context;
+      expect(await board.handleCallback(ctx, 7)).toBe(true);
+      return answer;
+    };
+    return { memory, approvals, board, sent, edits, port, tap, pinned: () => pinned };
+  }
+
+  it("adds a written TODO, posts and pins the board, and acts on buttons in place", async () => {
+    const t = setup();
+    const [added] = await t.board.quickAdd(42, 7, "ricordami di chiamare Rossi domani alle 15 #lavoro");
+    expect(added).toMatchObject({ title: "chiamare Rossi", listSlug: "lavoro", source: "me" });
+    expect(added.dueAt).not.toBeNull();
+    const card = t.sent.at(-1)!;
+    expect(card.html).toContain("Added");
+    expect(card.html).toContain("chiamare Rossi");
+
+    // The pinned board: posted once, then edited in place
+    await t.board.syncBoards();
+    const boardMsg = t.sent.at(-1)!;
+    expect(boardMsg.where).toBe("reminders");
+    expect(boardMsg.html).toContain("1 open");
+    expect(t.pinned()).toBe(boardMsg.messageId);
+    expect(t.port.pin).toHaveBeenCalledWith("42", boardMsg.messageId, undefined);
+    const sentBefore = t.sent.length;
+    await t.board.syncBoards();
+    expect(t.sent.length).toBe(sentBefore);
+    expect(t.edits.has(boardMsg.messageId)).toBe(true);
+
+    // Open item 1 from the board, set a date preset, mark it done
+    expect(buttons(boardMsg.keyboard).some((b) => b.data === `ri:o:${added.id}`)).toBe(true);
+    await t.tap(boardMsg.messageId, `ri:o:${added.id}`);
+    const itemView = t.edits.get(boardMsg.messageId)!;
+    expect(itemView.html).toContain("chiamare Rossi");
+    expect(buttons(itemView.keyboard).map((b) => b.text)).toContain("✅ Done");
+
+    await t.tap(boardMsg.messageId, `ri:T:${added.id}:mon`);
+    expect(new Date(t.memory.reminders.require(added.id).dueAt!).getDay()).toBe(1);
+
+    await t.tap(boardMsg.messageId, `ri:d:${added.id}`);
+    expect(t.memory.reminders.require(added.id).status).toBe("done");
+    expect(t.edits.get(boardMsg.messageId)!.html).toContain("0 open");
+
+    // From the done view it comes back
+    await t.tap(boardMsg.messageId, "rb:done");
+    expect(t.edits.get(boardMsg.messageId)!.html).toContain("chiamare Rossi");
+    await t.tap(boardMsg.messageId, `ri:u:${added.id}`);
+    expect(t.memory.reminders.require(added.id).status).toBe("pending");
+  });
+
+  it("renames, notes and re-dates through typed answers, and undoes a delete", async () => {
+    const t = setup();
+    const [r] = await t.board.quickAdd(42, 7, "comprare latte");
+    const cardId = t.sent.at(-1)!.messageId;
+
+    await t.tap(cardId, `ri:e:${r.id}`);
+    expect(t.port.askText).toHaveBeenCalled();
+    expect(t.board.hasPendingInput(42, 7)).toBe(true);
+    expect(await t.board.consumeInput(42, 7, "comprare latte e pane")).toBe(true);
+    expect(t.memory.reminders.require(r.id).title).toBe("comprare latte e pane");
+    expect(t.edits.get(cardId)!.html).toContain("comprare latte e pane");
+
+    await t.tap(cardId, `ri:k:${r.id}`);
+    await t.board.consumeInput(42, 7, "domani alle 9");
+    expect(new Date(t.memory.reminders.require(r.id).dueAt!).getHours()).toBe(9);
+
+    await t.tap(cardId, `ri:x:${r.id}`);
+    expect(t.memory.reminders.require(r.id).status).toBe("cancelled");
+    expect(buttons(t.edits.get(cardId)!.keyboard).map((b) => b.data)).toContain(`ri:u:${r.id}`);
+    await t.tap(cardId, `ri:u:${r.id}`);
+    expect(t.memory.reminders.require(r.id).status).toBe("pending");
+
+    // Not a typed answer for the board: left to the bot
+    expect(await t.board.consumeInput(42, 7, "ciao")).toBe(false);
+  });
+
+  it("adds one TODO per line of a pasted list", async () => {
+    const t = setup();
+    expect(splitTodoLines("- latte\n* pane\n1. uova\n[ ] caffè\n\n")).toEqual(["latte", "pane", "uova", "caffè"]);
+    const created = await t.board.quickAdd(42, 7, "latte #spesa\npane #spesa\nchiamare mamma stasera");
+    expect(created.map((r) => r.title)).toEqual(["latte", "pane", "chiamare mamma"]);
+    expect(created.filter((r) => r.listSlug === "spesa")).toHaveLength(2);
+    expect(t.sent.at(-1)!.html).toContain("Added 3 TODOs");
+  });
+
+  it("shows TODO proposals to approve, with their date adjustable before adding", async () => {
+    const t = setup();
+    const action = t.approvals.createPendingAction({
+      actionType: "create_reminder",
+      payload: { title: "Consegna progetto", dueAt: null, source: "whatsapp", sourceLabel: "WhatsApp · Team" },
+      previewText: "TODO: Consegna progetto",
+      requestedBy: "triage",
+    });
+    await t.board.sendProposalCard(action);
+    const card = t.sent.at(-1)!;
+    expect(card.where).toBe("reminders");
+    expect(card.html).toContain("WhatsApp · Team");
+
+    await t.board.syncBoards();
+    const boardMsg = t.sent.at(-1)!;
+    expect(boardMsg.html).toContain("To approve");
+
+    await t.tap(card.messageId, `rp:T:${action.id}:mon`);
+    expect(JSON.parse(t.approvals.getAction(action.id)!.payloadJson).dueAt).not.toBeNull();
+    await t.tap(card.messageId, `rp:ok:${action.id}`);
+    const added = t.memory.reminders.list({ status: "open" });
+    expect(added.map((r) => r.title)).toEqual(["Consegna progetto"]);
+    expect(added[0]).toMatchObject({ source: "whatsapp", sourceLabel: "WhatsApp · Team" });
+    expect(t.edits.get(card.messageId)!.html).toContain("Added");
+  });
+});
+
+describe("board view", () => {
+  const now = new Date(2026, 11, 17, 14, 20);
+  const row = (id: string, title: string, dueAt: string | null) =>
+    ({
+      id,
+      title,
+      dueAt,
+      notes: "",
+      status: "pending",
+      recurrence: "none",
+      listSlug: null,
+      source: "me",
+      sourceLabel: null,
+      projectId: null,
+      goalId: null,
+      sourceConversationId: null,
+      notifiedAt: null,
+      completedAt: null,
+      taskHref: null,
+      taskEtag: null,
+      taskSyncedHash: null,
+      createdAt: "",
+      updatedAt: "",
+    }) as const;
+
+  it("groups by when, numbers items, and offers only future date presets", () => {
+    const { html, keyboard } = renderBoard({
+      now,
+      reminders: [
+        row("rem_a", "Late", new Date(2026, 11, 17, 9).toISOString()),
+        row("rem_b", "Tonight", new Date(2026, 11, 17, 21).toISOString()),
+        row("rem_c", "Tomorrow", new Date(2026, 11, 18, 9).toISOString()),
+        row("rem_d", "Someday <b>", null),
+      ],
+      proposals: [],
+      lists: [{ slug: null, name: "Toro", projectSlug: null, open: 4 }],
+      filter: undefined,
+      listName: () => "Toro",
+      projectSlug: () => null,
+    });
+    expect(html.indexOf("Overdue")).toBeLessThan(html.indexOf("Today"));
+    expect(html).toContain("No date");
+    expect(html).toContain("Someday &lt;b&gt;");
+    expect(buttons(keyboard).filter((b) => b.data.startsWith("ri:o:")).map((b) => b.text)).toEqual(["1", "2", "3", "4"]);
+
+    expect(formatDue(new Date(2026, 11, 18, 9).toISOString(), now)).toBe("tomorrow 09:00");
+    const late = new Date(2026, 11, 17, 22, 0);
+    expect(datePresets(late, null).map((p) => p.code)).not.toContain("t21");
+  });
+});
+
+describe("reminder tools (MCP and brain)", () => {
+  let database: ToroDatabase | undefined;
+  afterEach(() => database?.close());
+
+  it("create, list, update, complete, delete and propose TODOs on the same service", async () => {
+    database = createDatabase(":memory:");
+    const conv = new ConversationService(database);
+    const codexService = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
+    const memory = new MemoryService(database);
+    const approvalService = new ApprovalService(database);
+    const reminderLists = new ReminderListCatalog(memory.reminders, { defaultSlug: "toro" });
+    const tools = new Map(
+      buildReminderTools({ reminderService: memory.reminders, reminderLists, approvalService, codexService }).map((t) => [t.name, t])
+    );
+    expect(tools.has("create_task")).toBe(false);
+    const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
+    const call = (name: string, args: Record<string, unknown>) => tools.get(name)!.execute(tools.get(name)!.schema.parse(args), ctx);
+
+    const latte = (await call("create_reminder", { title: "Latte", list: "Spesa" })) as { id: string; list: string; due: null; source: string };
+    expect(latte).toMatchObject({ list: "Spesa", due: null, source: "mcp" });
+    await call("create_reminder", { title: "Dentista", due_at: "2030-01-10T10:00:00+01:00" });
+
+    expect(((await call("list_reminders", {})) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Dentista", "Latte"]);
+    expect(((await call("list_reminders", { list: "spesa" })) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Latte"]);
+    expect(await call("list_reminder_lists", {})).toEqual(
+      expect.arrayContaining([expect.objectContaining({ slug: "spesa", open: 1 })])
+    );
+
+    await call("update_reminder", { reminder_id: latte.id, due_at: "2030-01-01T09:00:00Z", title: "Latte e pane" });
+    expect(memory.reminders.require(latte.id)).toMatchObject({ title: "Latte e pane", dueAt: "2030-01-01T09:00:00.000Z" });
+    await call("update_reminder", { reminder_id: latte.id, due_at: null });
+    expect(memory.reminders.require(latte.id).dueAt).toBeNull();
+
+    await call("complete_reminder", { reminder_id: latte.id });
+    expect(((await call("list_reminders", { status: "done" })) as unknown[])).toHaveLength(1);
+    await call("reopen_reminder", { reminder_id: latte.id });
+    await call("delete_reminder", { reminder_id: latte.id });
+    expect(((await call("list_reminders", { status: "deleted" })) as unknown[])).toHaveLength(1);
+
+    const proposal = (await call("propose_reminder", { title: "Rinnovare dominio", notes: "Scade a gennaio" })) as { status: string; actionId: string };
+    expect(proposal.status).toBe("pending_confirmation");
+    expect(JSON.parse(approvalService.getAction(proposal.actionId)!.payloadJson)).toMatchObject({ source: "toro", title: "Rinnovare dominio" });
+  });
+});

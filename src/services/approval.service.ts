@@ -12,7 +12,8 @@ export type PendingActionType =
   | "send_email"
   | "send_telegram_message"
   | "send_whatsapp_message"
-  | "external_mcp_tool";
+  | "external_mcp_tool"
+  | "delete_calendar_event";
 
 export type ActionHandler = (
   payload: Record<string, unknown>,

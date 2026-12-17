@@ -91,20 +91,20 @@ describe("SQLite, FTS5, Conversations, Project Links & Second Brain", () => {
     expect(updatedGoal?.progressNotes).toBe("Core services done");
 
     const pastDue = new Date(Date.now() - 60_000).toISOString();
-    const rem = memSvc.createReminder({
+    const rem = memSvc.reminders.create({
       title: "Daily standup check",
       dueAt: pastDue,
       recurrence: "daily",
       goalId: goal.id,
     });
 
-    expect(memSvc.getDueReminders()).toHaveLength(1);
-    const completed = memSvc.completeReminder(rem.id);
+    expect(memSvc.reminders.getDue()).toHaveLength(1);
+    const completed = memSvc.reminders.complete(rem.id);
     expect(completed?.completed.status).toBe("done");
     expect(completed?.nextReminder).not.toBeNull();
     expect(completed?.nextReminder?.status).toBe("pending");
 
-    const snoozed = memSvc.snoozeReminder(completed!.nextReminder!.id, 90);
+    const snoozed = memSvc.reminders.snooze(completed!.nextReminder!.id, 90);
     expect(snoozed?.status).toBe("pending");
 
     const digest = memSvc.buildContextDigest("invoices", project.id);

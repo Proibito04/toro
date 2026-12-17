@@ -15,6 +15,7 @@ import { ChatContextService } from "./services/chat-context.service.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { McpHubService } from "./mcp/hub.service.js";
 import { createToroMcpServer } from "./mcp/server.js";
+import { createPersonalDataServices } from "./services/personal-data.js";
 
 async function main() {
   const config = loadConfig();
@@ -46,6 +47,9 @@ async function main() {
     projectsDirs: config.resolvedProjectsDirs,
   });
 
+  // Calendar, tasks and contacts (reminders <-> tasks are synced by the daemon)
+  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
+
   const toolRegistry = new ToolRegistry({
     conversationService,
     memoryService,
@@ -58,6 +62,8 @@ async function main() {
     mcpHub,
     importanceRules,
     chatContextService,
+    calendarService,
+    contactService,
   });
 
   const mcpServer = createToroMcpServer({

@@ -81,6 +81,21 @@ const envSchema = z.object({
   // At most one context update per chat per this interval (caps AI calls on busy groups)
   CONTEXT_MIN_INTERVAL_MS: z.coerce.number().int().min(0).default(3600000),
 
+  // Calendar, tasks and contacts on a CalDAV/CardDAV server (Radicale); empty URL = off
+  CALDAV_URL: emptyToUndefined(z.string().url().optional()),
+  CALDAV_USERNAME: emptyToUndefined(z.string().optional()),
+  CALDAV_PASSWORD: emptyToUndefined(z.string().optional()),
+  // Default task list for reminders (created if missing); every task list on the server is synced
+  CALDAV_REMINDER_LIST: z.string().default("toro"),
+  // Calendar new events go to (name or slug); empty = the first calendar that accepts events
+  CALDAV_EVENT_CALENDAR: emptyToUndefined(z.string().optional()),
+  // Address book for new and imported contacts (created if missing)
+  CARDDAV_ADDRESS_BOOK: z.string().default("contatti"),
+  // How often Toro checks the phone's task lists for changes (cheap: one PROPFIND unless something changed)
+  CALDAV_SYNC_INTERVAL_MS: z.coerce.number().int().min(5000).default(15000),
+  // Radicale storage folder on this machine: watching it makes phone changes arrive within seconds
+  CALDAV_WATCH_DIR: emptyToUndefined(z.string().optional()),
+
   // Messages (and chats left without messages) older than this are deleted
   RETENTION_DAYS: z.coerce.number().int().min(1).default(90),
   REMINDER_POLL_INTERVAL_MS: z.coerce.number().int().min(5000).default(30000),

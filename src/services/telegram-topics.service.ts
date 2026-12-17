@@ -4,7 +4,9 @@ import { telegramTopics, type ProjectRow, type TelegramTopicRow } from "../db/sc
 import { newId, nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
 
-export type TelegramTopicKind = "general" | "reminders" | "jobs" | "project";
+export type TelegramTopicKind = "general" | "reminders" | "alerts" | "jobs" | "project";
+/** The topics every owner chat has (projects come and go) */
+export type FixedTopicKind = Exclude<TelegramTopicKind, "project">;
 
 /** Telegram Bot API allowed RGB colors for forum topic icons. */
 export type TelegramTopicColor =
@@ -26,6 +28,18 @@ const REMINDERS_ICON_COLOR: TelegramTopicColor = 0xffd67e;
 const JOBS_TOPIC_KEY = "jobs";
 export const JOBS_TOPIC_NAME = "⚙️ Jobs";
 const JOBS_ICON_COLOR: TelegramTopicColor = 0xcb86db;
+
+const ALERTS_TOPIC_KEY = "alerts";
+export const ALERTS_TOPIC_NAME = "🔔 Alerts";
+const ALERTS_ICON_COLOR: TelegramTopicColor = 0xfb6f5f;
+
+/** Fixed topics in sidebar order: key, name, icon color, log label */
+const FIXED_TOPICS: Record<FixedTopicKind, { key: string; name: string; color: TelegramTopicColor; label: string; order: number }> = {
+  general: { key: GENERAL_TOPIC_KEY, name: GENERAL_TOPIC_NAME, color: GENERAL_ICON_COLOR, label: "General", order: 0 },
+  reminders: { key: REMINDERS_TOPIC_KEY, name: REMINDERS_TOPIC_NAME, color: REMINDERS_ICON_COLOR, label: "Reminders", order: 1 },
+  alerts: { key: ALERTS_TOPIC_KEY, name: ALERTS_TOPIC_NAME, color: ALERTS_ICON_COLOR, label: "Alerts", order: 2 },
+  jobs: { key: JOBS_TOPIC_KEY, name: JOBS_TOPIC_NAME, color: JOBS_ICON_COLOR, label: "Jobs", order: 3 },
+};
 
 const PROJECT_TOPIC_COLORS: readonly TelegramTopicColor[] = [
   0x6fb9f0,
@@ -58,6 +72,7 @@ export interface EnsureTopicResult {
 export interface SyncTopicsResult {
   general: EnsureTopicResult;
   reminders: EnsureTopicResult;
+  alerts: EnsureTopicResult;
   jobs: EnsureTopicResult;
   projects: Array<{ project: ProjectRow; topic: TelegramTopicRow; created: boolean }>;
 }
@@ -149,6 +164,14 @@ export class TelegramTopicsService {
     return this.getTopicByKey(chatId, JOBS_TOPIC_KEY);
   }
 
+  getAlertsTopic(chatId: number | string): TelegramTopicRow | null {
+    return this.getTopicByKey(chatId, ALERTS_TOPIC_KEY);
+  }
+
+  getFixedTopic(chatId: number | string, kind: FixedTopicKind): TelegramTopicRow | null {
+    return this.getTopicByKey(chatId, FIXED_TOPICS[kind].key);
+  }
+
   getProjectTopic(chatId: number | string, projectSlug: string): TelegramTopicRow | null {
     return this.getTopicByKey(chatId, projectTopicKey(projectSlug));
   }
@@ -163,7 +186,7 @@ export class TelegramTopicsService {
     );
   }
 
-  /** Lists all tracked subtopics for a chat (General, Reminders, Jobs, then projects alphabetically). */
+  /** Lists all tracked subtopics for a chat (fixed ones in sidebar order, then projects alphabetically). */
   listTopics(chatId: number | string): TelegramTopicRow[] {
     const rows = this.database.db
       .select()
@@ -171,8 +194,7 @@ export class TelegramTopicsService {
       .where(eq(telegramTopics.chatId, String(chatId)))
       .orderBy(asc(telegramTopics.name))
       .all();
-    const order = (kind: string) =>
-      kind === "general" ? 0 : kind === "reminders" ? 1 : kind === "jobs" ? 2 : 3;
+    const order = (kind: string) => FIXED_TOPICS[kind as FixedTopicKind]?.order ?? 9;
     return rows.sort((a, b) => {
       const diff = order(a.kind) - order(b.kind);
       if (diff !== 0) return diff;
@@ -269,76 +291,55 @@ export class TelegramTopicsService {
     return promise;
   }
 
-  async ensureGeneralTopic(
+  /** Opens a fixed topic (General, Reminders, Alerts, Jobs) once per chat. */
+  async ensureFixedTopic(
     api: TelegramTopicsApi,
-    chatId: number | string
+    chatId: number | string,
+    kind: FixedTopicKind
   ): Promise<EnsureTopicResult> {
-    return this.ensureSingle(chatId, GENERAL_TOPIC_KEY, async () => {
-      const created = await api.createForumTopic(chatId, GENERAL_TOPIC_NAME, {
-        icon_color: GENERAL_ICON_COLOR,
-      });
+    const spec = FIXED_TOPICS[kind];
+    return this.ensureSingle(chatId, spec.key, async () => {
+      const created = await api.createForumTopic(chatId, spec.name, { icon_color: spec.color });
       const row = this.saveTopic({
         chatId,
-        topicKey: GENERAL_TOPIC_KEY,
-        kind: "general",
+        topicKey: spec.key,
+        kind,
         projectSlug: null,
         threadId: created.message_thread_id,
-        name: created.name || GENERAL_TOPIC_NAME,
+        name: created.name || spec.name,
       });
       this.logger.info(
         { chatId: String(chatId), threadId: row.threadId, name: row.name },
-        "Opened Telegram General subtopic"
+        `Opened Telegram ${spec.label} subtopic`
       );
       return { topic: row, created: true };
     });
   }
 
-  async ensureRemindersTopic(
+  /** Drops a stale fixed-topic record (e.g. deleted in Telegram) and opens a fresh topic. */
+  async recreateFixedTopic(
     api: TelegramTopicsApi,
-    chatId: number | string
+    chatId: number | string,
+    kind: FixedTopicKind
   ): Promise<EnsureTopicResult> {
-    return this.ensureSingle(chatId, REMINDERS_TOPIC_KEY, async () => {
-      const created = await api.createForumTopic(chatId, REMINDERS_TOPIC_NAME, {
-        icon_color: REMINDERS_ICON_COLOR,
-      });
-      const row = this.saveTopic({
-        chatId,
-        topicKey: REMINDERS_TOPIC_KEY,
-        kind: "reminders",
-        projectSlug: null,
-        threadId: created.message_thread_id,
-        name: created.name || REMINDERS_TOPIC_NAME,
-      });
-      this.logger.info(
-        { chatId: String(chatId), threadId: row.threadId, name: row.name },
-        "Opened Telegram Reminders subtopic"
-      );
-      return { topic: row, created: true };
-    });
+    this.deleteTopicRecord(chatId, FIXED_TOPICS[kind].key);
+    return this.ensureFixedTopic(api, chatId, kind);
   }
 
-  async ensureJobsTopic(
-    api: TelegramTopicsApi,
-    chatId: number | string
-  ): Promise<EnsureTopicResult> {
-    return this.ensureSingle(chatId, JOBS_TOPIC_KEY, async () => {
-      const created = await api.createForumTopic(chatId, JOBS_TOPIC_NAME, {
-        icon_color: JOBS_ICON_COLOR,
-      });
-      const row = this.saveTopic({
-        chatId,
-        topicKey: JOBS_TOPIC_KEY,
-        kind: "jobs",
-        projectSlug: null,
-        threadId: created.message_thread_id,
-        name: created.name || JOBS_TOPIC_NAME,
-      });
-      this.logger.info(
-        { chatId: String(chatId), threadId: row.threadId, name: row.name },
-        "Opened Telegram Jobs subtopic"
-      );
-      return { topic: row, created: true };
-    });
+  ensureGeneralTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.ensureFixedTopic(api, chatId, "general");
+  }
+
+  ensureRemindersTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.ensureFixedTopic(api, chatId, "reminders");
+  }
+
+  ensureAlertsTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.ensureFixedTopic(api, chatId, "alerts");
+  }
+
+  ensureJobsTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.ensureFixedTopic(api, chatId, "jobs");
   }
 
   async ensureProjectTopic(
@@ -368,31 +369,20 @@ export class TelegramTopicsService {
     });
   }
 
-  /** Drops a stale General topic record and creates a fresh topic. */
-  async recreateGeneralTopic(
-    api: TelegramTopicsApi,
-    chatId: number | string
-  ): Promise<EnsureTopicResult> {
-    this.deleteTopicRecord(chatId, GENERAL_TOPIC_KEY);
-    return this.ensureGeneralTopic(api, chatId);
+  recreateGeneralTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.recreateFixedTopic(api, chatId, "general");
   }
 
-  /** Drops a stale DB topic record (e.g. deleted in Telegram) and creates a fresh topic. */
-  async recreateRemindersTopic(
-    api: TelegramTopicsApi,
-    chatId: number | string
-  ): Promise<EnsureTopicResult> {
-    this.deleteTopicRecord(chatId, REMINDERS_TOPIC_KEY);
-    return this.ensureRemindersTopic(api, chatId);
+  recreateRemindersTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.recreateFixedTopic(api, chatId, "reminders");
   }
 
-  /** Drops a stale Jobs topic record and creates a fresh topic. */
-  async recreateJobsTopic(
-    api: TelegramTopicsApi,
-    chatId: number | string
-  ): Promise<EnsureTopicResult> {
-    this.deleteTopicRecord(chatId, JOBS_TOPIC_KEY);
-    return this.ensureJobsTopic(api, chatId);
+  recreateAlertsTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.recreateFixedTopic(api, chatId, "alerts");
+  }
+
+  recreateJobsTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
+    return this.recreateFixedTopic(api, chatId, "jobs");
   }
 
   /** Drops a stale project topic record and creates a fresh topic for the project. */
@@ -427,7 +417,7 @@ export class TelegramTopicsService {
     return existing;
   }
 
-  /** Ensures the fixed General, Reminders, and Jobs subtopics plus one subtopic per followed project are open. */
+  /** Ensures the fixed subtopics (General, Reminders, Alerts, Jobs) plus one per followed project are open. */
   async syncTopics(
     api: TelegramTopicsApi,
     chatId: number | string,
@@ -435,6 +425,7 @@ export class TelegramTopicsService {
   ): Promise<SyncTopicsResult> {
     const general = await this.ensureGeneralTopic(api, chatId);
     const reminders = await this.ensureRemindersTopic(api, chatId);
+    const alerts = await this.ensureAlertsTopic(api, chatId);
     const jobs = await this.ensureJobsTopic(api, chatId);
     const seen = new Set<string>();
     const projects: SyncTopicsResult["projects"] = [];
@@ -444,6 +435,6 @@ export class TelegramTopicsService {
       const res = await this.ensureProjectTopic(api, chatId, project);
       projects.push({ project, topic: res.topic, created: res.created });
     }
-    return { general, reminders, jobs, projects };
+    return { general, reminders, alerts, jobs, projects };
   }
 }

@@ -9,13 +9,12 @@ import {
   type ReminderRow,
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
+import { ReminderService } from "./reminder.service.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 
 export type MemoryCategory = "fact" | "preference" | "context" | "decision" | "person" | "project";
 export type GoalStatus = "active" | "paused" | "completed" | "archived";
 export type GoalPriority = "low" | "medium" | "high";
-export type ReminderStatus = "pending" | "notified" | "done" | "cancelled";
-export type ReminderRecurrence = "none" | "daily" | "weekly" | "monthly";
 
 export interface MemoryItem extends Omit<MemoryRow, "tagsJson"> {
   tags: string[];
@@ -29,18 +28,13 @@ function toMemoryItem(row: MemoryRow): MemoryItem {
   };
 }
 
-function advanceRecurrence(isoDate: string, recurrence: ReminderRecurrence): string | null {
-  if (recurrence === "none") return null;
-  const d = new Date(isoDate);
-  if (Number.isNaN(d.getTime())) return null;
-  if (recurrence === "daily") d.setUTCDate(d.getUTCDate() + 1);
-  else if (recurrence === "weekly") d.setUTCDate(d.getUTCDate() + 7);
-  else if (recurrence === "monthly") d.setUTCMonth(d.getUTCMonth() + 1);
-  return d.toISOString();
-}
-
 export class MemoryService {
-  constructor(private readonly database: ToroDatabase) {}
+  /** Edoardo's TODOs: the dedicated reminder service (one instance per database handle) */
+  readonly reminders: ReminderService;
+
+  constructor(private readonly database: ToroDatabase) {
+    this.reminders = new ReminderService(database);
+  }
 
   // ---- Memories ----
 
@@ -213,128 +207,6 @@ export class MemoryService {
     return query.orderBy(desc(goals.updatedAt)).limit(filter?.limit ?? 50).all();
   }
 
-  // ---- Reminders ----
-
-  createReminder(input: {
-    title: string;
-    dueAt: string;
-    notes?: string;
-    recurrence?: ReminderRecurrence;
-    goalId?: string | null;
-    projectId?: string | null;
-    sourceConversationId?: string | null;
-  }): ReminderRow {
-    const ts = nowIso();
-    const parsed = new Date(input.dueAt);
-    const normalizedDueAt = Number.isNaN(parsed.getTime()) ? input.dueAt : parsed.toISOString();
-
-    const row: ReminderRow = {
-      id: newId("rem"),
-      title: input.title,
-      notes: input.notes ?? "",
-      dueAt: normalizedDueAt,
-      status: "pending",
-      recurrence: input.recurrence ?? "none",
-      goalId: input.goalId ?? null,
-      projectId: input.projectId ?? null,
-      sourceConversationId: input.sourceConversationId ?? null,
-      notifiedAt: null,
-      createdAt: ts,
-      updatedAt: ts,
-    };
-    this.database.db.insert(reminders).values(row).run();
-    return row;
-  }
-
-  listReminders(filter?: {
-    status?: ReminderStatus;
-    projectId?: string;
-    limit?: number;
-  }): ReminderRow[] {
-    const conditions = [];
-    if (filter?.status) conditions.push(eq(reminders.status, filter.status));
-    if (filter?.projectId) conditions.push(eq(reminders.projectId, filter.projectId));
-
-    const query =
-      conditions.length > 0
-        ? this.database.db
-            .select()
-            .from(reminders)
-            .where(and(...conditions))
-        : this.database.db.select().from(reminders);
-
-    return query.orderBy(asc(reminders.dueAt)).limit(filter?.limit ?? 50).all();
-  }
-
-  getDueReminders(referenceIso: string = nowIso()): ReminderRow[] {
-    return this.database.db
-      .select()
-      .from(reminders)
-      .where(and(eq(reminders.status, "pending"), lte(reminders.dueAt, referenceIso)))
-      .orderBy(asc(reminders.dueAt))
-      .all();
-  }
-
-  markReminderNotified(id: string): ReminderRow | null {
-    const ts = nowIso();
-    this.database.db
-      .update(reminders)
-      .set({ status: "notified", notifiedAt: ts, updatedAt: ts })
-      .where(eq(reminders.id, id))
-      .run();
-    return this.database.db.select().from(reminders).where(eq(reminders.id, id)).get() ?? null;
-  }
-
-  completeReminder(id: string): { completed: ReminderRow; nextReminder: ReminderRow | null } | null {
-    const existing = this.database.db.select().from(reminders).where(eq(reminders.id, id)).get();
-    if (!existing) return null;
-
-    const ts = nowIso();
-    this.database.db
-      .update(reminders)
-      .set({ status: "done", updatedAt: ts })
-      .where(eq(reminders.id, id))
-      .run();
-
-    const completed = this.database.db.select().from(reminders).where(eq(reminders.id, id)).get()!;
-    let nextReminder: ReminderRow | null = null;
-
-    const nextDue = advanceRecurrence(
-      existing.dueAt,
-      existing.recurrence as ReminderRecurrence
-    );
-    if (nextDue) {
-      nextReminder = this.createReminder({
-        title: existing.title,
-        notes: existing.notes,
-        dueAt: nextDue,
-        recurrence: existing.recurrence as ReminderRecurrence,
-        goalId: existing.goalId,
-        projectId: existing.projectId,
-        sourceConversationId: existing.sourceConversationId,
-      });
-    }
-
-    return { completed, nextReminder };
-  }
-
-  snoozeReminder(id: string, minutes: number): ReminderRow | null {
-    const existing = this.database.db.select().from(reminders).where(eq(reminders.id, id)).get();
-    if (!existing) return null;
-
-    const base = Math.max(Date.now(), new Date(existing.dueAt).getTime() || Date.now());
-    const newDue = new Date(base + minutes * 60_000).toISOString();
-    const ts = nowIso();
-
-    this.database.db
-      .update(reminders)
-      .set({ dueAt: newDue, status: "pending", notifiedAt: null, updatedAt: ts })
-      .where(eq(reminders.id, id))
-      .run();
-
-    return this.database.db.select().from(reminders).where(eq(reminders.id, id)).get() ?? null;
-  }
-
   // ---- Second-Brain Context Digest ----
 
   buildContextDigest(query?: string, projectId?: string): string {
@@ -342,7 +214,7 @@ export class MemoryService {
     const relevant = query ? this.searchMemories(query, { projectId, limit: 8 }) : [];
     const projectMems = projectId ? this.listMemories({ projectId, limit: 8 }) : [];
     const activeGoals = this.listGoals({ status: "active", projectId, limit: 10 });
-    const pendingReminders = this.listReminders({ status: "pending", projectId, limit: 10 });
+    const pendingReminders = this.reminders.list({ status: "open", projectId, limit: 10 });
 
     const seenMemIds = new Set<string>();
     const combinedMemories: MemoryItem[] = [];
@@ -374,9 +246,9 @@ export class MemoryService {
     }
 
     if (pendingReminders.length > 0) {
-      lines.push("\n## Pending Reminders");
+      lines.push("\n## Open Reminders (TODOs)");
       for (const r of pendingReminders) {
-        lines.push(`- [${r.id}] ${r.dueAt} — ${r.title}${r.notes ? ` (${r.notes})` : ""}`);
+        lines.push(`- [${r.id}] ${r.dueAt ?? "no date"} — ${r.title}${r.notes ? ` (${r.notes})` : ""}`);
       }
     }
 

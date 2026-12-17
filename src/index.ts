@@ -28,6 +28,9 @@ import { ProjectModeService } from "./services/project-mode.service.js";
 import { TelegramTopicsService } from "./services/telegram-topics.service.js";
 import { JobTrackerService } from "./services/job-tracker.service.js";
 import { SchedulerService } from "./services/scheduler.service.js";
+import { createPersonalDataServices } from "./services/personal-data.js";
+import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
+import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { createApiServer } from "./api/server.js";
 
 async function main() {
@@ -138,6 +141,21 @@ async function main() {
 
   let telegramBotServiceRef: TelegramBotService | null = null;
 
+  // Calendar, tasks and contacts on the CalDAV/CardDAV server (when CALDAV_* is set)
+  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
+  const reminderService = memoryService.reminders;
+  const reminderLists = new ReminderListCatalog(reminderService, {
+    defaultSlug: config.CALDAV_REMINDER_LIST,
+    calendarService,
+  });
+  const reminderTaskSync = calendarService
+    ? new ReminderTaskSyncService(database, reminderService, calendarService, logger, {
+        intervalMs: config.CALDAV_SYNC_INTERVAL_MS,
+        defaultListSlug: config.CALDAV_REMINDER_LIST,
+        watchDir: config.CALDAV_WATCH_DIR,
+      })
+    : undefined;
+
   const toolRegistry = new ToolRegistry({
     conversationService,
     memoryService,
@@ -152,6 +170,9 @@ async function main() {
     importanceRules,
     chatContextService,
     projectModeService,
+    calendarService,
+    contactService,
+    reminderLists,
     openProjectTopic: (project) =>
       telegramBotServiceRef
         ? telegramBotServiceRef.openProjectTopicForOwner(project)
@@ -195,6 +216,7 @@ async function main() {
     importanceRules,
     chatContextService,
     topicsService,
+    reminderLists,
   });
   telegramBotServiceRef = telegramBotService;
 
@@ -252,6 +274,7 @@ async function main() {
     mcpHub,
     oauthService,
     jobTracker,
+    reminderLists,
   });
 
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
@@ -273,6 +296,7 @@ async function main() {
   });
 
   scheduler.start();
+  reminderTaskSync?.start();
   // Monitored chats: resume windows left open by a restart, adopt messages queued by other processes
   triageService.start();
   attentionService.start();
@@ -282,6 +306,7 @@ async function main() {
   const shutdown = async () => {
     logger.info("Shutting down Toro...");
     scheduler.stop();
+    reminderTaskSync?.stop();
     triageService.stop();
     attentionService.stop();
     chatContextService.stop();

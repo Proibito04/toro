@@ -7,14 +7,8 @@ import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexExecutionResult, CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
-import type {
-  GoalPriority,
-  GoalStatus,
-  MemoryCategory,
-  MemoryService,
-  ReminderRecurrence,
-  ReminderStatus,
-} from "../services/memory.service.js";
+import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
+import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
 import {
@@ -34,6 +28,13 @@ import {
   summarizeJsonSchemaParams,
   zodShapeToJsonSchema,
 } from "../mcp/json-schema-to-zod.js";
+import { defineTool, type ToolDefinition } from "./define.js";
+import { buildPersonalDataTools } from "./personal-data.tools.js";
+import { buildReminderTools } from "./reminder.tools.js";
+import type { CalendarService } from "../services/calendar.service.js";
+import type { ContactService } from "../services/contact.service.js";
+
+export type { ToolDefinition } from "./define.js";
 
 export interface ToolServices {
   conversationService: ConversationService;
@@ -55,6 +56,12 @@ export interface ToolServices {
   chatContextService?: ChatContextService;
   /** Optional: resolves project names/folders & opens a project's Telegram subtopic */
   projectModeService?: ProjectModeService;
+  /** Calendars and task lists on the CalDAV server (Radicale); absent = not configured */
+  calendarService?: CalendarService;
+  /** Address books on the CardDAV server; absent = not configured */
+  contactService?: ContactService;
+  /** Lists reminders are organized in (names, #tag resolution) */
+  reminderLists?: ReminderListCatalog;
   openProjectTopic?: (project: ProjectRow) => Promise<{
     topicName: string;
     topicUrl: string | null;
@@ -144,36 +151,6 @@ function progressFor(
 ): ((update: string) => void) | undefined {
   const cb = ctx.onCodexProgress;
   return cb ? (update) => cb(label, update) : undefined;
-}
-
-export interface ToolDefinition {
-  name: string;
-  category: "conversations" | "second_brain" | "email" | "codex";
-  kind: "read" | "safe_write" | "permission_required" | "async_task";
-  description: string;
-  shape: ZodRawShape;
-  schema: ZodObject<ZodRawShape>;
-  execute: (args: Record<string, unknown>, ctx: ToolExecutionContext) => Promise<unknown>;
-}
-
-function defineTool<TShape extends ZodRawShape>(spec: {
-  name: string;
-  category: ToolDefinition["category"];
-  kind: ToolDefinition["kind"];
-  description: string;
-  shape: TShape;
-  execute: (args: z.infer<ZodObject<TShape>>, ctx: ToolExecutionContext) => Promise<unknown>;
-}): ToolDefinition {
-  const schema = z.object(spec.shape);
-  return {
-    name: spec.name,
-    category: spec.category,
-    kind: spec.kind,
-    description: spec.description,
-    shape: spec.shape,
-    schema,
-    execute: (args, ctx) => spec.execute(args as z.infer<ZodObject<TShape>>, ctx),
-  };
 }
 
 function describeZodType(schema: ZodTypeAny): string {
@@ -1659,89 +1636,12 @@ export class ToolRegistry {
         execute: async (args) => ({ deleted: memoryService.deleteMemory(args.memory_id) }),
       }),
 
-      defineTool({
-        name: "list_reminders",
-        category: "second_brain",
-        kind: "read",
-        description: "List reminders (pending, notified, done, or cancelled).",
-        shape: {
-          status: z.enum(["pending", "notified", "done", "cancelled"]).optional(),
-          project_slug: z.string().optional(),
-          limit: z.number().int().min(1).max(100).optional(),
-        },
-        execute: async (args, ctx) => {
-          // In project mode, default to the active project
-          const projectId = args.project_slug
-            ? codexService.getProjectBySlug(args.project_slug)?.id
-            : ctx.projectScope?.id;
-          return memoryService.listReminders({
-            status: args.status as ReminderStatus | undefined,
-            projectId,
-            limit: args.limit ?? 30,
-          });
-        },
-      }),
-
-      defineTool({
-        name: "create_reminder",
-        category: "second_brain",
-        kind: "safe_write",
-        description:
-          "Create a reminder that Toro will send to Telegram when due. Always convert relative times (like 'tomorrow at 9am') to an ISO-8601 timestamp using the current time.",
-        shape: {
-          title: z.string().min(1),
-          due_at: z.string().min(1).describe("ISO-8601 timestamp, e.g. 2026-12-17T08:00:00Z"),
-          notes: z.string().optional(),
-          recurrence: z.enum(["none", "daily", "weekly", "monthly"]).optional(),
-          project_slug: z.string().optional(),
-          goal_id: z.string().optional(),
-        },
-        execute: async (args, ctx) => {
-          // In project mode, default to the active project
-          const projectId = args.project_slug
-            ? codexService.getProjectBySlug(args.project_slug)?.id ?? null
-            : (ctx.projectScope?.id ?? null);
-          return memoryService.createReminder({
-            title: args.title,
-            dueAt: args.due_at,
-            notes: args.notes,
-            recurrence: (args.recurrence as ReminderRecurrence) ?? "none",
-            projectId,
-            goalId: args.goal_id ?? null,
-            sourceConversationId: ctx.conversationId ?? null,
-          });
-        },
-      }),
-
-      defineTool({
-        name: "complete_reminder",
-        category: "second_brain",
-        kind: "safe_write",
-        description: "Mark a reminder as done (automatically schedules next occurrence if recurring).",
-        shape: {
-          reminder_id: z.string().min(1),
-        },
-        execute: async (args) => {
-          const res = memoryService.completeReminder(args.reminder_id);
-          if (!res) throw new Error(`Reminder not found: ${args.reminder_id}`);
-          return res;
-        },
-      }),
-
-      defineTool({
-        name: "snooze_reminder",
-        category: "second_brain",
-        kind: "safe_write",
-        description: "Snooze a reminder by a given number of minutes.",
-        shape: {
-          reminder_id: z.string().min(1),
-          minutes: z.number().int().min(1).max(43200),
-        },
-        execute: async (args) => {
-          const res = memoryService.snoozeReminder(args.reminder_id, args.minutes);
-          if (!res) throw new Error(`Reminder not found: ${args.reminder_id}`);
-          return res;
-        },
+      // ===================== REMINDERS (TODOs) =====================
+      ...buildReminderTools({
+        reminderService: memoryService.reminders,
+        reminderLists: this.services.reminderLists,
+        approvalService,
+        codexService,
       }),
 
       defineTool({
@@ -2289,6 +2189,13 @@ export class ToolRegistry {
           assertSessionInScope(codexService, args.session_id, ctx);
           return { cancelled: codexService.cancelSession(args.session_id) };
         },
+      }),
+
+      // ===================== CALENDAR, TASKS & CONTACTS (CalDAV / CardDAV) =====================
+      ...buildPersonalDataTools({
+        calendarService: this.services.calendarService,
+        contactService: this.services.contactService,
+        approvalService,
       }),
     ];
   }

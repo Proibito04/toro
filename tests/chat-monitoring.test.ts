@@ -158,7 +158,7 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
       projectId: t.project.id,
     });
     t.memSvc.createGoal({ title: "Ship monitoring", projectId: t.project.id });
-    t.memSvc.createReminder({
+    t.memSvc.reminders.create({
       title: "Renew domain",
       dueAt: "2026-12-20T09:00:00Z",
       projectId: t.project.id,

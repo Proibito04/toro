@@ -20,6 +20,10 @@ import { TelegramUserService } from "./services/telegram-user.service.js";
 import { WhatsAppService } from "./services/whatsapp.service.js";
 import { OAuthService } from "./services/oauth.service.js";
 import { McpHubService } from "./mcp/hub.service.js";
+import { readFile } from "node:fs/promises";
+import { createPersonalDataServices } from "./services/personal-data.js";
+import { collectionSlug } from "./services/calendar.service.js";
+import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
 
 function getFlag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
@@ -224,6 +228,69 @@ async function main() {
       return;
     }
 
+    if (group === "caldav" || group === "contacts" || group === "tasks") {
+      const { calendarService, contactService } = createPersonalDataServices(config);
+      if (!calendarService || !contactService) {
+        console.error("❌ Set CALDAV_URL, CALDAV_USERNAME and CALDAV_PASSWORD in .env first (e.g. CALDAV_URL=http://127.0.0.1:5232).");
+        process.exitCode = 1;
+        return;
+      }
+
+      if (group === "caldav" && cmd === "status") {
+        const list = await calendarService.ensureReminderList();
+        const book = await contactService.ensureAddressBook();
+        console.log(`✅ Connected to ${config.CALDAV_URL} as ${config.CALDAV_USERNAME}\n`);
+        for (const c of await calendarService.listCalendars()) {
+          const tags = [c.isReminderList ? "reminder list" : "", c.isDefaultEventCalendar ? "default for events" : ""].filter(Boolean).join(", ");
+          console.log(`📅 ${c.name} (${c.slug}) [${c.components.join(",")}]${tags ? ` - ${tags}` : ""}`);
+        }
+        for (const b of await contactService.listAddressBooks(true)) {
+          const count = (await contactService.allContacts(collectionSlug(b))).length;
+          console.log(`👤 ${b.displayName} (${collectionSlug(b)}) - ${count} contacts${collectionSlug(b) === collectionSlug(book) ? " - default" : ""}`);
+        }
+        console.log(`\nReminders sync with: ${list.displayName}`);
+        return;
+      }
+
+      if (group === "contacts" && cmd === "import") {
+        const file = rest.find((a) => !a.startsWith("--"));
+        if (!file) {
+          console.error("Usage: contacts import <file.vcf> [--book <slug>]");
+          process.exitCode = 1;
+          return;
+        }
+        const text = await readFile(path.resolve(file), "utf8");
+        const result = await contactService.importVcf(text, {
+          addressBook: getFlag(rest, "--book"),
+          onProgress: (done, total) => {
+            if (done % 50 === 0 || done === total) process.stdout.write(`\r   ${done}/${total}`);
+          },
+        });
+        console.log(`\n✅ ${result.written}/${result.total} contacts written to "${result.addressBook}"`);
+        for (const f of result.failed.slice(0, 20)) console.log(`   ❌ ${f.name}: ${f.error}`);
+        if (result.failed.length > 20) console.log(`   ... and ${result.failed.length - 20} more`);
+        return;
+      }
+
+      if (group === "contacts" && cmd === "search") {
+        const query = rest.join(" ").trim();
+        for (const c of await contactService.search(query, { limit: 20 })) {
+          console.log(`- ${c.fullName}  ${[...c.phones.map((p) => p.value), ...c.emails.map((e) => e.value)].join(" · ")}`);
+        }
+        return;
+      }
+
+      if (group === "tasks" && cmd === "sync") {
+        const sync = new ReminderTaskSyncService(database, memoryService.reminders, calendarService, logger, {
+          intervalMs: 60_000,
+          defaultListSlug: config.CALDAV_REMINDER_LIST,
+        });
+        const report = await sync.syncNow({ force: true });
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+    }
+
     if (group === "email" && cmd === "add") {
       const slug = getFlag(rest, "--slug");
       const emailAddress = getFlag(rest, "--email");
@@ -421,6 +488,10 @@ async function main() {
         "  link <chat_id_or_wa_jid> <project_slug>         Link a Telegram/WhatsApp group to a project",
         "  email add --slug ... --email ... --imap-host ... --smtp-host ... --pass ...",
         "  email test <slug>                               Test IMAP & SMTP connectivity",
+        "  caldav status                                   Check Radicale (calendars, task lists, address books)",
+        "  contacts import <file.vcf> [--book <slug>]      Import a contacts export (e.g. Google Contacts vCard)",
+        "  contacts search <text>                          Find contacts by name, email or phone",
+        "  tasks sync                                      Sync reminders <-> the phone's task lists now",
         "  oauth clients                                   List registered OAuth 2.1 clients",
         "  oauth client-add <name> <redirect_uri> [--secret] Pre-register a static OAuth 2.1 client",
         "  oauth revoke <client_id>                        Revoke tokens & remove an OAuth 2.1 client",

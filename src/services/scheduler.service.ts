@@ -36,9 +36,9 @@ export class SchedulerService {
   async tick(): Promise<void> {
     try {
       this.approvalService.expireStaleActions();
-      const due = this.memoryService.getDueReminders();
+      const due = this.memoryService.reminders.getDue();
       for (const reminder of due) {
-        this.memoryService.markReminderNotified(reminder.id);
+        this.memoryService.reminders.markNotified(reminder.id);
         try {
           await this.onReminderDue(reminder);
         } catch (err) {

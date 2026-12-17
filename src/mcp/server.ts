@@ -126,7 +126,7 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
   });
 
   server.resource("upcoming-reminders", "toro://reminders/upcoming", async (uri) => {
-    const pending = deps.memoryService.listReminders({ status: "pending", limit: 30 });
+    const pending = deps.memoryService.reminders.list({ status: "open", limit: 30 });
     return {
       contents: [
         {

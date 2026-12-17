@@ -174,13 +174,20 @@ CREATE TABLE IF NOT EXISTS reminders (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
   notes TEXT NOT NULL DEFAULT '',
-  due_at TEXT NOT NULL,
+  due_at TEXT,
   status TEXT NOT NULL DEFAULT 'pending',
   recurrence TEXT NOT NULL DEFAULT 'none',
+  list_slug TEXT,
+  source TEXT NOT NULL DEFAULT 'me',
+  source_label TEXT,
   goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
   project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
   source_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
   notified_at TEXT,
+  completed_at TEXT,
+  task_href TEXT,
+  task_etag TEXT,
+  task_synced_hash TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -402,8 +409,64 @@ CREATE TRIGGER IF NOT EXISTS email_cache_au AFTER UPDATE OF from_addr, to_addrs,
 END;
 `;
 
+/** Reminders (Edoardo's TODOs) columns, shared by the bootstrap and the rebuild below. */
+const REMINDERS_COLUMNS_SQL = `
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  due_at TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  recurrence TEXT NOT NULL DEFAULT 'none',
+  list_slug TEXT,
+  source TEXT NOT NULL DEFAULT 'me',
+  source_label TEXT,
+  goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  source_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  notified_at TEXT,
+  completed_at TEXT,
+  task_href TEXT,
+  task_etag TEXT,
+  task_synced_hash TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+`;
+
+/**
+ * Older databases had reminders.due_at NOT NULL and fewer columns: SQLite cannot drop a
+ * NOT NULL, so the table is rebuilt once (same rows, new columns at their defaults).
+ */
+function migrateRemindersTable(sqlite: Database.Database): void {
+  const cols = sqlite.prepare(`PRAGMA table_info(reminders)`).all() as Array<{ name: string; notnull: number }>;
+  const dueAt = cols.find((c) => c.name === "due_at");
+  const names = new Set(cols.map((c) => c.name));
+  const wanted = ["list_slug", "source", "source_label", "completed_at", "task_href", "task_etag", "task_synced_hash"];
+  if (dueAt && dueAt.notnull === 0 && wanted.every((c) => names.has(c))) return;
+
+  const shared = [
+    "id", "title", "notes", "due_at", "status", "recurrence", "goal_id", "project_id",
+    "source_conversation_id", "notified_at", "created_at", "updated_at",
+    ...wanted.filter((c) => names.has(c)),
+  ].join(", ");
+  sqlite.exec("PRAGMA foreign_keys = OFF");
+  try {
+    sqlite.transaction(() => {
+      sqlite.exec(`CREATE TABLE reminders_rebuild (${REMINDERS_COLUMNS_SQL})`);
+      sqlite.exec(`INSERT INTO reminders_rebuild (${shared}) SELECT ${shared} FROM reminders`);
+      sqlite.exec(`DROP TABLE reminders`);
+      sqlite.exec(`ALTER TABLE reminders_rebuild RENAME TO reminders`);
+      sqlite.exec(`CREATE INDEX IF NOT EXISTS reminders_status_due_idx ON reminders (status, due_at)`);
+      // Completed TODOs keep their completion time
+      sqlite.exec(`UPDATE reminders SET completed_at = updated_at WHERE status = 'done' AND completed_at IS NULL`);
+    })();
+  } finally {
+    sqlite.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
 export function bootstrapDatabase(sqlite: Database.Database): void {
   sqlite.exec(BOOTSTRAP_SQL);
+  migrateRemindersTable(sqlite);
 
   // Additive column migrations for existing local databases
   const emailCols = sqlite.prepare(`PRAGMA table_info(email_accounts)`).all() as Array<{

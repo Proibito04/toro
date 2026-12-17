@@ -179,19 +179,32 @@ export const goals = sqliteTable("goals", {
   updatedAt: text("updated_at").notNull(),
 });
 
+/** Edoardo's TODOs ("reminders"): optional due time (pings on Telegram when due), synced with his phone's task lists. */
 export const reminders = sqliteTable("reminders", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
   notes: text("notes").notNull().default(""),
-  dueAt: text("due_at").notNull(),
+  /** null = a TODO without a date (never pings) */
+  dueAt: text("due_at"),
   status: text("status").notNull().default("pending"), // pending | notified | done | cancelled
   recurrence: text("recurrence").notNull().default("none"), // none | daily | weekly | monthly
+  /** Task list it belongs to (slug of the CalDAV list, e.g. "toro", "project-toro"); null = default list */
+  listSlug: text("list_slug"),
+  /** Who created it: me | app | toro | whatsapp | telegram | email | api | mcp */
+  source: text("source").notNull().default("me"),
+  /** Human label of the source, e.g. "WhatsApp · Mario Rossi" */
+  sourceLabel: text("source_label"),
   goalId: text("goal_id").references(() => goals.id, { onDelete: "set null" }),
   projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
   sourceConversationId: text("source_conversation_id").references(() => conversations.id, {
     onDelete: "set null",
   }),
   notifiedAt: text("notified_at"),
+  completedAt: text("completed_at"),
+  /** CalDAV task mirroring this reminder (Toro task list): server path, ETag, hash of the synced fields */
+  taskHref: text("task_href"),
+  taskEtag: text("task_etag"),
+  taskSyncedHash: text("task_synced_hash"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });

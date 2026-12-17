@@ -1,4 +1,5 @@
 import { and, asc, eq, gt } from "drizzle-orm";
+import { reminderSourceOfConversation } from "./reminder.service.js";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import {
@@ -634,8 +635,9 @@ export class ChatContextService {
             dueAt: new Date(Date.parse(rem.due_at)).toISOString(),
             projectId: null,
             sourceConversationId: chat.conversation.id,
+            ...reminderSourceOfConversation(chat.conversation),
           },
-          previewText: `Reminder (${this.formatTime(rem.due_at)}): ${rem.title.trim()}`,
+          previewText: `TODO (${this.formatTime(rem.due_at)}): ${rem.title.trim()}`,
           requestedBy: "triage" as const,
           ttlMinutes: 24 * 60,
         }))

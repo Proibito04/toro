@@ -1,4 +1,5 @@
 import type { AppConfig } from "../config/env.js";
+import { reminderInputFromPayload, reminderSourceOfConversation } from "./reminder.service.js";
 import type {
   ConversationRow,
   MessageRow,
@@ -608,9 +609,10 @@ export class TriageService {
         return {
           title: p.title,
           notes: p.details,
-          dueAt: p.due_at || new Date(Date.now() + 3600_000).toISOString(),
+          dueAt: p.due_at || null,
           projectId: project.id,
           sourceConversationId: conversation.id,
+          ...reminderSourceOfConversation(conversation),
         };
       case "create_goal":
         return {
@@ -642,7 +644,7 @@ export class TriageService {
       case "save_memory":
         return `Save memory [${p.category || "project"}]: ${p.title} — ${p.details}`;
       case "create_reminder":
-        return `Set reminder (${p.due_at || "soon"}): ${p.title}`;
+        return `Add TODO${p.due_at ? ` (${p.due_at})` : ""}: ${p.title}`;
       case "create_goal":
         return `Create goal (${p.priority}): ${p.title}`;
       case "start_codex_session":
@@ -723,15 +725,9 @@ export class TriageService {
       });
     });
 
-    this.approvalService.registerHandler("create_reminder", async (payload) => {
-      return this.memoryService.createReminder({
-        title: String(payload.title ?? "Reminder"),
-        notes: String(payload.notes ?? ""),
-        dueAt: String(payload.dueAt ?? new Date(Date.now() + 3600_000).toISOString()),
-        projectId: (payload.projectId as string | null) ?? null,
-        sourceConversationId: (payload.sourceConversationId as string | null) ?? null,
-      });
-    });
+    this.approvalService.registerHandler("create_reminder", async (payload) =>
+      this.memoryService.reminders.create(reminderInputFromPayload(payload))
+    );
 
     this.approvalService.registerHandler("create_goal", async (payload) => {
       return this.memoryService.createGoal({

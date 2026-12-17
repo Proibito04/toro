@@ -14,6 +14,11 @@ import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso } from "../utils/ids.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { Logger } from "../utils/logger.js";
+import { EMAIL_SECRET_FILE, emailPassword } from "./email-secret.js";
+import { ASK_PATTERN } from "./attention-patterns.js";
+
+const TRIAGE_PREFIX = "email_triage:";
+const DEADLINE_PATTERN = /\b(scadenz[ae]|scade|entro (oggi|domani)|deadline|due (today|tomorrow|by))\b/i;
 
 export interface AddEmailAccountInput {
   slug: string;
@@ -65,25 +70,54 @@ export interface EmailTransportAdapter {
 }
 
 export class RealEmailTransportAdapter implements EmailTransportAdapter {
-  async fetchMessages(
-    account: EmailAccountRow,
-    options: { mailbox: string; limit: number }
-  ): Promise<FetchedImapMessage[]> {
+  private imapClient(account: EmailAccountRow, pass = emailPassword(account)) {
     const client = new ImapFlow({
       host: account.imapHost,
       port: account.imapPort,
       secure: account.imapSecure,
+      tls: { rejectUnauthorized: true },
       auth: {
         user: account.username,
-        pass: account.password,
+        pass,
       },
       logger: false,
     });
+    client.on("error", () => client.close());
+    return client;
+  }
 
-    await client.connect();
-    const lock = await client.getMailboxLock(options.mailbox);
+  private smtpTransport(account: EmailAccountRow) {
+    const options = {
+      host: account.smtpHost,
+      port: account.smtpPort,
+      secure: account.smtpSecure,
+      tls: { rejectUnauthorized: true },
+      // Nodemailer can otherwise report success without trying AUTH.
+      forceAuth: account.password === EMAIL_SECRET_FILE,
+      auth: {
+        user: account.smtpUsername || account.username,
+        pass: account.smtpPassword || emailPassword(account),
+      },
+      logger: false as const,
+      debug: false,
+    };
+    return nodemailer.createTransport(options);
+  }
+
+  async fetchMessages(
+    account: EmailAccountRow,
+    options: { mailbox: string; limit: number }
+  ): Promise<FetchedImapMessage[]> {
+    const pass = emailPassword(account);
+    const client = this.imapClient(account, pass);
+    // A provider's welcome message can quote the login. Keep it out of the cache and FTS.
+    const clean = (text: string) => account.password === EMAIL_SECRET_FILE
+      ? text.replaceAll(pass, "[redacted]") : text;
+    let lock;
     const results: FetchedImapMessage[] = [];
     try {
+      await client.connect();
+      lock = await client.getMailboxLock(options.mailbox, { readOnly: true });
       const mailboxInfo = client.mailbox;
       const total = mailboxInfo && typeof mailboxInfo === "object" ? mailboxInfo.exists : 0;
       if (total === 0) return [];
@@ -120,18 +154,21 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
         const flags = msg.flags ?? new Set<string>();
         results.push({
           uid: msg.uid,
-          messageId: msg.envelope?.messageId,
-          fromAddr,
-          toAddrs,
-          subject: msg.envelope?.subject ?? "(no subject)",
-          textBody: textBody.slice(0, 50_000),
+          messageId: msg.envelope?.messageId && clean(msg.envelope.messageId),
+          fromAddr: clean(fromAddr),
+          toAddrs: clean(toAddrs),
+          subject: clean(msg.envelope?.subject ?? "(no subject)"),
+          textBody: clean(textBody).slice(0, 50_000),
           sentAt: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : nowIso(),
           isRead: flags.has("\\Seen"),
           isFlagged: flags.has("\\Flagged"),
         });
       }
+    } catch (err) {
+      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP sync failed");
+      throw err;
     } finally {
-      lock.release();
+      lock?.release();
       await client.logout().catch(() => undefined);
     }
 
@@ -142,15 +179,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     account: EmailAccountRow,
     input: SendEmailInput
   ): Promise<{ messageId: string; accepted: string[] }> {
-    const transporter = nodemailer.createTransport({
-      host: account.smtpHost,
-      port: account.smtpPort,
-      secure: account.smtpSecure,
-      auth: {
-        user: account.smtpUsername || account.username,
-        pass: account.smtpPassword || account.password,
-      },
-    });
+    const transporter = this.smtpTransport(account);
 
     const fromHeader = account.displayName
       ? `"${account.displayName}" <${account.emailAddress}>`
@@ -163,6 +192,9 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       subject: input.subject,
       text: input.text,
       inReplyTo: input.inReplyTo,
+    }).catch((err) => {
+      if (account.password === EMAIL_SECRET_FILE) throw new Error("SMTP delivery failed");
+      throw err;
     });
 
     return {
@@ -178,35 +210,27 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     let smtpOk = false;
     const notes: string[] = [];
 
-    const imap = new ImapFlow({
-      host: account.imapHost,
-      port: account.imapPort,
-      secure: account.imapSecure,
-      auth: { user: account.username, pass: account.password },
-      logger: false,
-    });
+    const imap = this.imapClient(account);
     try {
       await imap.connect();
-      imapOk = true;
-      await imap.logout().catch(() => undefined);
+      imapOk = Boolean(imap.authenticated);
+      if (!imapOk) notes.push("IMAP authentication failed");
     } catch (err) {
-      notes.push(`IMAP error: ${err instanceof Error ? err.message : String(err)}`);
+      notes.push(account.password === EMAIL_SECRET_FILE
+        ? "IMAP connection failed" : `IMAP error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      await imap.logout().catch(() => undefined);
     }
 
-    const smtp = nodemailer.createTransport({
-      host: account.smtpHost,
-      port: account.smtpPort,
-      secure: account.smtpSecure,
-      auth: {
-        user: account.smtpUsername || account.username,
-        pass: account.smtpPassword || account.password,
-      },
-    });
+    const smtp = this.smtpTransport(account);
     try {
       await smtp.verify();
       smtpOk = true;
     } catch (err) {
-      notes.push(`SMTP error: ${err instanceof Error ? err.message : String(err)}`);
+      notes.push(account.password === EMAIL_SECRET_FILE
+        ? "SMTP connection failed" : `SMTP error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      smtp.close();
     }
 
     return {
@@ -314,11 +338,55 @@ export class EmailService {
   }
 
   removeAccount(slug: string): boolean {
-    const res = this.database.db
-      .delete(emailAccounts)
-      .where(eq(emailAccounts.slug, slug.trim().toLowerCase()))
-      .run();
-    return res.changes > 0;
+    const account = this.getAccountBySlug(slug);
+    if (!account) return false;
+    return this.database.sqlite.transaction(() => {
+      this.database.sqlite.prepare("DELETE FROM app_settings WHERE key = ?").run(TRIAGE_PREFIX + account.id);
+      return this.database.db.delete(emailAccounts).where(eq(emailAccounts.id, account.id)).run().changes > 0;
+    })();
+  }
+
+  /** Opt in per account. Store only INBOX UIDs, never message text, in the briefing state. */
+  setBriefingTriage(slug: string, enabled: boolean): void {
+    const acct = this.getAccountBySlug(slug);
+    if (!acct) throw new Error(`Email account not found: ${slug}`);
+    const key = TRIAGE_PREFIX + acct.id;
+    if (!enabled) this.database.sqlite.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+    else if (this.database.getSetting(key) === null) this.database.setSetting(key, "[]");
+  }
+
+  private updateBriefingTriage(accountId: string): void {
+    const key = TRIAGE_PREFIX + accountId;
+    if (this.database.getSetting(key) === null) return;
+    const unread = this.database.sqlite.prepare(`
+      SELECT uid, subject, snippet, is_flagged FROM email_cache
+      WHERE account_id = ? AND mailbox = 'INBOX' AND is_read = 0
+      ORDER BY sent_at DESC
+    `).iterate(accountId) as IterableIterator<{
+      uid: number; subject: string; snippet: string; is_flagged: number;
+    }>;
+    const alerts: number[] = [];
+    for (const mail of unread) {
+      const text = `${mail.subject} ${mail.snippet}`;
+      if (mail.is_flagged || ASK_PATTERN.test(text) || DEADLINE_PATTERN.test(text)) alerts.push(mail.uid);
+      if (alerts.length === 5) break;
+    }
+    this.database.setSetting(key, JSON.stringify(alerts));
+  }
+
+  /** Local alerts appear only in the requested briefing. No push delivery or AI call. */
+  listBriefingEmails() {
+    return this.database.sqlite.prepare(`
+      SELECT a.slug AS accountSlug, e.subject, e.from_addr AS fromAddr,
+        (a.enabled AND e.mailbox = 'INBOX' AND e.uid IN (SELECT value FROM json_each(s.value))) AS priority
+      FROM email_cache e
+      JOIN email_accounts a ON a.id = e.account_id
+      LEFT JOIN app_settings s ON s.key = ? || a.id
+      WHERE e.is_read = 0
+      ORDER BY priority DESC, e.sent_at DESC LIMIT 5
+    `).all(TRIAGE_PREFIX) as Array<{
+      accountSlug: string; subject: string; fromAddr: string; priority: number;
+    }>;
   }
 
   async testAccount(slug: string) {
@@ -392,6 +460,7 @@ export class EmailService {
       }
     }
 
+    if (mailbox === "INBOX") this.updateBriefingTriage(acct.id);
     this.database.db
       .update(emailAccounts)
       .set({ lastSyncAt: ts })

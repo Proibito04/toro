@@ -65,7 +65,10 @@ import {
   isTopicsUnsupportedError,
   projectTopicKey,
   type EnsureTopicResult,
+  type FixedTopicKind,
 } from "../services/telegram-topics.service.js";
+import { ReminderListCatalog } from "../services/reminder-lists.js";
+import { ReminderBoardController } from "./reminder-board.js";
 import {
   MediaGroupCollector,
   PendingAttachmentBuffer,
@@ -77,6 +80,7 @@ import {
   type IncomingTelegramFile,
 } from "./project-mode.helpers.js";
 import {
+  buildAlertsTopicKeyboard,
   buildGeneralTopicKeyboard,
   buildJobsTopicKeyboard,
   buildKeyboardForTopic,
@@ -133,6 +137,8 @@ export interface TelegramBotDeps {
   chatContextService?: ChatContextService;
   /** Manages Telegram private-chat subtopics (fixed Reminders + one per followed project) */
   topicsService?: TelegramTopicsService;
+  /** Lists reminders (TODOs) are organized in, shared with the phone sync */
+  reminderLists?: ReminderListCatalog;
   /** Optional Bot factory override (used in tests) */
   createBot?: (token: string) => Bot;
 }
@@ -215,6 +221,8 @@ export class TelegramBotService {
   private running = false;
   private jobsSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubJobsListeners: Array<() => void> = [];
+  /** ⏰ Reminders: pinned live board, TODO cards and quick add (no AI in the loop) */
+  private reminderBoard: ReminderBoardController | null = null;
 
   constructor(private readonly deps: TelegramBotDeps) {
     this.jobTracker = deps.jobTracker ?? new JobTrackerService();
@@ -336,13 +344,153 @@ export class TelegramBotService {
     await this.sendMarkdown(
       chatId,
       [
-        "**Reminders subtopic**",
-        "All scheduled reminders, proposed reminders, and unanswered-message follow-ups will arrive here.",
-        "You can also chat directly in this topic or tap the buttons below.",
+        "**⏰ Reminders** — your TODOs, the same as on your phone.",
+        "Write a TODO here and it is added right away: *chiamare Rossi domani 15* · *latte #spesa* · *palestra ogni lunedì 19*. Several lines add several TODOs.",
+        "The pinned list updates by itself. A question ending with **?** goes to Toro.",
       ].join("\n"),
       buildRemindersTopicKeyboard(),
       threadId
     );
+  }
+
+  private async postAlertsTopicIntro(chatId: number | string, threadId: number): Promise<void> {
+    await this.sendMarkdown(
+      chatId,
+      [
+        "**🔔 Alerts** — messages you should not miss (WhatsApp, Telegram, email): who writes to you, tags you, or is still waiting for an answer.",
+        "TODOs found in those messages go to **⏰ Reminders**, for you to approve.",
+      ].join("\n"),
+      buildAlertsTopicKeyboard(),
+      threadId
+    );
+  }
+
+  private async postFixedTopicIntro(chatId: number | string, kind: FixedTopicKind, threadId: number): Promise<void> {
+    if (kind === "general") await this.postGeneralTopicIntro(chatId, threadId);
+    else if (kind === "reminders") await this.postRemindersTopicIntro(chatId, threadId);
+    else if (kind === "alerts") await this.postAlertsTopicIntro(chatId, threadId);
+    else await this.postJobsTopicIntro(chatId, threadId);
+  }
+
+  /** Opens (or reopens after a deletion in Telegram) a fixed topic, posting its intro when new. */
+  private async ensureFixedTopicFor(
+    chatId: number | string,
+    kind: FixedTopicKind,
+    recreate: boolean
+  ): Promise<EnsureTopicResult> {
+    const topics = this.deps.topicsService!;
+    const res = recreate
+      ? await topics.recreateFixedTopic(this.bot!.api, chatId, kind)
+      : await topics.ensureFixedTopic(this.bot!.api, chatId, kind);
+    if (res.created) await this.postFixedTopicIntro(chatId, kind, res.topic.threadId);
+    return res;
+  }
+
+  /** Rich HTML into a fixed topic (falls back to the main chat without topics). */
+  private async sendHtmlToFixedTopic(
+    chatId: number | string,
+    kind: FixedTopicKind,
+    html: string,
+    keyboard?: InlineKeyboard
+  ): Promise<{ messageId: number | null; threadId?: number }> {
+    if (!this.bot || !this.topicsEnabled || !this.deps.topicsService) {
+      return { messageId: await this.sendRichHtml(chatId, html, keyboard) };
+    }
+    try {
+      const { topic } = await this.ensureFixedTopicFor(chatId, kind, false);
+      try {
+        return { messageId: await this.sendRichHtml(chatId, html, keyboard, topic.threadId), threadId: topic.threadId };
+      } catch (err) {
+        if (!isStaleThreadError(err)) throw err;
+        const fresh = await this.ensureFixedTopicFor(chatId, kind, true);
+        return {
+          messageId: await this.sendRichHtml(chatId, html, keyboard, fresh.topic.threadId),
+          threadId: fresh.topic.threadId,
+        };
+      }
+    } catch (err) {
+      this.deps.logger.warn({ err, target: kind }, "Failed routing message to subtopic; falling back to General chat");
+      return { messageId: await this.sendRichHtml(chatId, html, keyboard) };
+    }
+  }
+
+  private createReminderBoard(): ReminderBoardController {
+    const reminderService = this.deps.memoryService.reminders;
+    const reminderLists =
+      this.deps.reminderLists ??
+      new ReminderListCatalog(reminderService, { defaultSlug: this.deps.config.CALDAV_REMINDER_LIST });
+    const boardKey = (chatId: number | string) => `telegram_reminder_board:${chatId}`;
+    return new ReminderBoardController({
+      reminderService,
+      reminderLists,
+      approvalService: this.deps.approvalService,
+      codexService: this.deps.codexService,
+      logger: this.deps.logger,
+      port: {
+        ownerChatId: () => this.getOwnerChatId(),
+        sendToReminders: async (html, keyboard) => {
+          const chatId = this.getOwnerChatId();
+          if (!chatId) return { messageId: null };
+          return this.sendHtmlToFixedTopic(chatId, "reminders", html, keyboard);
+        },
+        sendHtml: (chatId, html, keyboard, threadId) => this.sendRichHtml(chatId, html, keyboard, threadId),
+        editHtml: (chatId, messageId, html, keyboard) => this.editRichHtml(chatId, messageId, html, keyboard),
+        deleteMessage: async (chatId, messageId) => {
+          await this.bot?.api.deleteMessage(chatId, messageId).catch(() => undefined);
+        },
+        pin: (chatId, messageId, previousId) => this.pinProjectBanner(chatId, messageId, previousId),
+        getPinnedBoardId: (chatId) => {
+          const value = Number(this.deps.database.getSetting(boardKey(chatId)));
+          return Number.isInteger(value) && value > 0 ? value : null;
+        },
+        setPinnedBoardId: (chatId, messageId) => this.deps.database.setSetting(boardKey(chatId), String(messageId)),
+        askText: async (chatId, threadId, prompt, placeholder) => {
+          if (!this.bot) return null;
+          const sent = await this.bot.api.sendMessage(chatId, prompt, {
+            ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+            reply_markup: { force_reply: true, input_field_placeholder: placeholder.slice(0, 64) },
+          });
+          return sent.message_id;
+        },
+        projectOfThread: (chatId, threadId) => {
+          const topic = this.resolveTopic(chatId, threadId);
+          return topic?.kind === "project" && topic.projectSlug
+            ? this.deps.codexService.getProjectBySlug(topic.projectSlug)
+            : null;
+        },
+      },
+    });
+  }
+
+  /** ⏰ Reminders / `/reminders`: the board where it is useful (re-posted and pinned in its topic). */
+  private async showReminders(chatId: number | string, threadId?: number): Promise<void> {
+    const board = this.reminderBoard;
+    if (!board) {
+      await this.sendRemindersList(chatId, threadId);
+      return;
+    }
+    const topic = this.resolveTopic(chatId, threadId);
+    if (topic?.kind === "project" && topic.projectSlug) {
+      const project = this.deps.codexService.getProjectBySlug(topic.projectSlug);
+      if (project) {
+        await board.sendProjectView(chatId, project, threadId);
+        return;
+      }
+    }
+    if (topic?.kind === "reminders" || !this.topicsEnabled) {
+      await board.postBoard(chatId);
+      return;
+    }
+    await board.sendBoardHere(chatId, threadId);
+  }
+
+  /** In ⏰ Reminders a written line is a new TODO; a question (ending with ?) goes to Toro. */
+  private async handleRemindersTopicText(chatId: number, text: string, threadId?: number): Promise<boolean> {
+    if (!this.reminderBoard) return false;
+    if (this.resolveTopic(chatId, threadId)?.kind !== "reminders") return false;
+    if (/\?\s*$/.test(text) || /^toro\b/i.test(text)) return false;
+    await this.reminderBoard.quickAdd(chatId, threadId, text);
+    return true;
   }
 
   private async postJobsTopicIntro(chatId: number | string, threadId: number): Promise<void> {
@@ -487,16 +635,17 @@ export class TelegramBotService {
     }
   }
 
-  /** Ensures the fixed General, Reminders, and Jobs subtopics plus one subtopic per followed project are open. */
+  /** Ensures the fixed subtopics (Generale, Reminders, Alerts, Jobs) plus one per followed project are open. */
   async syncOwnerTopics(chatId?: number | string): Promise<{
     general: TelegramTopicRow | null;
     reminders: TelegramTopicRow | null;
+    alerts: TelegramTopicRow | null;
     jobs: TelegramTopicRow | null;
     projects: TelegramTopicRow[];
   }> {
     const targetChatId = chatId ?? this.getOwnerChatId();
     if (!targetChatId || !this.bot || !this.topicsEnabled || !this.deps.topicsService) {
-      return { general: null, reminders: null, jobs: null, projects: [] };
+      return { general: null, reminders: null, alerts: null, jobs: null, projects: [] };
     }
     try {
       const followed = this.collectFollowedProjects(targetChatId);
@@ -511,10 +660,14 @@ export class TelegramBotService {
       if (synced.reminders.created) {
         await this.postRemindersTopicIntro(targetChatId, synced.reminders.topic.threadId);
       }
+      if (synced.alerts.created) {
+        await this.postAlertsTopicIntro(targetChatId, synced.alerts.topic.threadId);
+      }
       if (synced.jobs.created) {
         await this.postJobsTopicIntro(targetChatId, synced.jobs.topic.threadId);
       }
       await this.syncJobsTopicDashboard(targetChatId);
+      this.reminderBoard?.scheduleSync(0);
       for (const entry of synced.projects) {
         if (entry.created) {
           await this.postProjectTopicBanner(targetChatId, entry.project, entry.topic);
@@ -523,6 +676,7 @@ export class TelegramBotService {
       return {
         general: synced.general.topic,
         reminders: synced.reminders.topic,
+        alerts: synced.alerts.topic,
         jobs: synced.jobs.topic,
         projects: synced.projects.map((p) => p.topic),
       };
@@ -536,7 +690,7 @@ export class TelegramBotService {
       } else {
         this.deps.logger.warn({ err }, "Failed syncing Telegram subtopics");
       }
-      return { general: null, reminders: null, jobs: null, projects: [] };
+      return { general: null, reminders: null, alerts: null, jobs: null, projects: [] };
     }
   }
 
@@ -625,6 +779,9 @@ export class TelegramBotService {
       this.jobTracker.onChange(() => this.scheduleJobsDashboardSync()),
       this.deps.approvalService.onChange(() => this.scheduleJobsDashboardSync(500)),
     ];
+    this.reminderBoard?.stop();
+    this.reminderBoard = this.createReminderBoard();
+    this.reminderBoard.start();
 
     this.running = true;
     void bot.start({
@@ -642,6 +799,7 @@ export class TelegramBotService {
     }
     for (const unsub of this.unsubJobsListeners) unsub();
     this.unsubJobsListeners = [];
+    this.reminderBoard?.stop();
     if (this.bot && this.running) {
       this.running = false;
       await this.bot.stop();
@@ -814,7 +972,7 @@ export class TelegramBotService {
    */
   private async sendToTopic(
     chatId: number | string,
-    target: { kind: "general" } | { kind: "reminders" } | { kind: "project"; project: ProjectRow },
+    target: { kind: "general" } | { kind: "reminders" } | { kind: "alerts" } | { kind: "project"; project: ProjectRow },
     markdownText: string,
     replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true }
   ): Promise<{ messageId: number | null; threadId?: number }> {
@@ -825,24 +983,7 @@ export class TelegramBotService {
     }
 
     const ensure = async (recreate: boolean): Promise<EnsureTopicResult> => {
-      if (target.kind === "general") {
-        const res = recreate
-          ? await this.deps.topicsService!.recreateGeneralTopic(this.bot!.api, chatId)
-          : await this.deps.topicsService!.ensureGeneralTopic(this.bot!.api, chatId);
-        if (res.created) {
-          await this.postGeneralTopicIntro(chatId, res.topic.threadId);
-        }
-        return res;
-      }
-      if (target.kind === "reminders") {
-        const res = recreate
-          ? await this.deps.topicsService!.recreateRemindersTopic(this.bot!.api, chatId)
-          : await this.deps.topicsService!.ensureRemindersTopic(this.bot!.api, chatId);
-        if (res.created) {
-          await this.postRemindersTopicIntro(chatId, res.topic.threadId);
-        }
-        return res;
-      }
+      if (target.kind !== "project") return this.ensureFixedTopicFor(chatId, target.kind, recreate);
       const res = recreate
         ? await this.deps.topicsService!.recreateProjectTopic(this.bot!.api, chatId, target.project)
         : await this.deps.topicsService!.ensureProjectTopic(this.bot!.api, chatId, target.project);
@@ -918,7 +1059,7 @@ export class TelegramBotService {
   }
 
   private async sendOwnerTopicMessage(
-    target: { kind: "general" } | { kind: "reminders" } | { kind: "project"; project: ProjectRow },
+    target: { kind: "general" } | { kind: "reminders" } | { kind: "alerts" } | { kind: "project"; project: ProjectRow },
     text: string,
     keyboard?: InlineKeyboard
   ): Promise<{ messageId: number | null; threadId?: number }> {
@@ -1319,13 +1460,18 @@ export class TelegramBotService {
     if (body) lines.push("", quoteLines(body));
 
     const kb = new InlineKeyboard()
-      .text("Stop reminders", `att_done:${n.itemId}`)
+      .text("🔕 Stop alerts", `att_done:${n.itemId}`)
       .text("Ignore this chat", `ign:${n.conversation.id}`);
-    await this.sendOwnerTopicMessage({ kind: "reminders" }, lines.join("\n"), kb);
+    await this.sendOwnerTopicMessage({ kind: "alerts" }, lines.join("\n"), kb);
   }
 
-  /** Alerts and reminder proposals found while updating a chat's context. */
+  /** Alerts (to 🔔 Alerts) and TODO proposals (cards in ⏰ Reminders) found while updating a chat's context. */
   async sendContextNotification(n: ContextNotification): Promise<void> {
+    const board = this.reminderBoard;
+    if (board) {
+      for (const action of n.actions) await board.sendProposalCard(action);
+      if (n.alerts.length === 0) return;
+    }
     const isDm = n.conversation.chatType === "dm";
     const chat = `**${n.conversation.title}**`;
     const anyNeedsReply = n.alerts.some((a) => a.needsReply);
@@ -1342,22 +1488,24 @@ export class TelegramBotService {
       const quoted = isDm ? content : `**${a.message.senderName ?? "?"}:** ${content}`;
       lines.push("", `${label}${a.text}`, quoteLines(quoted));
     }
-    if (n.actions.length > 0) {
-      lines.push("", "**Proposed reminders:**");
+    if (board && n.actions.length > 0) {
+      lines.push("", `💡 ${n.actions.length === 1 ? "1 TODO to approve" : `${n.actions.length} TODOs to approve`} in ⏰ Reminders`);
+    } else if (n.actions.length > 0) {
+      lines.push("", "**Proposed TODOs:**");
       n.actions.forEach((a, i) => lines.push(`${i + 1}. ${a.previewText}`));
     }
 
     const kb = new InlineKeyboard();
-    if (n.groupId && n.actions.length > 0) {
+    if (!board && n.groupId && n.actions.length > 0) {
       kb.text(n.actions.length > 1 ? "Add reminders" : "Add reminder", `grp_all:${n.groupId}`).text(
         "Dismiss",
         `grp_no:${n.groupId}`
       );
       kb.row();
     }
-    if (n.attentionItemId) kb.text("Stop reminders", `att_done:${n.attentionItemId}`);
+    if (n.attentionItemId) kb.text("🔕 Stop alerts", `att_done:${n.attentionItemId}`);
     kb.text("Ignore this chat", `ign:${n.conversation.id}`);
-    await this.sendOwnerTopicMessage({ kind: "reminders" }, lines.join("\n"), kb);
+    await this.sendOwnerTopicMessage({ kind: "alerts" }, lines.join("\n"), kb);
   }
 
   /** Fetch/refresh and display the running context of a single chat. */
@@ -1423,10 +1571,14 @@ export class TelegramBotService {
   }
 
   async sendReminderAlert(reminder: ReminderRow): Promise<void> {
+    if (this.reminderBoard) {
+      await this.reminderBoard.sendDueCard(reminder);
+      return;
+    }
     const text = [
       `Reminder due: ${reminder.title}`,
       ...(reminder.notes ? [`Notes: ${reminder.notes}`] : []),
-      `Scheduled: ${reminder.dueAt}`,
+      `Scheduled: ${reminder.dueAt ?? "no date"}`,
     ].join("\n");
 
     const kb = new InlineKeyboard()
@@ -1447,6 +1599,10 @@ export class TelegramBotService {
     threadId?: number
   ) {
     if (!this.bot) return;
+    if (action.actionType === "create_reminder" && this.reminderBoard) {
+      await this.reminderBoard.sendProposalCard(action, { chatId, threadId });
+      return;
+    }
     const label = formatActionTypeLabel(action.actionType);
     const kb = new InlineKeyboard()
       .text("✅ Approve", `act_ok:${action.id}`)
@@ -2248,7 +2404,7 @@ export class TelegramBotService {
     });
 
     bot.command("reminders", async (ctx) => {
-      await this.sendRemindersList(ctx.chat.id, this.extractThreadId(ctx));
+      await this.showReminders(ctx.chat.id, this.extractThreadId(ctx));
     });
 
     bot.command("goals", async (ctx) => {
@@ -2334,8 +2490,10 @@ export class TelegramBotService {
           t.kind === "general"
             ? "fixed general chat"
             : t.kind === "reminders"
-              ? "fixed reminders & follow-ups"
-              : t.kind === "jobs"
+              ? "fixed TODOs board & reminders"
+              : t.kind === "alerts"
+                ? "fixed alerts (messages not to miss)"
+                : t.kind === "jobs"
                 ? "fixed live jobs & pending approvals"
                 : `project \`${t.projectSlug}\``;
         lines.push(
@@ -2363,6 +2521,11 @@ export class TelegramBotService {
       const [prefix, arg1, arg2] = data.split(":");
       const chatId = ctx.chat?.id ?? ctx.from.id;
       const threadId = this.extractThreadId(ctx);
+
+      if (this.reminderBoard && (prefix === "rb" || prefix === "ri" || prefix === "rp")) {
+        await this.reminderBoard.handleCallback(ctx, threadId);
+        return;
+      }
 
       if (prefix === "jobs") {
         await this.handleJobsCallback(ctx, arg1, arg2);
@@ -2612,6 +2775,7 @@ export class TelegramBotService {
 
         if (prefix === "in_cancel") {
           this.pendingInputs.delete(this.threadScopeKey(chatId, threadId));
+          this.reminderBoard?.cancelInput(chatId, threadId);
           await ctx.answerCallbackQuery({ text: "Cancelled" });
           return;
         }
@@ -2649,8 +2813,11 @@ export class TelegramBotService {
           return;
         }
 
+        // Buttons of pings sent before the reminders board (kept so old messages still work)
         if (prefix === "rem_done" && arg1) {
-          const res = this.deps.memoryService.completeReminder(arg1);
+          const res = this.deps.memoryService.reminders.get(arg1)
+            ? this.deps.memoryService.reminders.complete(arg1)
+            : null;
           await ctx.answerCallbackQuery({ text: res ? "✅ Marked done" : "Already handled" });
           if (res?.nextReminder) {
             await this.updateCallbackMessageStatus(
@@ -2667,7 +2834,9 @@ export class TelegramBotService {
 
         if (prefix === "rem_snz" && arg1 && arg2) {
           const mins = Number(arg2) || 60;
-          const updated = this.deps.memoryService.snoozeReminder(arg1, mins);
+          const updated = this.deps.memoryService.reminders.get(arg1)
+            ? this.deps.memoryService.reminders.snooze(arg1, mins)
+            : null;
           await ctx.answerCallbackQuery({ text: updated ? `⏰ Snoozed ${mins}m` : "Already handled" });
           if (updated) {
             await this.updateCallbackMessageStatus(ctx, `⏰ **Snoozed** until \`${updated.dueAt}\``);
@@ -2722,6 +2891,12 @@ export class TelegramBotService {
       return {
         externalId: `${chatId}:topic:jobs`,
         title: "Toro Jobs",
+      };
+    }
+    if (topic?.kind === "alerts") {
+      return {
+        externalId: `${chatId}:topic:alerts`,
+        title: "Toro Alerts",
       };
     }
     return { externalId: String(chatId) };
@@ -3481,7 +3656,9 @@ export class TelegramBotService {
       ? `**${project.slug}**`
       : topic?.kind === "reminders"
         ? "**Reminders**"
-        : topic?.kind === "jobs"
+        : topic?.kind === "alerts"
+          ? "**Alerts**"
+          : topic?.kind === "jobs"
           ? "**Jobs**"
           : topic?.kind === "general"
             ? "**Generale**"
@@ -3519,17 +3696,17 @@ export class TelegramBotService {
   }
 
   private async sendBriefing(chatId: number | string, threadId?: number): Promise<void> {
-    const reminders = this.deps.memoryService.listReminders({ status: "pending", limit: 8 });
+    const reminders = this.deps.memoryService.reminders.list({ status: "open", limit: 8 });
     const goals = this.deps.memoryService.listGoals({ status: "active", limit: 8 });
-    const unread = this.deps.emailService.listEmails({ unreadOnly: true, limit: 5 });
+    const unread = this.deps.emailService.listBriefingEmails();
     const sessions = this.deps.codexService.listSessions({ limit: 5 });
 
     const text = [
       "### Toro Briefing",
       "",
-      `**Pending Reminders (${reminders.length}):**`,
+      `**Open TODOs (${reminders.length}):**`,
       reminders.length > 0
-        ? reminders.map((r) => `- \`${r.id}\` ${r.dueAt} — ${r.title}`).join("\n")
+        ? reminders.map((r) => `- ${r.dueAt ? `\`${r.dueAt}\` — ` : ""}${r.title}`).join("\n")
         : "- None",
       "",
       `**Active Goals (${goals.length}):**`,
@@ -3539,7 +3716,9 @@ export class TelegramBotService {
       "",
       `**Unread Emails (${unread.length}):**`,
       unread.length > 0
-        ? unread.map((e) => `- [${e.accountSlug}] **${e.subject}** — ${e.fromAddr}`).join("\n")
+        ? unread.map((e) =>
+            `- ${e.priority ? "🔔 " : ""}[${e.accountSlug}] **${e.subject}** — ${e.fromAddr}`
+          ).join("\n")
         : "- None cached",
       "",
       `**Recent Codex Sessions (${sessions.length}):**`,
@@ -3552,13 +3731,15 @@ export class TelegramBotService {
   }
 
   private async sendRemindersList(chatId: number | string, threadId?: number): Promise<void> {
-    const list = this.deps.memoryService.listReminders({ status: "pending", limit: 15 });
+    const list = this.deps.memoryService.reminders.list({ status: "open", limit: 15 });
     const kb = this.topicKeyboardFor(chatId, threadId);
     if (list.length === 0) {
       await this.sendMarkdown(chatId, "No pending reminders.", kb, threadId);
       return;
     }
-    const lines = list.map((r) => `- \`${r.dueAt}\` — **${r.title}**${r.notes ? ` _(${r.notes})_` : ""}`);
+    const lines = list.map(
+      (r) => `- ${r.dueAt ? `\`${r.dueAt}\` — ` : ""}**${r.title}**${r.notes ? ` _(${r.notes})_` : ""}`
+    );
     await this.sendMarkdown(chatId, `### ⏰ Pending Reminders (${list.length})\n\n${lines.join("\n")}`, kb, threadId);
   }
 
@@ -3647,8 +3828,8 @@ export class TelegramBotService {
       await this.sendBriefing(chatId, threadId);
       return true;
     }
-    if (shortcut === "reminders") {
-      await this.sendRemindersList(chatId, threadId);
+    if (shortcut === "reminders" || shortcut === "todo") {
+      await this.showReminders(chatId, threadId);
       return true;
     }
     if (shortcut === "goals") {
@@ -3679,8 +3860,11 @@ export class TelegramBotService {
       const threadId = this.extractThreadId(ctx);
       // Answer to Edit prompt / Edit reply / Continue: not a message for the brain
       if (await this.consumePendingInput(ctx.chat.id, text, threadId)) return;
+      // Answer to a TODO button (✏️ Rename, 📝 Notes, ⌨️ date, ➕ New)
+      if (await this.reminderBoard?.consumeInput(ctx.chat.id, threadId, text)) return;
       if (await this.handleTopicShortcut(ctx.chat.id, text, threadId)) return;
       if (await this.handleProjectModeShortcut(ctx.chat.id, text, threadId)) return;
+      if (await this.handleRemindersTopicText(ctx.chat.id, text, threadId)) return;
       // Dispatch asynchronously so grammY stays responsive to `/jobs`, `/cancel`,
       // and inline buttons while a brain turn is thinking or running tools.
       this.enqueueBrainTurn(ctx, text);
@@ -3934,15 +4118,18 @@ export class TelegramBotService {
       );
       if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
 
-      if (result.pendingActions.length > 1 && result.pendingGroupId) {
-        await this.sendGroupedPendingActionsPrompt(
-          chatId,
-          result.pendingGroupId,
-          result.pendingActions,
-          threadId
-        );
+      // TODO proposals get their own cards; the rest keeps the grouped prompt
+      const todoProposals = this.reminderBoard
+        ? result.pendingActions.filter((a) => a.actionType === "create_reminder")
+        : [];
+      const otherActions = result.pendingActions.filter((a) => !todoProposals.includes(a));
+      for (const pending of todoProposals) {
+        await this.sendPendingActionPrompt(chatId, pending, threadId);
+      }
+      if (otherActions.length > 1 && result.pendingGroupId) {
+        await this.sendGroupedPendingActionsPrompt(chatId, result.pendingGroupId, otherActions, threadId);
       } else {
-        for (const pending of result.pendingActions) {
+        for (const pending of otherActions) {
           await this.sendPendingActionPrompt(chatId, pending, threadId);
         }
       }

@@ -67,7 +67,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
         capturedPrompts.push(params);
         callNum++;
         if (callNum === 1) {
-          // Step 1: search email + accidentally pass missing due_at to test Zod self-correction!
+          // Step 1: search email + accidentally leave out the title to test Zod self-correction!
           return {
             action: "call_tools",
             thought: "Search work emails for invoice and set a reminder",
@@ -78,7 +78,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
               },
               {
                 name: "create_reminder",
-                arguments_json: JSON.stringify({ title: "Pay vendor invoice" }), // missing due_at!
+                arguments_json: JSON.stringify({ due_at: "2026-12-17T08:00:00Z" }), // missing title!
               },
             ],
             reply: "",
@@ -88,7 +88,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
           // Step 2: fix reminder with due_at and propose reply email
           return {
             action: "call_tools",
-            thought: "Fix missing due_at and draft reply email",
+            thought: "Fix missing title and draft reply email",
             tool_calls: [
               {
                 name: "create_reminder",
@@ -152,7 +152,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
 
     // Verify Zod validation error from step 1 was fed back into step 2 prompt
     expect(capturedPrompts[1].userPrompt).toContain("Invalid arguments for");
-    expect(capturedPrompts[1].userPrompt).toContain("due_at: Required");
+    expect(capturedPrompts[1].userPrompt).toContain("title: Required");
     expect(capturedPrompts[1].userPrompt).toContain("December Invoice #99");
 
     // Verify final outcomes
@@ -160,7 +160,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
     expect(res.toolCallsExecuted).toHaveLength(4);
     expect(res.pendingActions).toHaveLength(1);
     expect(res.pendingActions[0].actionType).toBe("send_email");
-    expect(memSvc.listReminders()).toHaveLength(1);
+    expect(memSvc.reminders.list()).toHaveLength(1);
   });
 
   it("uses OpenAI-strict JSON schema (additionalProperties: false and all keys required)", () => {
