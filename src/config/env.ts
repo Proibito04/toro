@@ -35,6 +35,8 @@ const envSchema = z.object({
 
   TELEGRAM_BOT_TOKEN: emptyToUndefined(z.string().optional()),
   TELEGRAM_OWNER_CHAT_ID: emptyToUndefined(z.string().optional()),
+  // Send bot replies as Telegram rich messages (tables, headings, collapsible blocks); false = legacy HTML
+  TELEGRAM_RICH_MESSAGES: boolString.default(true),
 
   TELEGRAM_API_ID: emptyToUndefined(z.coerce.number().int().positive().optional()),
   TELEGRAM_API_HASH: emptyToUndefined(z.string().optional()),

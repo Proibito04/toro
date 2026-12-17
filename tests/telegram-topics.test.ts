@@ -15,6 +15,7 @@ import { AttachmentService } from "../src/services/attachment.service.js";
 import { ProjectModeService } from "../src/services/project-mode.service.js";
 import {
   GENERAL_TOPIC_NAME,
+  JOBS_TOPIC_NAME,
   REMINDERS_TOPIC_NAME,
   TelegramTopicsService,
   buildTelegramTopicLink,
@@ -22,6 +23,7 @@ import {
   type TelegramTopicsApi,
 } from "../src/services/telegram-topics.service.js";
 import { TelegramBotService } from "../src/bot/telegram.bot.js";
+import { TOPIC_BUTTONS } from "../src/bot/topic-keyboards.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import type { BrainService } from "../src/services/brain.service.js";
 import type { TelegramUserService } from "../src/services/telegram-user.service.js";
@@ -29,6 +31,17 @@ import type { TelegramUserService } from "../src/services/telegram-user.service.
 interface ApiCall {
   method: string;
   payload: Record<string, unknown>;
+}
+
+function callText(c: ApiCall): string {
+  const p = c.payload;
+  if (typeof p.text === "string") return p.text;
+  const rich = p.rich_message as { markdown?: string; html?: string } | undefined;
+  return String(rich?.markdown ?? rich?.html ?? "");
+}
+
+function isSendCall(c: ApiCall): boolean {
+  return c.method === "sendMessage" || c.method === "sendRichMessage";
 }
 
 function createMockBot(options: {
@@ -139,7 +152,7 @@ function createMockBot(options: {
       } as never;
     }
 
-    if (method === "sendMessage") {
+    if (method === "sendMessage" || method === "sendRichMessage") {
       const tid = typeof p.message_thread_id === "number" ? p.message_thread_id : undefined;
       if (tid !== undefined && staleThreadIds.has(tid)) {
         return {
@@ -149,13 +162,15 @@ function createMockBot(options: {
         } as never;
       }
       const messageId = ++nextMessageId;
+      const rich = p.rich_message as { markdown?: string; html?: string } | undefined;
+      const text = String(p.text ?? rich?.markdown ?? rich?.html ?? "");
       return {
         ok: true,
         result: {
           message_id: messageId,
           date: Math.floor(Date.now() / 1000),
           chat: { id: Number(p.chat_id), type: "private" },
-          text: String(p.text ?? ""),
+          text,
           ...(tid !== undefined ? { message_thread_id: tid, is_topic_message: true } : {}),
         },
       } as never;
@@ -220,33 +235,37 @@ describe("TelegramTopicsService", () => {
     expect(synced.general.created).toBe(true);
     expect(synced.general.topic.name).toBe(GENERAL_TOPIC_NAME);
     expect(synced.reminders.created).toBe(false);
+    expect(synced.jobs.created).toBe(true);
+    expect(synced.jobs.topic.name).toBe(JOBS_TOPIC_NAME);
     expect(synced.projects).toHaveLength(1);
     expect(synced.projects[0].created).toBe(true);
     expect(synced.projects[0].topic.name).toBe("📂 Shop App");
 
-    // Reverse lookup by thread ID + sorted listing (General, Reminders, then projects)
+    // Reverse lookup by thread ID + sorted listing (General, Reminders, Jobs, then projects)
     expect(service.getTopicByThreadId(42, 51)?.kind).toBe("reminders");
     expect(service.getTopicByThreadId(42, 52)?.kind).toBe("general");
-    expect(service.getTopicByThreadId(42, 53)?.projectSlug).toBe("shop-app");
+    expect(service.getTopicByThreadId(42, 53)?.kind).toBe("jobs");
+    expect(service.getTopicByThreadId(42, 54)?.projectSlug).toBe("shop-app");
     expect(service.listTopics(42).map((t) => t.topicKey)).toEqual([
       "general",
       "reminders",
+      "jobs",
       "project:shop-app",
     ]);
-    expect(buildTelegramTopicLink("@toro_bot", 53)).toBe("https://t.me/toro_bot/53");
+    expect(buildTelegramTopicLink("@toro_bot", 54)).toBe("https://t.me/toro_bot/54");
 
     // Recreate replaces stale thread ID
     const fresh = await service.recreateRemindersTopic(api, 42);
     expect(fresh.created).toBe(true);
-    expect(fresh.topic.threadId).toBe(54);
-    expect(service.getRemindersTopic(42)?.threadId).toBe(54);
+    expect(fresh.topic.threadId).toBe(55);
+    expect(service.getRemindersTopic(42)?.threadId).toBe(55);
     expect(service.getTopicByThreadId(42, 51)).toBeNull();
     expect(service.getRemindersTopic(42)?.name).toBe(REMINDERS_TOPIC_NAME);
 
     // Explicit delete removes both Telegram topic and DB row
     const deleted = await service.deleteTopic(api, 42, projectTopicKey("shop-app"));
     expect(deleted?.projectSlug).toBe("shop-app");
-    expect(deleteForumTopic).toHaveBeenCalledWith(42, 53);
+    expect(deleteForumTopic).toHaveBeenCalledWith(42, 54);
     expect(service.getProjectTopic(42, "shop-app")).toBeNull();
   });
 });
@@ -348,6 +367,7 @@ describe("TelegramBotService subtopics integration", () => {
       database,
       conversationService,
       memoryService,
+      approvalService,
       codexService,
       projectModeService,
       topicsService,
@@ -396,12 +416,16 @@ describe("TelegramBotService subtopics integration", () => {
     ).toBe(true);
     const generalTopic = s.topicsService.getGeneralTopic(42)!;
     const remindersTopic = s.topicsService.getRemindersTopic(42)!;
+    const jobsTopic = s.topicsService.getJobsTopic(42)!;
     const shopTopic = s.topicsService.getProjectTopic(42, "shop-app")!;
     expect(generalTopic).not.toBeNull();
     expect(remindersTopic).not.toBeNull();
+    expect(jobsTopic).not.toBeNull();
     expect(shopTopic).not.toBeNull();
     expect(generalTopic.name).toBe(GENERAL_TOPIC_NAME);
     expect(remindersTopic.name).toBe(REMINDERS_TOPIC_NAME);
+    expect(jobsTopic.name).toBe(JOBS_TOPIC_NAME);
+    expect(jobsTopic.pinnedMessageId).not.toBeNull();
     expect(shopTopic.name).toBe("📂 Shop App");
     expect(shopTopic.pinnedMessageId).not.toBeNull();
 
@@ -433,7 +457,7 @@ describe("TelegramBotService subtopics integration", () => {
       dueAt: new Date().toISOString(),
     });
     await s.botService.sendReminderAlert(reminder);
-    const remSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Pay invoice"));
+    const remSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Pay invoice"));
     expect(remSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
 
     // 2. Attention follow-up alert -> Reminders subtopic
@@ -449,7 +473,7 @@ describe("TelegramBotService subtopics integration", () => {
       summary: "Chiede se ci sei alle 18",
       waitingMs: 3600_000,
     });
-    const attSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Still unanswered"));
+    const attSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Still unanswered"));
     expect(attSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
 
     // 3. Context alert / proposed reminder -> Reminders subtopic
@@ -479,7 +503,7 @@ describe("TelegramBotService subtopics integration", () => {
       groupId: null,
       attentionItemId: null,
     });
-    const ctxSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Deadline Friday"));
+    const ctxSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Deadline Friday"));
     expect(ctxSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
 
     // 4. Project triage notification -> Shop App subtopic
@@ -497,7 +521,7 @@ describe("TelegramBotService subtopics integration", () => {
       replyMessage: null,
       attentionItemId: null,
     });
-    const triSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Checkout throws 500"));
+    const triSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Checkout throws 500"));
     expect(triSend?.payload.message_thread_id).toBe(shopTopic.threadId);
 
     // 5. Codex completion for project -> Shop App subtopic; host -> Generale subtopic
@@ -509,7 +533,7 @@ describe("TelegramBotService subtopics integration", () => {
       title: "Fix Stripe",
       error: "boom",
     });
-    const cxProjSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Fix Stripe"));
+    const cxProjSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Fix Stripe"));
     expect(cxProjSend?.payload.message_thread_id).toBe(shopTopic.threadId);
 
     s.calls.length = 0;
@@ -520,7 +544,7 @@ describe("TelegramBotService subtopics integration", () => {
       title: "Check disk",
       error: "boom",
     });
-    const cxHostSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Check disk"));
+    const cxHostSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Check disk"));
     expect(cxHostSend?.payload.message_thread_id).toBe(generalTopic.threadId);
 
     // 6. Writing directly inside Shop App subtopic scopes brain automatically (no /project needed!)
@@ -544,11 +568,11 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.brainCalls[0].projectMode?.project.slug).toBe("shop-app");
     expect(s.brainCalls[0].externalId).toBe("42:project:shop-app");
     const replyInTopic = s.calls.find(
-      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Handled: Why is checkout failing?")
+      (c) => isSendCall(c) && callText(c).includes("Handled: Why is checkout failing?")
     );
     expect(replyInTopic?.payload.message_thread_id).toBe(shopTopic.threadId);
     // Inside a project topic, no redundant 📂 shop-app prefix
-    expect(String(replyInTopic?.payload.text)).not.toContain("📂");
+    expect(callText(replyInTopic!)).not.toContain("📂");
 
     // 7. Writing inside Reminders subtopic uses reminders conversation and stays in Reminders topic
     s.calls.length = 0;
@@ -571,7 +595,7 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.brainCalls[0].projectMode).toBeUndefined();
     expect(s.brainCalls[0].externalId).toBe("42:topic:reminders");
     const remReply = s.calls.find(
-      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Handled: What reminders do I have?")
+      (c) => isSendCall(c) && callText(c).includes("Handled: What reminders do I have?")
     );
     expect(remReply?.payload.message_thread_id).toBe(remindersTopic.threadId);
 
@@ -593,7 +617,7 @@ describe("TelegramBotService subtopics integration", () => {
     await flushAsync();
     expect(s.topicsService.getProjectTopic(42, "shop-app")).not.toBeNull();
     const exitReply = s.calls.find(
-      (c) => c.method === "sendMessage" && String(c.payload.text).includes("stays open")
+      (c) => isSendCall(c) && callText(c).includes("stays open")
     );
     expect(exitReply?.payload.message_thread_id).toBe(shopTopic.threadId);
 
@@ -612,9 +636,13 @@ describe("TelegramBotService subtopics integration", () => {
     });
     await flushAsync();
     const projReply = s.calls.find(
-      (c) => c.method === "sendMessage" && String(c.payload.text).includes("already open")
+      (c) => isSendCall(c) && callText(c).includes("already open")
     );
     expect(projReply?.payload.message_thread_id).toBeUndefined();
+    expect(JSON.stringify(projReply?.payload.reply_markup)).toContain(
+      `https://t.me/toro_test_bot/${shopTopic.threadId}`
+    );
+
     // 10. Normal message inside Generale subtopic stays in Generale (never leaks into projects or opens new topics)
     s.calls.length = 0;
     s.brainCalls.length = 0;
@@ -636,7 +664,7 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.brainCalls[0].projectMode).toBeUndefined();
     expect(s.brainCalls[0].externalId).toBe("42");
     const generalReply = s.calls.find(
-      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Handled: Ciao Toro, come va?")
+      (c) => isSendCall(c) && callText(c).includes("Handled: Ciao Toro, come va?")
     );
     expect(generalReply?.payload.message_thread_id).toBe(generalTopic.threadId);
 
@@ -737,11 +765,120 @@ describe("TelegramBotService subtopics integration", () => {
     expect(recreated.threadId).not.toBe(original.threadId);
     const delivered = s.calls.find(
       (c) =>
-        c.method === "sendMessage" &&
-        String(c.payload.text).includes("Call dentist") &&
+        isSendCall(c) &&
+        callText(c).includes("Call dentist") &&
         c.payload.message_thread_id === recreated.threadId
     );
     expect(delivered).toBeDefined();
+  });
+
+  it("shows pending approvals in the ⚙️ Jobs dashboard and updates proposal cards in-place on approve/reject", async () => {
+    const s = setupBot({ initialTopicsEnabled: true });
+    s.approvalService.registerHandler("save_memory", async (payload) => ({ saved: payload.title }));
+    await s.botService.start();
+    await flushAsync();
+
+    const jobsTopic = s.topicsService.getJobsTopic(42)!;
+    expect(jobsTopic).not.toBeNull();
+    expect(jobsTopic.pinnedMessageId).not.toBeNull();
+
+    // Create two pending actions -> syncJobsTopicDashboard shows them with inline Approve/Reject buttons
+    const act1 = s.approvalService.createPendingAction({
+      actionType: "save_memory",
+      payload: { title: "Stripe key rotation" },
+      previewText: "Remember to rotate Stripe keys",
+    });
+    const act2 = s.approvalService.createPendingAction({
+      actionType: "save_memory",
+      payload: { title: "Ignore me" },
+      previewText: "Temporary draft note",
+    });
+
+    s.calls.length = 0;
+    await s.botService.syncJobsTopicDashboard(42);
+    const dashEdit = s.calls.find(
+      (c) => c.method === "editMessageText" && c.payload.message_id === jobsTopic.pinnedMessageId
+    );
+    expect(dashEdit).toBeDefined();
+    expect(callText(dashEdit!)).toContain("Pending approval");
+    expect(callText(dashEdit!)).toContain("Remember to rotate Stripe keys");
+    expect(JSON.stringify(dashEdit?.payload.reply_markup)).toContain(`jobs:ok:${act1.id}`);
+    expect(JSON.stringify(dashEdit?.payload.reply_markup)).toContain(`jobs:no:${act1.id}`);
+
+    // Approving act1 directly from the ⚙️ Jobs dashboard executes it and updates the dashboard in-place
+    s.calls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 20,
+      callback_query: {
+        id: "cb_jobs_ok",
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        chat_instance: "inst",
+        data: `jobs:ok:${act1.id}`,
+        message: {
+          message_id: jobsTopic.pinnedMessageId!,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 42, type: "private", first_name: "Edoardo" },
+          message_thread_id: jobsTopic.threadId,
+          is_topic_message: true,
+          text: "Jobs dashboard",
+        },
+      },
+    });
+    await flushAsync();
+    expect(s.approvalService.getAction(act1.id)?.status).toBe("executed");
+    const toastOk = s.calls.find((c) => c.method === "answerCallbackQuery");
+    expect(String(toastOk?.payload.text)).toContain("Approved");
+    // No separate clutter reply message sent; dashboard was edited in-place
+    expect(s.calls.filter(isSendCall)).toHaveLength(0);
+    expect(s.calls.some((c) => c.method === "editMessageText")).toBe(true);
+
+    // Rejecting act2 from its proposal card edits the card in-place and removes buttons (no "Cancelled action act_..." spam)
+    s.calls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 21,
+      callback_query: {
+        id: "cb_act_no",
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        chat_instance: "inst",
+        data: `act_no:${act2.id}`,
+        message: {
+          message_id: 555,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 42, type: "private", first_name: "Edoardo" },
+          text: "⏳ Save Memory\n\nTemporary draft note\n\n(Tap a button or reply naturally in chat.)",
+        },
+      },
+    });
+    await flushAsync();
+    expect(s.approvalService.getAction(act2.id)?.status).toBe("rejected");
+    expect(s.calls.filter(isSendCall)).toHaveLength(0);
+    const cardEdit = s.calls.find((c) => c.method === "editMessageText" && c.payload.message_id === 555);
+    expect(cardEdit).toBeDefined();
+    expect(callText(cardEdit!)).toContain("❌ **Rejected**");
+    expect(callText(cardEdit!)).not.toContain("(Tap a button");
+    expect((cardEdit?.payload.reply_markup as { inline_keyboard?: unknown[] })?.inline_keyboard).toEqual([]);
+
+    // Tapping the ⚙️ Jobs bottom button inside the Jobs topic sends the live jobs view without calling the brain
+    s.calls.length = 0;
+    s.brainCalls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 22,
+      message: {
+        message_id: 600,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        message_thread_id: jobsTopic.threadId,
+        is_topic_message: true,
+        text: TOPIC_BUTTONS.jobs,
+      },
+    });
+    await flushAsync();
+    expect(s.brainCalls).toHaveLength(0);
+    const jobsSnap = s.calls.find(
+      (c) => isSendCall(c) && callText(c).includes("Toro activity") && c.payload.message_thread_id === jobsTopic.threadId
+    );
+    expect(jobsSnap).toBeDefined();
   });
 
   it("falls back cleanly to single-chat mode when Threaded Mode is disabled", async () => {
@@ -760,7 +897,7 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.sendReminderAlert(reminder);
 
     const sent = s.calls.find(
-      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Fallback reminder")
+      (c) => isSendCall(c) && callText(c).includes("Fallback reminder")
     );
     expect(sent).toBeDefined();
     expect(sent?.payload.message_thread_id).toBeUndefined();

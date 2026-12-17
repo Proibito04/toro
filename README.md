@@ -87,6 +87,7 @@ npm run cli -- email test personal
 Toro uses Telegram's private-chat subtopics (**Threaded Mode** — auto-configured on start via `setMySettings` with `has_topics_enabled: true`, `has_topic_sidebar: true`, and `allows_users_to_create_topics: false`, or configure in `@BotFather` → Bot Settings → Threaded Mode):
 - **Fixed `💬 Generale` subtopic:** isolated main chat with Toro (never shows project or reminder messages).
 - **Fixed `⏰ Reminders` subtopic:** automatically opened and receives all due reminder alerts, proposed reminders from chat context updates, and unanswered-message follow-ups/alerts.
+- **Fixed `⚙️ Jobs` subtopic:** live pinned dashboard showing active jobs, pending approvals (with inline Approve/Reject buttons), waiting triage windows, and recently finished jobs, auto-updated in-place.
 - **Always-open project subtopics (`📂 <project>`):** automatically opened for every project with a linked/followed chat (and whenever you say *"apri il progetto X"*, run `/project <name>`, link a chat, or run Codex on a project). Write directly inside a project's subtopic to talk about that project without running `/project` or `/exit` — its history, git snapshot, docs, memories, attachments, triage notifications, and Codex workers are scoped to that topic.
 - `/clear` clears Toro's conversation context only for the current topic (without deleting Telegram messages); `/clear all` clears context across General, Reminders, and all project topics.
 - Use `/topics` to list/sync subtopics (with direct links) or manually close an old project subtopic.

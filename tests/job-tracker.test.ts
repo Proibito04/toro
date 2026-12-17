@@ -112,21 +112,57 @@ describe("JobTrackerService & /jobs formatting", () => {
       pendingApprovalsCount: 2,
     });
 
-    expect(report).toContain("Active (1)");
-    expect(report).toContain("job_abc123");
-    expect(report).toContain("Analyzing results (step 2)… (13s)");
-    expect(report).toContain("✓ Read WhatsApp chat (famiglia)");
-    expect(report).toContain("Waiting for triage (1)");
-    expect(report).toContain("Work Group");
-    expect(report).toContain("Recently finished (1)");
-    expect(report).toContain("2 pending approval(s)");
-    expect(report).toContain("/cancel <job_id>");
+    expect(report).toContain("<h4>Active · 1</h4>");
+    expect(report).toContain("<code>job_abc123</code>");
+    expect(report).toContain("↳ Analyzing results (step 2)… <i>(13s)</i>");
+    // Finished steps fold into a checklist; nothing failed, so it starts collapsed.
+    expect(report).toContain(
+      '<details><summary>1 step done</summary><ul><li><input type="checkbox" checked>Read WhatsApp chat (famiglia)</li></ul></details>'
+    );
+    expect(report).toContain("<h4>Waiting for triage · 1</h4>");
+    expect(report).toContain("<td>WhatsApp · Work Group</td>");
+    expect(report).toContain('<td align="right">in 2m 5s</td>');
+    expect(report).toContain("<h4>Recently finished · 1</h4>");
+    expect(report).toContain(
+      '<tr><td>✅</td><td>Codex [toro]: Fix bug</td><td align="right">1m</td><td align="right">30s ago</td></tr>'
+    );
+    expect(report).toContain("<footer>2 pending approval(s) — /pending");
+    expect(report).toContain("<code>/cancel &lt;job_id&gt;</code>");
     expect(formatDuration(125_000)).toBe("2m 5s");
   });
 
   it("renders an all-clear message when nothing is running", () => {
     const report = formatJobsReport({ active: [], recent: [] });
     expect(report).toContain("All clear — no active jobs running right now.");
+  });
+
+  it("escapes job text and keeps failed steps unfolded", () => {
+    const now = 1_700_000_100_000;
+    const report = formatJobsReport({
+      now,
+      active: [
+        {
+          id: "job_x",
+          kind: "brain",
+          title: "Chat: is <b>this</b> & that safe?",
+          status: "running",
+          phase: "Thinking…",
+          steps: [
+            { label: "Search emails", status: "failed", detail: "IMAP <timeout>", startedAt: now - 5000, finishedAt: now - 3000 },
+          ],
+          startedAt: now - 6000,
+          phaseStartedAt: now - 1000,
+          updatedAt: now - 1000,
+          canCancel: false,
+        },
+      ],
+      recent: [],
+    });
+    expect(report).toContain("<b>Chat: is &lt;b&gt;this&lt;/b&gt; &amp; that safe?</b>");
+    expect(report).toContain(
+      "<details open><summary>1 step · 1 failed</summary><ul><li>❌ Search emails <i>(2s)</i> — IMAP &lt;timeout&gt;</li></ul></details>"
+    );
+    expect(report).not.toContain("/cancel");
   });
 });
 
@@ -148,7 +184,7 @@ describe("Live turn status formatting", () => {
       },
       t0
     );
-    expect(initial).toBe("🤔 Thinking…");
+    expect(initial).toBe("<p>🤔 Thinking…</p>");
 
     const runningTool = formatTurnStatus(
       {
@@ -167,7 +203,9 @@ describe("Live turn status formatting", () => {
       },
       t0 + 8000
     );
-    expect(runningTool).toContain("💬 Reading WhatsApp chat <i>(famiglia)</i>… <i>(6s)</i>");
+    expect(runningTool).toContain(
+      '<ul><li><input type="checkbox">💬 Reading WhatsApp chat <i>(famiglia)</i>… <i>(6s)</i></li></ul>'
+    );
 
     const afterTool = formatTurnStatus(
       {
@@ -187,9 +225,9 @@ describe("Live turn status formatting", () => {
       },
       t0 + 20_000
     );
-    expect(afterTool).toContain("✓ Read WhatsApp chat <i>(famiglia)</i>");
-    expect(afterTool).toContain("🤔 Analyzing results (step 2)… <i>(11s)</i>");
-    expect(afterTool).toContain("Working 20s · /jobs for details");
+    expect(afterTool).toContain('<li><input type="checkbox" checked>Read WhatsApp chat <i>(famiglia)</i></li>');
+    expect(afterTool).toContain("<p>🤔 Analyzing results (step 2)… <i>(11s)</i></p>");
+    expect(afterTool).toContain("<footer>Working 20s · /jobs for details</footer>");
   });
 });
 

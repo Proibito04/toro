@@ -408,7 +408,7 @@ describe("Telegram project mode", () => {
     expect(buf.count(42)).toBe(0);
 
     const jobsText = formatJobsReport({ active: [], recent: [], activeProjectSlug: "toro" });
-    expect(jobsText).toContain("📂 **Project mode:** `toro`");
+    expect(jobsText).toContain("📂 <b>Project mode:</b> <code>toro</code>");
   });
 
   it("clears one conversation's messages and FTS entries without touching other chats or memories", () => {

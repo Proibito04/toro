@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { escapeRichHtml } from "../bot/rich.js";
 
 export type JobKind = "brain" | "codex" | "triage" | "email";
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -67,6 +68,29 @@ export interface PendingTriageWindowSummary {
   nextCheckAt: string | null;
 }
 
+export interface PendingApprovalSummary {
+  id: string;
+  actionType: string;
+  previewText: string;
+  expiresAt?: string;
+}
+
+const ACTION_TYPE_LABEL: Record<string, string> = {
+  send_telegram_message: "Telegram Reply",
+  send_whatsapp_message: "WhatsApp Reply",
+  send_email: "Send Email",
+  start_codex_session: "Run Codex",
+  continue_codex_session: "Resume Codex",
+  save_memory: "Save Memory",
+  create_reminder: "Set Reminder",
+  create_goal: "Create Goal",
+  external_mcp_tool: "External MCP Tool",
+};
+
+export function formatActionTypeLabel(actionType: string): string {
+  return ACTION_TYPE_LABEL[actionType] ?? actionType;
+}
+
 interface InternalJob {
   data: TrackedJob;
   cancelFn: (() => void) | null;
@@ -120,6 +144,25 @@ function cloneJob(job: TrackedJob): TrackedJob {
 export class JobTrackerService {
   private readonly active = new Map<string, InternalJob>();
   private readonly recent: TrackedJob[] = [];
+  private readonly listeners = new Set<() => void>();
+
+  /** Subscribes to job lifecycle updates (used to keep the live ⚙️ Jobs dashboard in sync). */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch {
+        // never let a listener break job tracking
+      }
+    }
+  }
 
   startJob(input: StartJobInput): JobHandle {
     const now = Date.now();
@@ -142,6 +185,7 @@ export class JobTrackerService {
     };
 
     this.active.set(id, internal);
+    this.emitChange();
 
     const isActive = () => this.active.get(id) === internal;
 
@@ -170,6 +214,7 @@ export class JobTrackerService {
       if (this.recent.length > MAX_RECENT_JOBS) {
         this.recent.length = MAX_RECENT_JOBS;
       }
+      this.emitChange();
     };
 
     return {
@@ -178,12 +223,14 @@ export class JobTrackerService {
         if (!isActive()) return;
         const ts = Date.now();
         const nextPhase = clip(phase, 140);
+        const changed = nextPhase !== internal.data.phase || (status !== undefined && status !== internal.data.status);
         if (nextPhase !== internal.data.phase) {
           internal.data.phase = nextPhase;
           internal.data.phaseStartedAt = ts;
         }
         if (status) internal.data.status = status;
         internal.data.updatedAt = ts;
+        if (changed) this.emitChange();
       },
       startStep: (label) => {
         if (!isActive()) return -1;
@@ -197,6 +244,7 @@ export class JobTrackerService {
           internal.data.steps.splice(0, internal.data.steps.length - MAX_STEPS_PER_JOB);
         }
         internal.data.updatedAt = ts;
+        this.emitChange();
         return internal.data.steps.length - 1;
       },
       finishStep: (index, status, detail) => {
@@ -207,6 +255,7 @@ export class JobTrackerService {
         step.finishedAt = Date.now();
         if (detail) step.detail = clip(detail, 120);
         internal.data.updatedAt = step.finishedAt;
+        this.emitChange();
       },
       addMilestone: (label, status = "done", detail) => {
         if (!isActive()) return;
@@ -222,6 +271,7 @@ export class JobTrackerService {
           internal.data.steps.splice(0, internal.data.steps.length - MAX_STEPS_PER_JOB);
         }
         internal.data.updatedAt = ts;
+        this.emitChange();
       },
       setCancel: (fn) => {
         if (!isActive()) return;
@@ -297,101 +347,145 @@ export class JobTrackerService {
       if (this.recent.length > MAX_RECENT_JOBS) {
         this.recent.length = MAX_RECENT_JOBS;
       }
+      this.emitChange();
     }
 
     return { ok: true, job: this.getJob(id) ?? cloneJob(entry.data) };
   }
 }
 
+/**
+ * Renders the `/jobs` report as Telegram rich HTML: headings per section, a
+ * collapsible step checklist per active job, pending approvals, and tables for triage and history.
+ */
 export function formatJobsReport(input: {
   active: TrackedJob[];
   recent: TrackedJob[];
   pendingTriageWindows?: PendingTriageWindowSummary[];
+  pendingActions?: PendingApprovalSummary[];
   pendingApprovalsCount?: number;
   activeProjectSlug?: string | null;
   now?: number;
 }): string {
   const now = input.now ?? Date.now();
   const pendingWindows = input.pendingTriageWindows ?? [];
-  const pendingApprovals = input.pendingApprovalsCount ?? 0;
+  const pendingList = input.pendingActions ?? [];
+  const pendingApprovals = input.pendingApprovalsCount ?? pendingList.length;
+  const esc = escapeRichHtml;
 
-  const sections: string[] = ["### Toro Activity & Jobs"];
+  const blocks: string[] = ["<h3>⚙️ Toro activity</h3>"];
   if (input.activeProjectSlug) {
-    sections.push(`📂 **Project mode:** \`${input.activeProjectSlug}\` (\`/project\` status · \`/exit\` to leave)`);
+    blocks.push(
+      `<p>📂 <b>Project mode:</b> <code>${esc(input.activeProjectSlug)}</code> · /project status · /exit to leave</p>`
+    );
   }
 
   if (input.active.length === 0) {
-    sections.push("", "All clear — no active jobs running right now.");
+    blocks.push("<p>All clear — no active jobs running right now.</p>");
   } else {
-    sections.push("", `**Active (${input.active.length}):**`);
+    blocks.push(`<h4>Active · ${input.active.length}</h4>`);
     for (const job of input.active) {
       const icon = KIND_ICON[job.kind] ?? "⚙️";
-      const total = formatDuration(now - job.startedAt);
       const phaseElapsed = now - job.phaseStartedAt;
-      const phaseSuffix = phaseElapsed >= 3000 ? ` (${formatDuration(phaseElapsed)})` : "";
-      const stateTag = job.status === "queued" ? " _(queued)_" : "";
-      const lines = [
-        `${icon} **${job.title}**${stateTag} — \`${job.id}\` · ${total}`,
-        `  ↳ ${job.phase}${phaseSuffix}`,
-      ];
+      const phaseSuffix = phaseElapsed >= 3000 ? ` <i>(${formatDuration(phaseElapsed)})</i>` : "";
+      const stateTag = job.status === "queued" ? " <i>(queued)</i>" : "";
+      blocks.push(
+        `<p>${icon} <b>${esc(clip(job.title, 120))}</b>${stateTag}<br>` +
+          `<code>${esc(job.id)}</code> · ${formatDuration(now - job.startedAt)}<br>` +
+          `↳ ${esc(job.phase)}${phaseSuffix}</p>`
+      );
 
-      const shownSteps = job.steps.slice(-4);
-      for (const step of shownSteps) {
-        if (step.status === "running") continue;
-        const mark = step.status === "done" ? "✓" : "✗";
-        const dur =
-          step.finishedAt && step.finishedAt - step.startedAt >= 1000
-            ? ` (${formatDuration(step.finishedAt - step.startedAt)})`
-            : "";
-        const det = step.detail ? ` — ${step.detail}` : "";
-        lines.push(`  ${mark} ${step.label}${dur}${det}`);
+      const finished = job.steps.filter((step) => step.status !== "running");
+      if (finished.length > 0) {
+        const failed = finished.filter((step) => step.status === "failed").length;
+        const items = finished.map((step) => {
+          const dur =
+            step.finishedAt && step.finishedAt - step.startedAt >= 1000
+              ? ` <i>(${formatDuration(step.finishedAt - step.startedAt)})</i>`
+              : "";
+          const det = step.detail ? ` — ${esc(clip(step.detail, 100))}` : "";
+          return step.status === "done"
+            ? `<li><input type="checkbox" checked>${esc(step.label)}${dur}${det}</li>`
+            : `<li>❌ ${esc(step.label)}${dur}${det}</li>`;
+        });
+        const count = `${finished.length} step${finished.length === 1 ? "" : "s"}`;
+        const summary = failed > 0 ? `${count} · ${failed} failed` : `${count} done`;
+        // Failures stay unfolded so they are seen without a tap.
+        blocks.push(
+          `<details${failed > 0 ? " open" : ""}><summary>${summary}</summary><ul>${items.join("")}</ul></details>`
+        );
       }
-      sections.push(lines.join("\n"));
+    }
+  }
+
+  if (pendingList.length > 0) {
+    const shownPending = pendingList.slice(0, 6);
+    blocks.push(`<h4>⏳ Pending approval · ${pendingApprovals}</h4>`);
+    const rows = shownPending.map((act, idx) => {
+      const label = formatActionTypeLabel(act.actionType);
+      const preview = clip(act.previewText.replace(/\n+/g, " · "), 75);
+      return `<tr><td>${idx + 1}</td><td><b>${esc(label)}</b></td><td>${esc(preview)}</td></tr>`;
+    });
+    blocks.push(
+      `<table compact><tr><th>#</th><th>Action</th><th>Details</th></tr>${rows.join("")}</table>`
+    );
+    if (pendingApprovals > shownPending.length) {
+      blocks.push(`<p><i>…and ${pendingApprovals - shownPending.length} more (/pending)</i></p>`);
     }
   }
 
   if (pendingWindows.length > 0) {
-    sections.push("", `**Waiting for triage (${pendingWindows.length}):**`);
-    for (const w of pendingWindows) {
-      const plat = w.platform ? `${w.platform} · ` : "";
+    blocks.push(`<h4>Waiting for triage · ${pendingWindows.length}</h4>`);
+    const rows = pendingWindows.map((w) => {
       let timing = "soon";
       if (w.nextCheckAt) {
         const remaining = Date.parse(w.nextCheckAt) - now;
         timing = remaining > 0 ? `in ${formatDuration(remaining)}` : "due now";
       }
-      sections.push(
-        `- **${w.projectSlug}** ← ${plat}${w.chatTitle} (${w.messageCount} msg, check ${timing})`
+      const plat = w.platform ? `${esc(w.platform)} · ` : "";
+      return (
+        `<tr><td><b>${esc(w.projectSlug)}</b></td><td>${plat}${esc(clip(w.chatTitle, 40))}</td>` +
+        `<td align="right">${w.messageCount}</td><td align="right">${timing}</td></tr>`
       );
-    }
+    });
+    blocks.push(
+      `<table compact><tr><th>Project</th><th>Chat</th><th align="right">Msgs</th><th align="right">Check</th></tr>${rows.join("")}</table>`
+    );
   }
 
   if (input.recent.length > 0) {
     const shown = input.recent.slice(0, 5);
-    sections.push("", `**Recently finished (${shown.length}):**`);
-    for (const job of shown) {
-      const mark = job.status === "completed" ? "✓" : job.status === "cancelled" ? "⏹" : "✗";
+    blocks.push(`<h4>Recently finished · ${shown.length}</h4>`);
+    const rows = shown.map((job) => {
+      const mark = job.status === "completed" ? "✅" : job.status === "cancelled" ? "⏹" : "❌";
       const dur = job.finishedAt ? formatDuration(job.finishedAt - job.startedAt) : "?";
       const ago = job.finishedAt ? `${formatDuration(now - job.finishedAt)} ago` : "";
       const note =
         job.status === "failed" && job.error
-          ? ` — ${clip(job.error, 80)}`
+          ? ` — <i>${esc(clip(job.error, 80))}</i>`
           : job.status === "cancelled"
-            ? " — cancelled"
+            ? " — <i>cancelled</i>"
             : "";
-      sections.push(`- ${mark} ${job.title} (${dur}${ago ? `, ${ago}` : ""})${note}`);
-    }
+      return (
+        `<tr><td>${mark}</td><td>${esc(clip(job.title, 60))}${note}</td>` +
+        `<td align="right">${dur}</td><td align="right">${ago}</td></tr>`
+      );
+    });
+    blocks.push(
+      `<table compact striped><tr><th></th><th>Job</th><th align="right">Took</th><th align="right">Ended</th></tr>${rows.join("")}</table>`
+    );
   }
 
   const footer: string[] = [];
-  if (pendingApprovals > 0) {
-    footer.push(`${pendingApprovals} pending approval(s) — \`/pending\``);
+  if (pendingApprovals > 0 && pendingList.length === 0) {
+    footer.push(`${pendingApprovals} pending approval(s) — /pending`);
   }
   if (input.active.some((j) => j.canCancel)) {
-    footer.push("Stop a stuck job with `/cancel <job_id>` or the buttons below.");
+    footer.push("Stop a stuck job with <code>/cancel &lt;job_id&gt;</code> or the buttons below.");
   }
   if (footer.length > 0) {
-    sections.push("", `_${footer.join(" · ")}_`);
+    blocks.push(`<footer>${footer.join(" · ")}</footer>`);
   }
 
-  return sections.join("\n");
+  return blocks.join("");
 }

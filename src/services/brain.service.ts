@@ -38,6 +38,18 @@ export interface BrainProjectMode {
   buildContext: (args: { conversationId: string; query: string }) => Promise<string>;
 }
 
+/** How the brain should format `reply`: it is sent to Telegram as a rich message (GitHub-flavoured Markdown). */
+const REPLY_FORMATTING_RULES = [
+  "=== REPLY FORMATTING (Telegram rich message) ===",
+  "Your `reply` is rendered as Telegram Rich Markdown (GitHub-flavoured). Add structure only when it helps; a short answer stays plain sentences.",
+  "- `##` / `###` headings only for answers with several distinct parts; never for a one-paragraph reply.",
+  "- Tables (`| A | B |`) for items that share the same fields (emails, reminders, sessions, chats, prices, comparisons). Table cells hold inline formatting only, no lists or line breaks.",
+  "- Task lists (`- [ ] todo`, `- [x] done`) for to-dos, checklists and step status.",
+  "- Fold long secondary material (logs, full message dumps, long lists) in `<details><summary>Title</summary>` + blank line + content + blank line + `</details>`, so the main answer stays short.",
+  "- `>` quotes for text quoted from a chat or email; fenced code blocks with a language for code, commands and logs; `code` for ids, paths and commands; **bold** for the key facts.",
+  "- Write bot commands such as /jobs plainly: they become tappable. Use standard emoji only. No custom emoji, images or buttons: Toro adds the buttons itself.",
+].join("\n");
+
 function formatAttachmentsForHistory(attachments: StoredAttachment[]): string {
   if (attachments.length === 0) return "";
   return `\n[Attached: ${attachments.map((a) => `${a.fileName} (${a.path})`).join(", ")}]`;
@@ -431,6 +443,8 @@ export class BrainService {
       "8. Every tool_call's `arguments_json` MUST be a valid JSON object string matching that tool's parameters. Convert relative times to ISO-8601 UTC using Current Local Time.",
       "9. When ready to answer, set `action: \"respond\"`, `tool_calls: []`, and write a concise, concrete `reply` in Edoardo's language (Italian or English). Mention file paths and session ids when useful.",
       "",
+      REPLY_FORMATTING_RULES,
+      "",
       "=== AVAILABLE TOOLS ===",
       this.toolRegistry.renderToolCatalogForPrompt({ projectMode: true }),
     ].join("\n");
@@ -481,6 +495,8 @@ export class BrainService {
       "8. CHAT <-> PROJECT LINKS: When Edoardo asks to link/connect/associate ('collega', 'associa') a chat or group with a project, call `link_chat_to_project` with `chat_query` and `project_query` set to the names he used (set `platform` only if he named Telegram or WhatsApp). If it returns status='needs_choice' you are NOT sure: never pick yourself — reply with ONE short question (e.g. 'Ho trovato \"famiglia\" sia su Telegram che su WhatsApp, quale intendi?'); the numbered list with tap-able buttons is sent right after your reply, so do not repeat it. When he answers in chat ('la 2', 'quella su WhatsApp', 'il progetto shopdemo'), call `resolve_link_request` with the matching option number. Saved links are listed under 'Chat <-> Project Links': whenever Edoardo talks about a project, treat its linked chats as that project's context (read them for news, bugs, requests) and vice versa, without asking which chat he means.",
       "9. OPENING PROJECT SUBTOPICS: When Edoardo asks to open a project or start working on a project from the general chat (e.g. 'apri il progetto toro', 'aprimi toro', 'lavoriamo su shop-app', 'open project X'), ALWAYS call `open_project_topic(project=...)` (and do NOT run a Codex session just to open a project). Include the returned `topicUrl` in your reply so Edoardo can jump straight into the project subtopic; if status is 'ambiguous' or 'not_found', list the returned options and ask which project he means.",
       "10. When ready to answer Edoardo, set `action: \"respond\"`, `tool_calls: []`, and write a clear, concise, helpful `reply` in the same language Edoardo used (e.g. Italian or English).",
+      "",
+      REPLY_FORMATTING_RULES,
       "",
       "=== AVAILABLE TOOLS ===",
       this.toolRegistry.renderToolCatalogForPrompt(),

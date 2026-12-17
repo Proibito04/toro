@@ -217,24 +217,26 @@ export function describeToolCall(
 }
 
 /**
- * Renders the full live status of a brain turn as Telegram HTML so the user
+ * Renders the full live status of a brain turn as Telegram rich HTML so the user
  * always sees the exact phase (context loading, thinking, running tools,
  * analyzing results) and elapsed time — never stuck on a finished tool name.
+ * Tool steps form a checklist: ticked when done, unticked while running, ❌ on failure.
  */
 export function formatTurnStatus(state: TurnProgressState, now: number = Date.now()): string {
-  const lines: string[] = [];
+  const blocks: string[] = [];
 
   if (state.projectSlug) {
-    lines.push(`📂 <b>${escapeHtml(state.projectSlug)}</b>`);
+    blocks.push(`<p>📂 <b>${escapeHtml(state.projectSlug)}</b></p>`);
   }
 
   // Show recent tool steps (keep message compact if many calls happen)
   const hiddenCount = Math.max(0, state.steps.length - 8);
   if (hiddenCount > 0) {
-    lines.push(`<i>… ${hiddenCount} earlier step(s) done</i>`);
+    blocks.push(`<p><i>… ${hiddenCount} earlier step(s) done</i></p>`);
   }
 
   let hasRunningTool = false;
+  const items: string[] = [];
   for (const step of state.steps.slice(-8)) {
     const d = describeTool(step.toolName);
     const target = step.target ? ` <i>(${escapeHtml(step.target)})</i>` : "";
@@ -244,28 +246,33 @@ export function formatTurnStatus(state: TurnProgressState, now: number = Date.no
       hasRunningTool = true;
       const elapsed = now - step.startedAt;
       const elapsedTag = elapsed >= 5000 ? ` <i>(${formatShortElapsed(elapsed)})</i>` : "";
-      lines.push(`${d.icon} ${escapeHtml(d.active)}${target}${server}…${elapsedTag}`);
+      items.push(
+        `<li><input type="checkbox">${d.icon} ${escapeHtml(d.active)}${target}${server}…${elapsedTag}</li>`
+      );
     } else if (step.status === "done") {
       const dur = step.finishedAt ? step.finishedAt - step.startedAt : 0;
       const durTag = dur >= 2000 ? ` <i>(${formatShortElapsed(dur)})</i>` : "";
-      lines.push(`✓ ${escapeHtml(d.done)}${target}${server}${durTag}`);
+      items.push(
+        `<li><input type="checkbox" checked>${escapeHtml(d.done)}${target}${server}${durTag}</li>`
+      );
     } else {
       const errNote = step.error ? ` — <i>${escapeHtml(clipInline(step.error, 60))}</i>` : "";
-      lines.push(`✗ ${escapeHtml(d.done)}${target}${server}${errNote}`);
+      items.push(`<li>❌ ${escapeHtml(d.done)}${target}${server}${errNote}</li>`);
     }
   }
+  if (items.length > 0) blocks.push(`<ul>${items.join("")}</ul>`);
 
   if (!hasRunningTool && state.phase) {
     const phaseElapsed = now - state.phaseStartedAt;
     const elapsedTag =
       phaseElapsed >= 5000 ? ` <i>(${formatShortElapsed(phaseElapsed)})</i>` : "";
-    lines.push(`${state.phaseIcon} ${escapeHtml(state.phase)}${elapsedTag}`);
+    blocks.push(`<p>${state.phaseIcon} ${escapeHtml(state.phase)}${elapsedTag}</p>`);
   }
 
   const totalElapsed = now - state.turnStartedAt;
   if (totalElapsed >= 15_000) {
-    lines.push(`<i>Working ${formatShortElapsed(totalElapsed)} · /jobs for details</i>`);
+    blocks.push(`<footer>Working ${formatShortElapsed(totalElapsed)} · /jobs for details</footer>`);
   }
 
-  return lines.join("\n");
+  return blocks.join("");
 }

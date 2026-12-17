@@ -39,8 +39,27 @@ export interface ActionResolutionResult {
 
 export class ApprovalService {
   private readonly handlers = new Map<PendingActionType, ActionHandler>();
+  private readonly listeners = new Set<() => void>();
 
   constructor(private readonly database: ToroDatabase) {}
+
+  /** Subscribes to pending action changes (used to keep the live ⚙️ Jobs dashboard in sync). */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch {
+        // never let a listener break approvals
+      }
+    }
+  }
 
   registerHandler(actionType: PendingActionType, handler: ActionHandler): void {
     this.handlers.set(actionType, handler);
@@ -66,6 +85,7 @@ export class ApprovalService {
     };
 
     this.database.db.insert(pendingActions).values(row).run();
+    this.emitChange();
     return row;
   }
 
@@ -96,6 +116,7 @@ export class ApprovalService {
     this.database.sqlite
       .prepare(`UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ? AND status = 'pending'`)
       .run(JSON.stringify(payload), previewText, id);
+    this.emitChange();
     return this.getAction(id);
   }
 
@@ -128,6 +149,7 @@ export class ApprovalService {
       .set({ status: "expired", resolvedAt: referenceIso })
       .where(and(eq(pendingActions.status, "pending"), lte(pendingActions.expiresAt, referenceIso)))
       .run();
+    if (res.changes > 0) this.emitChange();
     return res.changes;
   }
 
@@ -162,6 +184,7 @@ export class ApprovalService {
         .set({ status: "failed", resultJson: JSON.stringify({ error: errMsg }) })
         .where(eq(pendingActions.id, id))
         .run();
+      this.emitChange();
       return { action: this.getAction(id)!, executed: false, error: errMsg };
     }
 
@@ -173,6 +196,7 @@ export class ApprovalService {
         .set({ status: "executed", resultJson: JSON.stringify(result ?? { ok: true }) })
         .where(eq(pendingActions.id, id))
         .run();
+      this.emitChange();
       return { action: this.getAction(id)!, executed: true, result };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -181,17 +205,19 @@ export class ApprovalService {
         .set({ status: "failed", resultJson: JSON.stringify({ error: errMsg }) })
         .where(eq(pendingActions.id, id))
         .run();
+      this.emitChange();
       return { action: this.getAction(id)!, executed: false, error: errMsg };
     }
   }
 
   rejectAction(id: string): PendingActionRow | null {
     const ts = nowIso();
-    this.database.sqlite
+    const res = this.database.sqlite
       .prepare(
         `UPDATE pending_actions SET status = 'rejected', resolved_at = ? WHERE id = ? AND status = 'pending'`
       )
       .run(ts, id);
+    if (res.changes > 0) this.emitChange();
     return this.getAction(id);
   }
 
@@ -230,6 +256,7 @@ export class ApprovalService {
         `UPDATE pending_actions SET status = 'rejected', resolved_at = ? WHERE group_id = ? AND status = 'pending'`
       )
       .run(ts, groupId);
+    if (res.changes > 0) this.emitChange();
     return res.changes;
   }
 }

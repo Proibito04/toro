@@ -37,6 +37,31 @@ export function markdownToTelegramHtml(markdown: string): string {
     return stash(`<code>${escapeHtml(code)}</code>`);
   });
 
+  // 2b. Degrade rich-only syntax (this converter is the fallback when a rich send is refused):
+  // collapsible blocks lose their fold, tables become monospace, task items get boxes.
+  text = text
+    .replace(/<\/?details(?:\s[^>]*)?>/gi, "")
+    .replace(/<summary>([\s\S]*?)<\/summary>/gi, (_m, title: string) => `**${title.trim()}**`)
+    .replace(/<br\s*\/?>/gi, "\n");
+  text = text.replace(/(?:^[ \t]*\|.*\|[ \t]*(?:\n|$))+/gm, (table: string) => {
+    const rows = table
+      .trimEnd()
+      .split("\n")
+      .filter((row) => !/^[\s|:-]+$/.test(row))
+      .map((row) =>
+        row
+          .trim()
+          .replace(/^\||\|$/g, "")
+          .split("|")
+          .map((cell) => cell.trim())
+          .join("  │  ")
+      );
+    return `${stash(`<pre>${escapeHtml(rows.join("\n"))}</pre>`)}\n`;
+  });
+  text = text.replace(/^(\s*)[-*+]\s+\[([ xX])\]\s+/gm, (_m, indent: string, mark: string) =>
+    `${indent}${mark === " " ? "☐" : "☑"} `
+  );
+
   // 3. Escape raw HTML in remaining text
   text = escapeHtml(text);
 
