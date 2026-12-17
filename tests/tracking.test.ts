@@ -333,9 +333,12 @@ describe("Tools: blacklist, contexts, importance rule", () => {
   let database: ToroDatabase;
   afterEach(() => database?.close());
 
-  it("lets the brain ignore and re-track chats, read contexts and change the rule", async () => {
+  it("lets the brain ignore and re-track chats, read contexts and change the rule", async ({ onTestFinished }) => {
     database = createDatabase(":memory:");
     const t = setup(database);
+    // list_chat_contexts checks the last 24 hours against Date.now().
+    const clock = vi.spyOn(Date, "now").mockImplementation(t.now);
+    onTestFinished(() => clock.mockRestore());
     const registry = new ToolRegistry({
       conversationService: t.convSvc,
       memoryService: t.memSvc,

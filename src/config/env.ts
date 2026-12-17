@@ -46,6 +46,8 @@ const envSchema = z.object({
   WHATSAPP_AUTH_DIR: z.string().default("./data/whatsapp-auth"),
 
   CODEX_BIN: z.string().default("codex"),
+  CODEX_APP_SERVER_SOCKET: z.string().default(""),
+  CODEX_HOME: emptyToUndefined(z.string().optional()),
   CODEX_BRAIN_MODEL: emptyToUndefined(z.string().optional()),
   CODEX_BRAIN_REASONING_EFFORT: emptyToUndefined(
     z.enum(["low", "medium", "high", "xhigh"]).optional()
@@ -105,6 +107,7 @@ const envSchema = z.object({
 
 export type AppConfig = z.infer<typeof envSchema> & {
   resolvedDbPath: string;
+  resolvedCodexSocket: string | null;
   resolvedWhatsAppAuthDir: string;
   resolvedMcpServersPath: string;
   resolvedProjectsDirs: string[];
@@ -146,6 +149,12 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
   return {
     ...parsed,
     resolvedDbPath,
+    resolvedCodexSocket: parsed.CODEX_APP_SERVER_SOCKET === "off"
+      ? null
+      : path.resolve(parsed.CODEX_APP_SERVER_SOCKET || path.join(
+          parsed.CODEX_HOME ?? path.join(os.homedir(), ".codex"),
+          "app-server-control", "app-server-control.sock"
+        )),
     resolvedWhatsAppAuthDir,
     resolvedMcpServersPath,
     resolvedProjectsDirs,

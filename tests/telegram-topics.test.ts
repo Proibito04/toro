@@ -387,6 +387,49 @@ describe("TelegramBotService subtopics integration", () => {
     };
   }
 
+  it("only lets the owner view shared turns and stop the specific active turn", async () => {
+    const s = setupBot();
+    await s.botService.start();
+    await flushAsync();
+    s.calls.length = 0;
+    const project = s.codexService.registerProject({ slug: "shop", rootPath: s.shopRoot });
+    const session = {
+      id: "cdx_123456789012", projectId: project.id, projectSlug: project.slug,
+      codexThreadId: "desktop-thread", backend: "external" as const, cwd: s.shopRoot,
+      title: "Shared project", status: "running", sandboxMode: "inherit",
+      useWorktree: false, worktreePath: null, lastPrompt: "", lastResponse: "",
+      conversationId: null, originJson: null, createdAt: "", updatedAt: "",
+    };
+    const list = vi.spyOn(s.codexService, "listSharedSessions").mockResolvedValue([session]);
+    const turnId = "01a284b8-183f-7d23-8191-c1e63db7402e";
+    vi.spyOn(s.codexService, "getSessionWithRuns").mockResolvedValue({
+      session, project, runs: [],
+      turns: [{ id: turnId, prompt: "From Desktop", responseText: "Checking", status: "inProgress", durationMs: null }],
+    });
+    const send = (id: number, text: string) => s.bot.handleUpdate({
+      update_id: id,
+      message: {
+        message_id: id, date: Math.floor(Date.now() / 1000),
+        chat: { id, type: "private", first_name: "Test" },
+        from: { id, is_bot: false, first_name: "Test" },
+        text, entities: [{ type: "bot_command", offset: 0, length: text.length }],
+      },
+    });
+    await send(77, "/sessions");
+    expect(list).not.toHaveBeenCalled();
+    await send(42, "/sessions");
+    expect(JSON.stringify(s.calls.at(-1)?.payload.reply_markup)).toContain("Shared project");
+    await send(42, "/session");
+    const message = s.calls.filter(isSendCall).at(-1)!;
+    expect(callText(message)).toContain("From Desktop");
+    expect(callText(message)).toContain("Checking");
+    const stop = `cx_stop:${session.id}:${turnId}`;
+    expect(Buffer.byteLength(stop)).toBeLessThanOrEqual(64);
+    expect(JSON.stringify(message.payload.reply_markup)).toContain(stop);
+    expect(JSON.stringify(message.payload.reply_markup)).not.toContain("cx_more");
+    await s.botService.stop();
+  });
+
   it("triages the opted-in mailbox locally and shows its alerts only in a requested briefing", async () => {
     let read = false;
     const sendMessage = vi.fn();
@@ -472,7 +515,10 @@ describe("TelegramBotService subtopics integration", () => {
     });
 
     await s.botService.start();
-    await flushAsync();
+    // The pinned banner waits for the Git snapshot and the project's session list.
+    await vi.waitFor(() => {
+      expect(s.topicsService.getProjectTopic(42, "shop-app")?.pinnedMessageId).toBeTruthy();
+    });
 
     // Auto-enabled via setMySettings with sidebar enabled & allows_users_to_create_topics: false
     expect(s.botService.isTopicsEnabled()).toBe(true);

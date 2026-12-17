@@ -704,14 +704,12 @@ export class TelegramBotService {
     const bot = this.deps.createBot ? this.deps.createBot(token) : new Bot(token);
     this.bot = bot;
 
-    // Only accept private 1-on-1 messages (bot is never meant to be used inside groups)
+    // Project transcripts and controls belong to the owner's private chat.
     bot.use(async (ctx, next) => {
-      if (ctx.chat && ctx.chat.type !== "private") {
-        return;
-      }
-      if (ctx.chat?.id) {
-        this.rememberOwnerChatId(ctx.chat.id);
-      }
+      if (ctx.chat?.type !== "private") return;
+      const owner = this.getOwnerChatId();
+      if (owner && String(ctx.chat.id) !== owner) return;
+      this.rememberOwnerChatId(ctx.chat.id);
       await next();
     });
 
@@ -1397,11 +1395,16 @@ export class TelegramBotService {
     }
   }
 
-  /** A Codex session as a conversation: who asked, the prompts and answers, how to resume it on the PC. */
-  private buildSessionView(sessionId: string): { text: string; keyboard: InlineKeyboard } | null {
-    const data = this.deps.codexService.getSessionWithRuns(sessionId);
+  private sessionInScope(chatId: number | string, threadId: number | undefined, id: string): boolean {
+    const { project } = this.resolveContextScope(chatId, threadId);
+    return !project || this.deps.codexService.getSession(id)?.projectId === project.id;
+  }
+
+  /** Show the latest conversation, including turns started in Codex. */
+  private async buildSessionView(sessionId: string): Promise<{ text: string; keyboard: InlineKeyboard } | null> {
+    const data = await this.deps.codexService.getSessionWithRuns(sessionId);
     if (!data) return null;
-    const { session, project, runs } = data;
+    const { session, project, runs, turns } = data;
     const origin = sessionOrigin(session);
     const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
     const lines = [
@@ -1415,19 +1418,23 @@ export class TelegramBotService {
     if (session.codexThreadId) {
       lines.push(`On the PC: \`cd ${session.worktreePath ?? session.cwd} && codex resume ${session.codexThreadId}\``);
     }
-    const recent = runs.slice(0, 3).reverse();
-    if (runs.length > recent.length) lines.push("", `_(${runs.length - recent.length} earlier run(s) not shown)_`);
-    for (const r of recent) {
+    const recent = turns.length ? turns : runs.slice(0, 3);
+    for (const r of recent.slice().reverse()) {
       lines.push("", `**You:** ${clip(r.prompt, 600)}`);
-      if (r.finishedAt) {
-        const took = r.durationMs ? `, ${formatDuration(r.durationMs)}` : "";
-        lines.push(`**Codex** (exit ${r.exitCode ?? "?"}${took}): ${clip(r.responseText || "(no answer)", 1500)}`);
-      } else {
-        lines.push("**Codex:** _working…_");
-      }
+      const state = "status" in r ? r.status : r.finishedAt ? `exit ${r.exitCode ?? "?"}` : "inProgress";
+      const took = r.durationMs ? `, ${formatDuration(r.durationMs)}` : "";
+      const label = state === "inProgress" ? "working…" : state;
+      lines.push(`**Codex** (${label}${took}) ${clip(r.responseText, 1500)}`);
     }
-    const kb = new InlineKeyboard().text("Continue", `cx_more:${session.id}`).text("Progress", "cx_jobs");
-    if (session.status === "running") kb.text("Stop", `cx_stop:${session.id}`);
+    const kb = new InlineKeyboard();
+    if (session.status === "running") {
+      const activeTurn = turns.find((t) => t.status === "inProgress");
+      if (activeTurn) kb.text("Stop", `cx_stop:${session.id}:${activeTurn.id}`);
+      else if (session.backend === "exec") kb.text("Stop", `cx_stop:${session.id}`);
+    } else {
+      kb.text("Continue", `cx_more:${session.id}`);
+    }
+    kb.text("Refresh", `cx_show:${session.id}`);
     return { text: lines.join("\n"), keyboard: kb };
   }
 
@@ -1945,6 +1952,11 @@ export class TelegramBotService {
         return;
       }
 
+      if (arg.startsWith("cdx_") && !this.sessionInScope(ctx.chat.id, threadId, arg)) {
+        await ctx.reply("Codex session not found in this project.");
+        return;
+      }
+
       // Allow cancelling either by job ID (`job_...`) or directly by Codex session ID (`cdx_...`).
       const res = this.jobTracker.cancelJob(arg);
       if (res.ok) {
@@ -1973,7 +1985,7 @@ export class TelegramBotService {
             return;
           }
         }
-        if (this.deps.codexService.cancelSession(arg)) {
+        if (await this.deps.codexService.cancelSession(arg)) {
           await this.sendMarkdown(
             ctx.chat.id,
             `⏹ Cancelled Codex session \`${arg}\`.`,
@@ -2328,6 +2340,10 @@ export class TelegramBotService {
       }
       const sessionId = raw.slice(0, firstSpace).trim();
       const prompt = raw.slice(firstSpace + 1).trim();
+      if (!this.sessionInScope(ctx.chat.id, threadId, sessionId)) {
+        await ctx.reply("Codex session not found in this project.");
+        return;
+      }
       await ctx.reply(`Resuming Codex session ${sessionId}...`);
 
       void this.deps.codexService
@@ -2353,11 +2369,11 @@ export class TelegramBotService {
       const { project } = this.resolveContextScope(ctx.chat.id, threadId);
       const id =
         (ctx.match ?? "").trim() ||
-        this.deps.codexService.listSessions({
+        (await this.deps.codexService.listSharedSessions({
           ...(project ? { projectSlug: project.slug } : {}),
           limit: 1,
-        })[0]?.id;
-      const view = id ? this.buildSessionView(id) : null;
+        }))[0]?.id;
+      const view = id && this.sessionInScope(ctx.chat.id, threadId, id) ? await this.buildSessionView(id) : null;
       if (!view) {
         await ctx.reply(id ? `Codex session not found: ${id}` : "No Codex sessions yet.");
         return;
@@ -2738,6 +2754,12 @@ export class TelegramBotService {
           return;
         }
 
+        if (["cx_more", "cx_stop", "cx_show"].includes(prefix) && arg1 &&
+            !this.sessionInScope(chatId, threadId, arg1)) {
+          await ctx.answerCallbackQuery({ text: "Codex session not found in this project." });
+          return;
+        }
+
         if (prefix === "cx_more" && arg1) {
           await ctx.answerCallbackQuery();
           await this.askForInput(
@@ -2754,14 +2776,14 @@ export class TelegramBotService {
 
         if (prefix === "cx_show" && arg1) {
           await ctx.answerCallbackQuery();
-          const view = this.buildSessionView(arg1);
+          const view = await this.buildSessionView(arg1);
           if (!view) await ctx.reply(`Codex session not found: ${arg1}`);
           else await this.sendMarkdown(chatId, view.text, view.keyboard, threadId);
           return;
         }
 
         if (prefix === "cx_stop" && arg1) {
-          const stopped = this.deps.codexService.cancelSession(arg1);
+          const stopped = await this.deps.codexService.cancelSession(arg1, arg2);
           await ctx.answerCallbackQuery({ text: stopped ? "Stopping Codex" : "Not running" });
           return;
         }
@@ -3699,7 +3721,7 @@ export class TelegramBotService {
     const reminders = this.deps.memoryService.reminders.list({ status: "open", limit: 8 });
     const goals = this.deps.memoryService.listGoals({ status: "active", limit: 8 });
     const unread = this.deps.emailService.listBriefingEmails();
-    const sessions = this.deps.codexService.listSessions({ limit: 5 });
+    const sessions = await this.deps.codexService.listSharedSessions({ limit: 5 });
 
     const text = [
       "### Toro Briefing",
@@ -3758,7 +3780,7 @@ export class TelegramBotService {
 
   private async sendSessionsList(chatId: number | string, threadId?: number): Promise<void> {
     const { project } = this.resolveContextScope(chatId, threadId);
-    const sessions = this.deps.codexService.listSessions({
+    const sessions = await this.deps.codexService.listSharedSessions({
       ...(project ? { projectSlug: project.slug } : {}),
       limit: 12,
     });

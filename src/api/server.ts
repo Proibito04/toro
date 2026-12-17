@@ -787,7 +787,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   app.get<{ Querystring: { projectSlug?: string; limit?: string } }>(
     "/api/codex/sessions",
     async (req) =>
-      deps.codexService.listSessions({
+      deps.codexService.listSharedSessions({
         projectSlug: req.query.projectSlug,
         limit: req.query.limit ? Number(req.query.limit) : 20,
       })
@@ -806,7 +806,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   }>("/api/codex/sessions", async (req) => deps.codexService.startSession(req.body));
 
   app.get<{ Params: { id: string } }>("/api/codex/sessions/:id", async (req) => {
-    const data = deps.codexService.getSessionWithRuns(req.params.id);
+    const data = await deps.codexService.getSessionWithRuns(req.params.id);
     if (!data) throw Object.assign(new Error("Codex session not found"), { statusCode: 404 });
     return data;
   });
@@ -822,7 +822,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   );
 
   app.post<{ Params: { id: string } }>("/api/codex/sessions/:id/cancel", async (req) => ({
-    cancelled: deps.codexService.cancelSession(req.params.id),
+    cancelled: await deps.codexService.cancelSession(req.params.id),
   }));
 
   // ---- Pending Actions / Permissions ----

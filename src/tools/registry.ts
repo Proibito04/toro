@@ -1948,14 +1948,14 @@ export class ToolRegistry {
         name: "list_codex_sessions",
         category: "codex",
         kind: "read",
-        description: "List recent Codex coding/command sessions across projects or host.",
+        description: "List recent Toro workers and Codex chats in registered project folders, including active threads.",
         shape: {
           project_slug: z.string().optional(),
           limit: z.number().int().min(1).max(50).optional(),
         },
         execute: async (args, ctx) =>
-          codexService.listSessions({
-            projectSlug: args.project_slug ?? ctx.projectScope?.slug,
+          codexService.listSharedSessions({
+            projectSlug: ctx.projectScope ? scopedCodexSlug(args.project_slug, ctx) : args.project_slug,
             limit: args.limit ?? 15,
           }),
       }),
@@ -1964,12 +1964,13 @@ export class ToolRegistry {
         name: "get_codex_session",
         category: "codex",
         kind: "read",
-        description: "Get full details and run history (including git diff summary) of a Codex session.",
+        description: "Read a Codex session's latest shared turns and its Toro run history with git summaries.",
         shape: {
           session_id: z.string().min(1),
         },
-        execute: async (args) => {
-          const data = codexService.getSessionWithRuns(args.session_id);
+        execute: async (args, ctx) => {
+          assertSessionInScope(codexService, args.session_id, ctx);
+          const data = await codexService.getSessionWithRuns(args.session_id);
           if (!data) throw new Error(`Codex session not found: ${args.session_id}`);
           return data;
         },
@@ -2187,7 +2188,7 @@ export class ToolRegistry {
         },
         execute: async (args, ctx) => {
           assertSessionInScope(codexService, args.session_id, ctx);
-          return { cancelled: codexService.cancelSession(args.session_id) };
+          return { cancelled: await codexService.cancelSession(args.session_id) };
         },
       }),
 

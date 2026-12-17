@@ -257,6 +257,7 @@ export const codexSessions = sqliteTable("codex_sessions", {
   projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
   cwd: text("cwd").notNull(),
   codexThreadId: text("codex_thread_id"),
+  backend: text("backend", { enum: ["exec", "app-server", "external"] }).notNull().default("exec"),
   title: text("title").notNull().default(""),
   status: text("status").notNull().default("idle"), // running | idle | completed | failed
   sandboxMode: text("sandbox_mode").notNull().default("danger-full-access"),

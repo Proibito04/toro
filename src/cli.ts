@@ -74,6 +74,13 @@ async function main() {
   );
 
   try {
+    if (group === "codex" && cmd === "share") {
+      const shared = await codexService.shareSessions(rest[0]);
+      console.table(shared);
+      console.log(`Linked ${shared.length} Toro session(s) to interactive Codex threads.`);
+      return;
+    }
+
     if (group === "whatsapp" && cmd === "login") {
       console.log("Scan this QR code from WhatsApp -> Linked Devices -> Link a Device:\n");
       await whatsappService.loginInteractive((qr) => {
@@ -485,6 +492,7 @@ async function main() {
         "  whatsapp chats                                  List your synced WhatsApp chats & groups",
         "  project add <slug> <path> [--worktree] [...]    Register a local coding project",
         "  project list                                    List registered projects",
+        "  codex share [session_id]                        Make saved Toro workers visible in Codex Remote",
         "  link <chat_id_or_wa_jid> <project_slug>         Link a Telegram/WhatsApp group to a project",
         "  email add --slug ... --email ... --imap-host ... --smtp-host ... --pass ...",
         "  email test <slug>                               Test IMAP & SMTP connectivity",

@@ -238,6 +238,7 @@ CREATE TABLE IF NOT EXISTS codex_sessions (
   project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
   cwd TEXT NOT NULL,
   codex_thread_id TEXT,
+  backend TEXT NOT NULL DEFAULT 'exec',
   title TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'idle',
   sandbox_mode TEXT NOT NULL DEFAULT 'danger-full-access',
@@ -497,5 +498,8 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   );
   if (!sessionCols.has("origin_json")) {
     sqlite.exec(`ALTER TABLE codex_sessions ADD COLUMN origin_json TEXT`);
+  }
+  if (!sessionCols.has("backend")) {
+    sqlite.exec(`ALTER TABLE codex_sessions ADD COLUMN backend TEXT NOT NULL DEFAULT 'exec'`);
   }
 }

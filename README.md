@@ -41,6 +41,18 @@ npm run cli -- telegram chats
 npm run cli -- link -1001234567890 toro --instructions "Flag bugs, feature requests, and deadlines"
 ```
 
+#### Use the same project chats in Toro and Codex Remote Control
+
+Use the same OS user and Codex home for Toro and the connected Codex host. With the local Codex daemon running, open a registered project in Toro with `/project <name>`.
+
+- **Start in Toro.** Send `/codex <prompt>` in the project topic. In Codex Remote, select the same host and folder and look for **Toro ·** in recent chats. You can follow the work while it runs and continue the thread in Codex.
+- **Start in Codex.** In Toro, use `/sessions` and tap a chat. **Refresh** reads the latest three turns, **Continue** sends the next instruction to an idle thread, and **Stop** interrupts the displayed turn. You can also use `/reply <session_id> <prompt>`. Handle Codex approval requests in Codex.
+- **Recover older Toro workers.** Run `npm run cli -- codex share` once, optionally followed by a Toro session ID. This creates interactive forks for saved, inactive `exec` workers and reconnects their existing Toro IDs. It keeps the original threads and never replays their prompts.
+
+Toro discovers chats for the current Codex account by matching registered project folders exactly. It caches the session link and title, reads recent turns on demand, and keeps a local run log for work requested through Toro. The Telegram bot accepts commands from the configured or remembered owner. The same shared sessions are available through the existing Codex API and MCP tools. Internal assistant calls, triage and monitored chat histories stay out of Codex's chat list.
+
+Toro uses the local Unix socket at `$CODEX_HOME/app-server-control/app-server-control.sock` (default home `~/.codex`). Set `CODEX_APP_SERVER_SOCKET` to a custom socket path or `off` to disable the connection. When the daemon is unavailable, new jobs fall back to `codex exec` and can be linked later with `codex share`. Shared sessions require the daemon to continue. Jobs that request a managed worktree use the CLI and appear in Codex after completion when the daemon is available.
+
 #### Chat monitoring (continuous Smart Triage)
 New messages of a monitored chat are saved in `messages` and stack up for 5 minutes (`TRIAGE_WINDOW_MS`, a fixed window from the first message, persisted in `triage_queue` so restarts lose nothing). The window is then evaluated against the project context (root path, description, chat triage instructions, recent Codex sessions, project memories/goals/reminders). Each chat↔project link has its own window and its own context: chats are never mixed. When someone tags you in a monitored chat, its check is brought forward to `ATTENTION_BURST_MS` (5 minutes by default). You are notified only when a message needs your answer; proposed memories, reminders or Codex tasks are attached to that notification. Every check is logged in `triage_runs` (verdict `silent` = useful, but nothing for you to answer).
 
@@ -96,7 +108,7 @@ Toro uses Telegram's private-chat subtopics (**Threaded Mode** — auto-configur
   - Folders under `TORO_PROJECTS_DIRS` (default `~/projects`) are found by name and registered on the fly; `/project <name> <path>` registers any other folder.
   - Each project has its own chat history. Every turn gets the project's git state, file layout, README/AGENTS.md excerpts, project memories, linked chats and Codex workers, and the brain runs read-only inside the project folder so it can read the code before answering.
   - Codex workers are pinned to that project (other projects and their sessions are refused) and their progress is shown live in the chat. `/codex <prompt>` also targets the active project.
-  - Photos and files you send are saved to `data/attachments/<project>/`. With a caption they go straight to the brain; without one they wait for your next message. Workers receive images via `codex exec --image` and other files by path.
+  - Photos and files you send are saved to `data/attachments/<project>/`. With a caption they go straight to the brain. Without one they wait for your next message. Workers receive images as visual inputs and other files by path.
 
 ### Reminders (TODOs)
 A reminder is a TODO: a title, an optional due time (Toro pings you on Telegram when it is due), a list, and where it came from. The same `ReminderService` is behind the Telegram buttons, the REST API and the tools, so every path behaves the same and every change shows everywhere at once.

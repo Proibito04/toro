@@ -21,6 +21,7 @@ function sessionRow(overrides: Partial<CodexSessionRow> = {}): CodexSessionRow {
     projectId: null,
     cwd: os.tmpdir(),
     codexThreadId: "thread-1",
+    backend: "exec",
     title: "Verifiche",
     status: "running",
     sandboxMode: "danger-full-access",

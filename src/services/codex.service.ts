@@ -1,8 +1,8 @@
-import { spawn, execFile, type ChildProcess } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import {
@@ -20,6 +20,7 @@ import {
   validateAttachmentPaths,
 } from "./attachment.service.js";
 import type { ConversationService } from "./conversation.service.js";
+import { CodexAppServer, type CodexThread, type TurnSummary } from "./codex-app-server.js";
 import type { JobHandle, JobTrackerService } from "./job-tracker.service.js";
 import type { Logger } from "../utils/logger.js";
 
@@ -48,7 +49,7 @@ export interface StartCodexSessionInput {
   sandboxMode?: CodexSandboxMode;
   useWorktree?: boolean;
   model?: string;
-  /** Files to hand to Codex: images go through `--image`, every path is listed in the prompt. */
+  /** Images are sent as visual inputs. All attachments are listed by path in the prompt. */
   attachments?: string[];
   onProgress?: (update: string) => void;
   /** The chat request this work answers (stored on the session as JSON) */
@@ -134,7 +135,7 @@ function summarizeEvent(event: Record<string, unknown>): string | null {
 }
 
 export class CodexService {
-  private readonly activeProcesses = new Map<string, ChildProcess>();
+  private readonly activeRuns = new Map<string, AbortController>();
   private onProjectWorked: ((projectId: string) => void) | null = null;
 
   constructor(
@@ -221,86 +222,217 @@ export class CodexService {
 
   // ---- Sessions & Runs ----
 
-  listSessions(filter?: { projectSlug?: string; limit?: number }): Array<
-    CodexSessionRow & { projectSlug: string | null }
-  > {
-    const limit = filter?.limit ?? 20;
-    let projectId: string | undefined;
-    if (filter?.projectSlug) {
-      const p = this.getProjectBySlug(filter.projectSlug);
-      if (!p) return [];
-      projectId = p.id;
+  private async connect(): Promise<CodexAppServer | null> {
+    const socket = this.config.resolvedCodexSocket;
+    if (!socket || !fs.existsSync(socket)) return null;
+    try {
+      return await CodexAppServer.connect(socket);
+    } catch (err) {
+      this.logger.warn({ err }, "Could not connect to the local Codex daemon");
+      return null;
     }
+  }
 
-    const rows = projectId
-      ? this.database.db
-          .select()
-          .from(codexSessions)
-          .where(eq(codexSessions.projectId, projectId))
-          .orderBy(desc(codexSessions.updatedAt))
-          .limit(limit)
-          .all()
-      : this.database.db
-          .select()
-          .from(codexSessions)
-          .orderBy(desc(codexSessions.updatedAt))
-          .limit(limit)
-          .all();
+  /** Convert only Toro's idle exec sessions. Codex retains the source of a resumed
+   * thread, so use an interactive fork and keep the original history intact. */
+  async shareSessions(sessionId?: string) {
+    const server = await this.connect();
+    if (!server) throw new Error("The local Codex app server is unavailable");
+    const shared: Array<{ sessionId: string; original: string; threadId: string }> = [];
+    try {
+      const candidates = this.database.db.select().from(codexSessions)
+        .where(and(eq(codexSessions.backend, "exec"), ne(codexSessions.status, "running"),
+          sessionId ? eq(codexSessions.id, sessionId) : undefined))
+        .orderBy(codexSessions.updatedAt).all();
+      for (const row of candidates) {
+        const original = row.codexThreadId;
+        if (!original) continue;
+        const [source] = await server.list({ includedThreadIds: [original], limit: 1, exec: true });
+        if (source?.id !== original || source.source !== "exec" || source.status.type === "active") continue;
+        const cwd = source.cwd;
+        if (cwd !== (row.worktreePath ?? row.cwd)) {
+          // Some CLI releases only record the managed checkout in the thread metadata.
+          if (!row.useWorktree || row.worktreePath || !await this.sameRepository(row.cwd, cwd)) continue;
+        }
+        const fork = await server.fork(original);
+        if (fork.forkedFromId !== original || !await server.lookup(fork.id, cwd)) {
+          throw new Error(`Fork ${fork.id} was not visible in Codex for ${row.id}`);
+        }
+        const changed = this.database.db.update(codexSessions)
+          .set({ backend: "app-server", codexThreadId: fork.id, worktreePath: cwd !== row.cwd ? cwd : null })
+          .where(and(eq(codexSessions.id, row.id), eq(codexSessions.codexThreadId, original),
+            ne(codexSessions.status, "running"))).run();
+        if (!changed.changes) throw new Error(`Session changed during import: ${row.id}`);
+        shared.push({ sessionId: row.id, original, threadId: fork.id });
+        await server.rename(fork.id, row.title).catch((err) =>
+          this.logger.warn({ err, threadId: fork.id }, "Could not name Codex thread"));
+      }
+      return shared;
+    } finally {
+      server.close();
+    }
+  }
 
+  /** Local history remains usable without the daemon. External metadata is only
+   * returned after confirming visibility for the current Codex account. */
+  listSessions(filter?: { projectSlug?: string; limit?: number }) {
+    const project = filter?.projectSlug ? this.getProjectBySlug(filter.projectSlug) : null;
+    if (filter?.projectSlug && !project) return [];
     const projectMap = new Map(this.listProjects().map((p) => [p.id, p.slug]));
-    return rows.map((r) => ({
-      ...r,
-      projectSlug: r.projectId ? (projectMap.get(r.projectId) ?? null) : "host",
-    }));
+    return this.database.db.select().from(codexSessions)
+      .where(and(ne(codexSessions.backend, "external"),
+        project ? eq(codexSessions.projectId, project.id) : undefined))
+      .orderBy(desc(codexSessions.updatedAt))
+      .limit(filter?.limit ?? 20).all()
+      .map((row) => ({
+        ...row,
+        projectSlug: row.projectId ? (projectMap.get(row.projectId) ?? null) : "host",
+      }));
+  }
+
+  private liveSession(row: CodexSessionRow, thread: CodexThread): CodexSessionRow {
+    const status = thread.status.type === "active" || this.activeRuns.has(row.id)
+      ? "running"
+      : thread.status.type === "systemError" ? "failed" : "idle";
+    return {
+      ...row,
+      status,
+      title: thread.name || row.title,
+      // The local run log may predate a follow-up made directly in Codex.
+      ...(thread.updatedAt > Math.floor(Date.parse(row.updatedAt) / 1000)
+        ? { lastPrompt: "", lastResponse: "" } : {}),
+      updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
+    };
+  }
+
+  /** Match exact project roots. Cache just enough metadata for Toro IDs, approvals
+   * and project scoping. Read the actual conversation on demand from Codex. */
+  async listSharedSessions(filter?: { projectSlug?: string; limit?: number }) {
+    const limit = Math.min(100, Math.max(1, filter?.limit || 20));
+    const local = this.listSessions({ ...filter, limit });
+    const registered = this.listProjects();
+    const slug = filter?.projectSlug?.trim().toLowerCase();
+    const scope = slug ? registered.find((p) => p.slug === slug) : undefined;
+    if (filter?.projectSlug && !scope) return [];
+    const roots = new Map((scope ? [scope] : registered).map((p) => [p.rootPath, p]));
+    const server = await this.connect();
+    if (!server) return local;
+    try {
+      const byId = new Map<string, CodexThread>();
+      if (roots.size) {
+        const threads = await server.list({ cwd: [...roots.keys()], limit });
+        for (const t of threads) if (roots.has(t.cwd)) byId.set(t.id, t);
+      }
+      // Include Toro's host sessions, subdirectories and managed worktrees.
+      const extra = local.flatMap((s) =>
+        s.backend === "app-server" && s.codexThreadId && !byId.has(s.codexThreadId)
+          ? [s.codexThreadId] : []);
+      if (extra.length) {
+        const threads = await server.list({ includedThreadIds: extra, limit: extra.length });
+        for (const t of threads) if (extra.includes(t.id)) byId.set(t.id, t);
+      }
+
+      const result = local.filter((s) => s.backend === "exec" || !s.codexThreadId || this.activeRuns.has(s.id));
+      for (const thread of byId.values()) {
+        const project = roots.get(thread.cwd);
+        let row = this.database.db.select().from(codexSessions)
+          .where(eq(codexSessions.codexThreadId, thread.id)).get();
+        if (!row && project) {
+          row = this.database.db.insert(codexSessions).values({
+            id: newId("cdx"), projectId: project.id, cwd: thread.cwd, backend: "external",
+            codexThreadId: thread.id, sandboxMode: "inherit",
+            title: thread.name || thread.preview.replace(/\s+/g, " ").slice(0, 100) || "Codex",
+            createdAt: new Date(thread.createdAt * 1000).toISOString(),
+            updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
+          }).returning().get();
+        }
+        if (!row || (row.worktreePath ?? row.cwd) !== thread.cwd) continue;
+        if (row.backend === "external" && (!project || row.projectId !== project.id)) continue;
+        // A host job run at a registered root belongs in the same folder as it
+        // does in Codex, even if it originally had no project slug in Toro.
+        if (row.backend === "app-server" && !row.projectId && project) row.projectId = project.id;
+        if (scope && row.projectId !== scope.id) continue;
+        if (result.some((s) => s.id === row.id)) continue;
+        const projectSlug = row.projectId ? registered.find((p) => p.id === row.projectId)?.slug ?? null : "host";
+        result.push({ ...this.liveSession(row, thread), projectSlug });
+      }
+      return result.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit);
+    } catch (err) {
+      this.logger.warn({ err }, "Could not read Codex project threads");
+      return local;
+    } finally {
+      server.close();
+    }
   }
 
   getSession(sessionId: string): CodexSessionRow | null {
-    return (
-      this.database.db.select().from(codexSessions).where(eq(codexSessions.id, sessionId)).get() ??
-      null
-    );
+    const row = this.database.db.select().from(codexSessions).where(eq(codexSessions.id, sessionId)).get();
+    if (row?.backend === "app-server" && !row.projectId) {
+      row.projectId = this.listProjects().find((p) => p.rootPath === (row.worktreePath ?? row.cwd))?.id ?? null;
+    }
+    return row ?? null;
   }
 
-  getSessionWithRuns(sessionId: string): {
+  private async visibleThread(server: CodexAppServer, session: CodexSessionRow) {
+    if (!session.codexThreadId) return null;
+    const cwd = session.worktreePath ?? session.cwd;
+    if (session.backend === "external" &&
+        (!session.projectId || this.getProjectById(session.projectId)?.rootPath !== cwd)) return null;
+    return server.lookup(session.codexThreadId, cwd);
+  }
+
+  async getSessionWithRuns(sessionId: string): Promise<{
     session: CodexSessionRow;
     project: ProjectRow | null;
     runs: CodexRunRow[];
-  } | null {
-    const session = this.getSession(sessionId);
+    turns: TurnSummary[];
+  } | null> {
+    let session = this.getSession(sessionId);
     if (!session) return null;
     const project = session.projectId ? this.getProjectById(session.projectId) : null;
-    const runs = this.database.db
-      .select()
-      .from(codexRuns)
-      .where(eq(codexRuns.sessionId, session.id))
-      .orderBy(desc(codexRuns.startedAt))
-      .all();
-    return { session, project, runs };
+    const runs = this.database.db.select().from(codexRuns)
+      .where(eq(codexRuns.sessionId, session.id)).orderBy(desc(codexRuns.startedAt)).all();
+    const turns: TurnSummary[] = [];
+    if (session.backend !== "exec" && session.codexThreadId) {
+      const server = await this.connect();
+      try {
+        if (server) {
+          const thread = await this.visibleThread(server, session);
+          if (!thread) return null;
+          session = this.liveSession(session, thread);
+          turns.push(...await server.recentTurns(thread.id));
+          if (turns[0]) {
+            session.lastPrompt = turns[0].prompt;
+            session.lastResponse = turns[0].responseText;
+          }
+        } else if (session.backend === "external") return null;
+      } finally {
+        server?.close();
+      }
+    }
+    return { session, project, runs, turns };
   }
 
-  cancelSession(sessionId: string): boolean {
-    const proc = this.activeProcesses.get(sessionId);
-    if (!proc) return false;
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
+  async cancelSession(sessionId: string, expectedTurnId?: string): Promise<boolean> {
+    const controller = this.activeRuns.get(sessionId);
+    if (controller && !expectedTurnId) {
+      controller.abort(new Error("Codex cancelled"));
+      return true;
     }
-    const forceKill = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }, 4000);
-    forceKill.unref?.();
-    this.activeProcesses.delete(sessionId);
-    this.database.db
-      .update(codexSessions)
-      .set({ status: "idle", updatedAt: nowIso() })
-      .where(eq(codexSessions.id, sessionId))
-      .run();
-    return true;
+    const session = this.getSession(sessionId);
+    if (!session || session.backend === "exec") return false;
+    const server = await this.connect();
+    if (!server) return false;
+    try {
+      const thread = await this.visibleThread(server, session);
+      if (thread?.status.type !== "active") return false;
+      const [turn] = await server.recentTurns(thread.id, 1);
+      if (turn?.status !== "inProgress" || (expectedTurnId && turn.id !== expectedTurnId)) return false;
+      await server.interrupt(thread.id, turn.id);
+      return true;
+    } finally {
+      server.close();
+    }
   }
 
   async startSession(input: StartCodexSessionInput): Promise<CodexExecutionResult> {
@@ -343,6 +475,7 @@ export class CodexService {
       projectId: project?.id ?? null,
       cwd,
       codexThreadId: null,
+      backend: "exec",
       title: input.title ?? input.prompt.slice(0, 80),
       status: "running",
       sandboxMode,
@@ -359,86 +492,79 @@ export class CodexService {
     this.database.db.insert(codexSessions).values(sessionRow).run();
     input.onSessionCreated?.(sessionRow);
 
-    // Images go right after the subcommand: `--image` takes several values, and the next
-    // flag ends the list (otherwise it would swallow the trailing "-" stdin marker).
-    const args = ["exec", ...imageArgs(attachments), "--json", "-C", cwd];
-    if (this.config.CODEX_BYPASS_SANDBOX) {
-      args.push("--dangerously-bypass-approvals-and-sandbox");
-    } else {
-      args.push("-s", sandboxMode);
-    }
-    if (useWorktree) {
-      args.push("--worktree");
-    }
-    if (!isGitRepo) {
-      args.push("--skip-git-repo-check");
-    }
-    const model = input.model ?? this.config.CODEX_WORK_MODEL;
-    if (model) {
-      args.push("-m", model);
-    }
-    args.push("-");
-
-    return this.executeCodexRun({
-      session: sessionRow,
-      args,
-      prompt,
-      cwd,
-      isGitRepo,
-      onProgress: input.onProgress,
-    });
+    return this.runSession(sessionRow, prompt, attachments, isGitRepo, input);
   }
 
   async continueSession(input: ContinueCodexSessionInput): Promise<CodexExecutionResult> {
     const session = this.getSession(input.sessionId);
-    if (!session) {
-      throw new Error(`Codex session not found: ${input.sessionId}`);
-    }
-    if (this.activeProcesses.has(session.id)) {
-      throw new Error(`Codex session ${session.id} is already running`);
-    }
+    if (!session) throw new Error(`Codex session not found: ${input.sessionId}`);
     if (!session.codexThreadId) {
-      throw new Error(
-        `Codex session ${session.id} has no recorded codex_thread_id and cannot be resumed`
-      );
+      throw new Error(`Codex session ${session.id} has no recorded codex_thread_id and cannot be resumed`);
     }
 
     const attachments = validateAttachmentPaths(input.attachments);
     const prompt = `${input.prompt}${describeAttachmentsForPrompt(attachments)}`;
+    const isGitRepo = await this.isInsideGitRepo(session.worktreePath ?? session.cwd);
+    return this.runSession(session, prompt, attachments, isGitRepo, input);
+  }
 
-    const isGitRepo = await this.isInsideGitRepo(session.cwd);
-    const args = ["exec", "resume", session.codexThreadId, ...imageArgs(attachments), "--json"];
-    if (this.config.CODEX_BYPASS_SANDBOX) {
-      args.push("--dangerously-bypass-approvals-and-sandbox");
-    }
-    if (!isGitRepo) {
-      args.push("--skip-git-repo-check");
-    }
-    const model = input.model ?? this.config.CODEX_WORK_MODEL;
-    if (model) {
-      args.push("-m", model);
-    }
-    args.push("-");
+  private async runSession(
+    session: CodexSessionRow,
+    prompt: string,
+    attachments: string[],
+    isGitRepo: boolean,
+    input: StartCodexSessionInput | ContinueCodexSessionInput
+  ) {
+    const busy = () => new Error(`Codex session ${session.id} is already running`);
+    if (this.activeRuns.has(session.id)) throw busy();
+    const controller = new AbortController();
+    this.activeRuns.set(session.id, controller);
+    const cwd = session.worktreePath ?? session.cwd;
+    const model = input.model ?? (session.backend === "external" ? undefined : this.config.CODEX_WORK_MODEL);
+    let server: CodexAppServer | null = null;
+    try {
+      // Only a new job can fall back to exec. Never replay a submitted prompt on a
+      // second backend or try to take over the daemon's thread writer lock.
+      if (session.backend !== "exec" || (!session.codexThreadId && !session.useWorktree)) {
+        server = await this.connect();
+      }
+      if (session.codexThreadId) {
+        if (session.backend !== "exec") {
+          if (!server) throw new Error("Reconnect the local Codex app server to continue this thread");
+          const live = await this.visibleThread(server, session);
+          if (!live) throw new Error("Codex thread is unavailable in this project or account");
+          if (live.status.type === "active") throw busy();
+        }
+        this.database.db.update(codexSessions)
+          .set({ status: "running", lastPrompt: prompt, updatedAt: nowIso() })
+          .where(eq(codexSessions.id, session.id)).run();
+      }
 
-    this.database.db
-      .update(codexSessions)
-      .set({ status: "running", lastPrompt: prompt, updatedAt: nowIso() })
-      .where(eq(codexSessions.id, session.id))
-      .run();
-
-    return this.executeCodexRun({
-      session: this.getSession(session.id)!,
-      args,
-      prompt,
-      cwd: session.worktreePath ?? session.cwd,
-      isGitRepo,
-      onProgress: input.onProgress,
-    });
+      const result = await this.executeCodexRun({
+        session, server, controller, attachments, model, prompt, cwd, isGitRepo,
+        onProgress: input.onProgress,
+      });
+      // Only the CLI can provision a managed worktree. Once its writer exits,
+      // make the completed history available for follow-ups from both clients.
+      if (!server && session.useWorktree && result.session.codexThreadId &&
+          this.config.resolvedCodexSocket && fs.existsSync(this.config.resolvedCodexSocket)) {
+        await this.shareSessions(session.id).catch((err) =>
+          this.logger.warn({ err, sessionId: session.id }, "Could not share Codex worktree session"));
+        result.session = this.getSession(session.id)!;
+      }
+      return result;
+    } finally {
+      server?.close();
+      this.activeRuns.delete(session.id);
+    }
   }
 
   private async executeCodexRun(params: {
     session: CodexSessionRow;
-    args: string[];
+    server: CodexAppServer | null;
+    controller: AbortController;
+    attachments: string[];
+    model?: string;
     prompt: string;
     cwd: string;
     isGitRepo: boolean;
@@ -474,8 +600,8 @@ export class CodexService {
       .run();
 
     this.logger.info(
-      { sessionId: params.session.id, bin: this.config.CODEX_BIN, args: params.args },
-      "Spawning Codex CLI run"
+      { sessionId: params.session.id, backend: params.server ? "app-server" : "exec" },
+      "Starting Codex run"
     );
 
     const parsed: ParsedCodexJsonl = {
@@ -494,7 +620,7 @@ export class CodexService {
       phase: "Starting Codex worker…",
       meta: { projectSlug, sessionId: params.session.id },
       cancel: () => {
-        this.cancelSession(params.session.id);
+        params.controller.abort(new Error("Codex cancelled"));
       },
     });
 
@@ -510,92 +636,64 @@ export class CodexService {
     const stderrChunks: string[] = [];
     const fallbackStdoutLines: string[] = [];
 
-    let exitCode: number;
+    const { session, server, controller, model, cwd } = params;
+    const { signal } = controller;
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`Codex timed out after ${this.config.CODEX_TIMEOUT_MS}ms`));
+    }, this.config.CODEX_TIMEOUT_MS);
+    let exitCode = 1;
     try {
-      exitCode = await new Promise<number>((resolve, reject) => {
-        const child = spawn(this.config.CODEX_BIN, params.args, {
-          cwd: params.cwd,
-          env: process.env,
-          stdio: ["pipe", "pipe", "pipe"],
+      signal.throwIfAborted();
+      if (server) {
+        const thread = await server.open({
+          threadId: session.codexThreadId ?? undefined,
+          cwd, model,
+          // A Codex-created chat retains its own settings, including approvals.
+          sandbox: session.backend === "external" ? undefined
+            : this.config.CODEX_BYPASS_SANDBOX ? "danger-full-access" : session.sandboxMode,
         });
-
-        this.activeProcesses.set(params.session.id, child);
-        let settled = false;
-        let killTimer: NodeJS.Timeout | null = null;
-
-        const timer = setTimeout(() => {
-          stderrChunks.push(`Timed out after ${this.config.CODEX_TIMEOUT_MS}ms`);
-          try {
-            child.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
-          killTimer = setTimeout(() => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-            if (!settled) {
-              settled = true;
-              this.activeProcesses.delete(params.session.id);
-              resolve(1);
-            }
-          }, 4000);
-          killTimer.unref?.();
-        }, this.config.CODEX_TIMEOUT_MS);
-
-        const cleanup = () => {
-          clearTimeout(timer);
-          if (killTimer) {
-            clearTimeout(killTimer);
-            killTimer = null;
-          }
-        };
-
-        let stdoutBuffer = "";
-        child.stdout.setEncoding("utf8");
-        child.stdout.on("data", (chunk: string) => {
-          stdoutBuffer += chunk;
-          let idx: number;
-          while ((idx = stdoutBuffer.indexOf("\n")) !== -1) {
-            const line = stdoutBuffer.slice(0, idx).trim();
-            stdoutBuffer = stdoutBuffer.slice(idx + 1);
-            if (!line) continue;
-            this.handleJsonlLine(line, parsed, fallbackStdoutLines, reportProgress);
-          }
+        if (thread.status.type === "active") throw new Error("Codex thread is already active");
+        if (thread.cwd !== cwd || (session.codexThreadId && session.codexThreadId !== thread.id)) {
+          throw new Error("Codex opened a different thread or project");
+        }
+        parsed.threadId = thread.id;
+        parsed.eventsSummary.push(`thread.started (${thread.id})`);
+        if (!session.codexThreadId) {
+          this.database.db.update(codexSessions)
+            .set({ backend: "app-server", codexThreadId: thread.id })
+            .where(eq(codexSessions.id, session.id)).run();
+          await server.rename(thread.id, session.title).catch((err) =>
+            this.logger.warn({ err, threadId: thread.id }, "Could not name Codex thread"));
+        }
+        parsed.lastAssistantMessage = await server.runTurn({
+          threadId: thread.id, prompt: params.prompt, images: splitAttachmentPaths(params.attachments).images,
+          signal, model,
+          onProgress: (update) => {
+            parsed.eventsSummary.push(update);
+            reportProgress(update);
+          },
         });
-
-        child.stderr.setEncoding("utf8");
-        child.stderr.on("data", (chunk: string) => {
-          stderrChunks.push(chunk);
-        });
-
-        child.on("error", (err) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          this.activeProcesses.delete(params.session.id);
-          reject(err);
-        });
-
-        child.on("close", (code) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          this.activeProcesses.delete(params.session.id);
-          if (stdoutBuffer.trim()) {
-            this.handleJsonlLine(stdoutBuffer.trim(), parsed, fallbackStdoutLines, reportProgress);
-          }
-          resolve(code ?? 1);
-        });
-
-        child.stdin.write(params.prompt);
-        child.stdin.end();
-      });
+        parsed.eventsSummary.push("turn.completed");
+        exitCode = 0;
+      } else {
+        const args = session.codexThreadId
+          ? ["exec", "resume", session.codexThreadId, ...imageArgs(params.attachments), "--json"]
+          : ["exec", ...imageArgs(params.attachments), "--json", "-C", cwd];
+        if (this.config.CODEX_BYPASS_SANDBOX) args.push("--dangerously-bypass-approvals-and-sandbox");
+        else if (!session.codexThreadId) args.push("-s", session.sandboxMode);
+        if (!session.codexThreadId && session.useWorktree) args.push("--worktree");
+        if (!params.isGitRepo) args.push("--skip-git-repo-check");
+        if (model) args.push("-m", model);
+        args.push("-");
+        exitCode = await this.runCli(args, cwd, params.prompt, signal, stderrChunks, (line) =>
+          this.handleJsonlLine(line, parsed, fallbackStdoutLines, reportProgress));
+      }
     } catch (err) {
-      job?.fail(err instanceof Error ? err.message : String(err));
-      throw err;
+      const error = signal.aborted ? signal.reason : err;
+      stderrChunks.push(error instanceof Error ? error.message : String(error));
+      parsed.eventsSummary.push(`error: ${stderrChunks.at(-1)}`);
+    } finally {
+      clearTimeout(timer);
     }
 
     const durationMs = Date.now() - startedMs;
@@ -672,6 +770,47 @@ export class CodexService {
     };
   }
 
+  private runCli(
+    args: string[], cwd: string, prompt: string, signal: AbortSignal,
+    stderr: string[], onLine: (line: string) => void
+  ): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.config.CODEX_BIN, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
+      let killTimer: NodeJS.Timeout | undefined;
+      const stop = () => {
+        child.kill("SIGTERM");
+        killTimer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(signal.reason);
+        }, 4000);
+      };
+      signal.addEventListener("abort", stop, { once: true });
+      let buffer = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        buffer += chunk;
+        let idx;
+        while ((idx = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (line) onLine(line);
+        }
+      });
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => stderr.push(chunk));
+      child.once("error", reject);
+      child.stdin.on("error", reject);
+      child.once("close", (code) => {
+        clearTimeout(killTimer);
+        signal.removeEventListener("abort", stop);
+        if (buffer.trim()) onLine(buffer.trim());
+        if (signal.aborted) reject(signal.reason);
+        else resolve(code ?? 1);
+      });
+      child.stdin.end(prompt);
+    });
+  }
+
   private handleJsonlLine(
     line: string,
     parsed: ParsedCodexJsonl,
@@ -706,6 +845,18 @@ export class CodexService {
       }
     } catch {
       fallbackLines.push(line);
+    }
+  }
+
+  private async sameRepository(a: string, b: string): Promise<boolean> {
+    const commonDir = async (cwd: string) => {
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
+      return fs.realpathSync(stdout.trim());
+    };
+    try {
+      return await commonDir(a) === await commonDir(b);
+    } catch {
+      return false;
     }
   }
 

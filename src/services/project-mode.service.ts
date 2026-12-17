@@ -289,7 +289,7 @@ export class ProjectModeService {
     opts: { waitingAttachments?: number } = {}
   ): Promise<ProjectStatusSnapshot> {
     const git = await this.getGitSnapshot(project.rootPath);
-    const allRecent = this.deps.codexService.listSessions({ projectSlug: project.slug, limit: 10 });
+    const allRecent = await this.deps.codexService.listSharedSessions({ projectSlug: project.slug, limit: 10 });
     const runningWorkers = allRecent.filter((s) => s.status === "running").length;
     const links = this.deps.conversationService
       .listProjectLinks()
@@ -365,7 +365,7 @@ export class ProjectModeService {
       lines.push(`Linked chats: ${snapshot.linkedChats.join(", ")}`);
     }
     if (snapshot.recentSessions.length > 0) {
-      lines.push("", "Recent Codex workers:");
+      lines.push("", "Recent Codex sessions");
       for (const s of snapshot.recentSessions) lines.push(`- \`${s.id}\` (${s.status}) ${s.title}`);
     }
     lines.push(
@@ -417,7 +417,7 @@ export class ProjectModeService {
       this.deps.memoryService.buildContextDigest(opts.query, project.id) || "(nothing saved yet)"
     );
 
-    const sessions = this.deps.codexService.listSessions({ projectSlug: project.slug, limit: 6 });
+    const sessions = await this.deps.codexService.listSharedSessions({ projectSlug: project.slug, limit: 6 });
     sections.push("", "=== CODEX WORKERS ON THIS PROJECT (newest first) ===");
     if (sessions.length === 0) {
       sections.push("- (none yet)");
