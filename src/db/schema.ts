@@ -17,7 +17,11 @@ export const conversations = sqliteTable(
     username: text("username"),
     triageEnabled: integer("triage_enabled", { mode: "boolean" }).notNull().default(false),
     lastSyncedMsgId: text("last_synced_msg_id"),
+    /** Rolling context of the chat, written by chat-context.service.ts */
     summary: text("summary"),
+    /** sentAt of the newest message the summary covers */
+    summaryUntil: text("summary_until"),
+    summaryUpdatedAt: text("summary_updated_at"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
@@ -85,13 +89,44 @@ export const triageRuns = sqliteTable("triage_runs", {
     .notNull()
     .references(() => projectLinks.id, { onDelete: "cascade" }),
   messageCount: integer("message_count").notNull(),
-  verdict: text("verdict").notNull(), // ignore | notify_only | propose_actions | error
+  verdict: text("verdict").notNull(), // ignore | silent | notify_only | propose_actions | error
   summary: text("summary").notNull().default(""),
   reason: text("reason").notNull().default(""),
   groupId: text("group_id"),
   windowStartedAt: text("window_started_at").notNull(),
   createdAt: text("created_at").notNull(),
 });
+
+export const attentionItems = sqliteTable("attention_items", {
+  id: text("id").primaryKey(),
+  conversationId: text("conversation_id")
+    .notNull()
+    .references(() => conversations.id, { onDelete: "cascade" }),
+  messageId: text("message_id").references(() => messages.id, { onDelete: "set null" }),
+  status: text("status").notNull(), // pending | open | answered | ignored | dismissed | done
+  reason: text("reason").notNull(), // vip | mention | question | monitored
+  summary: text("summary").notNull().default(""),
+  /** sentAt of the oldest message still waiting for Edoardo: follow-ups count from here */
+  firstMessageAt: text("first_message_at").notNull(),
+  /** pending: when the collection window closes; open: when the next follow-up is due */
+  dueAt: text("due_at"),
+  followupsSent: integer("followups_sent").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const chatExclusions = sqliteTable(
+  "chat_exclusions",
+  {
+    id: text("id").primaryKey(),
+    source: text("source").notNull(), // telegram_user | whatsapp
+    externalId: text("external_id").notNull(),
+    title: text("title").notNull().default(""),
+    chatType: text("chat_type").notNull().default(""),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [uniqueIndex("chat_exclusions_ext_idx").on(table.source, table.externalId)]
+);
 
 export const linkRequests = sqliteTable("link_requests", {
   id: text("id").primaryKey(),
@@ -219,6 +254,8 @@ export const codexSessions = sqliteTable("codex_sessions", {
   conversationId: text("conversation_id").references(() => conversations.id, {
     onDelete: "set null",
   }),
+  /** JSON CodexOrigin: the chat message that asked for this work (codex-handoff.ts) */
+  originJson: text("origin_json"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
@@ -255,6 +292,27 @@ export const pendingActions = sqliteTable("pending_actions", {
   resultJson: text("result_json"),
   createdAt: text("created_at").notNull(),
 });
+
+export const telegramTopics = sqliteTable(
+  "telegram_topics",
+  {
+    id: text("id").primaryKey(),
+    chatId: text("chat_id").notNull(),
+    /** Stable key per chat: "reminders" or "project:<slug>" */
+    topicKey: text("topic_key").notNull(),
+    kind: text("kind").notNull(), // reminders | project
+    projectSlug: text("project_slug"),
+    threadId: integer("thread_id").notNull(),
+    name: text("name").notNull(),
+    pinnedMessageId: integer("pinned_message_id"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("telegram_topics_chat_key_idx").on(table.chatId, table.topicKey),
+    uniqueIndex("telegram_topics_chat_thread_idx").on(table.chatId, table.threadId),
+  ]
+);
 
 export const oauthClients = sqliteTable("oauth_clients", {
   clientId: text("client_id").primaryKey(),
@@ -311,3 +369,6 @@ export type CodexSessionRow = typeof codexSessions.$inferSelect;
 export type CodexRunRow = typeof codexRuns.$inferSelect;
 export type PendingActionRow = typeof pendingActions.$inferSelect;
 export type TriageRunRow = typeof triageRuns.$inferSelect;
+export type AttentionItemRow = typeof attentionItems.$inferSelect;
+export type ChatExclusionRow = typeof chatExclusions.$inferSelect;
+export type TelegramTopicRow = typeof telegramTopics.$inferSelect;

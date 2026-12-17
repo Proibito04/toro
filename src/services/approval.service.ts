@@ -89,6 +89,16 @@ export class ApprovalService {
     return groupId;
   }
 
+  /** Change a proposal before it is approved (e.g. Edoardo edits the Codex prompt or the reply). */
+  updatePendingAction(id: string, payload: Record<string, unknown>, previewText: string): PendingActionRow | null {
+    const action = this.getAction(id);
+    if (!action || action.status !== "pending") return null;
+    this.database.sqlite
+      .prepare(`UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ? AND status = 'pending'`)
+      .run(JSON.stringify(payload), previewText, id);
+    return this.getAction(id);
+  }
+
   getAction(id: string): PendingActionRow | null {
     return this.database.db.select().from(pendingActions).where(eq(pendingActions.id, id)).get() ?? null;
   }

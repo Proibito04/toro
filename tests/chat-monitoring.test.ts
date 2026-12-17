@@ -36,6 +36,8 @@ function setup(database: ToroDatabase, decision?: Record<string, unknown>) {
           reason: "Release date decided",
           summary: "Il team ha fissato il rilascio a venerdì.",
           proposals: [],
+          needs_reply: true,
+          reply_message_number: 1,
         }
       );
     }) as unknown as AiProvider["completeStructured"],
@@ -239,6 +241,8 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
       verdict: "propose_actions",
       reason: "Bug report",
       summary: "Marco segnala un crash al login.",
+      needs_reply: true,
+      reply_message_number: 1,
       proposals: [
         {
           type: "start_codex_session",

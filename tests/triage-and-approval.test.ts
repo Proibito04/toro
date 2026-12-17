@@ -69,6 +69,8 @@ describe("Smart Triage & Permission Queue", () => {
         verdict: "propose_actions",
         reason: "Bug report with deadline",
         summary: "Marco reported checkout crashes on empty cart and needs a fix before Friday.",
+        needs_reply: true,
+        reply_message_number: 1,
         proposals: [
           {
             type: "save_memory",
@@ -195,6 +197,8 @@ describe("Smart Triage & Permission Queue", () => {
         reason: "Casual acknowledgement",
         summary: "",
         proposals: [],
+        needs_reply: false,
+        reply_message_number: 0,
       })) as unknown as AiProvider["completeStructured"],
     };
 

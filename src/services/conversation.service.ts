@@ -1,10 +1,13 @@
 import { and, desc, eq } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
+  attentionItems,
+  chatExclusions,
   conversations,
   messages,
   projectLinks,
   projects,
+  type ChatExclusionRow,
   type ConversationRow,
   type MessageRow,
   type ProjectLinkRow,
@@ -66,7 +69,14 @@ export interface ProjectLinkWithDetails {
 }
 
 export class ConversationService {
+  private onProjectLinked: ((projectId: string) => void) | null = null;
+
   constructor(private readonly database: ToroDatabase) {}
+
+  /** Registers a hook invoked whenever a chat is linked to a project. */
+  setOnProjectLinked(fn: (projectId: string) => void): void {
+    this.onProjectLinked = fn;
+  }
 
   getOrCreateConversation(input: UpsertConversationInput): ConversationRow {
     const existing = this.database.db
@@ -121,6 +131,8 @@ export class ConversationService {
       triageEnabled: input.triageEnabled ?? false,
       lastSyncedMsgId: null,
       summary: null,
+      summaryUntil: null,
+      summaryUpdatedAt: null,
       createdAt: ts,
       updatedAt: ts,
     };
@@ -229,11 +241,155 @@ export class ConversationService {
     if (res.changes > 0) {
       this.database.db
         .update(conversations)
-        .set({ summary: null, updatedAt: nowIso() })
+        .set({ summary: null, summaryUntil: null, summaryUpdatedAt: null, updatedAt: nowIso() })
         .where(eq(conversations.id, conversationId))
         .run();
     }
     return res.changes;
+  }
+
+  /** Number of stored messages newer than the current context watermark. */
+  countFreshContextMessages(conversationId: string, summaryUntil: string | null): number {
+    const row = this.database.sqlite
+      .prepare(`SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND sent_at > ?`)
+      .get(conversationId, summaryUntil ?? "") as { n: number };
+    return row.n;
+  }
+
+  /** Timestamp (`sent_at`) of the newest stored message in a conversation, if any. */
+  getLatestMessageSentAt(conversationId: string): string | null {
+    const row = this.database.sqlite
+      .prepare(`SELECT MAX(sent_at) AS lastAt FROM messages WHERE conversation_id = ?`)
+      .get(conversationId) as { lastAt: string | null } | undefined;
+    return row?.lastAt ?? null;
+  }
+
+  /** Directly updates (replaces or appends to) a conversation's stored running context. */
+  setConversationContext(
+    conversationId: string,
+    input: {
+      context: string;
+      mode?: "replace" | "append";
+      coversUntil?: string | null;
+      updatedAt?: string;
+      maxChars?: number;
+    }
+  ): ConversationRow | null {
+    const existing = this.getConversationById(conversationId);
+    if (!existing) return null;
+
+    const trimmed = input.context.trim();
+    if (!trimmed) {
+      throw new Error("Context text cannot be empty.");
+    }
+
+    const combined =
+      input.mode === "append" && existing.summary?.trim()
+        ? `${existing.summary.trim()}\n${trimmed}`
+        : trimmed;
+    const maxChars = input.maxChars ?? 4000;
+    const finalSummary = combined.length > maxChars ? `${combined.slice(0, maxChars)}…` : combined;
+    const ts = input.updatedAt ?? nowIso();
+    const summaryUntil =
+      input.coversUntil !== undefined ? input.coversUntil : existing.summaryUntil;
+
+    this.database.db
+      .update(conversations)
+      .set({
+        summary: finalSummary,
+        summaryUntil,
+        summaryUpdatedAt: ts,
+        updatedAt: ts,
+      })
+      .where(eq(conversations.id, conversationId))
+      .run();
+
+    return this.getConversationById(conversationId);
+  }
+
+  // ===================== BLACKLIST (chats Edoardo does not want tracked) =====================
+
+  isExcluded(source: string, externalId: string): boolean {
+    return Boolean(
+      this.database.sqlite
+        .prepare(`SELECT 1 FROM chat_exclusions WHERE source = ? AND external_id = ?`)
+        .get(source, externalId)
+    );
+  }
+
+  getExclusion(source: string, externalId: string): ChatExclusionRow | null {
+    return (
+      this.database.db
+        .select()
+        .from(chatExclusions)
+        .where(and(eq(chatExclusions.source, source), eq(chatExclusions.externalId, externalId)))
+        .get() ?? null
+    );
+  }
+
+  listExclusions(): ChatExclusionRow[] {
+    return this.database.db.select().from(chatExclusions).orderBy(desc(chatExclusions.createdAt)).all();
+  }
+
+  /**
+   * Stop tracking a chat: forget its stored messages, context and running timers, and switch
+   * off Smart Triage on its project links (the links stay, as context only).
+   */
+  excludeChat(conversationId: string): {
+    exclusion: ChatExclusionRow;
+    conversation: ConversationRow;
+    alreadyExcluded: boolean;
+    deletedMessages: number;
+    monitoringStopped: string[];
+  } {
+    const conversation = this.getConversationById(conversationId);
+    if (!conversation) throw new Error(`Conversation not found: ${conversationId}`);
+    return this.database.sqlite.transaction(() => {
+      const existing = this.getExclusion(conversation.source, conversation.externalId);
+      const exclusion: ChatExclusionRow = existing ?? {
+        id: newId("excl"),
+        source: conversation.source,
+        externalId: conversation.externalId,
+        title: conversation.title,
+        chatType: conversation.chatType,
+        createdAt: nowIso(),
+      };
+      if (!existing) this.database.db.insert(chatExclusions).values(exclusion).run();
+
+      this.database.db.delete(attentionItems).where(eq(attentionItems.conversationId, conversation.id)).run();
+      const deletedMessages = this.clearConversationMessages(conversation.id);
+      const monitoringStopped: string[] = [];
+      for (const { link, project } of this.getLinkedProjectsForConversation(conversation.id)) {
+        if (!link.autoTriage) continue;
+        this.database.db.update(projectLinks).set({ autoTriage: false }).where(eq(projectLinks.id, link.id)).run();
+        monitoringStopped.push(project.slug);
+      }
+      return { exclusion, conversation, alreadyExcluded: Boolean(existing), deletedMessages, monitoringStopped };
+    })();
+  }
+
+  /** Tracked Telegram/WhatsApp chats with the most messages since `sinceIso` (for /ignore). */
+  mostActiveChats(sinceIso: string, limit: number = 10): Array<{ conversation: ConversationRow; messages: number }> {
+    const rows = this.database.sqlite
+      .prepare(
+        `SELECT c.id AS id, COUNT(m.id) AS n
+         FROM conversations c JOIN messages m ON m.conversation_id = c.id AND m.sent_at >= ?
+         WHERE c.source IN ('telegram_user', 'whatsapp')
+           AND NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)
+         GROUP BY c.id ORDER BY n DESC LIMIT ?`
+      )
+      .all(sinceIso, limit) as Array<{ id: string; n: number }>;
+    return rows
+      .map((r) => ({ conversation: this.getConversationById(r.id), messages: r.n }))
+      .filter((r): r is { conversation: ConversationRow; messages: number } => r.conversation !== null);
+  }
+
+  /** Track a blacklisted chat again (from now on: deleted messages do not come back). */
+  includeChat(exclusionId: string): ChatExclusionRow | null {
+    const row = this.database.db.select().from(chatExclusions).where(eq(chatExclusions.id, exclusionId)).get();
+    if (!row) return null;
+    this.database.db.delete(chatExclusions).where(eq(chatExclusions.id, exclusionId)).run();
+    return row;
   }
 
   getRecentMessagesAcrossAll(limit: number = 30): ConversationSearchHit[] {
@@ -342,11 +498,13 @@ export class ConversationService {
         .where(eq(conversations.id, input.conversationId))
         .run();
 
-      return this.database.db
+      const updated = this.database.db
         .select()
         .from(projectLinks)
         .where(eq(projectLinks.id, existing.id))
         .get()!;
+      this.onProjectLinked?.(input.projectId);
+      return updated;
     }
 
     const row: ProjectLinkRow = {
@@ -367,6 +525,7 @@ export class ConversationService {
         .where(eq(conversations.id, input.conversationId))
         .run();
     }
+    this.onProjectLinked?.(input.projectId);
     return row;
   }
 

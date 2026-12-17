@@ -1,6 +1,7 @@
 import path from "node:path";
 import { z, type ZodRawShape, type ZodObject, type ZodTypeAny } from "zod";
-import type { PendingActionRow } from "../db/schema.js";
+import type { PendingActionRow, ProjectRow } from "../db/schema.js";
+import type { ProjectModeService } from "../services/project-mode.service.js";
 import { validateAttachmentPaths } from "../services/attachment.service.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexExecutionResult, CodexSandboxMode, CodexService } from "../services/codex.service.js";
@@ -25,6 +26,8 @@ import {
   type LinkService,
 } from "../services/link.service.js";
 import type { TriageService } from "../services/triage.service.js";
+import type { ImportanceRulesStore } from "../services/importance-rules.js";
+import { buildChatContextView, type ChatContextService } from "../services/chat-context.service.js";
 import { describeMonitoredChats, type TriageQueueStore } from "../services/triage-queue.js";
 import type { ExternalMcpTool, McpHubService } from "../mcp/hub.service.js";
 import {
@@ -46,6 +49,18 @@ export interface ToolServices {
   /** Read/toggle monitoring from processes without a live TriageService (stdio MCP) */
   triageQueue?: TriageQueueStore;
   mcpHub?: McpHubService;
+  /** Edoardo's general rule of what is important to him */
+  importanceRules?: ImportanceRulesStore;
+  /** Daemon only: updates chat contexts on demand */
+  chatContextService?: ChatContextService;
+  /** Optional: resolves project names/folders & opens a project's Telegram subtopic */
+  projectModeService?: ProjectModeService;
+  openProjectTopic?: (project: ProjectRow) => Promise<{
+    topicName: string;
+    topicUrl: string | null;
+    threadId: number;
+    created: boolean;
+  } | null>;
 }
 
 export interface SpawnedCodexTask {
@@ -73,7 +88,11 @@ export interface ProjectScope {
 }
 
 /** Tools hidden from the brain (and refused) while in project mode: they are about other projects. */
-export const PROJECT_MODE_EXCLUDED_TOOLS = new Set(["list_projects", "register_project"]);
+export const PROJECT_MODE_EXCLUDED_TOOLS = new Set([
+  "list_projects",
+  "register_project",
+  "open_project_topic",
+]);
 
 const ATTACHMENTS_ARG = z
   .array(z.string())
@@ -428,8 +447,126 @@ export class ToolRegistry {
       whatsappService,
       linkService,
       triageService,
+      importanceRules,
+      chatContextService,
     } = this.services;
     const triageQueue = this.services.triageQueue ?? triageService?.queue;
+
+    /** One chat from what Edoardo said, or the options to ask him about. */
+    const resolveChat = (args: {
+      chat_query?: string;
+      conversation_id?: string;
+      external_chat_id?: string;
+      platform?: "telegram" | "whatsapp" | "any";
+    }):
+      | { status: "found"; conversationId: string }
+      | { status: "needs_choice" | "not_found"; [k: string]: unknown } => {
+      if (args.conversation_id) {
+        if (!conversationService.getConversationById(args.conversation_id)) {
+          return { status: "not_found", hint: `No chat with conversation_id ${args.conversation_id}` };
+        }
+        return { status: "found", conversationId: args.conversation_id };
+      }
+      if (args.external_chat_id) {
+        const ext = args.external_chat_id.trim();
+        const plat = args.platform ?? "any";
+        let conv = null;
+        if (plat === "telegram") {
+          conv = conversationService.getConversationByExternalId("telegram_user", ext);
+        } else if (plat === "whatsapp") {
+          conv = conversationService.getConversationByExternalId("whatsapp", ext);
+        } else if (ext.includes("@")) {
+          conv = conversationService.getConversationByExternalId("whatsapp", ext);
+        } else {
+          conv =
+            conversationService.getConversationByExternalId("telegram_user", ext) ??
+            conversationService.getConversationByExternalId("whatsapp", ext);
+        }
+        if (conv) return { status: "found", conversationId: conv.id };
+        return { status: "not_found", hint: `No chat with external_chat_id ${ext}` };
+      }
+      if (!args.chat_query) throw new Error("Provide chat_query, conversation_id, or external_chat_id");
+      const plat = args.platform ?? "any";
+      const candidates = linkService
+        ? linkService.findChatCandidates(args.chat_query, plat)
+        : conversationService
+            .listConversations({ limit: 5000 })
+            .map((c) => {
+              const p = platformOfSource(c.source);
+              if (!p) return null;
+              if (plat !== "any" && p !== plat) return null;
+              const raw = args.chat_query!.trim();
+              let score = Math.max(scoreText(raw, c.title), scoreText(raw, c.username ?? ""));
+              if (c.externalId.toLowerCase() === raw.toLowerCase()) score = 100;
+              if (score <= 0) return null;
+              return {
+                conversationId: c.id,
+                platform: p,
+                externalId: c.externalId,
+                title: c.title,
+                chatType: c.chatType,
+                score,
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null)
+            .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
+            .slice(0, 8);
+      const exact = candidates.filter((c) => c.score >= 95);
+      const pick = exact.length === 1 ? exact[0] : candidates.length === 1 ? candidates[0] : null;
+      if (pick) return { status: "found", conversationId: pick.conversationId };
+      if (candidates.length === 0) {
+        return { status: "not_found", hint: `No Telegram/WhatsApp chat matches "${args.chat_query}".` };
+      }
+      return {
+        status: "needs_choice",
+        options: candidates.slice(0, 8).map((c) => ({
+          conversation_id: c.conversationId,
+          external_id: c.externalId,
+          platform: platformLabel(c.platform),
+          title: c.title,
+          chat_type: c.chatType,
+        })),
+        instruction:
+          "Several chats match: ask Edoardo which one (say Telegram/WhatsApp), then call again with its conversation_id. Never guess.",
+      };
+    };
+
+    /** Like resolveChat, but also checks live Telegram dialogs/history when a Telegram chat isn't cached yet. */
+    const resolveChatLive = async (args: {
+      chat_query?: string;
+      conversation_id?: string;
+      external_chat_id?: string;
+      platform?: "telegram" | "whatsapp" | "any";
+      sync_latest?: boolean;
+      sync_limit?: number;
+    }) => {
+      const first = resolveChat(args);
+      if (first.status !== "not_found") return first;
+      if (!telegramUserService?.isConnected() || args.platform === "whatsapp") return first;
+
+      if (args.external_chat_id && !args.external_chat_id.includes("@") && (args.sync_latest ?? true)) {
+        try {
+          await telegramUserService.syncChatHistory(args.external_chat_id.trim(), args.sync_limit ?? 50);
+          return resolveChat(args);
+        } catch {
+          return first;
+        }
+      }
+      if (args.chat_query) {
+        try {
+          await telegramUserService.listDialogs(100);
+          return resolveChat(args);
+        } catch {
+          return first;
+        }
+      }
+      return first;
+    };
+
+    const requireRules = (): ImportanceRulesStore => {
+      if (!importanceRules) throw new Error("Importance rules are not configured in this server.");
+      return importanceRules;
+    };
 
     const requireTriageQueue = (): TriageQueueStore => {
       if (!triageQueue) throw new Error("Chat monitoring is not configured in this server.");
@@ -952,7 +1089,7 @@ export class ToolRegistry {
         category: "conversations",
         kind: "read",
         description:
-          "Show which Telegram/WhatsApp chats Toro monitors for which project. Smart Triage: new messages of a monitored chat stack up for ~5 minutes, then are evaluated together with the project context and, if useful, Edoardo gets a private notification proposing memories, reminders or Codex tasks. Shows messages waiting in the open window, when it closes, and the last check (verdict + summary). Context-only links appear with monitoring=false.",
+          "Show which Telegram/WhatsApp chats Toro monitors for which project. Smart Triage: new messages of a monitored chat stack up for ~5 minutes, then are evaluated together with the project context. Edoardo gets a private notification only when a message needs his answer (he is tagged, asked something directly, or asked to meet), with any proposed memories, reminders or Codex tasks attached; otherwise the summary is only recorded (verdict 'silent'). Shows messages waiting in the open window, when it closes, and the last check (verdict + summary). Context-only links appear with monitoring=false.",
         shape: {
           project_slug: z.string().optional(),
           monitoring_only: z.boolean().optional().describe("true = hide context-only (unmonitored) links"),
@@ -1136,6 +1273,297 @@ export class ToolRegistry {
               summary: r.summary || r.reason,
             })),
           };
+        },
+      }),
+
+      // ===================== TRACKING: BLACKLIST, CONTEXTS, IMPORTANCE RULE =====================
+      defineTool({
+        name: "set_chat_tracking",
+        category: "conversations",
+        kind: "safe_write",
+        description:
+          "Blacklist a Telegram/WhatsApp chat (person or group) Edoardo does not want tracked (tracked=false), or track it again (tracked=true). Every chat not blacklisted is tracked: Toro stores its messages, keeps a running context and can alert/propose reminders by Edoardo's importance rule. Blacklisting deletes its stored messages and context and stops monitoring it for projects (links stay as context). Use for 'non tracciare più X', 'ignora il gruppo Y', 'ricomincia a seguire Z'.",
+        shape: {
+          tracked: z.boolean().describe("false = blacklist (stop tracking); true = remove from the blacklist"),
+          chat_query: z.string().optional().describe("Chat/group/person name as Edoardo said it"),
+          conversation_id: z.string().optional().describe("Exact conversation id (conv_...) when known"),
+          exclusion_id: z.string().optional().describe("Blacklist entry id (excl_...) from list_ignored_chats, for tracked=true"),
+          platform: z.enum(["telegram", "whatsapp", "any"]).optional().describe("Only if Edoardo said which app"),
+        },
+        execute: async (args) => {
+          if (args.tracked) {
+            const list = conversationService.listExclusions();
+            let entry = args.exclusion_id ? list.find((e) => e.id === args.exclusion_id) : undefined;
+            if (!entry && args.conversation_id) {
+              const c = conversationService.getConversationById(args.conversation_id);
+              entry = c ? list.find((e) => e.source === c.source && e.externalId === c.externalId) : undefined;
+            }
+            if (!entry && args.chat_query) {
+              const q = args.chat_query;
+              const scored = list
+                .map((e) => ({ e, score: scoreText(q, e.title) }))
+                .filter((x) => x.score >= 45)
+                .sort((a, b) => b.score - a.score);
+              if (scored.length > 1 && scored[0].score - scored[1].score < 10) {
+                return {
+                  status: "needs_choice",
+                  options: scored.slice(0, 8).map((x) => ({ exclusion_id: x.e.id, title: x.e.title, source: x.e.source })),
+                  instruction: "Several blacklisted chats match: ask Edoardo which one, then call again with its exclusion_id.",
+                };
+              }
+              entry = scored[0]?.e;
+            }
+            if (!entry) {
+              return { status: "not_found", ignored_chats: list.map((e) => ({ exclusion_id: e.id, title: e.title, source: e.source })) };
+            }
+            conversationService.includeChat(entry.id);
+            return { status: "tracked_again", chat: entry.title, note: "Messages deleted when it was blacklisted do not come back." };
+          }
+
+          const found = resolveChat(args);
+          if (found.status !== "found") return found;
+          const res = conversationService.excludeChat(found.conversationId);
+          const platform = platformOfSource(res.conversation.source);
+          return {
+            status: res.alreadyExcluded ? "already_ignored" : "ignored",
+            exclusion_id: res.exclusion.id,
+            chat: res.conversation.title,
+            platform: platform ? platformLabel(platform) : res.conversation.source,
+            deleted_messages: res.deletedMessages,
+            monitoring_stopped_for_projects: res.monitoringStopped,
+          };
+        },
+      }),
+
+      defineTool({
+        name: "list_ignored_chats",
+        category: "conversations",
+        kind: "read",
+        description: "The chats Edoardo blacklisted (not tracked: no messages stored, no context, no alerts).",
+        shape: {},
+        execute: async () =>
+          conversationService.listExclusions().map((e) => ({
+            exclusion_id: e.id,
+            title: e.title,
+            platform: platformOfSource(e.source) ? platformLabel(platformOfSource(e.source)!) : e.source,
+            chat_type: e.chatType,
+            since: e.createdAt,
+          })),
+      }),
+
+      defineTool({
+        name: "get_chat_context",
+        category: "conversations",
+        kind: "read",
+        description:
+          "Get Toro's up-to-date running context (short summary) of a single Telegram/WhatsApp chat: what it is about, open topics, decisions, questions for Edoardo, upcoming dates. By default (refresh=true) it syncs the latest Telegram messages (when connected) and folds any new messages into the context before returning (if there are no new messages it returns immediately without an AI call). Pass refresh=false to read only the cached context.",
+        shape: {
+          chat_query: z.string().optional().describe("Chat/group/person name or username as Edoardo said it"),
+          conversation_id: z.string().optional().describe("Exact internal conversation ID (conv_...)"),
+          external_chat_id: z.string().optional().describe("Exact Telegram chat ID or WhatsApp JID"),
+          platform: z.enum(["telegram", "whatsapp", "any"]).optional().describe("Optional platform filter"),
+          refresh: z
+            .boolean()
+            .optional()
+            .describe("Update the context with any new messages before returning (default true)"),
+          sync_latest: z
+            .boolean()
+            .optional()
+            .describe("For Telegram chats, pull latest messages live from Telegram before updating (default true)"),
+        },
+        execute: async (args) => {
+          const found = await resolveChatLive(args);
+          if (found.status !== "found") return found;
+          const conv = conversationService.getConversationById(found.conversationId)!;
+          if (conversationService.isExcluded(conv.source, conv.externalId)) {
+            return {
+              status: "ignored",
+              conversationId: conv.id,
+              externalId: conv.externalId,
+              chat: conv.title,
+              note: "Edoardo blacklisted this chat: Toro does not track it.",
+            };
+          }
+          if ((args.refresh ?? true) && chatContextService) {
+            const view = await chatContextService.refreshChat(conv.id, {
+              syncLatest: args.sync_latest ?? true,
+            });
+            return { status: "found", ...(view ?? buildChatContextView(conversationService, conv)) };
+          }
+          return {
+            status: "found",
+            ...(chatContextService?.getContext(conv.id) ?? buildChatContextView(conversationService, conv)),
+          };
+        },
+      }),
+
+      defineTool({
+        name: "update_chat_context",
+        category: "conversations",
+        kind: "safe_write",
+        description:
+          "Update the running context of a single Telegram or WhatsApp chat. Pass 'context' text to write/replace (or mode='append' to add to) the stored context directly; omit 'context' to sync the latest messages (on Telegram when connected) and update the context with AI from recent messages (use force=true to rebuild even if no new messages arrived).",
+        shape: {
+          chat_query: z.string().optional().describe("Chat/group/person name or username"),
+          conversation_id: z.string().optional().describe("Exact internal conversation ID (conv_...)"),
+          external_chat_id: z.string().optional().describe("Exact Telegram chat ID or WhatsApp JID"),
+          platform: z.enum(["telegram", "whatsapp", "any"]).optional().describe("Optional platform filter"),
+          context: z
+            .string()
+            .optional()
+            .describe("Explicit context text to save directly. Omit to refresh automatically with AI from messages."),
+          mode: z
+            .enum(["replace", "append"])
+            .optional()
+            .describe("When 'context' is provided: replace existing context (default) or append to it"),
+          mark_messages_covered: z
+            .boolean()
+            .optional()
+            .describe("When writing explicit 'context': advance the watermark to the newest stored message (default true)"),
+          sync_latest: z
+            .boolean()
+            .optional()
+            .describe("When refreshing with AI on Telegram: pull latest messages live from Telegram first (default true)"),
+          sync_limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(200)
+            .optional()
+            .describe("Max Telegram messages to sync when sync_latest is true (default 50)"),
+          force: z
+            .boolean()
+            .optional()
+            .describe("When refreshing with AI: regenerate from recent messages even if no new messages arrived (default false)"),
+          instructions: z
+            .string()
+            .optional()
+            .describe("Optional guidance for the AI when refreshing the context"),
+        },
+        execute: async (args) => {
+          const found = await resolveChatLive(args);
+          if (found.status !== "found") return found;
+          const conv = conversationService.getConversationById(found.conversationId)!;
+          if (conversationService.isExcluded(conv.source, conv.externalId)) {
+            return {
+              status: "ignored",
+              conversationId: conv.id,
+              externalId: conv.externalId,
+              chat: conv.title,
+              note: "Edoardo blacklisted this chat: Toro does not track it.",
+            };
+          }
+
+          if (args.context !== undefined) {
+            const view = chatContextService
+              ? await chatContextService.updateChatContext(conv.id, {
+                  context: args.context,
+                  mode: args.mode ?? "replace",
+                  markMessagesCovered: args.mark_messages_covered,
+                })
+              : (() => {
+                  let coversUntil: string | null | undefined = undefined;
+                  if (args.mark_messages_covered !== false) {
+                    const latestSentAt = conversationService.getLatestMessageSentAt(conv.id);
+                    if (latestSentAt) {
+                      coversUntil =
+                        conv.summaryUntil && conv.summaryUntil > latestSentAt
+                          ? conv.summaryUntil
+                          : latestSentAt;
+                    }
+                  }
+                  const updated = conversationService.setConversationContext(conv.id, {
+                    context: args.context!,
+                    mode: args.mode ?? "replace",
+                    coversUntil,
+                  });
+                  return updated ? buildChatContextView(conversationService, updated) : null;
+                })();
+            return {
+              status: "updated",
+              updateMode: args.mode ?? "replace",
+              ...(view ?? buildChatContextView(conversationService, conv)),
+            };
+          }
+
+          if (!chatContextService) {
+            throw new Error(
+              "Chat context AI service is not configured in this server; pass 'context' to update it directly."
+            );
+          }
+
+          const view = await chatContextService.updateChatContext(conv.id, {
+            syncLatest: args.sync_latest ?? true,
+            syncLimit: args.sync_limit,
+            force: args.force ?? false,
+            instructions: args.instructions,
+          });
+          return {
+            status: "updated",
+            updateMode: "ai_refresh",
+            ...(view ?? buildChatContextView(conversationService, conv)),
+          };
+        },
+      }),
+
+      defineTool({
+        name: "list_chat_contexts",
+        category: "conversations",
+        kind: "read",
+        description:
+          "Running contexts of the chats updated recently, newest first: use for 'cosa mi sono perso?', 'novità nelle chat?', 'riassunto di oggi'.",
+        shape: {
+          since_hours: z.number().min(1).max(24 * 90).optional().describe("Only contexts updated in the last N hours (default 24)"),
+          limit: z.number().int().min(1).max(50).optional(),
+        },
+        execute: async (args) => {
+          const sinceIso = new Date(Date.now() - (args.since_hours ?? 24) * 3600_000).toISOString();
+          const rows = conversationService
+            .listConversations({ limit: 5000 })
+            .filter(
+              (c) =>
+                (c.source === "telegram_user" || c.source === "whatsapp") &&
+                c.summary &&
+                (c.summaryUpdatedAt ?? "") >= sinceIso
+            )
+            .sort((a, b) => (b.summaryUntil ?? "").localeCompare(a.summaryUntil ?? ""))
+            .slice(0, args.limit ?? 20);
+          return rows.map((c) => ({
+            conversation_id: c.id,
+            title: c.title,
+            platform: platformOfSource(c.source) ? platformLabel(platformOfSource(c.source)!) : c.source,
+            chat_type: c.chatType,
+            context: c.summary,
+            last_message_at: c.summaryUntil,
+          }));
+        },
+      }),
+
+      defineTool({
+        name: "get_importance_rules",
+        category: "second_brain",
+        kind: "read",
+        description:
+          "Edoardo's general rule of what is important to him. Every alert, reminder proposal and chat check follows it.",
+        shape: {},
+        execute: async () => ({ rules: requireRules().get(), custom: requireRules().isCustom() }),
+      }),
+
+      defineTool({
+        name: "set_importance_rules",
+        category: "second_brain",
+        kind: "safe_write",
+        description:
+          "Replace Edoardo's general rule of what is important to him (used by every alert and chat check). To add or remove one point, call get_importance_rules first and send the whole new text, in his words and language. reset=true goes back to the default rule.",
+        shape: {
+          rules: z.string().optional().describe("The complete new rule text"),
+          reset: z.boolean().optional(),
+        },
+        execute: async (args) => {
+          const store = requireRules();
+          if (args.reset) return { status: "reset", rules: store.reset() };
+          if (!args.rules) throw new Error("Provide rules (the whole new text) or reset=true");
+          return { status: "saved", rules: store.set(args.rules) };
         },
       }),
 
@@ -1566,6 +1994,54 @@ export class ToolRegistry {
             defaultSandbox: args.default_sandbox as CodexSandboxMode | undefined,
             defaultWorktree: args.default_worktree,
           }),
+      }),
+
+      defineTool({
+        name: "open_project_topic",
+        category: "codex",
+        kind: "safe_write",
+        description:
+          "Open (or reuse) the dedicated Telegram subtopic for a project so Edoardo can work on it there. Use from the general chat when Edoardo says he wants to work on a project or open a project topic.",
+        shape: {
+          project: z.string().min(1).describe("Project name, slug, or folder name under projects dirs"),
+          path: z.string().optional().describe("Optional absolute/tilde folder path to register the project"),
+        },
+        execute: async (args) => {
+          const pms = this.services.projectModeService;
+          const opener = this.services.openProjectTopic;
+          if (!pms || !opener) {
+            return { ok: false, error: "Project subtopics are not available in this process." };
+          }
+          const resolved = pms.resolveProject(args.project, args.path);
+          if (resolved.status !== "found") {
+            return {
+              status: resolved.status,
+              options: resolved.options.slice(0, 15).map((o) => ({
+                slug: o.slug,
+                name: o.name,
+                rootPath: o.rootPath,
+                registered: o.registered,
+              })),
+            };
+          }
+          const opened = await opener(resolved.project);
+          if (!opened) {
+            return {
+              status: "topics_unavailable",
+              project: resolved.project.slug,
+              hint: "Telegram private-chat topics are not enabled; Edoardo can use /project <name> instead.",
+            };
+          }
+          return {
+            status: "opened",
+            projectSlug: resolved.project.slug,
+            projectName: resolved.project.name,
+            newlyRegistered: resolved.newlyRegistered,
+            created: opened.created,
+            topicName: opened.topicName,
+            topicUrl: opened.topicUrl,
+          };
+        },
       }),
 
       defineTool({

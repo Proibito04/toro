@@ -7,6 +7,7 @@ import type { ToroDatabase } from "../db/client.js";
 import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
+import type { AttentionService } from "./attention.service.js";
 
 export interface TelegramDialogSummary {
   externalId: string;
@@ -37,12 +38,17 @@ export interface ReadTelegramChatResult {
     triageInstructions: string | null;
   }>;
   otherMatches: Array<{ externalId: string; title: string; chatType: ChatType }>;
+  /** Blacklisted by Edoardo: nothing is stored or read for it */
+  excluded?: boolean;
+  /** Toro's running context of the chat */
+  context?: string | null;
 }
 
 export class TelegramUserService {
   private client: TelegramClient | null = null;
   private connected = false;
   private selfUserId: string | null = null;
+  private selfUsername: string | null = null;
   private ignoredBotUserId: string | null = null;
 
   constructor(
@@ -50,7 +56,8 @@ export class TelegramUserService {
     private readonly database: ToroDatabase,
     private readonly conversationService: ConversationService,
     private readonly triageService: TriageService,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly attentionService?: AttentionService
   ) {}
 
   setIgnoredBotUserId(botUserId: string | null): void {
@@ -104,6 +111,7 @@ export class TelegramUserService {
 
     const me = await client.getMe();
     this.selfUserId = me?.id ? String(me.id) : null;
+    this.selfUsername = (me as { username?: string })?.username ?? null;
     this.client = client;
     this.connected = true;
 
@@ -227,6 +235,9 @@ export class TelegramUserService {
       title,
       username: e.username ?? null,
     });
+    if (this.conversationService.isExcluded("telegram_user", externalChatId)) {
+      return { conversationId: conv.id, title: conv.title, syncedCount: 0 };
+    }
 
     const msgs = await this.client.getMessages(entity, { limit });
     let insertedCount = 0;
@@ -315,8 +326,9 @@ export class TelegramUserService {
     const best = matches[0];
     const limit = options?.limit ?? 25;
     let syncedLive = false;
+    const excluded = this.conversationService.isExcluded("telegram_user", best.externalId);
 
-    if (options?.syncLatest !== false && this.isConnected()) {
+    if (!excluded && options?.syncLatest !== false && this.isConnected()) {
       try {
         await this.syncChatHistory(best.externalId, Math.max(limit, 30));
         syncedLive = true;
@@ -330,6 +342,8 @@ export class TelegramUserService {
 
     return {
       found: true,
+      excluded,
+      context: this.conversationService.getConversationById(best.conversationId)?.summary ?? null,
       chat: best,
       syncedLive,
       messages: msgs.map((m) => ({
@@ -409,6 +423,10 @@ export class TelegramUserService {
     if (this.ignoredBotUserId && chatId === this.ignoredBotUserId) {
       return;
     }
+    // Blacklisted by Edoardo: not stored, not summarized, never notified
+    if (this.conversationService.isExcluded("telegram_user", chatId)) {
+      return;
+    }
 
     const chat = (await msg.getChat().catch(() => null)) as {
       title?: string;
@@ -435,6 +453,7 @@ export class TelegramUserService {
       lastName?: string;
       username?: string;
       title?: string;
+      bot?: boolean;
     } | null;
 
     const senderId = sender?.id ? String(sender.id) : msg.senderId ? String(msg.senderId) : null;
@@ -443,6 +462,13 @@ export class TelegramUserService {
       sender?.title ||
       sender?.username ||
       (msg.out ? "Me" : "Unknown");
+
+    // Telegram sets `mentioned` for @tags and for replies to one of my messages
+    const mentionsMe =
+      !msg.out &&
+      (Boolean(msg.mentioned) ||
+        (this.selfUsername !== null &&
+          text.toLowerCase().includes(`@${this.selfUsername.toLowerCase()}`)));
 
     const conv = this.conversationService.getOrCreateConversation({
       source: "telegram_user",
@@ -461,20 +487,34 @@ export class TelegramUserService {
       senderName,
       content: text,
       sentAt,
+      ...(mentionsMe ? { metadata: { mentionsMe: true } } : {}),
     });
 
     if (!inserted) return;
 
-    // Check if this conversation is linked to any project with auto-triage enabled
-    const linked = this.conversationService.getLinkedProjectsForConversation(conv.id);
-    for (const item of linked) {
-      if (!item.link.autoTriage) continue;
+    // Monitored chats (linked to a project with monitoring on) go through Smart Triage
+    const monitored = this.conversationService
+      .getLinkedProjectsForConversation(conv.id)
+      .filter((item) => item.link.autoTriage);
+    for (const item of monitored) {
       this.triageService.enqueueMessage({
         conversation: conv,
         project: item.project,
         link: item.link,
         message,
+        mentionsMe,
       });
     }
+
+    // Important-only notifications: tags, direct questions, 1h/6h reminders
+    this.attentionService?.onIncoming({
+      platform: "telegram",
+      conversation: conv,
+      message,
+      fromMe: Boolean(msg.out),
+      mentionsMe,
+      senderIsBot: Boolean(sender?.bot),
+      monitored: monitored.length > 0,
+    });
   }
 }

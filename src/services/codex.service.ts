@@ -51,6 +51,10 @@ export interface StartCodexSessionInput {
   /** Files to hand to Codex: images go through `--image`, every path is listed in the prompt. */
   attachments?: string[];
   onProgress?: (update: string) => void;
+  /** The chat request this work answers (stored on the session as JSON) */
+  origin?: unknown;
+  /** Called once the session row exists, before Codex runs */
+  onSessionCreated?: (session: CodexSessionRow) => void;
 }
 
 export interface ContinueCodexSessionInput {
@@ -131,6 +135,7 @@ function summarizeEvent(event: Record<string, unknown>): string | null {
 
 export class CodexService {
   private readonly activeProcesses = new Map<string, ChildProcess>();
+  private onProjectWorked: ((projectId: string) => void) | null = null;
 
   constructor(
     private readonly database: ToroDatabase,
@@ -139,6 +144,11 @@ export class CodexService {
     private readonly logger: Logger,
     private readonly jobTracker?: JobTrackerService
   ) {}
+
+  /** Registers a hook invoked whenever Codex work starts on a registered project. */
+  setOnProjectWorked(fn: (projectId: string) => void): void {
+    this.onProjectWorked = fn;
+  }
 
   // ---- Project Registry ----
 
@@ -300,6 +310,7 @@ export class CodexService {
       if (!project) {
         throw new Error(`Project not found: ${input.projectSlug}`);
       }
+      this.onProjectWorked?.(project.id);
     }
 
     const cwd = path.resolve(input.cwd ?? project?.rootPath ?? this.config.CODEX_DEFAULT_CWD);
@@ -340,11 +351,13 @@ export class CodexService {
       lastPrompt: prompt,
       lastResponse: "",
       conversationId: conv.id,
+      originJson: input.origin ? JSON.stringify(input.origin) : null,
       createdAt: ts,
       updatedAt: ts,
     };
 
     this.database.db.insert(codexSessions).values(sessionRow).run();
+    input.onSessionCreated?.(sessionRow);
 
     // Images go right after the subcommand: `--image` takes several values, and the next
     // flag ends the list (otherwise it would swallow the trailing "-" stdin marker).

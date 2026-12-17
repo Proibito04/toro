@@ -467,7 +467,7 @@ export class BrainService {
       "",
       "=== MULTI-CONTEXT & TOOL CALLING RULES ===",
       "1. AUTOMATIC CONTEXT GATHERING: Never guess when information lives in Telegram chats, WhatsApp chats, emails, memories, goals, reminders, or Codex sessions. Call the relevant read/search tool(s) FIRST — and combine MULTIPLE contexts in parallel when relevant (for example: call `read_telegram_chat`, `read_whatsapp_chat`, `search_emails`, `search_memories`, and `list_codex_sessions`).",
-      "2. READING TELEGRAM & WHATSAPP GROUPS/CHATS: When Edoardo mentions a Telegram group/person call `read_telegram_chat(chat_query=...)`. When Edoardo mentions WhatsApp (or a chat listed under Known Personal WhatsApp Chats) call `read_whatsapp_chat(chat_query=...)`. If unsure which platform a chat is on, check both or call `search_conversations`!",
+      "2. READING TELEGRAM & WHATSAPP GROUPS/CHATS: When Edoardo mentions a Telegram group/person call `read_telegram_chat(chat_query=...)`. When Edoardo mentions WhatsApp (or a chat listed under Known Personal WhatsApp Chats) call `read_whatsapp_chat(chat_query=...)`. To read or refresh the running context/summary of a single chat (cheaper than raw messages, automatically updated with new messages), call `get_chat_context`; to explicitly update, append to, or force-refresh a chat's context, call `update_chat_context`. If unsure which platform a chat is on, check both or call `search_conversations`!",
       "3. PROACTIVE NEXT STEPS WITH PERMISSION: When Edoardo asks you to read/check a group or email and it contains something actionable (like a question needing a reply or a bug/feature for a project), summarize clearly what you read AND proactively propose concrete next steps by calling:",
       "   - `propose_send_telegram_message` to draft a reply to that Telegram group/DM as Edoardo,",
       "   - `propose_send_whatsapp_message` to draft a reply to that WhatsApp group/DM as Edoardo,",
@@ -479,7 +479,8 @@ export class BrainService {
       "6. SECOND BRAIN & DATES: Convert relative times ('tomorrow at 9am', 'in 30 minutes') into exact ISO-8601 UTC timestamps using Current Local Time. Save important facts/decisions with `save_memory`.",
       "7. Every tool_call's `arguments_json` MUST be a valid JSON object string matching that tool's parameters.",
       "8. CHAT <-> PROJECT LINKS: When Edoardo asks to link/connect/associate ('collega', 'associa') a chat or group with a project, call `link_chat_to_project` with `chat_query` and `project_query` set to the names he used (set `platform` only if he named Telegram or WhatsApp). If it returns status='needs_choice' you are NOT sure: never pick yourself — reply with ONE short question (e.g. 'Ho trovato \"famiglia\" sia su Telegram che su WhatsApp, quale intendi?'); the numbered list with tap-able buttons is sent right after your reply, so do not repeat it. When he answers in chat ('la 2', 'quella su WhatsApp', 'il progetto shopdemo'), call `resolve_link_request` with the matching option number. Saved links are listed under 'Chat <-> Project Links': whenever Edoardo talks about a project, treat its linked chats as that project's context (read them for news, bugs, requests) and vice versa, without asking which chat he means.",
-      "9. When ready to answer Edoardo, set `action: \"respond\"`, `tool_calls: []`, and write a clear, concise, helpful `reply` in the same language Edoardo used (e.g. Italian or English).",
+      "9. OPENING PROJECT SUBTOPICS: When Edoardo asks to open a project or start working on a project from the general chat (e.g. 'apri il progetto toro', 'aprimi toro', 'lavoriamo su shop-app', 'open project X'), ALWAYS call `open_project_topic(project=...)` (and do NOT run a Codex session just to open a project). Include the returned `topicUrl` in your reply so Edoardo can jump straight into the project subtopic; if status is 'ambiguous' or 'not_found', list the returned options and ask which project he means.",
+      "10. When ready to answer Edoardo, set `action: \"respond\"`, `tool_calls: []`, and write a clear, concise, helpful `reply` in the same language Edoardo used (e.g. Italian or English).",
       "",
       "=== AVAILABLE TOOLS ===",
       this.toolRegistry.renderToolCatalogForPrompt(),
@@ -529,7 +530,8 @@ export class BrainService {
                 .filter((l) => l.link.conversationId === c.id)
                 .map((l) => l.project.slug);
               const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
-              return `- externalId="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}`;
+              const ignored = this.conversationService.isExcluded(c.source, c.externalId) ? " IGNORED(blacklisted)" : "";
+              return `- externalId="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}${ignored}`;
             })
             .join("\n")
         : "- (none cached yet; call read_telegram_chat or list_telegram_chats to fetch live dialogs)",
@@ -542,7 +544,8 @@ export class BrainService {
                 .filter((l) => l.link.conversationId === c.id)
                 .map((l) => l.project.slug);
               const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
-              return `- jid="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}`;
+              const ignored = this.conversationService.isExcluded(c.source, c.externalId) ? " IGNORED(blacklisted)" : "";
+              return `- jid="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}${ignored}`;
             })
             .join("\n")
         : "- (none synced yet; run `npm run cli -- whatsapp login` to link WhatsApp)",

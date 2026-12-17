@@ -9,8 +9,11 @@ import { MemoryService } from "../src/services/memory.service.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
+import { ChatContextService } from "../src/services/chat-context.service.js";
+import { ImportanceRulesStore } from "../src/services/importance-rules.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
+import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
 
 describe("Toro MCP Server (Tools & Resources)", () => {
   let database: ToroDatabase;
@@ -77,6 +80,8 @@ describe("Toro MCP Server (Tools & Resources)", () => {
     expect(toolNames).toContain("create_reminder");
     expect(toolNames).toContain("start_codex_session");
     expect(toolNames).toContain("propose_send_email");
+    expect(toolNames).toContain("get_chat_context");
+    expect(toolNames).toContain("update_chat_context");
 
     // Call search_conversations over MCP
     const searchRes = await client.callTool({
@@ -110,6 +115,173 @@ describe("Toro MCP Server (Tools & Resources)", () => {
 
     const recent = await client.readResource({ uri: "toro://conversations/recent" });
     expect((recent.contents[0] as { text: string }).text).toContain("Product Group");
+
+    await client.close();
+    await mcpServer.close();
+  });
+
+  it("reads and updates single-chat context via MCP tools and resource template", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:" });
+    const logger = createLogger("silent");
+
+    let aiCalls = 0;
+    const aiProvider: AiProvider = {
+      name: "mock",
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      completeStructured: async (p: StructuredCompletionParams) => {
+        aiCalls++;
+        return {
+          chats: [
+            {
+              chat: "C1",
+              context: p.userPrompt.includes("focus on launch")
+                ? `AI summary #${aiCalls} (launch)`
+                : `AI summary #${aiCalls}`,
+              alerts: [],
+              reminders: [],
+            },
+          ],
+        } as never;
+      },
+    };
+
+    const conversationService = new ConversationService(database);
+    const memoryService = new MemoryService(database);
+    const approvalService = new ApprovalService(database);
+    const emailService = new EmailService(database, approvalService, logger);
+    const codexService = new CodexService(database, conversationService, config, logger);
+    const rules = new ImportanceRulesStore(database);
+    const chatContextService = new ChatContextService(
+      config,
+      database,
+      conversationService,
+      aiProvider,
+      approvalService,
+      rules,
+      logger
+    );
+    const toolRegistry = new ToolRegistry({
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      approvalService,
+      chatContextService,
+      importanceRules: rules,
+    });
+
+    const conv = conversationService.getOrCreateConversation({
+      source: "telegram_user",
+      externalId: "-100888",
+      chatType: "group",
+      title: "Launch Squad",
+    });
+    conversationService.appendMessage({
+      conversationId: conv.id,
+      role: "member",
+      senderName: "Elena",
+      content: "We ship v2 next Monday.",
+      sentAt: "2026-12-16T10:00:00.000Z",
+    });
+
+    const mcpServer = createToroMcpServer({
+      toolRegistry,
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      chatContextService,
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(serverTransport);
+
+    const client = new Client({ name: "toro-context-client", version: "1.0.0" });
+    await client.connect(clientTransport);
+
+    // 1) get_chat_context auto-updates context from new messages by default
+    const getRes = await client.callTool({
+      name: "get_chat_context",
+      arguments: { external_chat_id: "-100888", platform: "telegram" },
+    });
+    const getData = JSON.parse((getRes.content as Array<{ text: string }>)[0].text);
+    expect(getData).toMatchObject({
+      status: "found",
+      conversationId: conv.id,
+      externalId: "-100888",
+      platform: "Telegram",
+      context: "AI summary #1",
+      newMessages: 0,
+    });
+    expect(aiCalls).toBe(1);
+
+    // 2) update_chat_context with direct text (replace + append)
+    const replaceRes = await client.callTool({
+      name: "update_chat_context",
+      arguments: {
+        chat_query: "Launch Squad",
+        context: "v2 launch confirmed for Monday.",
+      },
+    });
+    const replaceData = JSON.parse((replaceRes.content as Array<{ text: string }>)[0].text);
+    expect(replaceData).toMatchObject({
+      status: "updated",
+      updateMode: "replace",
+      context: "v2 launch confirmed for Monday.",
+    });
+
+    const appendRes = await client.callTool({
+      name: "update_chat_context",
+      arguments: {
+        conversation_id: conv.id,
+        context: "Elena owns release notes.",
+        mode: "append",
+      },
+    });
+    const appendData = JSON.parse((appendRes.content as Array<{ text: string }>)[0].text);
+    expect(appendData).toMatchObject({
+      status: "updated",
+      updateMode: "append",
+      context: "v2 launch confirmed for Monday.\nElena owns release notes.",
+    });
+
+    // 3) update_chat_context with AI force-refresh + instructions
+    const refreshRes = await client.callTool({
+      name: "update_chat_context",
+      arguments: {
+        conversation_id: conv.id,
+        force: true,
+        instructions: "focus on launch",
+      },
+    });
+    const refreshData = JSON.parse((refreshRes.content as Array<{ text: string }>)[0].text);
+    expect(refreshData).toMatchObject({
+      status: "updated",
+      updateMode: "ai_refresh",
+      context: "AI summary #2 (launch)",
+    });
+    expect(aiCalls).toBe(2);
+
+    // 4) Dynamic MCP resource toro://conversations/{id}/context reflects updated context
+    conversationService.appendMessage({
+      conversationId: conv.id,
+      role: "member",
+      senderName: "Elena",
+      content: "Also added rollback plan.",
+      sentAt: "2026-12-16T11:00:00.000Z",
+    });
+    const resRead = await client.readResource({
+      uri: `toro://conversations/${conv.id}/context`,
+    });
+    const resourceJson = JSON.parse((resRead.contents[0] as { text: string }).text);
+    expect(resourceJson).toMatchObject({
+      conversationId: conv.id,
+      externalId: "-100888",
+      context: "AI summary #3",
+      newMessages: 0,
+    });
+    expect(aiCalls).toBe(3);
 
     await client.close();
     await mcpServer.close();

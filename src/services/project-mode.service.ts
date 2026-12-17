@@ -336,6 +336,7 @@ export class ProjectModeService {
       waitingAttachments?: number;
       snapshot?: ProjectStatusSnapshot;
       notes?: string[];
+      inTopic?: boolean;
     } = {}
   ): Promise<string> {
     const snapshot =
@@ -369,7 +370,9 @@ export class ProjectModeService {
     }
     lines.push(
       "",
-      "Scoped to this project — send messages, screenshots or files, or use the buttons below (`/project` status, `/exit` to leave)."
+      opts.inTopic
+        ? "This subtopic is always scoped to this project — send messages, screenshots, files, or `/codex` anytime (`/project` refreshes status)."
+        : "Scoped to this project — send messages, screenshots or files, or use the buttons below (`/project` status, `/exit` to leave)."
     );
     return lines.join("\n");
   }

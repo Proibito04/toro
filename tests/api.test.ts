@@ -8,10 +8,13 @@ import { MemoryService } from "../src/services/memory.service.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
+import { ChatContextService } from "../src/services/chat-context.service.js";
+import { ImportanceRulesStore } from "../src/services/importance-rules.js";
+import type { TelegramUserService } from "../src/services/telegram-user.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService } from "../src/services/brain.service.js";
 import { createApiServer } from "../src/api/server.js";
-import type { AiProvider } from "../src/providers/ai-provider.js";
+import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
 
 describe("Local Fastify REST API", () => {
   let database: ToroDatabase;
@@ -231,6 +234,192 @@ describe("Local Fastify REST API", () => {
     expect(
       (await app.inject({ method: "GET", url: `/api/projects?api_key=${secret}` })).statusCode
     ).toBe(200);
+
+    await app.close();
+  });
+
+  it("reads and updates single-chat context via conversation and Telegram endpoints", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" });
+    const logger = createLogger("silent");
+
+    let aiCalls = 0;
+    const aiProvider: AiProvider = {
+      name: "mock",
+      healthCheck: async () => ({ ok: true, details: "mock ok" }),
+      completeStructured: async (p: StructuredCompletionParams) => {
+        aiCalls++;
+        if (p.schemaName === "chat_context_update") {
+          const suffix = p.userPrompt.includes("focus on deadlines") ? " [deadlines]" : "";
+          return {
+            chats: [
+              {
+                chat: "C1",
+                context: `Updated context #${aiCalls}${suffix}`,
+                alerts: [],
+                reminders: [],
+              },
+            ],
+          } as never;
+        }
+        return { action: "respond", thought: "", tool_calls: [], reply: "ok" } as never;
+      },
+    };
+
+    const conversationService = new ConversationService(database);
+    const memoryService = new MemoryService(database);
+    const approvalService = new ApprovalService(database);
+    const emailService = new EmailService(database, approvalService, logger);
+    const codexService = new CodexService(database, conversationService, config, logger);
+    const rules = new ImportanceRulesStore(database);
+    const chatContextService = new ChatContextService(
+      config,
+      database,
+      conversationService,
+      aiProvider,
+      approvalService,
+      rules,
+      logger
+    );
+
+    let syncedExternalIds: string[] = [];
+    const fakeTelegramUser = {
+      isConnected: () => true,
+      syncChatHistory: async (externalId: string) => {
+        syncedExternalIds.push(externalId);
+        const conv = conversationService.getOrCreateConversation({
+          source: "telegram_user",
+          externalId,
+          chatType: "dm",
+          title: "Marco",
+        });
+        conversationService.appendMessage({
+          conversationId: conv.id,
+          externalMsgId: "tg-1",
+          role: "member",
+          senderName: "Marco",
+          content: "Deadline is Friday at 15:00",
+          sentAt: "2026-12-16T10:00:00.000Z",
+        });
+        return { conversationId: conv.id, title: conv.title, syncedCount: 1 };
+      },
+      listDialogs: async () => [],
+    } as unknown as TelegramUserService;
+    chatContextService.setTelegramUserService(fakeTelegramUser);
+
+    const toolRegistry = new ToolRegistry({
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      approvalService,
+      telegramUserService: fakeTelegramUser,
+      chatContextService,
+      importanceRules: rules,
+    });
+    const brainService = new BrainService(
+      config,
+      aiProvider,
+      toolRegistry,
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      approvalService,
+      logger
+    );
+    const app = createApiServer({
+      config,
+      logger,
+      aiProvider,
+      conversationService,
+      memoryService,
+      approvalService,
+      emailService,
+      codexService,
+      brainService,
+      toolRegistry,
+      telegramUserService: fakeTelegramUser,
+      chatContextService,
+    });
+
+    // 1) Read Telegram chat context directly by Telegram externalId (syncs + AI-updates automatically)
+    const tgCtxRes = await app.inject({
+      method: "GET",
+      url: "/api/telegram/dialogs/555123/context",
+    });
+    expect(tgCtxRes.statusCode).toBe(200);
+    const tgCtx = tgCtxRes.json();
+    expect(tgCtx).toMatchObject({
+      externalId: "555123",
+      title: "Marco",
+      platform: "Telegram",
+      context: "Updated context #1",
+      newMessages: 0,
+    });
+    expect(syncedExternalIds).toContain("555123");
+    const convId = tgCtx.conversationId as string;
+
+    // 2) Cached read with refresh=false triggers no additional AI call
+    const cachedRes = await app.inject({
+      method: "GET",
+      url: `/api/conversations/${convId}/context?refresh=false`,
+    });
+    expect(cachedRes.statusCode).toBe(200);
+    expect(cachedRes.json().context).toBe("Updated context #1");
+    expect(aiCalls).toBe(1);
+
+    // 3) Manual update (replace & append) via PATCH /api/conversations/:id/context
+    const patchRes = await app.inject({
+      method: "PATCH",
+      url: `/api/conversations/${convId}/context`,
+      payload: { context: "Manual base context" },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().context).toBe("Manual base context");
+
+    const appendRes = await app.inject({
+      method: "PATCH",
+      url: `/api/telegram/dialogs/555123/context`,
+      payload: { context: "Extra note", mode: "append" },
+    });
+    expect(appendRes.statusCode).toBe(200);
+    expect(appendRes.json().context).toBe("Manual base context\nExtra note");
+
+    // 4) Force AI refresh with instructions via POST /api/conversations/:id/context
+    const forceRes = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${convId}/context`,
+      payload: { force: true, instructions: "focus on deadlines" },
+    });
+    expect(forceRes.statusCode).toBe(200);
+    expect(forceRes.json().context).toBe("Updated context #2 [deadlines]");
+    expect(aiCalls).toBe(2);
+
+    // 5) List contexts endpoint
+    const listRes = await app.inject({
+      method: "GET",
+      url: "/api/conversations/contexts?source=telegram_user",
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.json()).toHaveLength(1);
+    expect(listRes.json()[0].conversationId).toBe(convId);
+
+    // 6) Unknown conversation -> 404
+    const notFound = await app.inject({
+      method: "GET",
+      url: "/api/conversations/conv_missing/context",
+    });
+    expect(notFound.statusCode).toBe(404);
+
+    // 7) Blacklisted chat refuses context update
+    conversationService.excludeChat(convId);
+    const excludedUpdate = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${convId}/context`,
+      payload: { context: "should fail" },
+    });
+    expect(excludedUpdate.statusCode).toBe(400);
 
     await app.close();
   });

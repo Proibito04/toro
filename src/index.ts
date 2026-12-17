@@ -9,6 +9,10 @@ import { EmailService } from "./services/email.service.js";
 import { CodexService } from "./services/codex.service.js";
 import { TriageService } from "./services/triage.service.js";
 import { TriageQueueStore } from "./services/triage-queue.js";
+import { AttentionService } from "./services/attention.service.js";
+import { ImportanceRulesStore } from "./services/importance-rules.js";
+import { ChatContextService } from "./services/chat-context.service.js";
+import { RetentionService } from "./services/retention.service.js";
 import { TelegramUserService } from "./services/telegram-user.service.js";
 import { WhatsAppService } from "./services/whatsapp.service.js";
 import { LinkService } from "./services/link.service.js";
@@ -21,6 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { AttachmentService } from "./services/attachment.service.js";
 import { ProjectModeService } from "./services/project-mode.service.js";
+import { TelegramTopicsService } from "./services/telegram-topics.service.js";
 import { JobTrackerService } from "./services/job-tracker.service.js";
 import { SchedulerService } from "./services/scheduler.service.js";
 import { createApiServer } from "./api/server.js";
@@ -48,18 +53,46 @@ async function main() {
     new TriageQueueStore(database, config.TRIAGE_WINDOW_MS),
     jobTracker
   );
+  // Important-only notifications: VIP contacts, tags, direct questions, 1h/6h reminders
+  const attentionService = new AttentionService(
+    config,
+    database,
+    conversationService,
+    aiProvider,
+    logger
+  );
+  triageService.setAttentionTracker(attentionService);
+  // Edoardo's general rule of what is important: every AI check reads it
+  const importanceRules = new ImportanceRulesStore(database);
+  triageService.setImportanceRules(importanceRules);
+  // Running context of every tracked chat (alerts + reminder proposals by the rule)
+  const chatContextService = new ChatContextService(
+    config,
+    database,
+    conversationService,
+    aiProvider,
+    approvalService,
+    importanceRules,
+    logger,
+    attentionService
+  );
+  // Messages older than RETENTION_DAYS (90) are deleted
+  const retentionService = new RetentionService(config, database, logger);
   const telegramUserService = new TelegramUserService(
     config,
     database,
     conversationService,
     triageService,
-    logger
+    logger,
+    attentionService
   );
+  chatContextService.setTelegramUserService(telegramUserService);
   const whatsappService = new WhatsAppService(
     config,
     conversationService,
     triageService,
-    logger
+    logger,
+    attentionService
   );
   const linkService = new LinkService(database, conversationService, codexService, {
     projectsDirs: config.resolvedProjectsDirs,
@@ -86,33 +119,6 @@ async function main() {
 
   await mcpHub.start();
 
-  const toolRegistry = new ToolRegistry({
-    conversationService,
-    memoryService,
-    emailService,
-    codexService,
-    approvalService,
-    telegramUserService,
-    whatsappService,
-    linkService,
-    triageService,
-    mcpHub,
-  });
-
-  const brainService = new BrainService(
-    config,
-    aiProvider,
-    toolRegistry,
-    conversationService,
-    memoryService,
-    emailService,
-    codexService,
-    approvalService,
-    logger,
-    linkService,
-    jobTracker
-  );
-
   // Telegram "/project <name>" mode + files sent to the bot (stored next to the DB)
   const attachmentService = new AttachmentService(
     config.resolvedDbPath === ":memory:"
@@ -129,6 +135,44 @@ async function main() {
     attachmentService,
     logger,
   });
+
+  let telegramBotServiceRef: TelegramBotService | null = null;
+
+  const toolRegistry = new ToolRegistry({
+    conversationService,
+    memoryService,
+    emailService,
+    codexService,
+    approvalService,
+    telegramUserService,
+    whatsappService,
+    linkService,
+    triageService,
+    mcpHub,
+    importanceRules,
+    chatContextService,
+    projectModeService,
+    openProjectTopic: (project) =>
+      telegramBotServiceRef
+        ? telegramBotServiceRef.openProjectTopicForOwner(project)
+        : Promise.resolve(null),
+  });
+
+  const brainService = new BrainService(
+    config,
+    aiProvider,
+    toolRegistry,
+    conversationService,
+    memoryService,
+    emailService,
+    codexService,
+    approvalService,
+    logger,
+    linkService,
+    jobTracker
+  );
+
+  const topicsService = new TelegramTopicsService(database, logger);
 
   const telegramBotService = new TelegramBotService({
     config,
@@ -147,14 +191,33 @@ async function main() {
     attachmentService,
     jobTracker,
     triageService,
+    attentionService,
+    importanceRules,
+    chatContextService,
+    topicsService,
+  });
+  telegramBotServiceRef = telegramBotService;
+
+  // Auto-open a persistent project subtopic whenever a chat is linked or Codex starts work on a project
+  conversationService.setOnProjectLinked((projectId) => {
+    void telegramBotService.ensureProjectTopicById(projectId);
+  });
+  codexService.setOnProjectWorked((projectId) => {
+    void telegramBotService.ensureProjectTopicById(projectId);
   });
 
   // Wire proactive notifications from Triage, Codex & OAuth -> private Telegram Bot
   triageService.setNotifier(async (notification) => {
     await telegramBotService.sendTriageNotification(notification);
   });
-  triageService.setCodexCompletionNotifier(async (text) => {
-    await telegramBotService.sendOwnerMessage(text);
+  attentionService.setNotifier(async (notification) => {
+    await telegramBotService.sendAttentionNotification(notification);
+  });
+  chatContextService.setNotifier(async (notification) => {
+    await telegramBotService.sendContextNotification(notification);
+  });
+  triageService.setCodexCompletionNotifier(async (completion) => {
+    await telegramBotService.sendCodexCompletion(completion);
   });
   oauthService.setOnGrantNotifier(async ({ clientName, clientId, scope }) => {
     await telegramBotService.sendOwnerMessage(
@@ -185,6 +248,7 @@ async function main() {
     toolRegistry,
     telegramUserService,
     whatsappService,
+    chatContextService,
     mcpHub,
     oauthService,
     jobTracker,
@@ -211,11 +275,17 @@ async function main() {
   scheduler.start();
   // Monitored chats: resume windows left open by a restart, adopt messages queued by other processes
   triageService.start();
+  attentionService.start();
+  chatContextService.start();
+  retentionService.start();
 
   const shutdown = async () => {
     logger.info("Shutting down Toro...");
     scheduler.stop();
     triageService.stop();
+    attentionService.stop();
+    chatContextService.stop();
+    retentionService.stop();
     await mcpHub.stop();
     await whatsappService.stop();
     await telegramUserService.stop();

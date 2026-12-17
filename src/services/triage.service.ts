@@ -8,8 +8,20 @@ import type {
   TriageRunRow,
 } from "../db/schema.js";
 import type { AiProvider } from "../providers/ai-provider.js";
-import { formatLocalNow } from "../utils/ids.js";
+import { formatLocalNow, safeJsonParse } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { formatClock, formatDuration } from "../utils/time.js";
+import type { AttentionService } from "./attention.service.js";
+import type { ImportanceRulesStore } from "./importance-rules.js";
+import {
+  draftReplyFromCodex,
+  parseOrigin,
+  proposeChatReply,
+  sessionOrigin,
+  type CodexCompletion,
+  type CodexOrigin,
+} from "./codex-handoff.js";
+import type { CodexExecutionResult } from "./codex.service.js";
 import type { ApprovalService, PendingActionType } from "./approval.service.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService } from "./conversation.service.js";
@@ -28,6 +40,10 @@ export interface TriageNotification {
   /** How many new messages the window collected */
   messageCount: number;
   windowStartedAt: string;
+  /** The message Edoardo has to answer */
+  replyMessage: MessageRow | null;
+  /** Follow-up reminders for it (null when reminders are off) */
+  attentionItemId: string | null;
 }
 
 interface TriageBatch {
@@ -64,12 +80,15 @@ interface TriageDecision {
   reason: string;
   summary: string;
   proposals: RawTriageProposal[];
+  needs_reply: boolean;
+  reply_message_number: number;
+  ack_reply: string;
 }
 
 const TRIAGE_JSON_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
-  required: ["verdict", "reason", "summary", "proposals"],
+  required: ["verdict", "reason", "summary", "proposals", "needs_reply", "reply_message_number", "ack_reply"],
   properties: {
     verdict: {
       type: "string",
@@ -77,6 +96,9 @@ const TRIAGE_JSON_SCHEMA: Record<string, unknown> = {
     },
     reason: { type: "string" },
     summary: { type: "string" },
+    needs_reply: { type: "boolean" },
+    reply_message_number: { type: "integer" },
+    ack_reply: { type: "string" },
     proposals: {
       type: "array",
       items: {
@@ -126,12 +148,19 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/** Listeners store `{ mentionsMe: true }` on messages that tag Edoardo or reply to him. */
+export function mentionsMe(m: MessageRow): boolean {
+  return safeJsonParse<{ mentionsMe?: boolean }>(m.metadataJson, {}).mentionsMe === true;
+}
+
 export class TriageService {
   /** Open stacking windows of monitored chats in this process, by project link id */
   private readonly windows = new Map<string, OpenWindow>();
   private sweepTimer: NodeJS.Timeout | null = null;
   private notifier: ((notification: TriageNotification) => Promise<void>) | null = null;
-  private codexCompletionNotifier: ((text: string) => Promise<void>) | null = null;
+  private codexCompletionNotifier: ((completion: CodexCompletion) => Promise<void>) | null = null;
+  private attention: AttentionService | null = null;
+  private rules: ImportanceRulesStore | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -155,8 +184,24 @@ export class TriageService {
     this.notifier = fn;
   }
 
-  setCodexCompletionNotifier(fn: (text: string) => Promise<void>): void {
+  /** Codex runs approved by Edoardo end here (with a suggested reply when they answer a chat). */
+  setCodexCompletionNotifier(fn: (completion: CodexCompletion) => Promise<void>): void {
     this.codexCompletionNotifier = fn;
+  }
+
+  /** Messages Edoardo is told to answer get 1h/6h follow-ups from here. */
+  setAttentionTracker(attention: AttentionService): void {
+    this.attention = attention;
+  }
+
+  /** Edoardo's general rule of what is important (shared by every AI check). */
+  setImportanceRules(rules: ImportanceRulesStore): void {
+    this.rules = rules;
+  }
+
+  /** How soon a monitored chat is checked when someone tags Edoardo there. */
+  get taggedDelayMs(): number {
+    return Math.min(this.config.ATTENTION_BURST_MS, this.windowMs);
   }
 
   /**
@@ -174,18 +219,37 @@ export class TriageService {
   /**
    * A new message of a monitored chat: persist it in the queue and, if this chat has no open
    * window yet, open one. The window is fixed (not reset by later messages), so a busy chat
-   * is still triaged every TRIAGE_WINDOW_MS.
+   * is still triaged every TRIAGE_WINDOW_MS. A message that tags Edoardo (`mentionsMe`)
+   * brings the check forward to ATTENTION_BURST_MS.
    */
   enqueueMessage(input: {
     conversation: ConversationRow;
     project: ProjectRow;
     link: ProjectLinkRow;
     message: MessageRow;
+    mentionsMe?: boolean;
   }): void {
     this.queue.enqueue(input.link.id, input.message.id);
-    if (!this.windows.has(input.link.id)) {
-      this.openWindow(input.link.id, this.windowMs);
+    const label = `"${input.conversation.title}" [${input.project.slug}]`;
+    const open = this.windows.get(input.link.id);
+    if (!open) {
+      this.openWindow(
+        input.link.id,
+        input.mentionsMe ? this.taggedDelayMs : this.windowMs,
+        label,
+        input.mentionsMe ? "you were tagged" : "first new message"
+      );
+      return;
     }
+    if (input.mentionsMe && open.dueAt > Date.now() + this.taggedDelayMs) {
+      clearTimeout(open.timer);
+      this.openWindow(input.link.id, this.taggedDelayMs, label, "you were tagged, check moved earlier");
+      return;
+    }
+    this.logger.debug(
+      { linkId: input.link.id, pending: this.queue.pendingWindow(input.link.id)?.count },
+      `[timer] message added to the open window of ${label}`
+    );
   }
 
   /** When the open window of a link closes (this process only), as ISO string. */
@@ -227,6 +291,9 @@ export class TriageService {
 
     const { messages: batch, windowStartedAt } = this.queue.take(linkId);
     if (batch.length === 0 || !windowStartedAt) return null;
+    this.logger.info(
+      `[timer] closed: triage window of "${linked.conversation.title}" [${linked.project.slug}], evaluating ${batch.length} message(s)`
+    );
 
     const entry: TriageBatch = {
       conversation: linked.conversation,
@@ -286,19 +353,32 @@ export class TriageService {
     }
   }
 
-  private openWindow(linkId: string, delayMs: number): void {
+  private openWindow(linkId: string, delayMs: number, label: string, why: string): void {
     const timer = setTimeout(() => {
       void this.flushLink(linkId);
     }, delayMs);
-    this.windows.set(linkId, { timer, dueAt: Date.now() + delayMs });
+    const dueAt = Date.now() + delayMs;
+    this.windows.set(linkId, { timer, dueAt });
+    this.logger.info(
+      `[timer] started: triage window for ${label} (${why}) — check at ${formatClock(dueAt, this.config.TZ)} (in ${formatDuration(delayMs)})`
+    );
   }
 
   private adoptPendingWindows(): void {
-    for (const w of this.queue.pendingWindows()) {
-      if (this.windows.has(w.linkId)) continue;
+    const pending = this.queue.pendingWindows().filter((w) => !this.windows.has(w.linkId));
+    if (pending.length === 0) return;
+    const links = new Map(this.conversationService.listProjectLinks().map((l) => [l.link.id, l]));
+    for (const w of pending) {
       const elapsed = Date.now() - Date.parse(w.windowStartedAt);
       const minDelay = Math.min(RESUME_MIN_DELAY_MS, this.windowMs);
-      this.openWindow(w.linkId, Math.max(this.windowMs - elapsed, minDelay));
+      const l = links.get(w.linkId);
+      const label = l ? `"${l.conversation?.title ?? "?"}" [${l.project.slug}]` : w.linkId;
+      this.openWindow(
+        w.linkId,
+        Math.max(this.windowMs - elapsed, minDelay),
+        label,
+        `${w.count} message(s) left from before a restart or queued by another process`
+      );
     }
   }
 
@@ -317,13 +397,14 @@ export class TriageService {
     }
   }
 
-  private formatLine(m: MessageRow): string {
+  private formatLine(m: MessageRow, number?: number): string {
     const who = m.role === "user" ? "Edoardo (me)" : (m.senderName ?? "member");
-    return `[${this.formatTime(m.sentAt)}] ${who}: ${clip(m.content, MAX_MESSAGE_CHARS)}`;
+    const tag = mentionsMe(m) ? " [tags Edoardo]" : "";
+    return `${number !== undefined ? `#${number} ` : ""}[${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS)}`;
   }
 
   private async evaluateBatch(entry: TriageBatch): Promise<{
-    verdict: "ignore" | "notify_only" | "propose_actions";
+    verdict: "ignore" | "silent" | "notify_only" | "propose_actions";
     summary: string;
     reason: string;
     groupId: string | null;
@@ -343,7 +424,7 @@ export class TriageService {
       projectSlug: entry.project.slug,
       limit: 5,
     });
-    const combinedNewText = shown.map((m) => this.formatLine(m)).join("\n");
+    const combinedNewText = shown.map((m, i) => this.formatLine(m, i + 1)).join("\n");
     const memoryContext = this.memoryService.buildContextDigest(
       clip(shown.map((m) => m.content).join("\n"), 4000),
       entry.project.id
@@ -364,6 +445,14 @@ export class TriageService {
       "- For create_reminder, set due_at to a valid ISO-8601 UTC timestamp resolved from the current local time and the message timestamps.",
       "- Write summary, titles and details in the same language as the chat messages.",
       "- For unused fields in a proposal, pass empty string '' (or 'medium' for priority, false for use_worktree).",
+      "",
+      "Edoardo is only notified when he has to answer. Decide this separately from the verdict:",
+      "- needs_reply=true when a NEW message tags Edoardo or replies to him ([tags Edoardo]) and expects an answer, or directly asks him a question, asks whether he can do something, or proposes or asks to meet. Set reply_message_number to that message's #number.",
+      "- needs_reply=false for everything else, including questions meant for other people or for the group in general, and when Edoardo already answered later in the window. Then reply_message_number=0.",
+      "- When needs_reply=true, start the summary with what Edoardo is asked.",
+      "- When needs_reply=true and the message asks Edoardo to do something on this project or asks a technical question about it, ALSO propose start_codex_session (or continue_codex_session when a recent session is clearly about the same topic) so Codex can do the work or find the answer. Its details = a complete, self-contained prompt for Codex in the chat's language: who asked and what exactly, the useful context from the chat, and what to deliver (a question: investigate the code and answer it, without changing files; a task: do it and summarize what changed and how it was checked). Its title = a few words.",
+      "- ack_reply: when you propose Codex for a request to Edoardo, a short message he can send right away in the chat, in its language and his informal voice (e.g. 'Ci guardo adesso, ti aggiorno appena ho fatto'). Otherwise ''.",
+      ...(this.rules ? ["", this.rules.promptBlock()] : []),
     ].join("\n");
 
     const userPrompt = [
@@ -390,6 +479,7 @@ export class TriageService {
       memoryContext,
       "",
       `Chat: "${entry.conversation.title}" (${platform} ${entry.conversation.chatType})`,
+      ...(entry.conversation.summary ? [`Context of this chat: ${entry.conversation.summary}`] : []),
       "Earlier messages (context only, already seen):",
       recentHistory.length > 0 ? recentHistory.map((m) => this.formatLine(m)).join("\n") : "(none)",
       "",
@@ -413,22 +503,56 @@ export class TriageService {
         chat: entry.conversation.title,
         messages: entry.messages.length,
         verdict: decision.verdict,
+        needsReply: decision.needs_reply,
         proposals: decision.proposals.length,
       },
-      "Completed triage for monitored chat window"
+      decision.needs_reply
+        ? `Triage of "${entry.conversation.title}": you need to answer, notifying you`
+        : `Triage of "${entry.conversation.title}": nothing needs your answer, no notification`
     );
 
-    if (decision.verdict === "ignore") {
-      return { verdict: "ignore", summary: decision.summary, reason: decision.reason, groupId: null };
+    if (!decision.needs_reply) {
+      // Only questions/requests for Edoardo are pushed; the summary stays in triage_runs.
+      return {
+        verdict: decision.verdict === "ignore" ? "ignore" : "silent",
+        summary: decision.summary,
+        reason: decision.reason,
+        groupId: null,
+      };
     }
+
+    const others = shown.filter((m) => m.role !== "user");
+    const replyMessage =
+      shown[decision.reply_message_number - 1] ??
+      [...others].reverse().find(mentionsMe) ??
+      others[others.length - 1] ??
+      null;
+    const attentionItemId =
+      replyMessage && this.attention
+        ? this.attention.trackNotified({
+            conversation: entry.conversation,
+            message: replyMessage,
+            summary: decision.summary,
+          })
+        : null;
 
     let groupId: string | null = null;
     let actions: PendingActionRow[] = [];
 
+    const origin: CodexOrigin | null = replyMessage
+      ? {
+          conversationId: entry.conversation.id,
+          messageId: replyMessage.id,
+          requester: replyMessage.senderName,
+          request: clip(replyMessage.content, 1500),
+          ackReply: decision.ack_reply?.trim() ?? "",
+        }
+      : null;
+
     if (decision.verdict === "propose_actions" && decision.proposals.length > 0) {
       const batchItems = decision.proposals.map((p) => {
         const actionType = p.type as PendingActionType;
-        const payload = this.buildProposalPayload(p, entry.project, entry.conversation);
+        const payload = this.buildProposalPayload(p, entry.project, entry.conversation, origin);
         const previewText = this.formatProposalPreview(p, entry.project);
         return {
           actionType,
@@ -458,6 +582,8 @@ export class TriageService {
         actions,
         messageCount: entry.messages.length,
         windowStartedAt: entry.windowStartedAt,
+        replyMessage,
+        attentionItemId,
       });
     }
     return { verdict, summary: decision.summary, reason: decision.reason, groupId };
@@ -466,7 +592,8 @@ export class TriageService {
   private buildProposalPayload(
     p: RawTriageProposal,
     project: ProjectRow,
-    conversation: ConversationRow
+    conversation: ConversationRow,
+    origin: CodexOrigin | null = null
   ): Record<string, unknown> {
     switch (p.type) {
       case "save_memory":
@@ -498,11 +625,14 @@ export class TriageService {
           title: p.title,
           prompt: p.details,
           useWorktree: p.use_worktree || project.defaultWorktree,
+          ...(origin ? { origin } : {}),
         };
       case "continue_codex_session":
         return {
           sessionId: p.session_id,
+          title: p.title,
           prompt: p.details,
+          ...(origin ? { origin } : {}),
         };
     }
   }
@@ -520,6 +650,66 @@ export class TriageService {
       case "continue_codex_session":
         return `Continue Codex session ${p.session_id}: ${p.details}`;
     }
+  }
+
+  private async reportCodexFinished(
+    projectSlug: string,
+    res: CodexExecutionResult,
+    origin: CodexOrigin | null
+  ): Promise<void> {
+    let replyAction: CodexCompletion["replyAction"] = null;
+    if (origin) {
+      try {
+        const chatTitle = this.conversationService.getConversationById(origin.conversationId)?.title ?? "";
+        const text = await draftReplyFromCodex(this.aiProvider, {
+          origin,
+          chatTitle,
+          codexResponse: res.responseText,
+          failed: res.exitCode !== 0,
+        });
+        replyAction = proposeChatReply(
+          { approvalService: this.approvalService, conversationService: this.conversationService },
+          { origin, text }
+        );
+      } catch (err) {
+        this.logger.warn({ err, sessionId: res.session.id }, "Could not draft the chat reply from Codex's result");
+      }
+    }
+    this.logger.info(
+      { sessionId: res.session.id, exitCode: res.exitCode },
+      `[codex] finished "${res.session.title}" on ${projectSlug}${replyAction ? ", reply suggested" : ""}`
+    );
+    await this.codexCompletionNotifier?.({
+      kind: "finished",
+      projectSlug,
+      sessionId: res.session.id,
+      title: res.session.title,
+      result: res,
+      error: null,
+      origin,
+      replyAction,
+    });
+  }
+
+  private async reportCodexFailed(
+    projectSlug: string,
+    title: string | null,
+    sessionId: string | null,
+    err: unknown,
+    origin: CodexOrigin | null
+  ): Promise<void> {
+    const error = err instanceof Error ? err.message : String(err);
+    this.logger.warn({ sessionId, error }, `[codex] failed on ${projectSlug}`);
+    await this.codexCompletionNotifier?.({
+      kind: "failed",
+      projectSlug,
+      sessionId,
+      title,
+      result: null,
+      error,
+      origin,
+      replyAction: null,
+    });
   }
 
   private registerApprovalHandlers(): void {
@@ -560,63 +750,69 @@ export class TriageService {
       const attachments = Array.isArray(payload.attachments)
         ? payload.attachments.map(String)
         : undefined;
+      const origin = parseOrigin(payload.origin);
 
-      // Launch asynchronously so Telegram callback answers immediately without timing out
-      const runPromise = this.codexService.startSession({
-        projectSlug,
-        prompt,
-        title,
-        useWorktree,
-        attachments,
+      // Runs in the background so the Telegram button answers at once; resolves when the
+      // session exists (its id goes back to Edoardo) or when starting it fails.
+      const session = await new Promise<{ id: string; title: string }>((resolve, reject) => {
+        let createdId: string | null = null;
+        this.codexService
+          .startSession({
+            projectSlug,
+            prompt,
+            title,
+            useWorktree,
+            attachments,
+            origin: origin ?? undefined,
+            onSessionCreated: (s) => {
+              createdId = s.id;
+              resolve({ id: s.id, title: s.title });
+            },
+          })
+          .then(
+            (res) => {
+              resolve({ id: res.session.id, title: res.session.title });
+              return this.reportCodexFinished(projectSlug, res, origin);
+            },
+            (err) => {
+              // Failing before the session exists is the approval's own error: no second message
+              if (!createdId) return reject(err);
+              return this.reportCodexFailed(projectSlug, title ?? null, createdId, err, origin);
+            }
+          )
+          .catch((err) => this.logger.error({ err }, "Codex completion notification failed"));
       });
 
-      void runPromise
-        .then(async (res) => {
-          if (this.codexCompletionNotifier) {
-            const diffPart = res.gitDiffStat ? `\n\nGit summary:\n${res.gitDiffStat}` : "";
-            await this.codexCompletionNotifier(
-              `Codex finished on ${projectSlug} (session ${res.session.id}, exit ${res.exitCode}):\n\n${res.responseText}${diffPart}`
-            );
-          }
-        })
-        .catch(async (err) => {
-          if (this.codexCompletionNotifier) {
-            await this.codexCompletionNotifier(
-              `Codex failed on ${projectSlug}: ${err instanceof Error ? err.message : String(err)}`
-            );
-          }
-        });
-
-      return { started: true, projectSlug, title };
+      this.logger.info(
+        { sessionId: session.id, projectSlug },
+        `[codex] started "${session.title}" on ${projectSlug}${origin ? ` for ${origin.requester ?? "a chat request"}` : ""}`
+      );
+      return { started: true, projectSlug, title: session.title, sessionId: session.id };
     });
 
     this.approvalService.registerHandler("continue_codex_session", async (payload) => {
       const sessionId = String(payload.sessionId ?? "");
       const prompt = String(payload.prompt ?? "");
-
       const attachments = Array.isArray(payload.attachments)
         ? payload.attachments.map(String)
         : undefined;
+      const session = this.codexService.getSession(sessionId);
+      if (!session) throw new Error(`Codex session not found: ${sessionId}`);
+      // A follow-up of work that answers a chat request answers it too
+      const origin = parseOrigin(payload.origin) ?? sessionOrigin(session);
+      const projectSlug = session.projectId
+        ? (this.codexService.getProjectById(session.projectId)?.slug ?? "project")
+        : "host";
 
-      const runPromise = this.codexService.continueSession({ sessionId, prompt, attachments });
-      void runPromise
-        .then(async (res) => {
-          if (this.codexCompletionNotifier) {
-            const diffPart = res.gitDiffStat ? `\n\nGit summary:\n${res.gitDiffStat}` : "";
-            await this.codexCompletionNotifier(
-              `Codex session ${res.session.id} finished (exit ${res.exitCode}):\n\n${res.responseText}${diffPart}`
-            );
-          }
-        })
-        .catch(async (err) => {
-          if (this.codexCompletionNotifier) {
-            await this.codexCompletionNotifier(
-              `Codex session ${sessionId} failed: ${err instanceof Error ? err.message : String(err)}`
-            );
-          }
-        });
+      void this.codexService
+        .continueSession({ sessionId, prompt, attachments })
+        .then(
+          (res) => this.reportCodexFinished(projectSlug, res, origin),
+          (err) => this.reportCodexFailed(projectSlug, session.title, sessionId, err, origin)
+        )
+        .catch((err) => this.logger.error({ err }, "Codex completion notification failed"));
 
-      return { continued: true, sessionId };
+      return { continued: true, sessionId, projectSlug, title: session.title };
     });
   }
 }

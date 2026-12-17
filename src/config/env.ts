@@ -60,6 +60,27 @@ const envSchema = z.object({
 
   // Monitored chats: messages stack up for this long (fixed window from the first one), then get triaged together
   TRIAGE_WINDOW_MS: z.coerce.number().int().min(500).default(300000),
+
+  // Important-only notifications (attention.service.ts)
+  // WhatsApp contacts whose every message pings you: names (all words must match) or numbers/JIDs, comma-separated
+  ATTENTION_VIP_WHATSAPP: z.string().default(""),
+  // A chat's messages that may need you are collected this long, then sent as one notification.
+  // It is also how fast a monitored chat is checked when someone tags you there.
+  ATTENTION_BURST_MS: z.coerce.number().int().min(500).default(300000),
+  // Reminders for a message you still have not answered, in minutes after it arrived
+  ATTENTION_FOLLOWUP_MINUTES: z.string().default("60,360"),
+
+  // Rolling context of every tracked chat (chat-context.service.ts)
+  CONTEXT_ENABLED: boolString.default(true),
+  // How often Toro looks for chats whose context is due
+  CONTEXT_SWEEP_MS: z.coerce.number().int().min(10000).default(600000),
+  // A chat is summarized once it has been quiet this long (or has many new messages)
+  CONTEXT_IDLE_MS: z.coerce.number().int().min(0).default(1200000),
+  // At most one context update per chat per this interval (caps AI calls on busy groups)
+  CONTEXT_MIN_INTERVAL_MS: z.coerce.number().int().min(0).default(3600000),
+
+  // Messages (and chats left without messages) older than this are deleted
+  RETENTION_DAYS: z.coerce.number().int().min(1).default(90),
   REMINDER_POLL_INTERVAL_MS: z.coerce.number().int().min(5000).default(30000),
   TZ: z.string().default("Europe/Rome"),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
@@ -70,6 +91,10 @@ export type AppConfig = z.infer<typeof envSchema> & {
   resolvedWhatsAppAuthDir: string;
   resolvedMcpServersPath: string;
   resolvedProjectsDirs: string[];
+  /** ATTENTION_VIP_WHATSAPP split into entries */
+  resolvedVipWhatsApp: string[];
+  /** ATTENTION_FOLLOWUP_MINUTES as ascending, positive minutes */
+  resolvedFollowupMinutes: number[];
 };
 
 export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfig {
@@ -90,11 +115,24 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     .filter(Boolean)
     .map((d) => path.resolve(process.cwd(), d.replace(/^~(?=$|\/)/, os.homedir())));
 
+  const resolvedVipWhatsApp = parsed.ATTENTION_VIP_WHATSAPP.split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+  const resolvedFollowupMinutes = [
+    ...new Set(
+      parsed.ATTENTION_FOLLOWUP_MINUTES.split(",")
+        .map((v) => Number(v.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    ),
+  ].sort((a, b) => a - b);
+
   return {
     ...parsed,
     resolvedDbPath,
     resolvedWhatsAppAuthDir,
     resolvedMcpServersPath,
     resolvedProjectsDirs,
+    resolvedVipWhatsApp,
+    resolvedFollowupMinutes,
   };
 }

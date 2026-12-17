@@ -112,6 +112,38 @@ CREATE TABLE IF NOT EXISTS triage_runs (
 CREATE INDEX IF NOT EXISTS triage_runs_link_idx
   ON triage_runs (link_id, created_at DESC);
 
+-- Messages that may need Edoardo's answer (VIP contacts, tags, direct questions):
+-- pending = short collection window open, open = notified and waiting for his reply (follow-ups)
+CREATE TABLE IF NOT EXISTS attention_items (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+  status TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  first_message_at TEXT NOT NULL,
+  due_at TEXT,
+  followups_sent INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attention_items_due_idx ON attention_items (status, due_at);
+CREATE INDEX IF NOT EXISTS attention_items_conv_idx ON attention_items (conversation_id, status);
+
+-- Chats Edoardo does not want tracked: nothing is stored, summarized or notified for them.
+-- Keyed by platform id (not conversation id) so it survives the 90-day cleanup.
+CREATE TABLE IF NOT EXISTS chat_exclusions (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  chat_type TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS chat_exclusions_ext_idx ON chat_exclusions (source, external_id);
+CREATE INDEX IF NOT EXISTS messages_conv_sent_idx ON messages (conversation_id, sent_at);
+CREATE INDEX IF NOT EXISTS messages_sent_idx ON messages (sent_at);
+
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
   category TEXT NOT NULL DEFAULT 'context',
@@ -242,6 +274,24 @@ CREATE TABLE IF NOT EXISTS pending_actions (
 CREATE INDEX IF NOT EXISTS pending_actions_status_idx
   ON pending_actions (status, group_id);
 
+-- Private-chat forum topics (subtopics): one fixed for reminders and one per followed project
+CREATE TABLE IF NOT EXISTS telegram_topics (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  topic_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  project_slug TEXT,
+  thread_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  pinned_message_id INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS telegram_topics_chat_key_idx
+  ON telegram_topics (chat_id, topic_key);
+CREATE UNIQUE INDEX IF NOT EXISTS telegram_topics_chat_thread_idx
+  ON telegram_topics (chat_id, thread_id);
+
 -- OAuth 2.1 Authorization Server storage (secrets, codes and tokens are stored as SHA-256 hashes)
 CREATE TABLE IF NOT EXISTS oauth_clients (
   client_id TEXT PRIMARY KEY,
@@ -365,5 +415,24 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   }
   if (!colNames.has("smtp_password")) {
     sqlite.exec(`ALTER TABLE email_accounts ADD COLUMN smtp_password TEXT`);
+  }
+
+  // Rolling chat context: up to which message the summary is written, and when
+  const convCols = new Set(
+    (sqlite.prepare(`PRAGMA table_info(conversations)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!convCols.has("summary_until")) {
+    sqlite.exec(`ALTER TABLE conversations ADD COLUMN summary_until TEXT`);
+  }
+  if (!convCols.has("summary_updated_at")) {
+    sqlite.exec(`ALTER TABLE conversations ADD COLUMN summary_updated_at TEXT`);
+  }
+
+  // Codex sessions started from a chat request remember it (to suggest the reply when done)
+  const sessionCols = new Set(
+    (sqlite.prepare(`PRAGMA table_info(codex_sessions)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!sessionCols.has("origin_json")) {
+    sqlite.exec(`ALTER TABLE codex_sessions ADD COLUMN origin_json TEXT`);
   }
 }

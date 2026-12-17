@@ -5,6 +5,12 @@ import type { AppConfig } from "../config/env.js";
 import type { AiProvider } from "../providers/ai-provider.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
+import {
+  buildChatContextView,
+  type ChatContextService,
+  type ChatContextView,
+  type UpdateChatContextInput,
+} from "../services/chat-context.service.js";
 import type { CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
@@ -39,6 +45,7 @@ export interface ApiServerDeps {
   toolRegistry: ToolRegistry;
   telegramUserService?: TelegramUserService;
   whatsappService?: WhatsAppService;
+  chatContextService?: ChatContextService;
   mcpHub?: McpHubService;
   oauthService?: OAuthService;
   jobTracker?: JobTrackerService;
@@ -365,6 +372,101 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   });
 
   // ---- Conversations & Personal Telegram ----
+  const parseOptionalBool = (value: string | undefined, fallback: boolean): boolean => {
+    if (value === undefined) return fallback;
+    const norm = value.trim().toLowerCase();
+    if (norm === "false" || norm === "0" || norm === "no") return false;
+    if (norm === "true" || norm === "1" || norm === "yes") return true;
+    return fallback;
+  };
+
+  const readSingleChatContext = async (
+    conversationId: string,
+    query?: { refresh?: string; syncLatest?: string; syncLimit?: string; force?: string }
+  ): Promise<ChatContextView & { excluded?: boolean }> => {
+    const conv = deps.conversationService.getConversationById(conversationId);
+    if (!conv) {
+      throw Object.assign(new Error("Conversation not found"), { statusCode: 404 });
+    }
+    if (deps.conversationService.isExcluded(conv.source, conv.externalId)) {
+      return { ...buildChatContextView(deps.conversationService, conv), excluded: true };
+    }
+    const shouldRefresh = parseOptionalBool(query?.refresh, true);
+    if (shouldRefresh && deps.chatContextService) {
+      const updated = await deps.chatContextService.refreshChat(conv.id, {
+        syncLatest: parseOptionalBool(query?.syncLatest, true),
+        syncLimit: query?.syncLimit ? Number(query.syncLimit) : undefined,
+        force: parseOptionalBool(query?.force, false),
+      });
+      if (updated) return updated;
+    }
+    return deps.chatContextService?.getContext(conv.id) ?? buildChatContextView(deps.conversationService, conv);
+  };
+
+  const updateSingleChatContext = async (
+    conversationId: string,
+    body?: UpdateChatContextInput
+  ): Promise<ChatContextView> => {
+    const conv = deps.conversationService.getConversationById(conversationId);
+    if (!conv) {
+      throw Object.assign(new Error("Conversation not found"), { statusCode: 404 });
+    }
+    if (deps.conversationService.isExcluded(conv.source, conv.externalId)) {
+      throw Object.assign(new Error(`Chat "${conv.title}" is blacklisted (excluded from tracking).`), {
+        statusCode: 400,
+      });
+    }
+    if (deps.chatContextService) {
+      const updated = await deps.chatContextService.updateChatContext(conv.id, body ?? {});
+      if (!updated) throw Object.assign(new Error("Conversation not found"), { statusCode: 404 });
+      return updated;
+    }
+    if (body?.context !== undefined) {
+      let coversUntil: string | null | undefined = undefined;
+      if (body.markMessagesCovered !== false) {
+        const latestSentAt = deps.conversationService.getLatestMessageSentAt(conv.id);
+        if (latestSentAt) {
+          coversUntil =
+            conv.summaryUntil && conv.summaryUntil > latestSentAt
+              ? conv.summaryUntil
+              : latestSentAt;
+        }
+      }
+      const updatedRow = deps.conversationService.setConversationContext(conv.id, {
+        context: body.context,
+        mode: body.mode ?? "replace",
+        coversUntil,
+      });
+      if (!updatedRow) throw Object.assign(new Error("Conversation not found"), { statusCode: 404 });
+      return buildChatContextView(deps.conversationService, updatedRow);
+    }
+    throw Object.assign(
+      new Error("Chat context AI service is not configured; provide 'context' in body to update directly."),
+      { statusCode: 503 }
+    );
+  };
+
+  const resolveTelegramConversation = async (
+    externalId: string,
+    options?: { syncIfMissing?: boolean; syncLimit?: number }
+  ) => {
+    let conv = deps.conversationService.getConversationByExternalId("telegram_user", externalId);
+    if (
+      !conv &&
+      options?.syncIfMissing !== false &&
+      deps.telegramUserService?.isConnected()
+    ) {
+      await deps.telegramUserService.syncChatHistory(externalId, options?.syncLimit ?? 50);
+      conv = deps.conversationService.getConversationByExternalId("telegram_user", externalId);
+    }
+    if (!conv) {
+      throw Object.assign(new Error(`Telegram conversation not found: ${externalId}`), {
+        statusCode: 404,
+      });
+    }
+    return conv;
+  };
+
   app.get<{ Querystring: { source?: ConversationSource; limit?: string } }>(
     "/api/conversations",
     async (req) =>
@@ -374,6 +476,41 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       })
   );
 
+  app.get<{
+    Querystring: {
+      source?: ConversationSource;
+      sinceHours?: string;
+      limit?: string;
+      includeEmpty?: string;
+    };
+  }>("/api/conversations/contexts", async (req) => {
+    const source = req.query.source;
+    const sinceHours = req.query.sinceHours ? Number(req.query.sinceHours) : undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : 20;
+    const includeEmpty = parseOptionalBool(req.query.includeEmpty, false);
+    if (deps.chatContextService) {
+      return deps.chatContextService.listContexts({ source, sinceHours, limit, includeEmpty });
+    }
+    const sinceIso =
+      sinceHours !== undefined ? new Date(Date.now() - sinceHours * 3600_000).toISOString() : null;
+    return deps.conversationService
+      .listConversations({ source, limit: 5000 })
+      .filter((c) => {
+        if (!source && c.source !== "telegram_user" && c.source !== "whatsapp") return false;
+        if (deps.conversationService.isExcluded(c.source, c.externalId)) return false;
+        if (!includeEmpty && !c.summary) return false;
+        if (sinceIso && (c.summaryUpdatedAt ?? "") < sinceIso) return false;
+        return true;
+      })
+      .sort((a, b) =>
+        (b.summaryUntil ?? b.summaryUpdatedAt ?? "").localeCompare(
+          a.summaryUntil ?? a.summaryUpdatedAt ?? ""
+        )
+      )
+      .slice(0, limit)
+      .map((c) => buildChatContextView(deps.conversationService, c));
+  });
+
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
     "/api/conversations/:id/messages",
     async (req) =>
@@ -381,6 +518,23 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
         req.params.id,
         req.query.limit ? Number(req.query.limit) : 40
       )
+  );
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { refresh?: string; syncLatest?: string; syncLimit?: string; force?: string };
+  }>("/api/conversations/:id/context", async (req) =>
+    readSingleChatContext(req.params.id, req.query)
+  );
+
+  app.post<{ Params: { id: string }; Body: UpdateChatContextInput }>(
+    "/api/conversations/:id/context",
+    async (req) => updateSingleChatContext(req.params.id, req.body ?? {})
+  );
+
+  app.patch<{ Params: { id: string }; Body: UpdateChatContextInput }>(
+    "/api/conversations/:id/context",
+    async (req) => updateSingleChatContext(req.params.id, req.body ?? {})
   );
 
   app.get<{ Querystring: { q: string; conversationId?: string; source?: string; limit?: string } }>(
@@ -415,6 +569,41 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
         req.params.externalId,
         req.body?.limit ?? 50
       );
+    }
+  );
+
+  app.get<{
+    Params: { externalId: string };
+    Querystring: { refresh?: string; syncLatest?: string; syncLimit?: string; force?: string };
+  }>("/api/telegram/dialogs/:externalId/context", async (req) => {
+    const syncIfMissing =
+      parseOptionalBool(req.query.refresh, true) && parseOptionalBool(req.query.syncLatest, true);
+    const conv = await resolveTelegramConversation(req.params.externalId, {
+      syncIfMissing,
+      syncLimit: req.query.syncLimit ? Number(req.query.syncLimit) : undefined,
+    });
+    return readSingleChatContext(conv.id, req.query);
+  });
+
+  app.post<{ Params: { externalId: string }; Body: UpdateChatContextInput }>(
+    "/api/telegram/dialogs/:externalId/context",
+    async (req) => {
+      const conv = await resolveTelegramConversation(req.params.externalId, {
+        syncIfMissing: req.body?.syncLatest !== false,
+        syncLimit: req.body?.syncLimit,
+      });
+      return updateSingleChatContext(conv.id, req.body ?? {});
+    }
+  );
+
+  app.patch<{ Params: { externalId: string }; Body: UpdateChatContextInput }>(
+    "/api/telegram/dialogs/:externalId/context",
+    async (req) => {
+      const conv = await resolveTelegramConversation(req.params.externalId, {
+        syncIfMissing: req.body?.syncLatest !== false,
+        syncLimit: req.body?.syncLimit,
+      });
+      return updateSingleChatContext(conv.id, req.body ?? {});
     }
   );
 
@@ -674,6 +863,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       memoryService: deps.memoryService,
       emailService: deps.emailService,
       codexService: deps.codexService,
+      chatContextService: deps.chatContextService,
     });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,

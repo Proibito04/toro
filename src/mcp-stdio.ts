@@ -2,6 +2,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
+import { CodexCliProvider } from "./providers/codex-cli-provider.js";
 import { ConversationService } from "./services/conversation.service.js";
 import { MemoryService } from "./services/memory.service.js";
 import { ApprovalService } from "./services/approval.service.js";
@@ -9,6 +10,8 @@ import { EmailService } from "./services/email.service.js";
 import { CodexService } from "./services/codex.service.js";
 import { LinkService } from "./services/link.service.js";
 import { TriageQueueStore } from "./services/triage-queue.js";
+import { ImportanceRulesStore } from "./services/importance-rules.js";
+import { ChatContextService } from "./services/chat-context.service.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { McpHubService } from "./mcp/hub.service.js";
 import { createToroMcpServer } from "./mcp/server.js";
@@ -19,11 +22,22 @@ async function main() {
   const logger = createLogger(config.LOG_LEVEL, process.stderr);
   const database = createDatabase(config.resolvedDbPath);
 
+  const aiProvider = new CodexCliProvider(config, logger);
   const conversationService = new ConversationService(database);
   const memoryService = new MemoryService(database);
   const approvalService = new ApprovalService(database);
   const emailService = new EmailService(database, approvalService, logger);
   const codexService = new CodexService(database, conversationService, config, logger);
+  const importanceRules = new ImportanceRulesStore(database);
+  const chatContextService = new ChatContextService(
+    config,
+    database,
+    conversationService,
+    aiProvider,
+    approvalService,
+    importanceRules,
+    logger
+  );
 
   const mcpHub = new McpHubService(config.resolvedMcpServersPath, logger, approvalService);
   await mcpHub.start();
@@ -42,6 +56,8 @@ async function main() {
     // Monitoring status/toggles only: windows are closed by the Toro daemon, which adopts this queue
     triageQueue: new TriageQueueStore(database, config.TRIAGE_WINDOW_MS),
     mcpHub,
+    importanceRules,
+    chatContextService,
   });
 
   const mcpServer = createToroMcpServer({
@@ -50,6 +66,7 @@ async function main() {
     memoryService,
     emailService,
     codexService,
+    chatContextService,
   });
 
   const transport = new StdioServerTransport();

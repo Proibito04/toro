@@ -11,7 +11,8 @@ import { newId, nowIso } from "../utils/ids.js";
 import type { ConversationService } from "./conversation.service.js";
 import { platformLabel, platformOfSource } from "./link.service.js";
 
-export type TriageRunVerdict = "ignore" | "notify_only" | "propose_actions" | "error";
+/** silent = worth knowing, but nothing needed Edoardo's answer, so nothing was sent */
+export type TriageRunVerdict = "ignore" | "silent" | "notify_only" | "propose_actions" | "error";
 
 export interface PendingWindow {
   linkId: string;

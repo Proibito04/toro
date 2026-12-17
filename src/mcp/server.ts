@@ -1,4 +1,5 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { buildChatContextView, type ChatContextService } from "../services/chat-context.service.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
@@ -12,6 +13,7 @@ export interface McpServerDeps {
   memoryService: MemoryService;
   emailService: EmailService;
   codexService: CodexService;
+  chatContextService?: ChatContextService;
 }
 
 export function createToroMcpServer(deps: McpServerDeps): McpServer {
@@ -148,6 +150,66 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
       ],
     };
   });
+
+  server.resource(
+    "chat-context",
+    new ResourceTemplate("toro://conversations/{conversationId}/context", {
+      list: async () => {
+        const convs = deps.conversationService
+          .listConversations({ limit: 100 })
+          .filter(
+            (c) =>
+              (c.source === "telegram_user" || c.source === "whatsapp") &&
+              !deps.conversationService.isExcluded(c.source, c.externalId)
+          );
+        return {
+          resources: convs.map((c) => ({
+            uri: `toro://conversations/${c.id}/context`,
+            name: `${c.title} (${c.source === "whatsapp" ? "WhatsApp" : "Telegram"})`,
+            description: `Up-to-date running context for ${c.chatType} "${c.title}"`,
+            mimeType: "application/json",
+          })),
+        };
+      },
+    }),
+    async (uri, variables) => {
+      const conversationId = String(variables.conversationId ?? "");
+      const conv = deps.conversationService.getConversationById(conversationId);
+      if (!conv) {
+        throw new Error(`Conversation not found: ${conversationId}`);
+      }
+      if (deps.conversationService.isExcluded(conv.source, conv.externalId)) {
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: "application/json",
+              text: JSON.stringify(
+                {
+                  ...buildChatContextView(deps.conversationService, conv),
+                  excluded: true,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+      const view = deps.chatContextService
+        ? await deps.chatContextService.refreshChat(conv.id)
+        : buildChatContextView(deps.conversationService, conv);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(view ?? buildChatContextView(deps.conversationService, conv), null, 2),
+          },
+        ],
+      };
+    }
+  );
 
   return server;
 }

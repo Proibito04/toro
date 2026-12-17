@@ -70,6 +70,8 @@ describe("WhatsAppService (ingestion, fuzzy search, triage & permission-gated re
         verdict: "propose_actions",
         reason: "Client requested urgent fix",
         summary: "Client reported broken PDF export in WhatsApp group.",
+        needs_reply: true,
+        reply_message_number: 1,
         proposals: [
           {
             type: "save_memory",

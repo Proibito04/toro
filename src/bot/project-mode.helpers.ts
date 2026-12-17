@@ -166,12 +166,16 @@ export class MediaGroupCollector<T> {
 export function createWorkerProgressReporter(
   api: Api,
   chatId: number | string,
-  options: { minEditIntervalMs?: number } = {}
+  options: { minEditIntervalMs?: number; messageThreadId?: number } = {}
 ): {
   update: (label: string, update: string) => void;
   finish: (label: string) => Promise<void>;
 } {
   const minInterval = options.minEditIntervalMs ?? 3000;
+  const threadOpts =
+    options.messageThreadId !== undefined
+      ? { message_thread_id: options.messageThreadId }
+      : undefined;
   const workers = new Map<
     string,
     {
@@ -195,7 +199,7 @@ export function createWorkerProgressReporter(
       if (!existing) {
         workers.set(label, {
           messageId: api
-            .sendMessage(chatId, render(label, [line]))
+            .sendMessage(chatId, render(label, [line]), threadOpts)
             .then((m) => m.message_id)
             .catch(() => null),
           lines: [line],

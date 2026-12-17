@@ -21,6 +21,21 @@ import {
 } from "../services/link.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { TriageNotification, TriageService } from "../services/triage.service.js";
+import type { AttentionNotification, AttentionService } from "../services/attention.service.js";
+import {
+  buildChatContextView,
+  type ChatContextService,
+  type ContextNotification,
+} from "../services/chat-context.service.js";
+import type { ImportanceRulesStore } from "../services/importance-rules.js";
+import {
+  parseOrigin,
+  proposeChatReply,
+  replyTextOf,
+  sessionOrigin,
+  type CodexCompletion,
+} from "../services/codex-handoff.js";
+import { formatDuration } from "../utils/time.js";
 import { describeMonitoredChats } from "../services/triage-queue.js";
 import {
   JobTrackerService,
@@ -34,7 +49,15 @@ import { chunkTelegramMessage, markdownToTelegramHtml } from "./formatters.js";
 import type { Context } from "grammy";
 import type { AttachmentService, StoredAttachment } from "../services/attachment.service.js";
 import type { ProjectModeService } from "../services/project-mode.service.js";
-import type { ProjectRow } from "../db/schema.js";
+import type { ProjectRow, TelegramTopicRow } from "../db/schema.js";
+import {
+  TelegramTopicsService,
+  buildTelegramTopicLink,
+  isStaleThreadError,
+  isTopicsUnsupportedError,
+  projectTopicKey,
+  type EnsureTopicResult,
+} from "../services/telegram-topics.service.js";
 import {
   MediaGroupCollector,
   PendingAttachmentBuffer,
@@ -86,6 +109,27 @@ export interface TelegramBotDeps {
   jobTracker?: JobTrackerService;
   /** Optional triage service so `/jobs` can show monitored chats waiting to be triaged */
   triageService?: TriageService;
+  /** Important-only notifications; handles the "Stop reminders" button */
+  attentionService?: AttentionService;
+  /** Edoardo's general rule of what is important (/rules) */
+  importanceRules?: ImportanceRulesStore;
+  /** Per-chat running context service (/context) */
+  chatContextService?: ChatContextService;
+  /** Manages Telegram private-chat subtopics (fixed Reminders + one per followed project) */
+  topicsService?: TelegramTopicsService;
+  /** Optional Bot factory override (used in tests) */
+  createBot?: (token: string) => Bot;
+}
+
+function clipText(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
+}
+
+function quoteLines(text: string): string {
+  return text
+    .split("\n")
+    .map((l) => `> ${l}`)
+    .join("\n");
 }
 
 /**
@@ -96,14 +140,16 @@ export interface TelegramBotDeps {
 export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = [
   { command: "jobs", description: "See what Toro is currently doing" },
   { command: "cancel", description: "Cancel a running job (/cancel [job_id])" },
-  { command: "project", description: "Enter project mode (/project <name>)" },
-  { command: "exit", description: "Leave project mode" },
+  { command: "project", description: "Open or inspect a project subtopic (/project <name>)" },
+  { command: "topics", description: "List & sync Reminders and project subtopics" },
+  { command: "exit", description: "Leave project mode (in General chat)" },
   { command: "clear", description: "Clear Toro's chat context (keeps Telegram messages)" },
   { command: "briefing", description: "Reminders, goals, unread emails, Codex sessions" },
   { command: "pending", description: "Pending permission requests" },
   { command: "codex", description: "Run Codex (/codex <project> <prompt>)" },
   { command: "reply", description: "Continue a Codex session (/reply <id> <prompt>)" },
-  { command: "sessions", description: "Recent Codex sessions" },
+  { command: "sessions", description: "Recent Codex sessions (tap to read, continue or stop)" },
+  { command: "session", description: "Read a Codex session (/session [id], default the latest)" },
   { command: "projects", description: "Registered projects" },
   { command: "emails", description: "Sync and show unread emails" },
   { command: "reminders", description: "Pending reminders" },
@@ -111,9 +157,13 @@ export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: st
   { command: "memory", description: "Search memories (/memory <query>)" },
   { command: "chats", description: "Your Telegram chats" },
   { command: "wa", description: "Your WhatsApp chats" },
+  { command: "context", description: "Read & update a chat's context (/context <chat>)" },
   { command: "link", description: "Link a chat to a project (/link <chat> | <project>)" },
   { command: "links", description: "Chat ⇄ project links" },
   { command: "unlink", description: "Remove a link (/unlink <link_id>)" },
+  { command: "ignore", description: "Stop tracking a chat (/ignore <name>, or pick from the busiest)" },
+  { command: "ignored", description: "Blacklisted chats (tap to track again)" },
+  { command: "rules", description: "What is important to you (/rules <new rule>)" },
   { command: "mcps", description: "Connected MCP servers" },
   { command: "model", description: "Active AI models" },
   { command: "help", description: "How to use Toro" },
@@ -122,6 +172,7 @@ export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: st
 interface QueuedBrainTurn {
   ctx: Context;
   chatId: number;
+  threadId?: number;
   text: string;
   newAttachments: StoredAttachment[];
   abortController: AbortController;
@@ -136,8 +187,15 @@ export class TelegramBotService {
   private readonly jobTracker: JobTrackerService;
   private readonly chatTurnQueues = new Map<string, QueuedBrainTurn[]>();
   private readonly activeChatTurns = new Set<string>();
+  /** The next text Edoardo sends is a new Codex prompt, a reply text or a follow-up (by chat/topic) */
+  private readonly pendingInputs = new Map<
+    string,
+    { kind: "codex_prompt" | "reply" | "codex_followup"; id: string; threadId?: number; expiresAt: number }
+  >();
   private bot: Bot | null = null;
   private botUserId: string | null = null;
+  private botUsername: string | null = null;
+  private topicsEnabled = false;
   private running = false;
 
   constructor(private readonly deps: TelegramBotDeps) {
@@ -146,6 +204,10 @@ export class TelegramBotService {
 
   getBotUserId(): string | null {
     return this.botUserId;
+  }
+
+  isTopicsEnabled(): boolean {
+    return this.topicsEnabled;
   }
 
   getOwnerChatId(): string | null {
@@ -161,6 +223,220 @@ export class TelegramBotService {
     if (!this.getOwnerChatId()) {
       this.deps.database.setSetting("telegram_owner_chat_id", str);
       this.deps.logger.info({ ownerChatId: str }, "Saved Telegram owner chat ID");
+      if (this.topicsEnabled) {
+        void this.syncOwnerTopics(str);
+      }
+    }
+  }
+
+  /** Extracts the Telegram forum topic thread ID when a message/callback came from a topic. */
+  private extractThreadId(ctx: {
+    msg?: { is_topic_message?: boolean; message_thread_id?: number };
+  }): number | undefined {
+    const msg = ctx.msg;
+    if (msg?.is_topic_message && typeof msg.message_thread_id === "number") {
+      return msg.message_thread_id;
+    }
+    return undefined;
+  }
+
+  /** Isolates per-topic transient state (attachments, turn queue, pending inputs) by chat + thread. */
+  private threadScopeKey(chatId: number | string, threadId?: number): string {
+    return threadId !== undefined ? `${chatId}:t:${threadId}` : String(chatId);
+  }
+
+  private resolveTopic(chatId: number | string, threadId?: number): TelegramTopicRow | null {
+    if (threadId === undefined || !this.deps.topicsService) return null;
+    return this.deps.topicsService.getTopicByThreadId(chatId, threadId);
+  }
+
+  /**
+   * Resolves the active scope for an incoming message/command/callback:
+   * - Inside a project subtopic -> always scoped to that project (no `/project` needed)
+   * - Inside the Reminders subtopic -> reminders scope (never leaks General-chat project mode)
+   * - In General chat -> falls back to legacy `/project` mode if active
+   */
+  private resolveContextScope(
+    chatId: number | string,
+    threadId?: number
+  ): { project: ProjectRow | null; topic: TelegramTopicRow | null } {
+    const topic = this.resolveTopic(chatId, threadId);
+    if (topic) {
+      if (topic.kind === "project" && topic.projectSlug) {
+        const project = this.deps.codexService.getProjectBySlug(topic.projectSlug);
+        return { project, topic };
+      }
+      return { project: null, topic };
+    }
+    if (threadId === undefined) {
+      return {
+        project: this.deps.projectModeService?.getActiveProject(chatId) ?? null,
+        topic: null,
+      };
+    }
+    return { project: null, topic: null };
+  }
+
+  /** Distinct projects currently followed (have linked chats, plus any legacy active project). */
+  private collectFollowedProjects(chatId: number | string): ProjectRow[] {
+    const bySlug = new Map<string, ProjectRow>();
+    for (const link of this.deps.conversationService.listProjectLinks()) {
+      bySlug.set(link.project.slug, link.project);
+    }
+    const legacyActive = this.deps.projectModeService?.getActiveProject(chatId);
+    if (legacyActive) {
+      bySlug.set(legacyActive.slug, legacyActive);
+    }
+    return [...bySlug.values()];
+  }
+
+  private async postGeneralTopicIntro(chatId: number | string, threadId: number): Promise<void> {
+    await this.sendMarkdown(
+      chatId,
+      [
+        "**Chat Generale**",
+        "Usa questo topic come chat principale con Toro (qui non compaiono i messaggi dei progetti né dei reminders).",
+        "Quando vuoi lavorare su un progetto scrivi es. *\"apri il progetto toro\"* o `/project <nome>`.",
+      ].join("\n"),
+      undefined,
+      threadId
+    );
+  }
+
+  private async postRemindersTopicIntro(chatId: number | string, threadId: number): Promise<void> {
+    await this.sendMarkdown(
+      chatId,
+      [
+        "**Reminders subtopic**",
+        "All scheduled reminders, proposed reminders, and unanswered-message follow-ups will arrive here.",
+        "You can also chat directly in this topic to check, create, or manage reminders (`/reminders`).",
+      ].join("\n"),
+      undefined,
+      threadId
+    );
+  }
+
+  private async postProjectTopicBanner(
+    chatId: number | string,
+    project: ProjectRow,
+    topic: TelegramTopicRow,
+    notes: string[] = []
+  ): Promise<void> {
+    const pms = this.deps.projectModeService;
+    if (!pms) return;
+    const scopeKey = this.threadScopeKey(chatId, topic.threadId);
+    const snapshot = await pms.getStatusSnapshot(project, {
+      waitingAttachments: this.pendingAttachments.count(scopeKey),
+    });
+    const summary = await pms.describeForEntry(project, { snapshot, notes, inTopic: true });
+    const sentId = await this.sendMarkdown(chatId, summary, undefined, topic.threadId);
+    if (sentId !== null && (await this.pinProjectBanner(chatId, sentId, topic.pinnedMessageId ?? undefined))) {
+      this.deps.topicsService?.setPinnedMessageId(chatId, topic.topicKey, sentId);
+    }
+  }
+
+  private async ensureProjectTopicForChat(
+    chatId: number | string,
+    project: ProjectRow,
+    notes: string[] = []
+  ): Promise<EnsureTopicResult | null> {
+    if (!this.bot || !this.topicsEnabled || !this.deps.topicsService) return null;
+    try {
+      const res = await this.deps.topicsService.ensureProjectTopic(this.bot.api, chatId, project);
+      if (res.created) {
+        await this.postProjectTopicBanner(chatId, project, res.topic, notes);
+      }
+      return res;
+    } catch (err) {
+      if (isTopicsUnsupportedError(err)) {
+        this.topicsEnabled = false;
+        this.deps.logger.warn(
+          { err },
+          "Private-chat topics are not enabled on this bot; falling back to single-chat mode"
+        );
+        return null;
+      }
+      this.deps.logger.warn(
+        { err, project: project.slug },
+        "Failed to ensure Telegram project subtopic"
+      );
+      return null;
+    }
+  }
+
+  /** Opens a project's subtopic for the owner chat (used when a chat gets linked or work starts on a project). */
+  async ensureProjectTopicById(projectId: string): Promise<TelegramTopicRow | null> {
+    const ownerChatId = this.getOwnerChatId();
+    if (!ownerChatId || !this.bot || !this.topicsEnabled || !this.deps.topicsService) return null;
+    const project = this.deps.codexService.getProjectById(projectId);
+    if (!project) return null;
+    const res = await this.ensureProjectTopicForChat(ownerChatId, project);
+    return res?.topic ?? null;
+  }
+
+  /** Opens (or reuses) a project's subtopic for the owner chat and returns its deep link. */
+  async openProjectTopicForOwner(project: ProjectRow): Promise<{
+    topicName: string;
+    topicUrl: string | null;
+    threadId: number;
+    created: boolean;
+  } | null> {
+    const ownerChatId = this.getOwnerChatId();
+    if (!ownerChatId || !this.bot || !this.topicsEnabled || !this.deps.topicsService) return null;
+    const res = await this.ensureProjectTopicForChat(ownerChatId, project);
+    if (!res) return null;
+    return {
+      topicName: res.topic.name,
+      topicUrl: buildTelegramTopicLink(this.botUsername, res.topic.threadId),
+      threadId: res.topic.threadId,
+      created: res.created,
+    };
+  }
+
+  /** Ensures the fixed General and Reminders subtopics and one subtopic per followed project are open. */
+  async syncOwnerTopics(chatId?: number | string): Promise<{
+    general: TelegramTopicRow | null;
+    reminders: TelegramTopicRow | null;
+    projects: TelegramTopicRow[];
+  }> {
+    const targetChatId = chatId ?? this.getOwnerChatId();
+    if (!targetChatId || !this.bot || !this.topicsEnabled || !this.deps.topicsService) {
+      return { general: null, reminders: null, projects: [] };
+    }
+    try {
+      const followed = this.collectFollowedProjects(targetChatId);
+      const synced = await this.deps.topicsService.syncTopics(
+        this.bot.api,
+        targetChatId,
+        followed
+      );
+      if (synced.general.created) {
+        await this.postGeneralTopicIntro(targetChatId, synced.general.topic.threadId);
+      }
+      if (synced.reminders.created) {
+        await this.postRemindersTopicIntro(targetChatId, synced.reminders.topic.threadId);
+      }
+      for (const entry of synced.projects) {
+        if (entry.created) {
+          await this.postProjectTopicBanner(targetChatId, entry.project, entry.topic);
+        }
+      }
+      return {
+        general: synced.general.topic,
+        reminders: synced.reminders.topic,
+        projects: synced.projects.map((p) => p.topic),
+      };
+    } catch (err) {
+      if (isTopicsUnsupportedError(err)) {
+        this.topicsEnabled = false;
+        this.deps.logger.warn(
+          { err },
+          "Private-chat topics are not enabled on this bot. Enable Threaded Mode in @BotFather to use subtopics."
+        );
+      } else {
+        this.deps.logger.warn({ err }, "Failed syncing Telegram subtopics");
+      }
+      return { general: null, reminders: null, projects: [] };
     }
   }
 
@@ -171,7 +447,7 @@ export class TelegramBotService {
       return false;
     }
 
-    const bot = new Bot(token);
+    const bot = this.deps.createBot ? this.deps.createBot(token) : new Bot(token);
     this.bot = bot;
 
     // Only accept private 1-on-1 messages (bot is never meant to be used inside groups)
@@ -195,14 +471,52 @@ export class TelegramBotService {
       this.deps.logger.error({ err: err.error }, "Telegram bot error");
     });
 
-    const me = await bot.api.getMe();
+    let me = await bot.api.getMe();
     this.botUserId = String(me.id);
+    this.botUsername = me.username ?? null;
     this.deps.telegramUserService.setIgnoredBotUserId(this.botUserId);
     await this.syncCommandMenu(bot);
 
+    // Enable private-chat subtopics (Threaded Mode) with sidebar enabled and user topic creation DISABLED
+    // so only Toro opens subtopics (fixed Generale + Reminders + project subtopics).
+    if (this.deps.topicsService) {
+      if (
+        (!me.has_topics_enabled || !me.has_topic_sidebar || me.allows_users_to_create_topics) &&
+        typeof bot.api.setMySettings === "function"
+      ) {
+        try {
+          await bot.api.setMySettings({
+            has_topics_enabled: true,
+            has_topic_sidebar: true,
+            allows_users_to_create_topics: false,
+          });
+          me = await bot.api.getMe();
+        } catch (err) {
+          this.deps.logger.warn(
+            { err },
+            "Could not auto-configure Telegram private-chat topics; configure Threaded Mode in @BotFather -> Bot Settings -> Threaded Mode"
+          );
+        }
+      }
+      this.topicsEnabled = Boolean(me.has_topics_enabled);
+      if (this.topicsEnabled) {
+        this.deps.logger.info(
+          {
+            hasTopicSidebar: me.has_topic_sidebar,
+            allowsUsersToCreateTopics: me.allows_users_to_create_topics,
+          },
+          "Telegram private-chat subtopics (Threaded Mode) enabled"
+        );
+      }
+    }
+
     const ownerChatId = this.getOwnerChatId();
-    if (ownerChatId && this.deps.projectModeService?.getActiveProject(ownerChatId)) {
-      void this.syncPinnedProjectBanner(ownerChatId);
+    if (ownerChatId) {
+      if (this.topicsEnabled) {
+        void this.syncOwnerTopics(ownerChatId);
+      } else if (this.deps.projectModeService?.getActiveProject(ownerChatId)) {
+        void this.syncPinnedProjectBanner(ownerChatId);
+      }
     }
 
     this.running = true;
@@ -224,10 +538,13 @@ export class TelegramBotService {
   async sendMarkdown(
     chatId: number | string,
     markdownText: string,
-    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true }
+    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true },
+    threadId?: number,
+    options?: { throwOnStaleThread?: boolean }
   ): Promise<number | null> {
     if (!this.bot) return null;
     const chunks = chunkTelegramMessage(markdownText);
+    const threadOpt = threadId !== undefined ? { message_thread_id: threadId } : {};
     let firstMessageId: number | null = null;
     for (let i = 0; i < chunks.length; i++) {
       const isLast = i === chunks.length - 1;
@@ -235,15 +552,20 @@ export class TelegramBotService {
       try {
         const sent = await this.bot.api.sendMessage(chatId, html, {
           parse_mode: "HTML",
+          ...threadOpt,
           reply_markup: isLast ? replyMarkup : undefined,
         });
         if (firstMessageId === null) firstMessageId = sent.message_id;
       } catch (err) {
+        if (options?.throwOnStaleThread && (isStaleThreadError(err) || isTopicsUnsupportedError(err))) {
+          throw err;
+        }
         this.deps.logger.warn(
           { err },
           "Telegram HTML parse failed; falling back to plain text for chunk"
         );
         const sent = await this.bot.api.sendMessage(chatId, chunks[i], {
+          ...threadOpt,
           reply_markup: isLast ? replyMarkup : undefined,
         });
         if (firstMessageId === null) firstMessageId = sent.message_id;
@@ -252,7 +574,100 @@ export class TelegramBotService {
     return firstMessageId;
   }
 
-  async sendOwnerMessage(text: string, keyboard?: InlineKeyboard): Promise<void> {
+  /**
+   * Sends a message into a managed subtopic (fixed Generale, fixed Reminders, or a specific Project).
+   * Automatically creates the topic if missing, recreates it if deleted in Telegram,
+   * and falls back cleanly to root chat if Threaded Mode is not enabled.
+   */
+  private async sendToTopic(
+    chatId: number | string,
+    target: { kind: "general" } | { kind: "reminders" } | { kind: "project"; project: ProjectRow },
+    markdownText: string,
+    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true }
+  ): Promise<{ messageId: number | null; threadId?: number }> {
+    if (!this.bot) return { messageId: null };
+    if (!this.topicsEnabled || !this.deps.topicsService) {
+      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup);
+      return { messageId };
+    }
+
+    const ensure = async (recreate: boolean): Promise<EnsureTopicResult> => {
+      if (target.kind === "general") {
+        const res = recreate
+          ? await this.deps.topicsService!.recreateGeneralTopic(this.bot!.api, chatId)
+          : await this.deps.topicsService!.ensureGeneralTopic(this.bot!.api, chatId);
+        if (res.created) {
+          await this.postGeneralTopicIntro(chatId, res.topic.threadId);
+        }
+        return res;
+      }
+      if (target.kind === "reminders") {
+        const res = recreate
+          ? await this.deps.topicsService!.recreateRemindersTopic(this.bot!.api, chatId)
+          : await this.deps.topicsService!.ensureRemindersTopic(this.bot!.api, chatId);
+        if (res.created) {
+          await this.postRemindersTopicIntro(chatId, res.topic.threadId);
+        }
+        return res;
+      }
+      const res = recreate
+        ? await this.deps.topicsService!.recreateProjectTopic(this.bot!.api, chatId, target.project)
+        : await this.deps.topicsService!.ensureProjectTopic(this.bot!.api, chatId, target.project);
+      if (res.created) {
+        await this.postProjectTopicBanner(chatId, target.project, res.topic);
+      }
+      return res;
+    };
+
+    const targetLabel = target.kind === "project" ? target.project.slug : target.kind;
+
+    try {
+      const { topic } = await ensure(false);
+      try {
+        const messageId = await this.sendMarkdown(
+          chatId,
+          markdownText,
+          replyMarkup,
+          topic.threadId,
+          { throwOnStaleThread: true }
+        );
+        return { messageId, threadId: topic.threadId };
+      } catch (err) {
+        if (isStaleThreadError(err)) {
+          this.deps.logger.warn(
+            { err, target: targetLabel },
+            "Saved Telegram topic no longer exists; recreating it"
+          );
+          const fresh = await ensure(true);
+          const messageId = await this.sendMarkdown(
+            chatId,
+            markdownText,
+            replyMarkup,
+            fresh.topic.threadId
+          );
+          return { messageId, threadId: fresh.topic.threadId };
+        }
+        throw err;
+      }
+    } catch (err) {
+      if (isTopicsUnsupportedError(err)) {
+        this.topicsEnabled = false;
+        this.deps.logger.warn(
+          { err },
+          "Private-chat topics unavailable; falling back to General chat"
+        );
+      } else {
+        this.deps.logger.warn(
+          { err, target: targetLabel },
+          "Failed routing message to subtopic; falling back to General chat"
+        );
+      }
+      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup);
+      return { messageId };
+    }
+  }
+
+  async sendOwnerMessage(text: string, keyboard?: InlineKeyboard, threadId?: number): Promise<void> {
     if (!this.bot) return;
     const ownerChatId = this.getOwnerChatId();
     if (!ownerChatId) {
@@ -262,42 +677,456 @@ export class TelegramBotService {
       return;
     }
 
-    await this.sendMarkdown(ownerChatId, text, keyboard);
+    if (threadId === undefined && this.topicsEnabled && this.deps.topicsService) {
+      await this.sendToTopic(ownerChatId, { kind: "general" }, text, keyboard);
+      return;
+    }
+    await this.sendMarkdown(ownerChatId, text, keyboard, threadId);
+  }
+
+  private async sendOwnerTopicMessage(
+    target: { kind: "general" } | { kind: "reminders" } | { kind: "project"; project: ProjectRow },
+    text: string,
+    keyboard?: InlineKeyboard
+  ): Promise<{ messageId: number | null; threadId?: number }> {
+    if (!this.bot) return { messageId: null };
+    const ownerChatId = this.getOwnerChatId();
+    if (!ownerChatId) {
+      this.deps.logger.warn(
+        "Cannot push Telegram notification yet: send /start to your bot once so Toro knows your chat ID."
+      );
+      return { messageId: null };
+    }
+    return this.sendToTopic(ownerChatId, target, text, keyboard);
   }
 
   async sendTriageNotification(notification: TriageNotification): Promise<void> {
-    const count = notification.messageCount;
-    const header = `[${notification.project.slug}] Update in "${notification.conversation.title}"${
-      count > 0 ? ` (${count} new message${count === 1 ? "" : "s"})` : ""
-    }`;
+    const reply = notification.replyMessage;
+    const header = `**${reply?.senderName ?? "Someone"}** needs your answer in "${notification.conversation.title}" [${notification.project.slug}]`;
     const lines = [header, "", notification.summary];
+    if (reply) {
+      lines.push("", quoteLines(reply.content));
+    }
 
-    if (notification.actions.length > 0) {
-      lines.push("", "Proposed actions:");
-      notification.actions.forEach((a, idx) => {
-        lines.push(`${idx + 1}. ${a.previewText}`);
-      });
+    const isCodex = (a: PendingActionRow) =>
+      a.actionType === "start_codex_session" || a.actionType === "continue_codex_session";
+    const codex = notification.actions.filter(isCodex);
+    const info = notification.actions.filter((a) => !isCodex(a));
+    if (info.length > 0) {
+      lines.push("", "Proposed:");
+      info.forEach((a, idx) => lines.push(`${idx + 1}. ${a.previewText}`));
+    }
+    codex.forEach((a, idx) => {
+      const payload = JSON.parse(a.payloadJson) as { prompt?: string; title?: string; sessionId?: string };
+      const what =
+        a.actionType === "continue_codex_session"
+          ? `Codex can continue session \`${payload.sessionId ?? "?"}\``
+          : "Codex can work on it";
+      lines.push(
+        "",
+        `**${what}${codex.length > 1 ? ` (${idx + 1})` : ""}:** ${payload.title ?? ""}`,
+        "```",
+        String(payload.prompt ?? "").replace(/`{3}/g, "` ` `"),
+        "```"
+      );
+    });
+
+    const kb = new InlineKeyboard();
+    codex.forEach((a, idx) => {
+      const n = codex.length > 1 ? ` ${idx + 1}` : "";
+      kb.text(`Start Codex${n}`, `cx_go:${a.id}`).text(`Edit prompt${n}`, `cx_edit:${a.id}`).row();
+    });
+    if (notification.groupId && info.length > 0) {
+      kb.text(codex.length > 0 ? "Save info" : "Approve", `grp_info:${notification.groupId}`);
+    }
+    if (notification.groupId && notification.actions.length > 0) {
+      kb.text("Dismiss", `grp_no:${notification.groupId}`);
+    }
+    if (notification.attentionItemId) {
+      kb.row().text("Stop reminders", `att_done:${notification.attentionItemId}`);
+    }
+    const hasButtons = notification.actions.length > 0 || notification.attentionItemId !== null;
+
+    await this.sendOwnerTopicMessage(
+      { kind: "project", project: notification.project },
+      lines.join("\n"),
+      hasButtons ? kb : undefined
+    );
+  }
+
+  /** A suggested chat reply with Send / Edit / Skip. */
+  private async sendReplySuggestion(
+    chatId: number | string,
+    heading: string,
+    action: PendingActionRow,
+    threadId?: number
+  ): Promise<void> {
+    const kb = new InlineKeyboard()
+      .text("Send", `rp_send:${action.id}`)
+      .text("Edit", `rp_edit:${action.id}`)
+      .text("Skip", `act_no:${action.id}`);
+    await this.sendMarkdown(chatId, `${heading}\n\n${quoteLines(replyTextOf(action))}`, kb, threadId);
+  }
+
+  /** End of a Codex run Edoardo approved: result, buttons, and the suggested answer for the chat. */
+  async sendCodexCompletion(c: CodexCompletion): Promise<void> {
+    const ownerChatId = this.getOwnerChatId();
+    if (!this.bot || !ownerChatId) return;
+    const kb = new InlineKeyboard();
+    if (c.sessionId) kb.text("Show session", `cx_show:${c.sessionId}`).text("Continue", `cx_more:${c.sessionId}`);
+    const project =
+      c.projectSlug && c.projectSlug !== "host"
+        ? this.deps.codexService.getProjectBySlug(c.projectSlug)
+        : null;
+
+    if (c.kind === "failed" || !c.result) {
+      const failText = `**Codex failed** on ${c.projectSlug}${c.title ? `: ${c.title}` : ""}\n\n${c.error ?? "unknown error"}`;
+      if (project) {
+        await this.sendToTopic(ownerChatId, { kind: "project", project }, failText, c.sessionId ? kb : undefined);
+      } else {
+        await this.sendToTopic(ownerChatId, { kind: "general" }, failText, c.sessionId ? kb : undefined);
+      }
+      return;
+    }
+    const r = c.result;
+    const took = r.run.durationMs ? `, ${formatDuration(r.run.durationMs)}` : "";
+    const diff = r.gitDiffStat ? `\n\n**Git summary:**\n\`\`\`\n${r.gitDiffStat}\n\`\`\`` : "";
+    const body = r.responseText.length > 3000 ? `${r.responseText.slice(0, 3000)}…` : r.responseText;
+    const doneText = `**Codex finished** on ${c.projectSlug}: ${r.session.title} (exit ${r.exitCode}${took})\n\n${body}${diff}`;
+    const sent = project
+      ? await this.sendToTopic(ownerChatId, { kind: "project", project }, doneText, kb)
+      : await this.sendToTopic(ownerChatId, { kind: "general" }, doneText, kb);
+    const targetThreadId = sent.threadId;
+
+    if (c.replyAction && c.origin) {
+      const chat = this.deps.conversationService.getConversationById(c.origin.conversationId);
+      await this.sendReplySuggestion(
+        ownerChatId,
+        `**Suggested answer** for ${c.origin.requester ?? "them"} in "${chat?.title ?? "the chat"}":`,
+        c.replyAction,
+        targetThreadId
+      );
+    }
+  }
+
+  /** Approve a Codex proposal: start it, say how to follow it, and offer the quick reply. */
+  private async startCodexProposal(
+    chatId: number | string,
+    actionId: string,
+    threadId?: number
+  ): Promise<void> {
+    const action = this.deps.approvalService.getAction(actionId);
+    if (!action || action.status !== "pending") {
+      await this.sendMarkdown(chatId, "This proposal was already handled or has expired.", undefined, threadId);
+      return;
+    }
+    const res = await this.deps.approvalService.approveAction(actionId);
+    if (!res.executed) {
+      await this.sendMarkdown(chatId, `Could not start Codex: ${res.error}`, undefined, threadId);
+      return;
+    }
+    const out = (res.result ?? {}) as { sessionId?: string; projectSlug?: string; title?: string };
+    const kb = new InlineKeyboard().text("Progress", "cx_jobs");
+    if (out.sessionId) kb.text("Show session", `cx_show:${out.sessionId}`);
+    await this.sendMarkdown(
+      chatId,
+      [
+        `**Codex is working** on ${out.projectSlug ?? "the project"}: ${out.title ?? ""}`,
+        out.sessionId ? `Session \`${out.sessionId}\`.` : "",
+        "Follow it with /jobs or the buttons; when it is done you get the result and a suggested answer.",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      kb,
+      threadId
+    );
+
+    const origin = parseOrigin((JSON.parse(action.payloadJson) as { origin?: unknown }).origin);
+    if (origin?.ackReply) {
+      const replyAction = proposeChatReply(
+        { approvalService: this.deps.approvalService, conversationService: this.deps.conversationService },
+        { origin, text: origin.ackReply }
+      );
+      const chat = this.deps.conversationService.getConversationById(origin.conversationId);
+      if (replyAction) {
+        await this.sendReplySuggestion(
+          chatId,
+          `**Reply now** to ${origin.requester ?? "them"} in "${chat?.title ?? "the chat"}"?`,
+          replyAction,
+          threadId
+        );
+      }
+    }
+  }
+
+  /** Ask for a text with Telegram's reply box already open; the answer lands in consumePendingInput. */
+  private async askForInput(
+    chatId: number | string,
+    kind: "codex_prompt" | "reply" | "codex_followup",
+    id: string,
+    intro: string,
+    prefill: string | null,
+    placeholder: string,
+    threadId?: number
+  ): Promise<void> {
+    if (!this.bot) return;
+    this.pendingInputs.set(this.threadScopeKey(chatId, threadId), {
+      kind,
+      id,
+      threadId,
+      expiresAt: Date.now() + 15 * 60_000,
+    });
+    await this.sendMarkdown(chatId, intro, new InlineKeyboard().text("Cancel", "in_cancel"), threadId);
+    await this.bot.api.sendMessage(chatId, prefill?.trim() || placeholder, {
+      ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+      reply_markup: { force_reply: true, input_field_placeholder: placeholder.slice(0, 64) },
+    });
+  }
+
+  /** The text Edoardo sent after Edit prompt / Edit / Continue. True when it was consumed. */
+  private async consumePendingInput(chatId: number, text: string, threadId?: number): Promise<boolean> {
+    const key = this.threadScopeKey(chatId, threadId);
+    const pending = this.pendingInputs.get(key);
+    if (!pending) return false;
+    this.pendingInputs.delete(key);
+    if (pending.expiresAt < Date.now()) return false;
+
+    if (pending.kind === "codex_prompt") {
+      const action = this.deps.approvalService.getAction(pending.id);
+      if (!action || action.status !== "pending") {
+        await this.sendMarkdown(
+          chatId,
+          "That Codex proposal was already handled or has expired.",
+          undefined,
+          threadId
+        );
+        return true;
+      }
+      const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
+      this.deps.approvalService.updatePendingAction(
+        action.id,
+        { ...payload, prompt: text },
+        `Run Codex: ${String(payload.title ?? "")}\nPrompt: ${text}`
+      );
+      await this.startCodexProposal(chatId, action.id, threadId);
+      return true;
+    }
+
+    if (pending.kind === "reply") {
+      const action = this.deps.approvalService.getAction(pending.id);
+      if (!action || action.status !== "pending") {
+        await this.sendMarkdown(
+          chatId,
+          "That reply was already sent, skipped or expired.",
+          undefined,
+          threadId
+        );
+        return true;
+      }
+      const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
+      const preview = action.previewText.split("\n")[0];
+      this.deps.approvalService.updatePendingAction(action.id, { ...payload, text }, `${preview}\n${text}`);
+      await this.sendChatReply(chatId, action.id, threadId);
+      return true;
+    }
+
+    // codex_followup: same path as any approved Codex follow-up (result + suggested answer)
+    const action = this.deps.approvalService.createPendingAction({
+      actionType: "continue_codex_session",
+      sourceConversationId: this.botConversationId(chatId),
+      payload: { sessionId: pending.id, prompt: text },
+      previewText: `Continue Codex session ${pending.id}: ${text}`,
+      requestedBy: "brain",
+      ttlMinutes: 10,
+    });
+    const res = await this.deps.approvalService.approveAction(action.id);
+    await this.sendMarkdown(
+      chatId,
+      res.executed
+        ? `**Codex continues** session \`${pending.id}\`. You get the result when it is done.`
+        : `Could not continue: ${res.error}`,
+      res.executed
+        ? new InlineKeyboard().text("Progress", "cx_jobs").text("Show session", `cx_show:${pending.id}`)
+        : undefined,
+      threadId
+    );
+    return true;
+  }
+
+  private async sendChatReply(
+    chatId: number | string,
+    actionId: string,
+    threadId?: number
+  ): Promise<void> {
+    const res = await this.deps.approvalService.approveAction(actionId);
+    const where = res.action?.previewText.split("\n")[0].replace(/^Reply to /, "").replace(/:$/, "") ?? "";
+    await this.sendMarkdown(chatId, res.executed ? `Sent (${where}).` : `Not sent: ${res.error}`, undefined, threadId);
+  }
+
+  /** A Codex session as a conversation: who asked, the prompts and answers, how to resume it on the PC. */
+  private buildSessionView(sessionId: string): { text: string; keyboard: InlineKeyboard } | null {
+    const data = this.deps.codexService.getSessionWithRuns(sessionId);
+    if (!data) return null;
+    const { session, project, runs } = data;
+    const origin = sessionOrigin(session);
+    const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
+    const lines = [
+      `**Codex session** \`${session.id}\` · ${project?.slug ?? "host"} · ${session.status}`,
+      `**${session.title}**`,
+    ];
+    if (origin) {
+      const chat = this.deps.conversationService.getConversationById(origin.conversationId);
+      lines.push(`Asked by ${origin.requester ?? "?"} in "${chat?.title ?? "?"}": ${clip(origin.request, 200)}`);
+    }
+    if (session.codexThreadId) {
+      lines.push(`On the PC: \`cd ${session.worktreePath ?? session.cwd} && codex resume ${session.codexThreadId}\``);
+    }
+    const recent = runs.slice(0, 3).reverse();
+    if (runs.length > recent.length) lines.push("", `_(${runs.length - recent.length} earlier run(s) not shown)_`);
+    for (const r of recent) {
+      lines.push("", `**You:** ${clip(r.prompt, 600)}`);
+      if (r.finishedAt) {
+        const took = r.durationMs ? `, ${formatDuration(r.durationMs)}` : "";
+        lines.push(`**Codex** (exit ${r.exitCode ?? "?"}${took}): ${clip(r.responseText || "(no answer)", 1500)}`);
+      } else {
+        lines.push("**Codex:** _working…_");
+      }
+    }
+    const kb = new InlineKeyboard().text("Continue", `cx_more:${session.id}`).text("Progress", "cx_jobs");
+    if (session.status === "running") kb.text("Stop", `cx_stop:${session.id}`);
+    return { text: lines.join("\n"), keyboard: kb };
+  }
+
+  /** VIP messages, tags, direct questions and the "still unanswered" reminders. */
+  async sendAttentionNotification(n: AttentionNotification): Promise<void> {
+    const who = n.senderName ?? "Someone";
+    const where =
+      n.conversation.chatType === "dm" ? n.platform : `**${n.conversation.title}** · ${n.platform}`;
+    let header: string;
+    if (n.kind === "followup") {
+      header = `Still unanswered after ${formatDuration(n.waitingMs)}: **${who}** in ${where}`;
+    } else if (n.reason === "vip") {
+      header = `**${who}** wrote to you on ${where}`;
+    } else if (n.reason === "mention") {
+      header = `**${who}** tagged you in ${where}`;
+    } else {
+      header = `**${who}** is asking you something on ${where}`;
+    }
+
+    const isGroup = n.conversation.chatType !== "dm";
+    const shown = n.kind === "followup" ? n.messages.slice(-3) : n.messages;
+    const body = shown
+      .map((m) => {
+        const content = clipText(m.content, 600);
+        return isGroup ? `**${m.senderName ?? "?"}:** ${content}` : content;
+      })
+      .join("\n");
+    const lines = [header];
+    if (n.summary) lines.push("", n.summary);
+    if (body) lines.push("", quoteLines(body));
+
+    const kb = new InlineKeyboard()
+      .text("Stop reminders", `att_done:${n.itemId}`)
+      .text("Ignore this chat", `ign:${n.conversation.id}`);
+    await this.sendOwnerTopicMessage({ kind: "reminders" }, lines.join("\n"), kb);
+  }
+
+  /** Alerts and reminder proposals found while updating a chat's context. */
+  async sendContextNotification(n: ContextNotification): Promise<void> {
+    const isDm = n.conversation.chatType === "dm";
+    const chat = `**${n.conversation.title}**`;
+    const anyNeedsReply = n.alerts.some((a) => a.needsReply);
+    const mixed = anyNeedsReply && !n.alerts.every((a) => a.needsReply);
+    let header: string;
+    if (isDm) header = anyNeedsReply ? `${chat} needs your answer` : `Important from ${chat}`;
+    else header = anyNeedsReply ? `You need to answer in ${chat}` : `Important in ${chat}`;
+    const lines = [`${header} · ${n.platform}`];
+    for (const a of n.alerts) {
+      // The header already says it when every alert is the same kind; label them only when mixed.
+      const label = mixed ? (a.needsReply ? "*Needs your answer:* " : "*FYI:* ") : "";
+      const content = clipText(a.message.content, 600);
+      // In a DM the sender is the chat itself: no need to repeat the name in the quote.
+      const quoted = isDm ? content : `**${a.message.senderName ?? "?"}:** ${content}`;
+      lines.push("", `${label}${a.text}`, quoteLines(quoted));
+    }
+    if (n.actions.length > 0) {
+      lines.push("", "**Proposed reminders:**");
+      n.actions.forEach((a, i) => lines.push(`${i + 1}. ${a.previewText}`));
     }
 
     const kb = new InlineKeyboard();
-    if (notification.groupId && notification.actions.length > 0) {
-      const hasInfo = notification.actions.some((a) =>
-        ["save_memory", "create_reminder", "create_goal"].includes(a.actionType)
+    if (n.groupId && n.actions.length > 0) {
+      kb.text(n.actions.length > 1 ? "Add reminders" : "Add reminder", `grp_all:${n.groupId}`).text(
+        "Dismiss",
+        `grp_no:${n.groupId}`
       );
-      const hasCodex = notification.actions.some((a) =>
-        ["start_codex_session", "continue_codex_session"].includes(a.actionType)
-      );
-
-      kb.text("Approve All", `grp_all:${notification.groupId}`);
-      if (hasCodex && hasInfo) {
-        kb.row()
-          .text("Run Codex Only", `grp_codex:${notification.groupId}`)
-          .text("Save Info Only", `grp_info:${notification.groupId}`);
-      }
-      kb.row().text("Dismiss", `grp_no:${notification.groupId}`);
+      kb.row();
     }
+    if (n.attentionItemId) kb.text("Stop reminders", `att_done:${n.attentionItemId}`);
+    kb.text("Ignore this chat", `ign:${n.conversation.id}`);
+    await this.sendOwnerTopicMessage({ kind: "reminders" }, lines.join("\n"), kb);
+  }
 
-    await this.sendOwnerMessage(lines.join("\n"), notification.actions.length > 0 ? kb : undefined);
+  /** Fetch/refresh and display the running context of a single chat. */
+  private async showChatContext(
+    chatId: number,
+    conversationId: string,
+    options?: { force?: boolean; threadId?: number }
+  ): Promise<void> {
+    const threadId = options?.threadId;
+    const conv = this.deps.conversationService.getConversationById(conversationId);
+    if (!conv) {
+      await this.sendMarkdown(chatId, `Chat not found: \`${conversationId}\`.`, undefined, threadId);
+      return;
+    }
+    if (this.deps.conversationService.isExcluded(conv.source, conv.externalId)) {
+      await this.sendMarkdown(
+        chatId,
+        `**${conv.title}** is blacklisted: Toro does not track or keep context for it.`,
+        undefined,
+        threadId
+      );
+      return;
+    }
+    const view = this.deps.chatContextService
+      ? await this.deps.chatContextService.refreshChat(conv.id, {
+          syncLatest: true,
+          force: options?.force ?? false,
+        })
+      : buildChatContextView(this.deps.conversationService, conv);
+    const data = view ?? buildChatContextView(this.deps.conversationService, conv);
+    const meta: string[] = [`${data.platform} · ${data.chatType}`];
+    if (data.updatedAt) meta.push(`updated ${data.updatedAt}`);
+    if (data.newMessages > 0) meta.push(`${data.newMessages} unread in context`);
+    const lines = [
+      `### Context · ${data.title}`,
+      `_${meta.join(" · ")}_`,
+      "",
+      data.context ? data.context : "_No context available yet (no stored messages)._",
+    ];
+    const kb = new InlineKeyboard().text("🔄 Refresh context", `ctx_refresh:${data.conversationId}`);
+    await this.sendMarkdown(chatId, lines.join("\n"), kb, threadId);
+  }
+
+  /** Blacklist a chat and say what it removed, with an undo button. */
+  private async ignoreChat(chatId: number, conversationId: string, threadId?: number): Promise<void> {
+    const res = this.deps.conversationService.excludeChat(conversationId);
+    const platform = platformOfSource(res.conversation.source);
+    const label = `"${res.conversation.title}" (${platform ? platformLabel(platform) : res.conversation.source})`;
+    const lines = [
+      res.alreadyExcluded
+        ? `${label} was already ignored.`
+        : `Not tracking ${label} anymore: no messages, context or alerts from it. Deleted ${res.deletedMessages} stored message(s).`,
+    ];
+    if (res.monitoringStopped.length > 0) {
+      lines.push(`Monitoring for ${res.monitoringStopped.join(", ")} is off too (the project link stays).`);
+    }
+    await this.sendMarkdown(
+      chatId,
+      lines.join("\n"),
+      new InlineKeyboard().text("Undo", `unign:${res.exclusion.id}`),
+      threadId
+    );
   }
 
   async sendReminderAlert(reminder: ReminderRow): Promise<void> {
@@ -312,7 +1141,7 @@ export class TelegramBotService {
       .text("Snooze 1h", `rem_snz:${reminder.id}:60`)
       .text("Tomorrow", `rem_snz:${reminder.id}:1440`);
 
-    await this.sendOwnerMessage(text, kb);
+    await this.sendOwnerTopicMessage({ kind: "reminders" }, text, kb);
   }
 
   private formatActionButtonLabel(action: PendingActionRow, index: number): string {
@@ -330,7 +1159,11 @@ export class TelegramBotService {
     return `${index + 1}. ${labels[action.actionType] ?? action.actionType}`;
   }
 
-  private async sendPendingActionPrompt(chatId: number | string, action: PendingActionRow) {
+  private async sendPendingActionPrompt(
+    chatId: number | string,
+    action: PendingActionRow,
+    threadId?: number
+  ) {
     if (!this.bot) return;
     const kb = new InlineKeyboard()
       .text("Confirm", `act_ok:${action.id}`)
@@ -339,14 +1172,16 @@ export class TelegramBotService {
     await this.sendMarkdown(
       chatId,
       `**Proposed next step** (\`${action.actionType}\`):\n\n${action.previewText}\n\n_(Tap a button or reply naturally in chat.)_`,
-      kb
+      kb,
+      threadId
     );
   }
 
   private async sendGroupedPendingActionsPrompt(
     chatId: number | string,
     groupId: string,
-    actions: PendingActionRow[]
+    actions: PendingActionRow[],
+    threadId?: number
   ) {
     if (!this.bot) return;
     const lines = ["**Proposed next steps:**", ""];
@@ -362,7 +1197,7 @@ export class TelegramBotService {
     }
     kb.row().text("Dismiss All", `grp_no:${groupId}`);
 
-    await this.sendMarkdown(chatId, lines.join("\n"), kb);
+    await this.sendMarkdown(chatId, lines.join("\n"), kb, threadId);
   }
 
   // ===================== CHAT <-> PROJECT LINKING =====================
@@ -418,16 +1253,21 @@ export class TelegramBotService {
     ].join("\n");
   }
 
-  private async sendLinkChoicePrompt(chatId: number | string, view: LinkRequestView): Promise<void> {
+  private async sendLinkChoicePrompt(
+    chatId: number | string,
+    view: LinkRequestView,
+    threadId?: number
+  ): Promise<void> {
     const { text, keyboard } = this.buildLinkChoicePrompt(view);
-    await this.sendMarkdown(chatId, text, keyboard);
+    await this.sendMarkdown(chatId, text, keyboard, threadId);
   }
 
   private async editMarkdown(
     chatId: number | string,
     messageId: number,
     markdownText: string,
-    keyboard?: InlineKeyboard
+    keyboard?: InlineKeyboard,
+    threadId?: number
   ): Promise<void> {
     if (!this.bot) return;
     try {
@@ -438,7 +1278,7 @@ export class TelegramBotService {
     } catch {
       await this.bot.api
         .editMessageText(chatId, messageId, markdownText, { reply_markup: keyboard })
-        .catch(() => this.sendMarkdown(chatId, markdownText, keyboard));
+        .catch(() => this.sendMarkdown(chatId, markdownText, keyboard, threadId));
     }
   }
 
@@ -461,26 +1301,42 @@ export class TelegramBotService {
     });
   }
 
-  private async replyWithLinkOutcome(chatId: number | string, outcome: LinkOutcome): Promise<void> {
+  private async replyWithLinkOutcome(
+    chatId: number | string,
+    outcome: LinkOutcome,
+    threadId?: number
+  ): Promise<void> {
     if (outcome.status === "linked") {
-      const text = this.formatLinkedConfirmation(outcome);
+      const topicRes = await this.ensureProjectTopicForChat(chatId, outcome.project);
+      const topicUrl = topicRes
+        ? buildTelegramTopicLink(this.botUsername, topicRes.topic.threadId)
+        : null;
+      const text = [
+        this.formatLinkedConfirmation(outcome),
+        ...(topicUrl ? [`- Project subtopic: ${topicUrl}`] : []),
+      ].join("\n");
       this.recordInBotHistory(chatId, text);
-      await this.sendMarkdown(chatId, text);
+      await this.sendMarkdown(chatId, text, undefined, threadId);
     } else if (outcome.status === "needs_choice") {
-      await this.sendLinkChoicePrompt(chatId, outcome.request);
+      await this.sendLinkChoicePrompt(chatId, outcome.request, threadId);
     } else {
-      await this.sendMarkdown(chatId, `Not linked: ${outcome.hint}`);
+      await this.sendMarkdown(chatId, `Not linked: ${outcome.hint}`, undefined, threadId);
     }
   }
 
   private async handleLinkCallback(
-    ctx: { chat?: { id: number }; callbackQuery: { message?: { message_id: number } } } & {
+    ctx: {
+      chat?: { id: number };
+      msg?: { is_topic_message?: boolean; message_thread_id?: number };
+      callbackQuery: { message?: { message_id: number } };
+    } & {
       answerCallbackQuery: (o?: { text?: string }) => Promise<unknown>;
     },
     data: string
   ): Promise<void> {
     const [, requestId, kind, choice] = data.split(":");
     const chatId = ctx.chat?.id;
+    const threadId = this.extractThreadId(ctx);
     const messageId = ctx.callbackQuery.message?.message_id;
     const linkService = this.deps.linkService;
     if (!linkService || !chatId || !requestId) {
@@ -493,7 +1349,7 @@ export class TelegramBotService {
       await ctx.answerCallbackQuery({ text: cancelled ? "Cancelled" : "Already handled" });
       const text = cancelled ? "Link request cancelled." : "This link request was already handled.";
       if (cancelled) this.recordInBotHistory(chatId, text);
-      if (messageId) await this.editMarkdown(chatId, messageId, text);
+      if (messageId) await this.editMarkdown(chatId, messageId, text, undefined, threadId);
       return;
     }
 
@@ -504,20 +1360,29 @@ export class TelegramBotService {
       );
       if (outcome.status === "linked") {
         await ctx.answerCallbackQuery({ text: "Linked" });
-        const text = this.formatLinkedConfirmation(outcome);
+        const topicRes = await this.ensureProjectTopicForChat(chatId, outcome.project);
+        const topicUrl = topicRes
+          ? buildTelegramTopicLink(this.botUsername, topicRes.topic.threadId)
+          : null;
+        const text = [
+          this.formatLinkedConfirmation(outcome),
+          ...(topicUrl ? [`- Project subtopic: ${topicUrl}`] : []),
+        ].join("\n");
         this.recordInBotHistory(chatId, text);
-        if (messageId) await this.editMarkdown(chatId, messageId, text);
-        else await this.sendMarkdown(chatId, text);
+        if (messageId) await this.editMarkdown(chatId, messageId, text, undefined, threadId);
+        else await this.sendMarkdown(chatId, text, undefined, threadId);
       } else {
         await ctx.answerCallbackQuery({ text: "Got it" });
         const { text, keyboard } = this.buildLinkChoicePrompt(outcome.request);
-        if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard);
-        else await this.sendMarkdown(chatId, text, keyboard);
+        if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+        else await this.sendMarkdown(chatId, text, keyboard, threadId);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
-      if (messageId) await this.editMarkdown(chatId, messageId, `Link request not applied: ${msg}`);
+      if (messageId) {
+        await this.editMarkdown(chatId, messageId, `Link request not applied: ${msg}`, undefined, threadId);
+      }
     }
   }
 
@@ -539,6 +1404,10 @@ export class TelegramBotService {
 
   private registerCommands(bot: Bot): void {
     bot.command("start", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
+      if (this.topicsEnabled) {
+        void this.syncOwnerTopics(ctx.chat.id);
+      }
       await this.sendMarkdown(
         ctx.chat.id,
         [
@@ -550,14 +1419,19 @@ export class TelegramBotService {
           '- "Fix the checkout bug on shop-app with Codex"',
           '- "Check what docker containers are running on my computer"',
           "",
-          "**Project mode:** `/project <name>` scopes the chat to one project (its code, memories, linked chats, Codex workers; send screenshots/files too). `/exit` to leave.",
+          this.topicsEnabled
+            ? "**Subtopics:** Toro opens a fixed **Reminders** topic for reminders & follow-ups, plus one always-open topic per followed project so you can chat directly about a project without `/project`. Use `/project <name>` to open another project's topic, or `/topics` to list/sync them."
+            : "**Project mode:** `/project <name>` scopes the chat to one project (its code, memories, linked chats, Codex workers; send screenshots/files too). `/exit` to leave.",
           "",
-          "_(Optional shortcuts: `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/emails`, `/reminders`, `/goals`, `/sessions`, `/pending`)_",
-        ].join("\n")
+          "_(Optional shortcuts: `/topics`, `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/emails`, `/reminders`, `/goals`, `/sessions`, `/pending`)_",
+        ].join("\n"),
+        undefined,
+        threadId
       );
     });
 
     bot.command("model", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const codexDefaults = readCodexDefaultConfig();
       const brainModel =
         this.deps.config.CODEX_BRAIN_MODEL ||
@@ -575,21 +1449,87 @@ export class TelegramBotService {
           `- **Codex Work Sessions**: \`${workModel}\` (reasoning effort: \`${workEffort}\`, sandbox: \`${this.deps.config.CODEX_DEFAULT_SANDBOX}\`)`,
           "",
           "Override anytime in `.env` with `CODEX_BRAIN_MODEL`, `CODEX_BRAIN_REASONING_EFFORT`, or `CODEX_WORK_MODEL`.",
-        ].join("\n")
+        ].join("\n"),
+        undefined,
+        threadId
       );
     });
 
     bot.command("help", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       await this.sendMarkdown(
         ctx.chat.id,
-        "Send any normal message to chat with Toro (it automatically picks the right tools). Use `/clear` to reset Toro's conversation context without deleting your Telegram messages, `/jobs` to see what Toro is doing, and `/cancel` to stop a stuck job. `/project <name>` enters project mode (chat scoped to one project, Codex workers, attachments), `/exit` leaves it. Shortcuts: `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/link`, `/links`, `/codex`, `/reply`, `/sessions`, `/emails`, `/reminders`, `/goals`, `/memory`, `/pending`."
+        "Send any normal message to chat with Toro (it automatically picks the right tools). Toro keeps a fixed **Reminders** subtopic (due reminders, proposed reminders, unanswered follow-ups) and one always-open subtopic per followed project — write directly inside a project topic to talk about that project without `/project`. Use `/topics` to list or sync subtopics, `/project <name>` to open a project subtopic (or enter project mode in General chat), `/clear` to reset Toro's conversation context without deleting your Telegram messages, `/jobs` to see what Toro is doing, and `/cancel` to stop a stuck job. Every chat is tracked unless you blacklist it: `/context <name>` reads and updates a chat's context, `/ignore <name>` (or `/ignore` to pick from your busiest chats), `/ignored` to track one again, `/rules` to see or change what is important to you. Shortcuts: `/topics`, `/project`, `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/context`, `/link`, `/links`, `/codex`, `/reply`, `/sessions`, `/emails`, `/reminders`, `/goals`, `/memory`, `/pending`.",
+        undefined,
+        threadId
       );
     });
 
     bot.command("clear", async (ctx) => {
       const chatId = ctx.chat.id;
-      const project = this.deps.projectModeService?.getActiveProject(chatId) ?? null;
-      const target = this.brainTurnTarget(chatId, project);
+      const threadId = this.extractThreadId(ctx);
+      const arg = (ctx.match ?? "").trim().toLowerCase();
+
+      // `/clear all` clears Toro's conversation context across General, Reminders, and all project topics.
+      if (["all", "tutto", "tutti"].includes(arg)) {
+        const externalIds = new Set<string>([String(chatId), `${chatId}:topic:reminders`]);
+        const scopeKeys = new Set<string>([this.threadScopeKey(chatId, undefined)]);
+        for (const t of this.deps.topicsService?.listTopics(chatId) ?? []) {
+          scopeKeys.add(this.threadScopeKey(chatId, t.threadId));
+          if (t.kind === "project" && t.projectSlug && this.deps.projectModeService) {
+            externalIds.add(this.deps.projectModeService.conversationExternalId(chatId, t.projectSlug));
+          }
+        }
+        const legacyProject = this.deps.projectModeService?.getActiveProject(chatId);
+        if (legacyProject && this.deps.projectModeService) {
+          externalIds.add(this.deps.projectModeService.conversationExternalId(chatId, legacyProject.slug));
+        }
+
+        let clearedMessages = 0;
+        let clearedTopics = 0;
+        for (const extId of externalIds) {
+          const conv = this.deps.conversationService.getConversationByExternalId("telegram_bot", extId);
+          if (!conv) continue;
+          const n = this.deps.conversationService.clearConversationMessages(conv.id);
+          if (n > 0) {
+            clearedMessages += n;
+            clearedTopics++;
+          }
+        }
+        let clearedAttachments = 0;
+        for (const key of scopeKeys) {
+          clearedAttachments += this.pendingAttachments.take(key).length;
+        }
+
+        if (clearedMessages === 0 && clearedAttachments === 0) {
+          await this.sendMarkdown(
+            chatId,
+            "Conversation context across General and all topics is already empty.",
+            undefined,
+            threadId
+          );
+          return;
+        }
+        const parts = [
+          clearedMessages > 0
+            ? `${clearedMessages} message${clearedMessages === 1 ? "" : "s"} across ${clearedTopics} chat${clearedTopics === 1 ? "" : "s"}`
+            : null,
+          clearedAttachments > 0
+            ? `${clearedAttachments} waiting attachment${clearedAttachments === 1 ? "" : "s"}`
+            : null,
+        ].filter(Boolean);
+        await this.sendMarkdown(
+          chatId,
+          `🧹 Cleared conversation context across **General and all topics** (${parts.join(", ")}). Your Telegram messages, saved memories, and Codex sessions are untouched.`,
+          undefined,
+          threadId
+        );
+        return;
+      }
+
+      const scopeKey = this.threadScopeKey(chatId, threadId);
+      const { project, topic } = this.resolveContextScope(chatId, threadId);
+      const target = this.brainTurnTarget(chatId, project, topic);
       const conv = this.deps.conversationService.getConversationByExternalId(
         "telegram_bot",
         target.externalId
@@ -597,18 +1537,28 @@ export class TelegramBotService {
       const clearedMessages = conv
         ? this.deps.conversationService.clearConversationMessages(conv.id)
         : 0;
-      const clearedAttachments = this.pendingAttachments.take(chatId).length;
+      const clearedAttachments = this.pendingAttachments.take(scopeKey).length;
 
       if (project && clearedAttachments > 0) {
-        void this.syncPinnedProjectBanner(chatId);
+        void this.syncPinnedProjectBanner(chatId, project, threadId);
       }
+
+      const scopeLabel = project
+        ? `**${project.slug}**`
+        : topic?.kind === "reminders"
+          ? "**Reminders**"
+          : topic?.kind === "general"
+            ? "**Generale**"
+            : null;
 
       if (clearedMessages === 0 && clearedAttachments === 0) {
         await this.sendMarkdown(
           chatId,
-          project
-            ? `Conversation context for **${project.slug}** is already empty.`
-            : "Conversation context is already empty."
+          scopeLabel
+            ? `Conversation context for ${scopeLabel} is already empty.`
+            : "Conversation context is already empty.",
+          undefined,
+          threadId
         );
         return;
       }
@@ -625,17 +1575,21 @@ export class TelegramBotService {
       await this.sendMarkdown(
         chatId,
         project
-          ? `🧹 Cleared conversation context for **${project.slug}** (${clearedParts.join(", ")}). Your Telegram messages, project memories, and Codex sessions are untouched.`
-          : `🧹 Cleared conversation context (${clearedParts.join(", ")}). Your Telegram messages and saved memories are untouched.`
+          ? `🧹 Cleared conversation context for **${project.slug}** (${clearedParts.join(", ")}). Other topics, Telegram messages, project memories, and Codex sessions are untouched.`
+          : `🧹 Cleared conversation context${scopeLabel ? ` for ${scopeLabel}` : ""} (${clearedParts.join(", ")}). Other topics, Telegram messages, and saved memories are untouched. _(Use \`/clear all\` to clear every topic.)_`,
+        undefined,
+        threadId
       );
     });
 
     bot.command("jobs", async (ctx) => {
-      const { text, keyboard } = this.buildJobsView(ctx.chat.id);
-      await this.sendMarkdown(ctx.chat.id, text, keyboard);
+      const threadId = this.extractThreadId(ctx);
+      const { text, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
+      await this.sendMarkdown(ctx.chat.id, text, keyboard, threadId);
     });
 
     bot.command("cancel", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const arg = (ctx.match ?? "").trim();
       if (!arg) {
         const cancellable = this.jobTracker.listActive().filter((j) => j.canCancel);
@@ -649,15 +1603,18 @@ export class TelegramBotService {
             ctx.chat.id,
             res.ok
               ? `⏹ Cancelled **${cancellable[0].title}** (\`${cancellable[0].id}\`).`
-              : `Could not cancel: ${res.reason ?? "unknown error"}`
+              : `Could not cancel: ${res.reason ?? "unknown error"}`,
+            undefined,
+            threadId
           );
           return;
         }
-        const { text, keyboard } = this.buildJobsView(ctx.chat.id);
+        const { text, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
         await this.sendMarkdown(
           ctx.chat.id,
           `Multiple jobs are running. Pick one to cancel or run \`/cancel <job_id>\`:\n\n${text}`,
-          keyboard
+          keyboard,
+          threadId
         );
         return;
       }
@@ -667,7 +1624,9 @@ export class TelegramBotService {
       if (res.ok) {
         await this.sendMarkdown(
           ctx.chat.id,
-          `⏹ Cancelled **${res.job?.title ?? arg}** (\`${arg}\`).`
+          `⏹ Cancelled **${res.job?.title ?? arg}** (\`${arg}\`).`,
+          undefined,
+          threadId
         );
         return;
       }
@@ -681,13 +1640,20 @@ export class TelegramBotService {
           if (r2.ok) {
             await this.sendMarkdown(
               ctx.chat.id,
-              `⏹ Cancelled Codex session \`${arg}\` (\`${matchingJob.id}\`).`
+              `⏹ Cancelled Codex session \`${arg}\` (\`${matchingJob.id}\`).`,
+              undefined,
+              threadId
             );
             return;
           }
         }
         if (this.deps.codexService.cancelSession(arg)) {
-          await this.sendMarkdown(ctx.chat.id, `⏹ Cancelled Codex session \`${arg}\`.`);
+          await this.sendMarkdown(
+            ctx.chat.id,
+            `⏹ Cancelled Codex session \`${arg}\`.`,
+            undefined,
+            threadId
+          );
           return;
         }
       }
@@ -696,6 +1662,7 @@ export class TelegramBotService {
     });
 
     bot.command("briefing", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const reminders = this.deps.memoryService.listReminders({ status: "pending", limit: 8 });
       const goals = this.deps.memoryService.listGoals({ status: "active", limit: 8 });
       const unread = this.deps.emailService.listEmails({ unreadOnly: true, limit: 5 });
@@ -725,7 +1692,7 @@ export class TelegramBotService {
           : "- None",
       ].join("\n");
 
-      await this.sendMarkdown(ctx.chat.id, text);
+      await this.sendMarkdown(ctx.chat.id, text, undefined, threadId);
     });
 
     bot.command("projects", async (ctx) => {
@@ -764,12 +1731,153 @@ export class TelegramBotService {
       }
     });
 
+    bot.command("context", async (ctx) => {
+      const query = (ctx.match ?? "").trim();
+      if (!query) {
+        const recent = this.deps.chatContextService
+          ? this.deps.chatContextService.listContexts({ limit: 10, includeEmpty: true })
+          : this.deps.conversationService
+              .listConversations({ limit: 20 })
+              .filter(
+                (c) =>
+                  (c.source === "telegram_user" || c.source === "whatsapp") &&
+                  !this.deps.conversationService.isExcluded(c.source, c.externalId)
+              )
+              .slice(0, 10)
+              .map((c) => buildChatContextView(this.deps.conversationService, c));
+        if (recent.length === 0) {
+          await ctx.reply("No tracked chats found yet. Use /context <chat name>.");
+          return;
+        }
+        const kb = new InlineKeyboard();
+        for (const c of recent) {
+          const shortPlat = c.platform === "WhatsApp" ? "WA" : "TG";
+          kb.text(`${c.title} · ${shortPlat}`.slice(0, 60), `ctx_view:${c.conversationId}`).row();
+        }
+        await ctx.reply("Pick a chat to read & update its context (or use /context <chat name>):", {
+          reply_markup: kb,
+        });
+        return;
+      }
+
+      let candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
+      if (candidates.length === 0 && this.deps.telegramUserService.isConnected()) {
+        await this.deps.telegramUserService.listDialogs(100).catch(() => undefined);
+        candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
+      }
+      const exact = candidates.filter((c) => c.score >= 95);
+      const pick = exact.length === 1 ? exact[0] : candidates.length === 1 ? candidates[0] : null;
+      if (pick) {
+        await this.showChatContext(ctx.chat.id, pick.conversationId, {
+          threadId: this.extractThreadId(ctx),
+        });
+        return;
+      }
+      if (candidates.length === 0) {
+        await ctx.reply(`No Telegram/WhatsApp chat matches "${query}".`);
+        return;
+      }
+      const kb = new InlineKeyboard();
+      for (const c of candidates.slice(0, 8)) {
+        kb.text(`${c.title} · ${platformLabel(c.platform)} (${c.chatType})`.slice(0, 60), `ctx_view:${c.conversationId}`).row();
+      }
+      await ctx.reply("Which chat's context do you want to read?", { reply_markup: kb });
+    });
+
+    bot.command("ignore", async (ctx) => {
+      const query = (ctx.match ?? "").trim();
+      if (!query) {
+        const since = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
+        const busiest = this.deps.conversationService.mostActiveChats(since, 10);
+        if (busiest.length === 0) {
+          await ctx.reply("No tracked chat had messages in the last 7 days. Use /ignore <name>.");
+          return;
+        }
+        const kb = new InlineKeyboard();
+        for (const { conversation: c, messages: n } of busiest) {
+          const p = platformOfSource(c.source);
+          kb.text(`${c.title} · ${p === "whatsapp" ? "WA" : "TG"} · ${n}`.slice(0, 60), `ign:${c.id}`).row();
+        }
+        await ctx.reply("Your busiest tracked chats (messages in the last 7 days). Tap one to stop tracking it:", {
+          reply_markup: kb,
+        });
+        return;
+      }
+      const candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
+      const exact = candidates.filter((c) => c.score >= 95);
+      const pick = exact.length === 1 ? exact[0] : candidates.length === 1 ? candidates[0] : null;
+      if (pick) {
+        await this.ignoreChat(ctx.chat.id, pick.conversationId, this.extractThreadId(ctx));
+        return;
+      }
+      if (candidates.length === 0) {
+        await ctx.reply(`No Telegram/WhatsApp chat matches "${query}".`);
+        return;
+      }
+      const kb = new InlineKeyboard();
+      for (const c of candidates.slice(0, 8)) {
+        kb.text(`${c.title} · ${platformLabel(c.platform)} (${c.chatType})`.slice(0, 60), `ign:${c.conversationId}`).row();
+      }
+      await ctx.reply(`Which one should I stop tracking?`, { reply_markup: kb });
+    });
+
+    bot.command("ignored", async (ctx) => {
+      const list = this.deps.conversationService.listExclusions();
+      if (list.length === 0) {
+        await ctx.reply("No blacklisted chats: every chat is tracked. Use /ignore to stop tracking one.");
+        return;
+      }
+      const kb = new InlineKeyboard();
+      for (const e of list.slice(0, 40)) {
+        const p = platformOfSource(e.source);
+        kb.text(`Track again: ${e.title} · ${p === "whatsapp" ? "WA" : "TG"}`.slice(0, 60), `unign:${e.id}`).row();
+      }
+      await ctx.reply(`Blacklisted chats (${list.length}): nothing is stored or notified for them.`, {
+        reply_markup: kb,
+      });
+    });
+
+    bot.command("rules", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
+      const store = this.deps.importanceRules;
+      if (!store) {
+        await ctx.reply("The importance rule is not available.");
+        return;
+      }
+      const text = (ctx.match ?? "").trim();
+      if (text.toLowerCase() === "reset") {
+        store.reset();
+        await this.sendMarkdown(ctx.chat.id, `Back to the default rule:\n\n${store.get()}`, undefined, threadId);
+        return;
+      }
+      if (text) {
+        store.set(text);
+        await this.sendMarkdown(ctx.chat.id, `Saved. Every alert and chat check now follows:\n\n${store.get()}`, undefined, threadId);
+        return;
+      }
+      await this.sendMarkdown(
+        ctx.chat.id,
+        [
+          `**What is important to you**${store.isCustom() ? "" : " (default)"}:`,
+          "",
+          store.get(),
+          "",
+          "_Replace it with /rules <new rule>, go back with /rules reset, or just tell me \"aggiungi alla regola: ...\"._",
+        ].join("\n"),
+        undefined,
+        threadId
+      );
+    });
+
     bot.command("mcps", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const servers = this.deps.mcpHub?.listServers() ?? [];
       if (servers.length === 0) {
         await this.sendMarkdown(
           ctx.chat.id,
-          "No external MCP servers configured yet. Add them in `mcp-servers.json` or via `npm run cli -- mcp add ...`."
+          "No external MCP servers configured yet. Add them in `mcp-servers.json` or via `npm run cli -- mcp add ...`.",
+          undefined,
+          threadId
         );
         return;
       }
@@ -777,10 +1885,11 @@ export class TelegramBotService {
         (s) =>
           `- **${s.name}** (\`${s.transport}\`, \`${s.status}\`) — ${s.toolCount} tool(s)${s.error ? `\n  Error: ${s.error}` : ""}`
       );
-      await this.sendMarkdown(ctx.chat.id, `### Aggregated MCP Servers\n\n${lines.join("\n")}`);
+      await this.sendMarkdown(ctx.chat.id, `### Aggregated MCP Servers\n\n${lines.join("\n")}`, undefined, threadId);
     });
 
     bot.command("wa", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const waConvs = this.deps.conversationService.listConversations({
         source: "whatsapp",
         limit: 25,
@@ -788,7 +1897,9 @@ export class TelegramBotService {
       if (waConvs.length === 0) {
         await this.sendMarkdown(
           ctx.chat.id,
-          "No WhatsApp chats synced yet. Run `npm run cli -- whatsapp login` to scan the QR code."
+          "No WhatsApp chats synced yet. Run `npm run cli -- whatsapp login` to scan the QR code.",
+          undefined,
+          threadId
         );
         return;
       }
@@ -799,10 +1910,11 @@ export class TelegramBotService {
         const linkNote = linked.length > 0 ? ` → [${linked.join(", ")}]` : "";
         return `- \`${c.externalId}\` | (${c.chatType}) **${c.title}**${linkNote}`;
       });
-      await this.sendMarkdown(ctx.chat.id, `### Your WhatsApp Chats\n\n${lines.join("\n")}`);
+      await this.sendMarkdown(ctx.chat.id, `### Your WhatsApp Chats\n\n${lines.join("\n")}`, undefined, threadId);
     });
 
     bot.command("link", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const raw = (ctx.match ?? "").trim();
       let parts: string[];
       if (raw.includes("|")) {
@@ -815,7 +1927,9 @@ export class TelegramBotService {
       if (!chatQuery || !projectQuery) {
         await this.sendMarkdown(
           ctx.chat.id,
-          "Usage: `/link <chat> <project>` or `/link Chat Name | project name | optional notes`.\nOr just write \"collega la chat X al progetto Y\"."
+          "Usage: `/link <chat> <project>` or `/link Chat Name | project name | optional notes`.\nOr just write \"collega la chat X al progetto Y\".",
+          undefined,
+          threadId
         );
         return;
       }
@@ -830,18 +1944,21 @@ export class TelegramBotService {
           notes: notes || null,
           sourceConversationId: this.botConversationId(ctx.chat.id),
         });
-        await this.replyWithLinkOutcome(ctx.chat.id, outcome);
+        await this.replyWithLinkOutcome(ctx.chat.id, outcome, threadId);
       } catch (err) {
         await ctx.reply(`Link error: ${err instanceof Error ? err.message : String(err)}`);
       }
     });
 
     bot.command("links", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const links = this.deps.conversationService.listProjectLinks();
       if (links.length === 0) {
         await this.sendMarkdown(
           ctx.chat.id,
-          "No chat ⇄ project links yet. Write e.g. \"collega il gruppo Dev Team al progetto toro\"."
+          "No chat ⇄ project links yet. Write e.g. \"collega il gruppo Dev Team al progetto toro\".",
+          undefined,
+          threadId
         );
         return;
       }
@@ -856,7 +1973,7 @@ export class TelegramBotService {
       const text = [...bySlug.entries()]
         .map(([slug, lines]) => `**${slug}**\n${lines.join("\n")}`)
         .join("\n\n");
-      await this.sendMarkdown(ctx.chat.id, `### Chat ⇄ Project Links\n\n${text}\n\n_Remove with /unlink <link_id>_`);
+      await this.sendMarkdown(ctx.chat.id, `### Chat ⇄ Project Links\n\n${text}\n\n_Remove with /unlink <link_id>_`, undefined, threadId);
     });
 
     bot.command("unlink", async (ctx) => {
@@ -870,14 +1987,15 @@ export class TelegramBotService {
     });
 
     bot.command("codex", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const raw = (ctx.match ?? "").trim();
-      const activeProject = this.deps.projectModeService?.getActiveProject(ctx.chat.id) ?? null;
+      const { project: activeProject } = this.resolveContextScope(ctx.chat.id, threadId);
       if (activeProject && raw) {
-        // Project mode: `/codex <prompt>` always targets the active project.
+        // Project mode / project topic: `/codex <prompt>` always targets the active project.
         const firstWord = raw.split(/\s+/)[0].toLowerCase();
         const prompt = firstWord === activeProject.slug ? raw.slice(firstWord.length).trim() : raw;
         if (prompt) {
-          await this.startProjectWorker(ctx, activeProject, prompt);
+          await this.startProjectWorker(ctx, activeProject, prompt, threadId);
           return;
         }
       }
@@ -895,7 +2013,7 @@ export class TelegramBotService {
         .then(async (res) => {
           const diff = res.gitDiffStat ? `\n\n**Git summary:**\n\`\`\`\n${res.gitDiffStat}\n\`\`\`` : "";
           const out = `**Codex finished** (\`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`;
-          await this.sendMarkdown(ctx.chat.id, out);
+          await this.sendMarkdown(ctx.chat.id, out, undefined, threadId);
         })
         .catch(async (err) => {
           await ctx.reply(
@@ -905,6 +2023,7 @@ export class TelegramBotService {
     });
 
     bot.command("reply", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const raw = (ctx.match ?? "").trim();
       const firstSpace = raw.indexOf(" ");
       if (firstSpace === -1) {
@@ -920,7 +2039,7 @@ export class TelegramBotService {
         .then(async (res) => {
           const diff = res.gitDiffStat ? `\n\n**Git summary:**\n\`\`\`\n${res.gitDiffStat}\n\`\`\`` : "";
           const out = `**Codex resumed** (\`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`;
-          await this.sendMarkdown(ctx.chat.id, out);
+          await this.sendMarkdown(ctx.chat.id, out, undefined, threadId);
         })
         .catch(async (err) => {
           await ctx.reply(
@@ -930,15 +2049,39 @@ export class TelegramBotService {
     });
 
     bot.command("sessions", async (ctx) => {
-      const sessions = this.deps.codexService.listSessions({ limit: 12 });
+      const threadId = this.extractThreadId(ctx);
+      const { project } = this.resolveContextScope(ctx.chat.id, threadId);
+      const sessions = this.deps.codexService.listSessions({
+        ...(project ? { projectSlug: project.slug } : {}),
+        limit: 12,
+      });
       if (sessions.length === 0) {
-        await ctx.reply("No Codex sessions yet.");
+        await ctx.reply(project ? `No Codex sessions yet for ${project.slug}.` : "No Codex sessions yet.");
         return;
       }
-      const lines = sessions.map(
-        (s) => `- ${s.id} | ${s.projectSlug} | ${s.status} | ${s.title}`
-      );
-      await ctx.reply(`Recent Codex sessions:\n\n${lines.join("\n")}`);
+      const kb = new InlineKeyboard();
+      for (const s of sessions) {
+        const icon = s.status === "running" ? "▶" : "·";
+        kb.text(`${icon} ${s.projectSlug} · ${s.title}`.slice(0, 60), `cx_show:${s.id}`).row();
+      }
+      await ctx.reply("Recent Codex sessions (tap one to read it, continue it or stop it):", { reply_markup: kb });
+    });
+
+    bot.command("session", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
+      const { project } = this.resolveContextScope(ctx.chat.id, threadId);
+      const id =
+        (ctx.match ?? "").trim() ||
+        this.deps.codexService.listSessions({
+          ...(project ? { projectSlug: project.slug } : {}),
+          limit: 1,
+        })[0]?.id;
+      const view = id ? this.buildSessionView(id) : null;
+      if (!view) {
+        await ctx.reply(id ? `Codex session not found: ${id}` : "No Codex sessions yet.");
+        return;
+      }
+      await this.sendMarkdown(ctx.chat.id, view.text, view.keyboard, threadId);
     });
 
     bot.command("emails", async (ctx) => {
@@ -1017,21 +2160,104 @@ export class TelegramBotService {
     });
 
     bot.command("pending", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
       const pending = this.deps.approvalService.listPendingActions(10);
       if (pending.length === 0) {
         await ctx.reply("No pending permission requests.");
         return;
       }
       for (const act of pending) {
-        await this.sendPendingActionPrompt(ctx.chat.id, act);
+        await this.sendPendingActionPrompt(ctx.chat.id, act, threadId);
       }
     });
+
+    bot.command("topics", async (ctx) => {
+      const chatId = ctx.chat.id;
+      const threadId = this.extractThreadId(ctx);
+      if (!this.deps.topicsService) {
+        await ctx.reply("Subtopics are not configured in this setup.");
+        return;
+      }
+      if (!this.topicsEnabled) {
+        // Re-check with Telegram in case the user enabled Threaded Mode in @BotFather after startup
+        try {
+          let me = await bot.api.getMe();
+          if (
+            (!me.has_topics_enabled || !me.has_topic_sidebar || me.allows_users_to_create_topics) &&
+            typeof bot.api.setMySettings === "function"
+          ) {
+            await bot.api.setMySettings({
+              has_topics_enabled: true,
+              has_topic_sidebar: true,
+              allows_users_to_create_topics: false,
+            });
+            me = await bot.api.getMe();
+          }
+          this.topicsEnabled = Boolean(me.has_topics_enabled);
+        } catch {
+          // still disabled
+        }
+      }
+      if (!this.topicsEnabled) {
+        await this.sendMarkdown(
+          chatId,
+          [
+            "Private-chat subtopics are **not enabled** on this bot yet.",
+            "Enable them in **@BotFather** → your bot → **Bot Settings** → **Threaded Mode**, then run `/topics` again.",
+          ].join("\n"),
+          undefined,
+          threadId
+        );
+        return;
+      }
+
+      await this.syncOwnerTopics(chatId);
+      const { text, keyboard } = this.buildTopicsView(chatId);
+      await this.sendMarkdown(chatId, text, keyboard, threadId);
+    });
+  }
+
+  private buildTopicsView(chatId: number | string): { text: string; keyboard: InlineKeyboard } {
+    const topics = this.deps.topicsService?.listTopics(chatId) ?? [];
+    const lines = ["### Toro Subtopics", ""];
+    const kb = new InlineKeyboard();
+
+    if (topics.length === 0) {
+      lines.push("_No subtopics open yet. Tap Sync below to create them._");
+    } else {
+      for (const t of topics) {
+        const url = buildTelegramTopicLink(this.botUsername, t.threadId);
+        const role =
+          t.kind === "general"
+            ? "fixed general chat"
+            : t.kind === "reminders"
+              ? "fixed reminders & follow-ups"
+              : `project \`${t.projectSlug}\``;
+        lines.push(
+          url ? `- **[${t.name}](${url})** — ${role}` : `- **${t.name}** — ${role}`
+        );
+      }
+      lines.push(
+        "",
+        "_Write directly inside any project subtopic to talk about that project without `/project`. Use `/project <name>` to open another project's subtopic._"
+      );
+    }
+
+    kb.text("🔄 Sync topics", "top_sync");
+    for (const t of topics) {
+      if (t.kind === "project" && t.projectSlug) {
+        kb.row().text(`🗑 Close ${t.projectSlug}`.slice(0, 60), `top_del:${t.projectSlug}`.slice(0, 64));
+      }
+    }
+    return { text: lines.join("\n"), keyboard: kb };
   }
 
   private registerCallbacks(bot: Bot): void {
     bot.on("callback_query:data", async (ctx) => {
       const data = ctx.callbackQuery.data;
       const [prefix, arg1, arg2] = data.split(":");
+      const chatId = ctx.chat?.id ?? ctx.from.id;
+      const threadId = this.extractThreadId(ctx);
 
       if (prefix === "jobs") {
         await this.handleJobsCallback(ctx, arg1, arg2);
@@ -1043,12 +2269,42 @@ export class TelegramBotService {
         return;
       }
 
+      if (prefix === "top_sync") {
+        await ctx.answerCallbackQuery({ text: "Syncing topics…" }).catch(() => undefined);
+        await this.syncOwnerTopics(chatId);
+        const { text, keyboard } = this.buildTopicsView(chatId);
+        const messageId = ctx.callbackQuery.message?.message_id;
+        if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+        else await this.sendMarkdown(chatId, text, keyboard, threadId);
+        return;
+      }
+
+      if (prefix === "top_del" && arg1) {
+        if (!this.bot || !this.deps.topicsService) {
+          await ctx.answerCallbackQuery({ text: "Not available" }).catch(() => undefined);
+          return;
+        }
+        const removed = await this.deps.topicsService.deleteTopic(
+          this.bot.api,
+          chatId,
+          projectTopicKey(arg1)
+        );
+        await ctx
+          .answerCallbackQuery({ text: removed ? `Closed ${arg1}` : "Already closed" })
+          .catch(() => undefined);
+        const { text, keyboard } = this.buildTopicsView(chatId);
+        const messageId = ctx.callbackQuery.message?.message_id;
+        if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+        else await this.sendMarkdown(chatId, text, keyboard, threadId);
+        return;
+      }
+
       if (prefix === "prj" || prefix === "prj_exit") {
         await ctx.answerCallbackQuery().catch(() => undefined);
         if (prefix === "prj_exit") {
-          await this.leaveProjectMode(ctx.chat?.id ?? ctx.from.id);
+          await this.leaveProjectMode(chatId, threadId);
         } else if (arg1) {
-          await this.enterProjectMode(ctx.chat?.id ?? ctx.from.id, arg1);
+          await this.enterProjectMode(chatId, arg1, undefined, threadId);
         }
         return;
       }
@@ -1117,6 +2373,131 @@ export class TelegramBotService {
           return;
         }
 
+        if (prefix === "cx_go" && arg1) {
+          await ctx.answerCallbackQuery({ text: "Starting Codex…" });
+          await this.startCodexProposal(chatId, arg1, threadId);
+          return;
+        }
+
+        if (prefix === "cx_edit" && arg1) {
+          const action = this.deps.approvalService.getAction(arg1);
+          await ctx.answerCallbackQuery();
+          if (!action || action.status !== "pending") {
+            await ctx.reply("This proposal was already handled or has expired.");
+            return;
+          }
+          const prompt = String((JSON.parse(action.payloadJson) as { prompt?: unknown }).prompt ?? "");
+          await this.askForInput(
+            chatId,
+            "codex_prompt",
+            action.id,
+            "Send me the prompt for Codex: copy the one below, change it and send it. Codex starts with it right away.",
+            prompt,
+            "Prompt for Codex",
+            threadId
+          );
+          return;
+        }
+
+        if (prefix === "rp_send" && arg1) {
+          await ctx.answerCallbackQuery({ text: "Sending…" });
+          await this.sendChatReply(chatId, arg1, threadId);
+          return;
+        }
+
+        if (prefix === "rp_edit" && arg1) {
+          const action = this.deps.approvalService.getAction(arg1);
+          await ctx.answerCallbackQuery();
+          if (!action || action.status !== "pending") {
+            await ctx.reply("This reply was already sent, skipped or expired.");
+            return;
+          }
+          await this.askForInput(
+            chatId,
+            "reply",
+            action.id,
+            "Send me the reply as it should go out (copy the draft below and change it). It is sent right away.",
+            replyTextOf(action),
+            "Your reply",
+            threadId
+          );
+          return;
+        }
+
+        if (prefix === "cx_more" && arg1) {
+          await ctx.answerCallbackQuery();
+          await this.askForInput(
+            chatId,
+            "codex_followup",
+            arg1,
+            `What should Codex do next in session \`${arg1}\`?`,
+            null,
+            "Next instruction for Codex",
+            threadId
+          );
+          return;
+        }
+
+        if (prefix === "cx_show" && arg1) {
+          await ctx.answerCallbackQuery();
+          const view = this.buildSessionView(arg1);
+          if (!view) await ctx.reply(`Codex session not found: ${arg1}`);
+          else await this.sendMarkdown(chatId, view.text, view.keyboard, threadId);
+          return;
+        }
+
+        if (prefix === "cx_stop" && arg1) {
+          const stopped = this.deps.codexService.cancelSession(arg1);
+          await ctx.answerCallbackQuery({ text: stopped ? "Stopping Codex" : "Not running" });
+          return;
+        }
+
+        if (prefix === "cx_jobs") {
+          await ctx.answerCallbackQuery();
+          const { text, keyboard } = this.buildJobsView(chatId, threadId);
+          await this.sendMarkdown(chatId, text, keyboard, threadId);
+          return;
+        }
+
+        if (prefix === "in_cancel") {
+          this.pendingInputs.delete(this.threadScopeKey(chatId, threadId));
+          await ctx.answerCallbackQuery({ text: "Cancelled" });
+          return;
+        }
+
+        if (prefix === "ctx_view" && arg1) {
+          await ctx.answerCallbackQuery({ text: "Updating context…" });
+          await this.showChatContext(chatId, arg1, { threadId });
+          return;
+        }
+
+        if (prefix === "ctx_refresh" && arg1) {
+          await ctx.answerCallbackQuery({ text: "Refreshing context…" });
+          await this.showChatContext(chatId, arg1, { force: true, threadId });
+          return;
+        }
+
+        if (prefix === "ign" && arg1) {
+          await ctx.answerCallbackQuery({ text: "Not tracking it anymore" });
+          await this.ignoreChat(chatId, arg1, threadId);
+          return;
+        }
+
+        if (prefix === "unign" && arg1) {
+          const entry = this.deps.conversationService.includeChat(arg1);
+          await ctx.answerCallbackQuery({ text: entry ? "Tracking it again" : "Already tracked" });
+          if (entry) await ctx.reply(`Tracking "${entry.title}" again from now on.`);
+          return;
+        }
+
+        if (prefix === "att_done" && arg1) {
+          const stopped = this.deps.attentionService?.dismiss(arg1) ?? false;
+          await ctx.answerCallbackQuery({
+            text: stopped ? "No more reminders for this" : "Already answered or finished",
+          });
+          return;
+        }
+
         if (prefix === "rem_done" && arg1) {
           const res = this.deps.memoryService.completeReminder(arg1);
           await ctx.answerCallbackQuery({ text: res ? "Marked done" : "Not found" });
@@ -1149,12 +2530,13 @@ export class TelegramBotService {
     });
   }
 
-  // ===================== PROJECT MODE =====================
+  // ===================== PROJECT MODE & SUBTOPICS =====================
 
-  /** Where a brain turn goes: the normal bot chat, or the active project's own chat. */
+  /** Where a brain turn goes: the active project's chat, the Reminders topic chat, or General chat. */
   private brainTurnTarget(
     chatId: number | string,
-    project: ProjectRow | null
+    project: ProjectRow | null,
+    topic?: TelegramTopicRow | null
   ): {
     externalId: string;
     title?: string;
@@ -1164,15 +2546,23 @@ export class TelegramBotService {
     };
   } {
     const pms = this.deps.projectModeService;
-    if (!project || !pms) return { externalId: String(chatId) };
-    return {
-      externalId: pms.conversationExternalId(chatId, project.slug),
-      title: `Project ${project.slug}`,
-      projectMode: {
-        project,
-        buildContext: (args) => pms.buildContext(project, args),
-      },
-    };
+    if (project && pms) {
+      return {
+        externalId: pms.conversationExternalId(chatId, project.slug),
+        title: `Project ${project.slug}`,
+        projectMode: {
+          project,
+          buildContext: (args) => pms.buildContext(project, args),
+        },
+      };
+    }
+    if (topic?.kind === "reminders") {
+      return {
+        externalId: `${chatId}:topic:reminders`,
+        title: "Toro Reminders",
+      };
+    }
+    return { externalId: String(chatId) };
   }
 
   /** Keeps worker results in the project chat history so follow-ups have them. */
@@ -1239,16 +2629,39 @@ export class TelegramBotService {
     }
   }
 
-  /** Refreshes the pinned top status bar in place if this chat is in project mode. */
-  private async syncPinnedProjectBanner(chatId: number | string): Promise<void> {
+  /** Refreshes the pinned top status bar in place (either inside a project subtopic or in legacy project mode). */
+  private async syncPinnedProjectBanner(
+    chatId: number | string,
+    projectOverride?: ProjectRow | null,
+    threadId?: number
+  ): Promise<void> {
     const pms = this.deps.projectModeService;
     if (!pms || !this.bot) return;
+
+    const topic = threadId !== undefined ? this.resolveTopic(chatId, threadId) : null;
+    if (topic?.kind === "project") {
+      const project =
+        projectOverride ??
+        (topic.projectSlug ? this.deps.codexService.getProjectBySlug(topic.projectSlug) : null);
+      if (!topic.pinnedMessageId || !project) return;
+      try {
+        const snapshot = await pms.getStatusSnapshot(project, {
+          waitingAttachments: this.pendingAttachments.count(this.threadScopeKey(chatId, threadId)),
+        });
+        const text = await pms.describeForEntry(project, { snapshot, inTopic: true });
+        await this.editPinnedProjectBanner(chatId, topic.pinnedMessageId, text);
+      } catch (err) {
+        this.deps.logger.debug({ err }, "Skipping pinned project topic banner refresh");
+      }
+      return;
+    }
+
     const state = pms.getState(chatId);
-    const project = pms.getActiveProject(chatId);
+    const project = projectOverride ?? pms.getActiveProject(chatId);
     if (!state?.pinnedMessageId || !project) return;
     try {
       const snapshot = await pms.getStatusSnapshot(project, {
-        waitingAttachments: this.pendingAttachments.count(chatId),
+        waitingAttachments: this.pendingAttachments.count(this.threadScopeKey(chatId, undefined)),
       });
       const text = await pms.describeForEntry(project, { snapshot });
       await this.editPinnedProjectBanner(chatId, state.pinnedMessageId, text);
@@ -1257,19 +2670,42 @@ export class TelegramBotService {
     }
   }
 
-  /** Shows fresh project status in chat, updates the pinned top bar, and refreshes the bottom bar. */
-  private async showProjectStatus(chatId: number | string, project: ProjectRow): Promise<void> {
+  /** Shows fresh project status in chat (or project subtopic) and updates the pinned top bar. */
+  private async showProjectStatus(
+    chatId: number | string,
+    project: ProjectRow,
+    threadId?: number
+  ): Promise<void> {
     const pms = this.deps.projectModeService;
     if (!pms) return;
-    const state = pms.getState(chatId);
+    const topic = threadId !== undefined ? this.resolveTopic(chatId, threadId) : null;
+    const inTopic = topic?.kind === "project" && topic.projectSlug === project.slug;
+    const scopeKey = this.threadScopeKey(chatId, threadId);
     const snapshot = await pms.getStatusSnapshot(project, {
-      waitingAttachments: this.pendingAttachments.count(chatId),
+      waitingAttachments: this.pendingAttachments.count(scopeKey),
     });
-    const summary = await pms.describeForEntry(project, { snapshot });
-    const keyboard = buildProjectModeKeyboard(project.slug, snapshot.git?.branch);
+    const summary = await pms.describeForEntry(project, { snapshot, inTopic });
+    const keyboard = inTopic ? undefined : buildProjectModeKeyboard(project.slug, snapshot.git?.branch);
 
-    const sentId = await this.sendMarkdown(chatId, summary, keyboard);
+    const sentId = await this.sendMarkdown(chatId, summary, keyboard, threadId);
 
+    if (inTopic && topic) {
+      if (topic.pinnedMessageId) {
+        const edited = await this.editPinnedProjectBanner(chatId, topic.pinnedMessageId, summary);
+        if (!edited && sentId !== null) {
+          if (await this.pinProjectBanner(chatId, sentId)) {
+            this.deps.topicsService?.setPinnedMessageId(chatId, topic.topicKey, sentId);
+          }
+        }
+      } else if (sentId !== null) {
+        if (await this.pinProjectBanner(chatId, sentId)) {
+          this.deps.topicsService?.setPinnedMessageId(chatId, topic.topicKey, sentId);
+        }
+      }
+      return;
+    }
+
+    const state = pms.getState(chatId);
     if (state?.pinnedMessageId) {
       const edited = await this.editPinnedProjectBanner(chatId, state.pinnedMessageId, summary);
       if (!edited && sentId !== null) {
@@ -1287,11 +2723,12 @@ export class TelegramBotService {
   private async enterProjectMode(
     chatId: number | string,
     query: string,
-    explicitPath?: string
+    explicitPath?: string,
+    threadId?: number
   ): Promise<void> {
     const pms = this.deps.projectModeService;
     if (!pms) {
-      await this.sendMarkdown(chatId, "Project mode is not available in this setup.");
+      await this.sendMarkdown(chatId, "Project mode is not available in this setup.", undefined, threadId);
       return;
     }
 
@@ -1303,29 +2740,39 @@ export class TelegramBotService {
     } catch (err) {
       await this.sendMarkdown(
         chatId,
-        `Could not open project "${query}": ${err instanceof Error ? err.message : String(err)}`
+        `Could not open project "${query}": ${err instanceof Error ? err.message : String(err)}`,
+        undefined,
+        threadId
       );
       return;
     }
 
     if (resolved.status !== "found") {
-      const active = pms.getActiveProject(chatId);
+      const active = this.resolveContextScope(chatId, threadId).project;
+      const openSlugs = new Set(
+        (this.deps.topicsService?.listTopics(chatId) ?? [])
+          .filter((t) => t.kind === "project" && t.projectSlug)
+          .map((t) => t.projectSlug!)
+      );
       const options = resolved.options.slice(0, 20);
       const kb = new InlineKeyboard();
       options.forEach((o, i) => {
-        const prefix = active?.slug === o.slug ? "📂 " : o.registered ? "" : "+ ";
+        const prefix =
+          active?.slug === o.slug || openSlugs.has(o.slug) ? "📂 " : o.registered ? "" : "+ ";
         kb.text(`${prefix}${o.slug}`, `prj:${o.slug}`.slice(0, 64));
         if (i % 2 === 1) kb.row();
       });
-      if (active) {
+      if (active && threadId === undefined) {
         if (options.length % 2 === 1) kb.row();
         kb.text("🚪 Exit project mode", "prj_exit");
       }
       const intro = !query.trim()
         ? options.length > 0
-          ? active
-            ? `Currently in **${active.slug}**. Pick a project to switch to:`
-            : "Which project do you want to work on?"
+          ? this.topicsEnabled
+            ? "Pick a project to open (or jump to) its subtopic:"
+            : active
+              ? `Currently in **${active.slug}**. Pick a project to switch to:`
+              : "Which project do you want to work on?"
           : "No projects found. Register a folder with `/project <name> <path>`."
         : resolved.status === "ambiguous"
           ? `More than one project matches "${query}". Which one?`
@@ -1333,12 +2780,47 @@ export class TelegramBotService {
       await this.sendMarkdown(
         chatId,
         `${intro}${options.some((o) => !o.registered) ? "\n_(+ = folder not registered yet: it gets registered when you pick it)_" : ""}`,
-        options.length > 0 || active ? kb : undefined
+        options.length > 0 || (active && threadId === undefined) ? kb : undefined,
+        threadId
       );
       return;
     }
 
     const { project, newlyRegistered } = resolved;
+
+    // When private-chat subtopics are enabled, each project has its own always-open subtopic
+    if (this.topicsEnabled && this.deps.topicsService) {
+      const notes = newlyRegistered
+        ? [`_Registered \`${project.rootPath}\` as project \`${project.slug}\`._`]
+        : [];
+      const topicRes = await this.ensureProjectTopicForChat(chatId, project, notes);
+      if (topicRes) {
+        if (threadId === topicRes.topic.threadId) {
+          await this.showProjectStatus(chatId, project, threadId);
+          return;
+        }
+        if (!topicRes.created) {
+          void this.syncPinnedProjectBanner(chatId, project, topicRes.topic.threadId);
+        }
+        const url = buildTelegramTopicLink(this.botUsername, topicRes.topic.threadId);
+        const kb = url ? new InlineKeyboard().url(`📂 Open ${project.name}`, url) : undefined;
+        await this.sendMarkdown(
+          chatId,
+          [
+            topicRes.created
+              ? `Opened subtopic **${topicRes.topic.name}** for project \`${project.slug}\`.`
+              : `Subtopic **${topicRes.topic.name}** is already open for project \`${project.slug}\`.`,
+            ...(newlyRegistered ? [`_Registered \`${project.rootPath}\`._`] : []),
+            "Write directly inside that subtopic anytime — no `/project` needed.",
+          ].join("\n"),
+          kb,
+          threadId
+        );
+        return;
+      }
+    }
+
+    // Legacy single-chat project mode fallback (when Threaded Mode is disabled)
     const previous = pms.getState(chatId);
     if (!newlyRegistered && previous?.projectSlug === project.slug && previous.pinnedMessageId) {
       await this.showProjectStatus(chatId, project);
@@ -1347,7 +2829,7 @@ export class TelegramBotService {
 
     pms.enter(chatId, project);
     const snapshot = await pms.getStatusSnapshot(project, {
-      waitingAttachments: this.pendingAttachments.count(chatId),
+      waitingAttachments: this.pendingAttachments.count(this.threadScopeKey(chatId, undefined)),
     });
     const notes = [
       newlyRegistered ? `_Registered \`${project.rootPath}\` as project \`${project.slug}\`._` : null,
@@ -1368,10 +2850,16 @@ export class TelegramBotService {
     }
   }
 
-  /** `/codex <prompt>` in project mode: worker on the active project, with any waiting files. */
-  private async startProjectWorker(ctx: Context, project: ProjectRow, prompt: string): Promise<void> {
+  /** `/codex <prompt>` in project mode or a project subtopic: worker on the active project, with any waiting files. */
+  private async startProjectWorker(
+    ctx: Context,
+    project: ProjectRow,
+    prompt: string,
+    threadId?: number
+  ): Promise<void> {
     const chatId = ctx.chat!.id;
-    const attachments = this.pendingAttachments.take(chatId);
+    const scopeKey = this.threadScopeKey(chatId, threadId);
+    const attachments = this.pendingAttachments.take(scopeKey);
     const target = this.brainTurnTarget(chatId, project);
     const conv = this.deps.conversationService.getOrCreateConversation({
       source: "telegram_bot",
@@ -1380,7 +2868,7 @@ export class TelegramBotService {
       title: target.title ?? `Project ${project.slug}`,
     });
     const label = `${project.slug}: ${prompt.slice(0, 50)}`;
-    const progress = createWorkerProgressReporter(ctx.api, chatId);
+    const progress = createWorkerProgressReporter(ctx.api, chatId, { messageThreadId: threadId });
 
     this.deps.conversationService.appendMessage({
       conversationId: conv.id,
@@ -1390,7 +2878,9 @@ export class TelegramBotService {
     });
     await this.sendMarkdown(
       chatId,
-      `Starting a Codex worker on **${project.slug}**${attachments.length > 0 ? ` with ${attachments.length} attachment(s)` : ""}...`
+      `Starting a Codex worker on **${project.slug}**${attachments.length > 0 ? ` with ${attachments.length} attachment(s)` : ""}...`,
+      undefined,
+      threadId
     );
 
     const sessionPromise = this.deps.codexService.startSession({
@@ -1399,7 +2889,7 @@ export class TelegramBotService {
       attachments: attachments.map((a) => a.path),
       onProgress: (u) => progress.update(label, u),
     });
-    void this.syncPinnedProjectBanner(chatId);
+    void this.syncPinnedProjectBanner(chatId, project, threadId);
 
     void sessionPromise
       .finally(() => progress.finish(label))
@@ -1408,17 +2898,50 @@ export class TelegramBotService {
         const diff = res.gitDiffStat ? `\n\n**Git summary:**\n\`\`\`\n${res.gitDiffStat}\n\`\`\`` : "";
         await this.sendMarkdown(
           chatId,
-          `**Codex finished** (${label}, session \`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`
+          `**Codex finished** (${label}, session \`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`,
+          undefined,
+          threadId
         );
-        void this.syncPinnedProjectBanner(chatId);
+        void this.syncPinnedProjectBanner(chatId, project, threadId);
       })
       .catch(async (err) => {
         await ctx.reply(`Codex error on "${project.slug}": ${err instanceof Error ? err.message : String(err)}`);
-        void this.syncPinnedProjectBanner(chatId);
+        void this.syncPinnedProjectBanner(chatId, project, threadId);
       });
   }
 
-  private async leaveProjectMode(chatId: number | string): Promise<void> {
+  private async leaveProjectMode(chatId: number | string, threadId?: number): Promise<void> {
+    const topic = this.resolveTopic(chatId, threadId);
+    if (topic?.kind === "project") {
+      const general = this.deps.topicsService?.getGeneralTopic(chatId);
+      const generalUrl = general ? buildTelegramTopicLink(this.botUsername, general.threadId) : null;
+      await this.sendMarkdown(
+        chatId,
+        `This subtopic stays open for **${topic.projectSlug}** — switch to **💬 Generale** for normal chat (or use \`/topics\` if you want to close a project topic).`,
+        generalUrl ? new InlineKeyboard().url("💬 Open Generale", generalUrl) : undefined,
+        threadId
+      );
+      return;
+    }
+    if (topic?.kind === "general") {
+      await this.sendMarkdown(
+        chatId,
+        "You are already in the **💬 Generale** chat (not in project mode).",
+        undefined,
+        threadId
+      );
+      return;
+    }
+    if (topic?.kind === "reminders") {
+      await this.sendMarkdown(
+        chatId,
+        "This is your fixed **⏰ Reminders** subtopic — switch to **💬 Generale** for normal chat.",
+        undefined,
+        threadId
+      );
+      return;
+    }
+
     const prev = this.deps.projectModeService?.exit(chatId) ?? null;
     if (prev?.pinnedMessageId) {
       await this.unpinProjectBanner(chatId, prev.pinnedMessageId);
@@ -1428,42 +2951,49 @@ export class TelegramBotService {
       prev
         ? `Left project mode for **${prev.projectSlug}**. Back to the normal assistant.`
         : "You are not in project mode. Use `/project <name>` to enter it.",
-      { remove_keyboard: true }
+      { remove_keyboard: true },
+      threadId
     );
   }
 
   /** Handles taps on the persistent project-mode bottom bar buttons before normal chat routing. */
-  private async handleProjectModeShortcut(chatId: number | string, text: string): Promise<boolean> {
+  private async handleProjectModeShortcut(
+    chatId: number | string,
+    text: string,
+    threadId?: number
+  ): Promise<boolean> {
     const action = parseProjectModeShortcut(text);
     if (!action) return false;
     const pms = this.deps.projectModeService;
     if (!pms) return false;
 
     if (action === "exit") {
-      await this.leaveProjectMode(chatId);
+      await this.leaveProjectMode(chatId, threadId);
       return true;
     }
     if (action === "switch") {
-      await this.enterProjectMode(chatId, "");
+      await this.enterProjectMode(chatId, "", undefined, threadId);
       return true;
     }
     // action === "status"
-    const active = pms.getActiveProject(chatId);
+    const active = this.resolveContextScope(chatId, threadId).project;
     if (!active) {
       await this.sendMarkdown(
         chatId,
         "You are not in project mode. Use `/project <name>` to enter it.",
-        { remove_keyboard: true }
+        { remove_keyboard: true },
+        threadId
       );
       return true;
     }
-    await this.showProjectStatus(chatId, active);
+    await this.showProjectStatus(chatId, active, threadId);
     return true;
   }
 
   private registerProjectModeCommands(bot: Bot): void {
     bot.command("project", async (ctx) => {
       const pms = this.deps.projectModeService;
+      const threadId = this.extractThreadId(ctx);
       const parts = (ctx.match ?? "").trim().split(/\s+/).filter(Boolean);
       if (!pms) {
         await ctx.reply("Project mode is not available in this setup.");
@@ -1471,17 +3001,17 @@ export class TelegramBotService {
       }
 
       if (parts.length === 0) {
-        const active = pms.getActiveProject(ctx.chat.id);
+        const active = this.resolveContextScope(ctx.chat.id, threadId).project;
         if (active) {
-          await this.showProjectStatus(ctx.chat.id, active);
+          await this.showProjectStatus(ctx.chat.id, active, threadId);
           return;
         }
-        await this.enterProjectMode(ctx.chat.id, ""); // no name: project picker
+        await this.enterProjectMode(ctx.chat.id, "", undefined, threadId); // no name: project picker
         return;
       }
 
       if (["off", "exit", "stop", "esci"].includes(parts[0].toLowerCase()) && parts.length === 1) {
-        await this.leaveProjectMode(ctx.chat.id);
+        await this.leaveProjectMode(ctx.chat.id, threadId);
         return;
       }
 
@@ -1489,11 +3019,11 @@ export class TelegramBotService {
       const pathIdx = parts.findIndex((p, i) => i > 0 && /^[/~]/.test(p));
       const name = (pathIdx === -1 ? parts : parts.slice(0, pathIdx)).join(" ");
       const explicitPath = pathIdx === -1 ? undefined : parts.slice(pathIdx).join(" ");
-      await this.enterProjectMode(ctx.chat.id, name, explicitPath);
+      await this.enterProjectMode(ctx.chat.id, name, explicitPath, threadId);
     });
 
     bot.command("exit", async (ctx) => {
-      await this.leaveProjectMode(ctx.chat.id);
+      await this.leaveProjectMode(ctx.chat.id, this.extractThreadId(ctx));
     });
   }
 
@@ -1537,6 +3067,8 @@ export class TelegramBotService {
     caption: string
   ): Promise<void> {
     const chatId = ctx.chat!.id;
+    const threadId = this.extractThreadId(ctx);
+    const scopeKey = this.threadScopeKey(chatId, threadId);
     const attachmentService = this.deps.attachmentService;
     const token = this.deps.config.TELEGRAM_BOT_TOKEN;
     if (!attachmentService || !token) {
@@ -1544,7 +3076,7 @@ export class TelegramBotService {
       return;
     }
 
-    const project = this.deps.projectModeService?.getActiveProject(chatId) ?? null;
+    const { project } = this.resolveContextScope(chatId, threadId);
     const scope = project?.slug ?? "general";
     const saved: StoredAttachment[] = [];
     const failures: string[] = [];
@@ -1573,16 +3105,21 @@ export class TelegramBotService {
       return;
     }
 
-    const waiting = this.pendingAttachments.add(chatId, saved);
+    const waiting = this.pendingAttachments.add(scopeKey, saved);
     const where = project ? ` for **${project.slug}**` : "";
     await this.sendMarkdown(
       chatId,
-      `📎 Saved ${saved.map((a) => `\`${a.fileName}\``).join(", ")}${where}. Tell me what to do with ${waiting.length > 1 ? `these ${waiting.length} files` : "it"}.`
+      `📎 Saved ${saved.map((a) => `\`${a.fileName}\``).join(", ")}${where}. Tell me what to do with ${waiting.length > 1 ? `these ${waiting.length} files` : "it"}.`,
+      undefined,
+      threadId
     );
-    if (project) void this.syncPinnedProjectBanner(chatId);
+    if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
   }
 
-  private buildJobsView(chatId?: number | string): { text: string; keyboard: InlineKeyboard } {
+  private buildJobsView(
+    chatId?: number | string,
+    threadId?: number
+  ): { text: string; keyboard: InlineKeyboard } {
     const active = this.jobTracker.listActive();
     const recent = this.jobTracker.listRecent(5);
     let pendingTriageWindows: PendingTriageWindowSummary[] = [];
@@ -1604,7 +3141,7 @@ export class TelegramBotService {
     const pendingApprovalsCount = this.deps.approvalService.listPendingActions(20).length;
     const activeProjectSlug =
       chatId !== undefined
-        ? (this.deps.projectModeService?.getActiveProject(chatId)?.slug ?? null)
+        ? (this.resolveContextScope(chatId, threadId).project?.slug ?? null)
         : null;
     const text = formatJobsReport({
       active,
@@ -1629,6 +3166,7 @@ export class TelegramBotService {
     jobId: string | undefined
   ): Promise<void> {
     const chatId = ctx.chat?.id ?? ctx.from?.id;
+    const threadId = this.extractThreadId(ctx);
     const messageId = ctx.callbackQuery?.message?.message_id;
 
     if (action === "cancel" && jobId) {
@@ -1641,11 +3179,11 @@ export class TelegramBotService {
     }
 
     if (!chatId) return;
-    const { text, keyboard } = this.buildJobsView(chatId);
+    const { text, keyboard } = this.buildJobsView(chatId, threadId);
     if (messageId) {
-      await this.editMarkdown(chatId, messageId, text, keyboard);
+      await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
     } else {
-      await this.sendMarkdown(chatId, text, keyboard);
+      await this.sendMarkdown(chatId, text, keyboard, threadId);
     }
   }
 
@@ -1653,7 +3191,10 @@ export class TelegramBotService {
     bot.on("message:text", async (ctx) => {
       const text = ctx.message.text.trim();
       if (!text || text.startsWith("/")) return;
-      if (await this.handleProjectModeShortcut(ctx.chat.id, text)) return;
+      const threadId = this.extractThreadId(ctx);
+      // Answer to Edit prompt / Edit reply / Continue: not a message for the brain
+      if (await this.consumePendingInput(ctx.chat.id, text, threadId)) return;
+      if (await this.handleProjectModeShortcut(ctx.chat.id, text, threadId)) return;
       // Dispatch asynchronously so grammY stays responsive to `/jobs`, `/cancel`,
       // and inline buttons while a brain turn is thinking or running tools.
       this.enqueueBrainTurn(ctx, text);
@@ -1666,15 +3207,18 @@ export class TelegramBotService {
     newAttachments: StoredAttachment[] = []
   ): void {
     const chatId = ctx.chat!.id;
-    const chatKey = String(chatId);
-    const project = this.deps.projectModeService?.getActiveProject(chatId) ?? null;
+    const threadId = this.extractThreadId(ctx);
+    const scopeKey = this.threadScopeKey(chatId, threadId);
+    const threadOpt = threadId !== undefined ? { message_thread_id: threadId } : {};
+    const { project } = this.resolveContextScope(chatId, threadId);
     const isBusy =
-      this.activeChatTurns.has(chatKey) || (this.chatTurnQueues.get(chatKey)?.length ?? 0) > 0;
+      this.activeChatTurns.has(scopeKey) || (this.chatTurnQueues.get(scopeKey)?.length ?? 0) > 0;
     const abortController = new AbortController();
 
     const item: QueuedBrainTurn = {
       ctx,
       chatId,
+      threadId,
       text,
       newAttachments,
       abortController,
@@ -1693,19 +3237,19 @@ export class TelegramBotService {
           ? `Loading ${project.slug} context…`
           : "Thinking…",
       meta: {
-        chatId: chatKey,
+        chatId: scopeKey,
         projectSlug: project?.slug,
       },
       cancel: () => {
         abortController.abort();
-        const queue = this.chatTurnQueues.get(chatKey);
+        const queue = this.chatTurnQueues.get(scopeKey);
         if (queue) {
           const idx = queue.indexOf(item);
           if (idx !== -1) {
             queue.splice(idx, 1);
             item.cancelledBeforeStart = true;
             if (item.newAttachments.length > 0) {
-              this.pendingAttachments.restore(chatId, item.newAttachments);
+              this.pendingAttachments.restore(scopeKey, item.newAttachments);
             }
             const pendingMsg = item.statusMessage;
             item.statusMessage = null;
@@ -1724,7 +3268,7 @@ export class TelegramBotService {
         .sendMessage(
           chatId,
           "⏳ Queued behind your current request… <i>(use /jobs to see progress)</i>",
-          { parse_mode: "HTML" }
+          { parse_mode: "HTML", ...threadOpt }
         )
         .then((m) => m.message_id)
         .catch(() => null);
@@ -1742,15 +3286,15 @@ export class TelegramBotService {
         now
       );
       item.statusMessage = ctx.api
-        .sendMessage(chatId, initialHtml, { parse_mode: "HTML" })
+        .sendMessage(chatId, initialHtml, { parse_mode: "HTML", ...threadOpt })
         .then((m) => m.message_id)
         .catch(() => null);
     }
 
-    const queue = this.chatTurnQueues.get(chatKey) ?? [];
+    const queue = this.chatTurnQueues.get(scopeKey) ?? [];
     queue.push(item);
-    this.chatTurnQueues.set(chatKey, queue);
-    void this.drainChatQueue(chatKey);
+    this.chatTurnQueues.set(scopeKey, queue);
+    void this.drainChatQueue(scopeKey);
   }
 
   private async drainChatQueue(chatKey: string): Promise<void> {
@@ -1775,20 +3319,25 @@ export class TelegramBotService {
     }
   }
 
-  /** One brain turn: a text message, or files sent with a caption. Project mode scopes it. */
+  /** One brain turn: a text message, or files sent with a caption. Project subtopics & project mode scope it. */
   private async runBrainTurn(item: QueuedBrainTurn): Promise<void> {
-    const { ctx, chatId, text, newAttachments, abortController, job } = item;
-    const project = this.deps.projectModeService?.getActiveProject(chatId) ?? null;
-    const turn = this.brainTurnTarget(chatId, project);
+    const { ctx, chatId, threadId, text, newAttachments, abortController, job } = item;
+    const scopeKey = this.threadScopeKey(chatId, threadId);
+    const threadOpt = threadId !== undefined ? { message_thread_id: threadId } : {};
+    const { project, topic } = this.resolveContextScope(chatId, threadId);
+    const inProjectTopic = Boolean(project && topic?.kind === "project");
+    const turn = this.brainTurnTarget(chatId, project, topic);
     // Files sent earlier without a caption ride along with this message.
-    const attachments = [...this.pendingAttachments.take(chatId), ...newAttachments];
-    if (project && attachments.length > 0) void this.syncPinnedProjectBanner(chatId);
-    const progress = project ? createWorkerProgressReporter(ctx.api, chatId) : null;
+    const attachments = [...this.pendingAttachments.take(scopeKey), ...newAttachments];
+    if (project && attachments.length > 0) void this.syncPinnedProjectBanner(chatId, project, threadId);
+    const progress = project
+      ? createWorkerProgressReporter(ctx.api, chatId, { messageThreadId: threadId })
+      : null;
 
     const typingInterval = setInterval(() => {
-      void ctx.api.sendChatAction(chatId, "typing").catch(() => undefined);
+      void ctx.api.sendChatAction(chatId, "typing", threadOpt).catch(() => undefined);
     }, 4500);
-    void ctx.api.sendChatAction(chatId, "typing").catch(() => undefined);
+    void ctx.api.sendChatAction(chatId, "typing", threadOpt).catch(() => undefined);
 
     const turnStartedAt = Date.now();
     const statusState: TurnProgressState = {
@@ -1822,7 +3371,7 @@ export class TelegramBotService {
             return id;
           })
         : ctx.api
-            .sendMessage(chatId, html, { parse_mode: "HTML" })
+            .sendMessage(chatId, html, { parse_mode: "HTML", ...threadOpt })
             .then((m) => m.message_id)
             .catch(() => null);
     };
@@ -1904,24 +3453,27 @@ export class TelegramBotService {
 
       await this.sendMarkdown(
         chatId,
-        project ? `📂 **${project.slug}**\n${result.reply}` : result.reply
+        project && !inProjectTopic ? `📂 **${project.slug}**\n${result.reply}` : result.reply,
+        undefined,
+        threadId
       );
-      if (project) void this.syncPinnedProjectBanner(chatId);
+      if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
 
       if (result.pendingActions.length > 1 && result.pendingGroupId) {
         await this.sendGroupedPendingActionsPrompt(
           chatId,
           result.pendingGroupId,
-          result.pendingActions
+          result.pendingActions,
+          threadId
         );
       } else {
         for (const pending of result.pendingActions) {
-          await this.sendPendingActionPrompt(chatId, pending);
+          await this.sendPendingActionPrompt(chatId, pending, threadId);
         }
       }
 
       for (const view of result.linkRequests) {
-        await this.sendLinkChoicePrompt(chatId, view);
+        await this.sendLinkChoicePrompt(chatId, view, threadId);
       }
 
       for (const task of result.spawnedCodexTasks) {
@@ -1931,15 +3483,16 @@ export class TelegramBotService {
             if (project) this.recordWorkerResult(result.conversationId, task.label, res);
             const diff = res.gitDiffStat ? `\n\n**Git summary:**\n\`\`\`\n${res.gitDiffStat}\n\`\`\`` : "";
             const msg = `**Codex finished** (${task.label}, session \`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`;
-            await this.sendMarkdown(chatId, msg);
-            if (project) void this.syncPinnedProjectBanner(chatId);
+            await this.sendMarkdown(chatId, msg, undefined, threadId);
+            if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
           })
           .catch(async (err) => {
             await ctx.api.sendMessage(
               chatId,
-              `Codex failed (${task.label}): ${err instanceof Error ? err.message : String(err)}`
+              `Codex failed (${task.label}): ${err instanceof Error ? err.message : String(err)}`,
+              threadOpt
             );
-            if (project) void this.syncPinnedProjectBanner(chatId);
+            if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
           });
       }
     } catch (err) {
@@ -1951,7 +3504,7 @@ export class TelegramBotService {
         await ctx.reply("⏹ Request cancelled.").catch(() => undefined);
       } else {
         if (!job.isFinished()) job.fail(msg);
-        this.pendingAttachments.restore(chatId, attachments);
+        this.pendingAttachments.restore(scopeKey, attachments);
         this.deps.logger.error({ err }, "Failed handling Telegram text message");
         await ctx.reply(`Error: ${msg}`).catch(() => undefined);
       }

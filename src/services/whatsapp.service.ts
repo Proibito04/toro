@@ -6,6 +6,8 @@ import {
   DisconnectReason,
   fetchLatestBaileysVersion,
   isJidGroup,
+  isJidNewsletter,
+  jidDecode,
   makeWASocket,
   useMultiFileAuthState,
   type WAMessage,
@@ -15,6 +17,7 @@ import type { AppConfig } from "../config/env.js";
 import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
+import type { AttentionService } from "./attention.service.js";
 
 export interface WhatsAppChatSummary {
   externalId: string; // JID, e.g. 120363...@g.us or 39333...@s.whatsapp.net
@@ -43,11 +46,15 @@ export interface ReadWhatsAppChatResult {
     triageInstructions: string | null;
   }>;
   otherMatches: Array<{ externalId: string; title: string; chatType: ChatType }>;
+  /** Blacklisted by Edoardo: nothing is stored for it */
+  excluded?: boolean;
+  /** Toro's running context of the chat */
+  context?: string | null;
 }
 
-export function extractWhatsAppMessageText(msg: WAMessage): string {
+function unwrapContent(msg: WAMessage): WAMessage["message"] {
   let content = msg.message;
-  if (!content) return "";
+  if (!content) return content;
 
   // Unwrap ephemeral / view-once containers
   if (content.ephemeralMessage?.message) {
@@ -59,6 +66,12 @@ export function extractWhatsAppMessageText(msg: WAMessage): string {
   if (content.viewOnceMessageV2?.message) {
     content = content.viewOnceMessageV2.message;
   }
+  return content;
+}
+
+export function extractWhatsAppMessageText(msg: WAMessage): string {
+  const content = unwrapContent(msg);
+  if (!content) return "";
 
   const text =
     content.conversation ||
@@ -73,6 +86,30 @@ export function extractWhatsAppMessageText(msg: WAMessage): string {
   return text.trim();
 }
 
+/** Who the message @-mentions, and whose message it quotes (replies to). */
+export function extractWhatsAppMentions(msg: WAMessage): {
+  mentionedJids: string[];
+  quotedParticipant: string | null;
+} {
+  const content = unwrapContent(msg);
+  const ctx =
+    content?.extendedTextMessage?.contextInfo ||
+    content?.imageMessage?.contextInfo ||
+    content?.videoMessage?.contextInfo ||
+    content?.documentMessage?.contextInfo ||
+    content?.audioMessage?.contextInfo ||
+    content?.stickerMessage?.contextInfo ||
+    null;
+  return {
+    mentionedJids: ctx?.mentionedJid ?? [],
+    quotedParticipant: ctx?.quotedMessage ? (ctx.participant ?? null) : null,
+  };
+}
+
+function jidUser(jid: string | null | undefined): string | null {
+  return jid ? (jidDecode(jid)?.user ?? null) : null;
+}
+
 function jidToFallbackTitle(jid: string): string {
   return jid.replace(/@s\.whatsapp\.net$|@g\.us$|@lid$/i, "");
 }
@@ -84,13 +121,24 @@ export class WhatsAppService {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private readonly groupNameCache = new Map<string, string>();
   private readonly contactNameCache = new Map<string, string>();
+  /** My own phone-number and LID user parts, to spot @mentions and replies to me */
+  private readonly selfUsers = new Set<string>();
 
   constructor(
     private readonly config: AppConfig,
     private readonly conversationService: ConversationService,
     private readonly triageService: TriageService,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly attentionService?: AttentionService
   ) {}
+
+  /** Set from the socket on connect (phone JID and LID); public for tests. */
+  setSelfJids(jids: Array<string | null | undefined>): void {
+    for (const jid of jids) {
+      const user = jidUser(jid);
+      if (user) this.selfUsers.add(user);
+    }
+  }
 
   isConnected(): boolean {
     return this.connected && this.sock !== null;
@@ -258,6 +306,8 @@ export class WhatsAppService {
 
     return {
       found: true,
+      excluded: this.conversationService.isExcluded("whatsapp", best.externalId),
+      context: this.conversationService.getConversationById(best.conversationId)?.summary ?? null,
       chat: best,
       messages: msgs.map((m) => ({
         id: m.id,
@@ -324,6 +374,9 @@ export class WhatsAppService {
       return false;
     }
 
+    // Blacklisted by Edoardo: not stored, not summarized, never notified
+    if (this.conversationService.isExcluded("whatsapp", jid)) return false;
+
     const text = extractWhatsAppMessageText(msg);
     if (!text) return false;
 
@@ -361,6 +414,14 @@ export class WhatsAppService {
             : Math.floor(Date.now() / 1000);
     const sentAt = new Date(tsSeconds * 1000).toISOString();
 
+    const isSelf = (j: string | null | undefined) => {
+      const user = jidUser(j);
+      return user !== null && this.selfUsers.has(user);
+    };
+    const mentions = extractWhatsAppMentions(msg);
+    const mentionsMe =
+      !fromMe && isGroup && (mentions.mentionedJids.some(isSelf) || isSelf(mentions.quotedParticipant));
+
     const { message, inserted } = this.conversationService.appendMessage({
       conversationId: conv.id,
       externalMsgId: msg.key.id ?? null,
@@ -369,22 +430,39 @@ export class WhatsAppService {
       senderName,
       content: text,
       sentAt,
+      ...(mentionsMe ? { metadata: { mentionsMe: true } } : {}),
     });
 
-    if (inserted && triggerTriage && !fromMe) {
-      const linked = this.conversationService.getLinkedProjectsForConversation(conv.id);
-      for (const item of linked) {
-        if (!item.link.autoTriage) continue;
+    if (!inserted) return false;
+
+    const monitored = this.conversationService
+      .getLinkedProjectsForConversation(conv.id)
+      .filter((item) => item.link.autoTriage);
+    if (triggerTriage && !fromMe) {
+      for (const item of monitored) {
         this.triageService.enqueueMessage({
           conversation: conv,
           project: item.project,
           link: item.link,
           message,
+          mentionsMe,
         });
       }
     }
 
-    return inserted;
+    // Live messages may need me; my own messages (also from history/other devices) count as answers
+    if ((triggerTriage || fromMe) && !isJidNewsletter(jid)) {
+      this.attentionService?.onIncoming({
+        platform: "whatsapp",
+        conversation: conv,
+        message,
+        fromMe,
+        mentionsMe,
+        monitored: monitored.length > 0,
+      });
+    }
+
+    return true;
   }
 
   private async connectSocket(): Promise<void> {
@@ -407,6 +485,7 @@ export class WhatsAppService {
     sock.ev.on("connection.update", (update) => {
       if (update.connection === "open") {
         this.connected = true;
+        this.setSelfJids([sock.user?.id, sock.user?.lid, sock.user?.phoneNumber]);
         this.logger.info("Connected to personal WhatsApp account (Baileys Linked Device)");
         void this.refreshGroupMetadata(sock).catch((err) => {
           this.logger.debug({ err }, "Could not refresh WhatsApp group metadata");

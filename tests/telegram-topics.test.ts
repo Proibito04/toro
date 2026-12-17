@@ -1,0 +1,768 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Bot } from "grammy";
+import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { loadConfig } from "../src/config/env.js";
+import { createLogger } from "../src/utils/logger.js";
+import { ConversationService } from "../src/services/conversation.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { EmailService } from "../src/services/email.service.js";
+import { CodexService } from "../src/services/codex.service.js";
+import { AttachmentService } from "../src/services/attachment.service.js";
+import { ProjectModeService } from "../src/services/project-mode.service.js";
+import {
+  GENERAL_TOPIC_NAME,
+  REMINDERS_TOPIC_NAME,
+  TelegramTopicsService,
+  buildTelegramTopicLink,
+  projectTopicKey,
+  type TelegramTopicsApi,
+} from "../src/services/telegram-topics.service.js";
+import { TelegramBotService } from "../src/bot/telegram.bot.js";
+import { ToolRegistry } from "../src/tools/registry.js";
+import type { BrainService } from "../src/services/brain.service.js";
+import type { TelegramUserService } from "../src/services/telegram-user.service.js";
+
+interface ApiCall {
+  method: string;
+  payload: Record<string, unknown>;
+}
+
+function createMockBot(options: {
+  initialTopicsEnabled?: boolean;
+  initialTopicSidebar?: boolean;
+  initialAllowsUserTopics?: boolean;
+  allowSetMySettings?: boolean;
+  staleThreadIds?: Set<number>;
+} = {}) {
+  let topicsEnabled = options.initialTopicsEnabled ?? true;
+  let topicSidebar = options.initialTopicSidebar ?? false;
+  let allowsUsersToCreateTopics = options.initialAllowsUserTopics ?? true;
+  const allowSetMySettings = options.allowSetMySettings ?? true;
+  const staleThreadIds = options.staleThreadIds ?? new Set<number>();
+  let nextThreadId = 100;
+  let nextMessageId = 1000;
+  const calls: ApiCall[] = [];
+
+  const bot = new Bot("123456:TEST_TOKEN", {
+    botInfo: {
+      id: 999,
+      is_bot: true,
+      first_name: "Toro",
+      username: "toro_test_bot",
+      can_join_groups: false,
+      can_read_all_group_messages: false,
+      supports_inline_queries: false,
+      can_connect_to_business: false,
+      has_main_web_app: false,
+      has_topics_enabled: topicsEnabled,
+      allows_users_to_create_topics: allowsUsersToCreateTopics,
+      has_topic_sidebar: topicSidebar,
+      can_manage_bots: false,
+      supports_join_request_queries: false,
+      supports_guest_queries: false,
+      needs_inline_query_location: false,
+    },
+  });
+
+  // Don't start long-polling in tests
+  vi.spyOn(bot, "start").mockResolvedValue(undefined);
+  vi.spyOn(bot, "stop").mockResolvedValue(undefined);
+
+  bot.api.config.use(async (_prev, method, payload) => {
+    const p = (payload ?? {}) as Record<string, unknown>;
+    calls.push({ method, payload: p });
+
+    if (method === "getMe") {
+      return {
+        ok: true,
+        result: {
+          id: 999,
+          is_bot: true,
+          first_name: "Toro",
+          username: "toro_test_bot",
+          can_join_groups: false,
+          can_read_all_group_messages: false,
+          supports_inline_queries: false,
+          can_connect_to_business: false,
+          has_main_web_app: false,
+          has_topics_enabled: topicsEnabled,
+          allows_users_to_create_topics: true,
+          has_topic_sidebar: false,
+          can_manage_bots: false,
+          supports_join_request_queries: false,
+          supports_guest_queries: false,
+          needs_inline_query_location: false,
+        },
+      } as never;
+    }
+
+    if (method === "setMySettings") {
+      if (!allowSetMySettings) {
+        return {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: method not allowed",
+        } as never;
+      }
+      if (typeof p.has_topics_enabled === "boolean") {
+        topicsEnabled = p.has_topics_enabled;
+      }
+      if (typeof p.has_topic_sidebar === "boolean") {
+        topicSidebar = p.has_topic_sidebar;
+      }
+      if (typeof p.allows_users_to_create_topics === "boolean") {
+        allowsUsersToCreateTopics = p.allows_users_to_create_topics;
+      }
+      return { ok: true, result: true } as never;
+    }
+
+    if (method === "createForumTopic") {
+      if (!topicsEnabled) {
+        return {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: the chat is not a forum",
+        } as never;
+      }
+      const threadId = ++nextThreadId;
+      return {
+        ok: true,
+        result: {
+          message_thread_id: threadId,
+          name: String(p.name ?? ""),
+          icon_color: Number(p.icon_color ?? 0x6fb9f0),
+        },
+      } as never;
+    }
+
+    if (method === "sendMessage") {
+      const tid = typeof p.message_thread_id === "number" ? p.message_thread_id : undefined;
+      if (tid !== undefined && staleThreadIds.has(tid)) {
+        return {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: message thread not found",
+        } as never;
+      }
+      const messageId = ++nextMessageId;
+      return {
+        ok: true,
+        result: {
+          message_id: messageId,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: Number(p.chat_id), type: "private" },
+          text: String(p.text ?? ""),
+          ...(tid !== undefined ? { message_thread_id: tid, is_topic_message: true } : {}),
+        },
+      } as never;
+    }
+
+    return { ok: true, result: true } as never;
+  });
+
+  return { bot, calls };
+}
+
+async function flushAsync(ms = 30) {
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+describe("TelegramTopicsService", () => {
+  let database: ToroDatabase | undefined;
+
+  afterEach(() => {
+    database?.close();
+    database = undefined;
+  });
+
+  it("persists reminders and project topics, deduplicates concurrent creates, and recreates stale ones", async () => {
+    database = createDatabase(":memory:");
+    const logger = createLogger("silent");
+    const service = new TelegramTopicsService(database, logger);
+
+    let seq = 50;
+    const createForumTopic = vi.fn(async (_chatId: number | string, name: string) => {
+      await new Promise((r) => setTimeout(r, 10));
+      return { message_thread_id: ++seq, name };
+    });
+    const deleteForumTopic = vi.fn(async () => true as const);
+    const api: TelegramTopicsApi = { createForumTopic, deleteForumTopic };
+
+    // Concurrent calls for the same topic only call Telegram once
+    const [r1, r2] = await Promise.all([
+      service.ensureRemindersTopic(api, 42),
+      service.ensureRemindersTopic(api, 42),
+    ]);
+    expect(createForumTopic).toHaveBeenCalledTimes(1);
+    expect(r1.topic.threadId).toBe(51);
+    expect(r2.topic.threadId).toBe(51);
+    expect(r1.created).toBe(true);
+    expect(r2.created).toBe(false);
+
+    // Sync creates General + project topics and reuses existing Reminders topic
+    const synced = await service.syncTopics(api, 42, [
+      {
+        id: "p1",
+        slug: "shop-app",
+        name: "Shop App",
+        rootPath: "/tmp/shop",
+        description: "",
+        defaultSandbox: "danger-full-access",
+        defaultWorktree: false,
+        createdAt: "",
+        updatedAt: "",
+      },
+    ]);
+    expect(synced.general.created).toBe(true);
+    expect(synced.general.topic.name).toBe(GENERAL_TOPIC_NAME);
+    expect(synced.reminders.created).toBe(false);
+    expect(synced.projects).toHaveLength(1);
+    expect(synced.projects[0].created).toBe(true);
+    expect(synced.projects[0].topic.name).toBe("📂 Shop App");
+
+    // Reverse lookup by thread ID + sorted listing (General, Reminders, then projects)
+    expect(service.getTopicByThreadId(42, 51)?.kind).toBe("reminders");
+    expect(service.getTopicByThreadId(42, 52)?.kind).toBe("general");
+    expect(service.getTopicByThreadId(42, 53)?.projectSlug).toBe("shop-app");
+    expect(service.listTopics(42).map((t) => t.topicKey)).toEqual([
+      "general",
+      "reminders",
+      "project:shop-app",
+    ]);
+    expect(buildTelegramTopicLink("@toro_bot", 53)).toBe("https://t.me/toro_bot/53");
+
+    // Recreate replaces stale thread ID
+    const fresh = await service.recreateRemindersTopic(api, 42);
+    expect(fresh.created).toBe(true);
+    expect(fresh.topic.threadId).toBe(54);
+    expect(service.getRemindersTopic(42)?.threadId).toBe(54);
+    expect(service.getTopicByThreadId(42, 51)).toBeNull();
+    expect(service.getRemindersTopic(42)?.name).toBe(REMINDERS_TOPIC_NAME);
+
+    // Explicit delete removes both Telegram topic and DB row
+    const deleted = await service.deleteTopic(api, 42, projectTopicKey("shop-app"));
+    expect(deleted?.projectSlug).toBe("shop-app");
+    expect(deleteForumTopic).toHaveBeenCalledWith(42, 53);
+    expect(service.getProjectTopic(42, "shop-app")).toBeNull();
+  });
+});
+
+describe("TelegramBotService subtopics integration", () => {
+  let database: ToroDatabase | undefined;
+  let tmpDir: string | undefined;
+
+  afterEach(() => {
+    database?.close();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    database = undefined;
+    tmpDir = undefined;
+  });
+
+  function setupBot(opts: {
+    initialTopicsEnabled?: boolean;
+    allowSetMySettings?: boolean;
+    staleThreadIds?: Set<number>;
+  } = {}) {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-topics-"));
+    const projectsDir = path.join(tmpDir, "projects");
+    const shopRoot = path.join(projectsDir, "shop-app");
+    const otherRoot = path.join(projectsDir, "other-app");
+    fs.mkdirSync(shopRoot, { recursive: true });
+    fs.mkdirSync(otherRoot, { recursive: true });
+
+    database = createDatabase(":memory:");
+    const config = loadConfig({
+      TORO_DB_PATH: ":memory:",
+      TORO_PROJECTS_DIRS: projectsDir,
+      TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN",
+      TELEGRAM_OWNER_CHAT_ID: "42",
+    });
+    const logger = createLogger("silent");
+    const conversationService = new ConversationService(database);
+    const memoryService = new MemoryService(database);
+    const approvalService = new ApprovalService(database);
+    const emailService = new EmailService(database, approvalService, logger);
+    const codexService = new CodexService(database, conversationService, config, logger);
+    const attachmentService = new AttachmentService(path.join(tmpDir, "attachments"));
+    const projectModeService = new ProjectModeService({
+      config,
+      database,
+      codexService,
+      conversationService,
+      memoryService,
+      approvalService,
+      attachmentService,
+      logger,
+    });
+    const topicsService = new TelegramTopicsService(database, logger);
+
+    const brainCalls: Array<Parameters<BrainService["handleMessage"]>[0]> = [];
+    const brainService = {
+      handleMessage: vi.fn(async (input: Parameters<BrainService["handleMessage"]>[0]) => {
+        brainCalls.push(input);
+        return {
+          conversationId: "conv_mock",
+          reply: `Handled: ${input.text}`,
+          toolCallsExecuted: [],
+          pendingActions: [],
+          pendingGroupId: null,
+          spawnedCodexTasks: [],
+          linkRequests: [],
+        };
+      }),
+    } as unknown as BrainService;
+
+    const telegramUserService = {
+      setIgnoredBotUserId: vi.fn(),
+      isConnected: () => false,
+      listDialogs: async () => [],
+    } as unknown as TelegramUserService;
+
+    const { bot, calls } = createMockBot(opts);
+    const botService = new TelegramBotService({
+      config,
+      database,
+      logger,
+      brainService,
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      approvalService,
+      telegramUserService,
+      projectModeService,
+      attachmentService,
+      topicsService,
+      createBot: () => bot,
+    });
+
+    conversationService.setOnProjectLinked((projectId) => {
+      void botService.ensureProjectTopicById(projectId);
+    });
+
+    return {
+      database,
+      conversationService,
+      memoryService,
+      codexService,
+      projectModeService,
+      topicsService,
+      brainCalls,
+      bot,
+      calls,
+      botService,
+      shopRoot,
+      otherRoot,
+    };
+  }
+
+  it("auto-enables topics, opens Reminders + followed project topics, routes notifications, and scopes messages inside project topics", async () => {
+    const s = setupBot({ initialTopicsEnabled: false, allowSetMySettings: true });
+
+    // Register and link shop-app so it is a currently followed project
+    const shop = s.codexService.registerProject({
+      slug: "shop-app",
+      name: "Shop App",
+      rootPath: s.shopRoot,
+    });
+    const groupConv = s.conversationService.getOrCreateConversation({
+      source: "telegram_user",
+      externalId: "-1001",
+      chatType: "group",
+      title: "Shop Dev Team",
+    });
+    s.conversationService.linkConversationToProject({
+      projectId: shop.id,
+      conversationId: groupConv.id,
+    });
+
+    await s.botService.start();
+    await flushAsync();
+
+    // Auto-enabled via setMySettings with sidebar enabled & allows_users_to_create_topics: false
+    expect(s.botService.isTopicsEnabled()).toBe(true);
+    expect(
+      s.calls.some(
+        (c) =>
+          c.method === "setMySettings" &&
+          c.payload.has_topics_enabled === true &&
+          c.payload.has_topic_sidebar === true &&
+          c.payload.allows_users_to_create_topics === false
+      )
+    ).toBe(true);
+    const generalTopic = s.topicsService.getGeneralTopic(42)!;
+    const remindersTopic = s.topicsService.getRemindersTopic(42)!;
+    const shopTopic = s.topicsService.getProjectTopic(42, "shop-app")!;
+    expect(generalTopic).not.toBeNull();
+    expect(remindersTopic).not.toBeNull();
+    expect(shopTopic).not.toBeNull();
+    expect(generalTopic.name).toBe(GENERAL_TOPIC_NAME);
+    expect(remindersTopic.name).toBe(REMINDERS_TOPIC_NAME);
+    expect(shopTopic.name).toBe("📂 Shop App");
+    expect(shopTopic.pinnedMessageId).not.toBeNull();
+
+    // Linking a second project auto-opens its subtopic immediately
+    const other = s.codexService.registerProject({
+      slug: "other-app",
+      name: "Other App",
+      rootPath: s.otherRoot,
+    });
+    const waConv = s.conversationService.getOrCreateConversation({
+      source: "whatsapp",
+      externalId: "123@g.us",
+      chatType: "group",
+      title: "Other Chat",
+    });
+    s.conversationService.linkConversationToProject({
+      projectId: other.id,
+      conversationId: waConv.id,
+    });
+    await flushAsync();
+    const otherTopic = s.topicsService.getProjectTopic(42, "other-app")!;
+    expect(otherTopic).not.toBeNull();
+    expect(otherTopic.name).toBe("📂 Other App");
+
+    // 1. Scheduled reminder alert -> Reminders subtopic
+    s.calls.length = 0;
+    const reminder = s.memoryService.createReminder({
+      title: "Pay invoice",
+      dueAt: new Date().toISOString(),
+    });
+    await s.botService.sendReminderAlert(reminder);
+    const remSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Pay invoice"));
+    expect(remSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
+
+    // 2. Attention follow-up alert -> Reminders subtopic
+    s.calls.length = 0;
+    await s.botService.sendAttentionNotification({
+      itemId: "att_1",
+      kind: "followup",
+      reason: "question",
+      platform: "WhatsApp",
+      conversation: waConv,
+      senderName: "Luca",
+      messages: [{ senderName: "Luca", content: "Ci sei alle 18?", sentAt: new Date().toISOString() }],
+      summary: "Chiede se ci sei alle 18",
+      waitingMs: 3600_000,
+    });
+    const attSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Still unanswered"));
+    expect(attSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
+
+    // 3. Context alert / proposed reminder -> Reminders subtopic
+    s.calls.length = 0;
+    await s.botService.sendContextNotification({
+      conversation: waConv,
+      platform: "WhatsApp",
+      alerts: [
+        {
+          text: "Deadline Friday",
+          needsReply: false,
+          message: {
+            id: "m1",
+            conversationId: waConv.id,
+            externalMsgId: null,
+            role: "member",
+            senderId: null,
+            senderName: "Sara",
+            content: "Consegna venerdi",
+            metadataJson: null,
+            sentAt: new Date().toISOString(),
+            createdAt: new Date().toISOString(),
+          },
+        },
+      ],
+      actions: [],
+      groupId: null,
+      attentionItemId: null,
+    });
+    const ctxSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Deadline Friday"));
+    expect(ctxSend?.payload.message_thread_id).toBe(remindersTopic.threadId);
+
+    // 4. Project triage notification -> Shop App subtopic
+    s.calls.length = 0;
+    await s.botService.sendTriageNotification({
+      verdict: "notify_only",
+      project: shop,
+      conversation: groupConv,
+      summary: "Checkout throws 500",
+      reason: "bug",
+      groupId: null,
+      actions: [],
+      messageCount: 1,
+      windowStartedAt: new Date().toISOString(),
+      replyMessage: null,
+      attentionItemId: null,
+    });
+    const triSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Checkout throws 500"));
+    expect(triSend?.payload.message_thread_id).toBe(shopTopic.threadId);
+
+    // 5. Codex completion for project -> Shop App subtopic; host -> Generale subtopic
+    s.calls.length = 0;
+    await s.botService.sendCodexCompletion({
+      kind: "failed",
+      projectSlug: "shop-app",
+      sessionId: "cdx_1",
+      title: "Fix Stripe",
+      error: "boom",
+    });
+    const cxProjSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Fix Stripe"));
+    expect(cxProjSend?.payload.message_thread_id).toBe(shopTopic.threadId);
+
+    s.calls.length = 0;
+    await s.botService.sendCodexCompletion({
+      kind: "failed",
+      projectSlug: "host",
+      sessionId: "cdx_2",
+      title: "Check disk",
+      error: "boom",
+    });
+    const cxHostSend = s.calls.find((c) => c.method === "sendMessage" && String(c.payload.text).includes("Check disk"));
+    expect(cxHostSend?.payload.message_thread_id).toBe(generalTopic.threadId);
+
+    // 6. Writing directly inside Shop App subtopic scopes brain automatically (no /project needed!)
+    s.calls.length = 0;
+    s.brainCalls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        message_thread_id: shopTopic.threadId,
+        is_topic_message: true,
+        text: "Why is checkout failing?",
+      },
+    });
+    await flushAsync(50);
+
+    expect(s.brainCalls).toHaveLength(1);
+    expect(s.brainCalls[0].projectMode?.project.slug).toBe("shop-app");
+    expect(s.brainCalls[0].externalId).toBe("42:project:shop-app");
+    const replyInTopic = s.calls.find(
+      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Handled: Why is checkout failing?")
+    );
+    expect(replyInTopic?.payload.message_thread_id).toBe(shopTopic.threadId);
+    // Inside a project topic, no redundant 📂 shop-app prefix
+    expect(String(replyInTopic?.payload.text)).not.toContain("📂");
+
+    // 7. Writing inside Reminders subtopic uses reminders conversation and stays in Reminders topic
+    s.calls.length = 0;
+    s.brainCalls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 2,
+      message: {
+        message_id: 11,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        message_thread_id: remindersTopic.threadId,
+        is_topic_message: true,
+        text: "What reminders do I have?",
+      },
+    });
+    await flushAsync(50);
+
+    expect(s.brainCalls).toHaveLength(1);
+    expect(s.brainCalls[0].projectMode).toBeUndefined();
+    expect(s.brainCalls[0].externalId).toBe("42:topic:reminders");
+    const remReply = s.calls.find(
+      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Handled: What reminders do I have?")
+    );
+    expect(remReply?.payload.message_thread_id).toBe(remindersTopic.threadId);
+
+    // 8. /exit inside a project subtopic keeps the topic always open
+    s.calls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 3,
+      message: {
+        message_id: 12,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        message_thread_id: shopTopic.threadId,
+        is_topic_message: true,
+        text: "/exit",
+        entities: [{ offset: 0, length: 5, type: "bot_command" }],
+      },
+    });
+    await flushAsync();
+    expect(s.topicsService.getProjectTopic(42, "shop-app")).not.toBeNull();
+    const exitReply = s.calls.find(
+      (c) => c.method === "sendMessage" && String(c.payload.text).includes("stays open")
+    );
+    expect(exitReply?.payload.message_thread_id).toBe(shopTopic.threadId);
+
+    // 9. /project shop-app from General chat replies with a deep link to the open subtopic
+    s.calls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 4,
+      message: {
+        message_id: 13,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        text: "/project shop-app",
+        entities: [{ offset: 0, length: 8, type: "bot_command" }],
+      },
+    });
+    await flushAsync();
+    const projReply = s.calls.find(
+      (c) => c.method === "sendMessage" && String(c.payload.text).includes("already open")
+    );
+    expect(projReply?.payload.message_thread_id).toBeUndefined();
+    // 10. Normal message inside Generale subtopic stays in Generale (never leaks into projects or opens new topics)
+    s.calls.length = 0;
+    s.brainCalls.length = 0;
+    await s.bot.handleUpdate({
+      update_id: 5,
+      message: {
+        message_id: 14,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        message_thread_id: generalTopic.threadId,
+        is_topic_message: true,
+        text: "Ciao Toro, come va?",
+      },
+    });
+    await flushAsync(50);
+    expect(s.calls.some((c) => c.method === "createForumTopic")).toBe(false);
+    expect(s.brainCalls).toHaveLength(1);
+    expect(s.brainCalls[0].projectMode).toBeUndefined();
+    expect(s.brainCalls[0].externalId).toBe("42");
+    const generalReply = s.calls.find(
+      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Handled: Ciao Toro, come va?")
+    );
+    expect(generalReply?.payload.message_thread_id).toBe(generalTopic.threadId);
+
+    // 11. /clear clears ONLY the single topic; /clear all clears General + Reminders + projects
+    const genConv = s.conversationService.getOrCreateConversation({
+      source: "telegram_bot",
+      externalId: "42",
+      chatType: "bot",
+      title: "Toro Private Bot",
+    });
+    const projConv = s.conversationService.getOrCreateConversation({
+      source: "telegram_bot",
+      externalId: "42:project:shop-app",
+      chatType: "bot",
+      title: "Project shop-app",
+    });
+    s.conversationService.appendMessage({ conversationId: genConv.id, role: "user", content: "gen msg" });
+    s.conversationService.appendMessage({ conversationId: projConv.id, role: "user", content: "proj msg" });
+
+    // /clear inside shop-app only clears shop-app, leaving Generale untouched
+    await s.bot.handleUpdate({
+      update_id: 6,
+      message: {
+        message_id: 15,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        message_thread_id: shopTopic.threadId,
+        is_topic_message: true,
+        text: "/clear",
+        entities: [{ offset: 0, length: 6, type: "bot_command" }],
+      },
+    });
+    await flushAsync();
+    expect(s.conversationService.getMessages(projConv.id)).toHaveLength(0);
+    expect(s.conversationService.getMessages(genConv.id)).toHaveLength(1);
+
+    // /clear all clears every topic's context
+    s.conversationService.appendMessage({ conversationId: projConv.id, role: "user", content: "proj msg 2" });
+    await s.bot.handleUpdate({
+      update_id: 7,
+      message: {
+        message_id: 16,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 42, type: "private", first_name: "Edoardo" },
+        from: { id: 42, is_bot: false, first_name: "Edoardo" },
+        message_thread_id: generalTopic.threadId,
+        is_topic_message: true,
+        text: "/clear all",
+        entities: [{ offset: 0, length: 6, type: "bot_command" }],
+      },
+    });
+    await flushAsync();
+    expect(s.conversationService.getMessages(genConv.id)).toHaveLength(0);
+    expect(s.conversationService.getMessages(projConv.id)).toHaveLength(0);
+
+    // 12. Brain tool `open_project_topic` opens a project's subtopic directly from natural language
+    const registry = new ToolRegistry({
+      conversationService: s.conversationService,
+      memoryService: s.memoryService,
+      emailService: new EmailService(s.database, new ApprovalService(s.database), createLogger("silent")),
+      codexService: s.codexService,
+      approvalService: new ApprovalService(s.database),
+      projectModeService: s.projectModeService,
+      openProjectTopic: (project) => s.botService.openProjectTopicForOwner(project),
+    });
+    const opened = (await registry.invoke(
+      "open_project_topic",
+      { project: "shop-app" },
+      { source: "brain", createdPendingActions: [], spawnedCodexTasks: [] }
+    )) as { ok: boolean; data: { status: string; projectSlug: string; topicUrl: string | null } };
+    expect(opened.ok).toBe(true);
+    expect(opened.data.status).toBe("opened");
+    expect(opened.data.projectSlug).toBe("shop-app");
+    expect(opened.data.topicUrl).toBe(`https://t.me/toro_test_bot/${shopTopic.threadId}`);
+  });
+
+  it("recreates a deleted topic automatically when Telegram reports message thread not found", async () => {
+    const staleThreadIds = new Set<number>();
+    const s = setupBot({ initialTopicsEnabled: true, staleThreadIds });
+    await s.botService.start();
+    await flushAsync();
+
+    const original = s.topicsService.getRemindersTopic(42)!;
+    expect(original).not.toBeNull();
+
+    // Simulate Edoardo manually deleting the Reminders topic in Telegram
+    staleThreadIds.add(original.threadId);
+    s.calls.length = 0;
+
+    const reminder = s.memoryService.createReminder({
+      title: "Call dentist",
+      dueAt: new Date().toISOString(),
+    });
+    await s.botService.sendReminderAlert(reminder);
+
+    const recreated = s.topicsService.getRemindersTopic(42)!;
+    expect(recreated.threadId).not.toBe(original.threadId);
+    const delivered = s.calls.find(
+      (c) =>
+        c.method === "sendMessage" &&
+        String(c.payload.text).includes("Call dentist") &&
+        c.payload.message_thread_id === recreated.threadId
+    );
+    expect(delivered).toBeDefined();
+  });
+
+  it("falls back cleanly to single-chat mode when Threaded Mode is disabled", async () => {
+    const s = setupBot({ initialTopicsEnabled: false, allowSetMySettings: false });
+    await s.botService.start();
+    await flushAsync();
+
+    expect(s.botService.isTopicsEnabled()).toBe(false);
+    expect(s.topicsService.listTopics(42)).toEqual([]);
+
+    s.calls.length = 0;
+    const reminder = s.memoryService.createReminder({
+      title: "Fallback reminder",
+      dueAt: new Date().toISOString(),
+    });
+    await s.botService.sendReminderAlert(reminder);
+
+    const sent = s.calls.find(
+      (c) => c.method === "sendMessage" && String(c.payload.text).includes("Fallback reminder")
+    );
+    expect(sent).toBeDefined();
+    expect(sent?.payload.message_thread_id).toBeUndefined();
+  });
+});
