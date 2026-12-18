@@ -5,6 +5,7 @@ import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
 import type { MemoryService } from "../services/memory.service.js";
+import { noteDisplayTitle, type NoteService } from "../services/note.service.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
 import { jsonSchemaToZodShape } from "./json-schema-to-zod.js";
 
@@ -15,6 +16,7 @@ export interface McpServerDeps {
   emailService: EmailService;
   codexService: CodexService;
   chatContextService?: ChatContextService;
+  noteService?: NoteService;
 }
 
 export function createToroMcpServer(deps: McpServerDeps): McpServer {
@@ -39,7 +41,7 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
         };
       }
       return {
-        content: [{ type: "text", text: JSON.stringify(outcome.data, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(outcome.data, null, tool.compactOutput ? undefined : 2) }],
       };
     });
   }
@@ -138,6 +140,24 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
       ],
     };
   });
+
+  const noteService = deps.noteService;
+  if (noteService) {
+    server.resource("recent-notes", "toro://notes/recent", async (uri) => {
+      const recent = noteService.list({ status: "active", limit: 30 }).map((n) => ({
+        id: n.id,
+        title: noteDisplayTitle(n),
+        excerpt: n.body.slice(0, 300),
+        tags: n.tags,
+        notebook: n.notebookSlug,
+        date: n.date,
+        updatedAt: n.updatedAt,
+      }));
+      return {
+        contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(recent, null, 2) }],
+      };
+    });
+  }
 
   server.resource("active-goals", "toro://goals/active", async (uri) => {
     const active = deps.memoryService.listGoals({ status: "active", limit: 30 });

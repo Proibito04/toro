@@ -16,8 +16,8 @@ import {
 } from "./dav/icalendar.js";
 
 /**
- * Edoardo's calendars and task lists on his CalDAV server (Radicale).
- * Ids of events and tasks are their server paths (e.g. /edoardo/toro/abc.ics).
+ * One CalDAV calendar on Radicale for events, tasks and notes.
+ * Ids of events and tasks are their server paths (e.g. /edoardo/main/abc.ics).
  */
 
 export interface CalendarSummary {
@@ -27,6 +27,8 @@ export interface CalendarSummary {
   components: string[];
   color: string | null;
   isTaskList: boolean;
+  /** Accepts VJOURNAL */
+  isNotebook: boolean;
   isReminderList: boolean;
   isDefaultEventCalendar: boolean;
 }
@@ -35,7 +37,7 @@ export interface TaskItem extends TaskData {
   id: string;
   list: string;
   listSlug: string;
-  /** Tasks of the Toro list with a due time are also Telegram reminders */
+  /** Tasks with a due time are also Telegram reminders */
   isReminder: boolean;
 }
 
@@ -54,6 +56,13 @@ const COLLECTIONS_TTL_MS = 30_000;
 export function collectionSlug(collection: Pick<DavCollection, "href">): string {
   const path = decodeURIComponent(new URL(collection.href, "http://x").pathname);
   return path.replace(/\/+$/, "").split("/").pop() ?? path;
+}
+
+/** Switching calendars must never look like deleting every linked item on the phone. */
+export function assertCalendarLinks(calendar: DavCollection, hrefs: (string | null)[]): void {
+  if (hrefs.some((href) => href && !sameHref(calendar.href, href.replace(/[^/]+$/, "")))) {
+    throw new Error("Existing links point outside CALDAV_CALENDAR. Migrate the old collections before syncing.");
+  }
 }
 
 function normalize(text: string): string {
@@ -83,17 +92,10 @@ export function createDavClient(config: AppConfig, fetchImpl?: typeof fetch): Da
 
 export class CalendarService {
   private collectionsCache: { at: number; value: DavCollection[] } | null = null;
-  private ensuredTaskList: DavCollection | null = null;
 
   constructor(
     readonly client: DavClient,
-    private readonly options: {
-      /** Slug of the task list mirrored with Toro reminders (created if missing) */
-      reminderListSlug: string;
-      reminderListName?: string;
-      /** Name or slug of the calendar new events go to; default: the first event calendar */
-      defaultEventCalendar?: string;
-    }
+    private readonly options: { calendar?: string } = {}
   ) {}
 
   async listCollections(force = false): Promise<DavCollection[]> {
@@ -109,61 +111,32 @@ export class CalendarService {
     this.collectionsCache = null;
   }
 
-  /** The Toro task list, created on the server the first time. */
-  async ensureReminderList(): Promise<DavCollection> {
-    if (this.ensuredTaskList) return this.ensuredTaskList;
-    const slug = this.options.reminderListSlug;
-    let list = (await this.listCollections()).find((c) => collectionSlug(c) === slug);
-    if (!list) {
-      const homes = await this.client.discoverHomes();
-      const href = `${homes.calendar.replace(/\/*$/, "/")}${encodeURIComponent(slug)}/`;
-      await this.client.makeCalendar(href, this.options.reminderListName ?? "Toro", ["VTODO"], "#e8590cff");
-      list = (await this.listCollections(true)).find((c) => collectionSlug(c) === slug);
-      if (!list) throw new Error(`Could not create the task list "${slug}" on the CalDAV server`);
+  /** All three kinds share one existing calendar. Never guess between matches or create a missing one. */
+  async primaryCalendar(force = false): Promise<DavCollection> {
+    const all = await this.listCollections(force);
+    const wanted = this.options.calendar?.trim();
+    const supportsAll = (c: DavCollection) => ["VEVENT", "VTODO", "VJOURNAL"].every((type) => c.components.includes(type));
+    const exact = wanted ? all.filter((c) => collectionSlug(c) === wanted || sameHref(c.href, wanted)) : [];
+    const matches = !wanted ? all.filter(supportsAll)
+      : exact.length ? exact : all.filter((c) => c.displayName.toLowerCase() === wanted.toLowerCase());
+    if (matches.length !== 1 || !supportsAll(matches[0]!)) {
+      throw new Error(`Set CALDAV_CALENDAR to one existing calendar supporting VEVENT, VTODO and VJOURNAL (requested: ${wanted || "auto"}).`);
     }
-    this.ensuredTaskList = list;
-    return list;
+    return matches[0]!;
   }
 
-  private async defaultEventCalendar(): Promise<DavCollection> {
-    const all = await this.listCollections();
-    const wanted = this.options.defaultEventCalendar;
-    if (wanted) return this.resolveCollection(wanted, "VEVENT");
-    const eventCalendars = all.filter(
-      (c) => c.components.includes("VEVENT") && collectionSlug(c) !== this.options.reminderListSlug
-    );
-    if (eventCalendars.length === 0) throw new Error("No calendar accepts events on the CalDAV server");
-    return eventCalendars[0]!;
-  }
-
-  /** A collection by id (path), slug or display name that accepts the component. */
   async resolveCollection(query: string | undefined, component: "VEVENT" | "VTODO"): Promise<DavCollection> {
-    if (!query?.trim()) {
-      return component === "VTODO" ? this.ensureReminderList() : this.defaultEventCalendar();
+    const primary = await this.primaryCalendar();
+    const q = query?.trim();
+    if (q && !sameHref(primary.href, q) && collectionSlug(primary) !== q && primary.displayName.toLowerCase() !== q.toLowerCase()) {
+      throw new Error(`Only "${primary.displayName}" is configured for ${component}. Use categories to organize items.`);
     }
-    if (component === "VTODO" && normalize(query) === normalize(this.options.reminderListSlug)) {
-      return this.ensureReminderList();
-    }
-    const all = (await this.listCollections()).filter((c) => c.components.includes(component));
-    const q = normalize(query);
-    const match =
-      all.find((c) => sameHref(c.href, query)) ??
-      all.find((c) => normalize(collectionSlug(c)) === q) ??
-      all.find((c) => normalize(c.displayName) === q) ??
-      all.find((c) => normalize(c.displayName).includes(q));
-    if (!match) {
-      const kind = component === "VTODO" ? "task list" : "calendar";
-      throw new Error(
-        `No ${kind} matches "${query}". Available: ${all.map((c) => `${c.displayName} (${collectionSlug(c)})`).join(", ") || "none"}`
-      );
-    }
-    return match;
+    return primary;
   }
 
   async listCalendars(): Promise<CalendarSummary[]> {
-    await this.ensureReminderList().catch(() => undefined);
     const all = await this.listCollections();
-    const defaultEvents = await this.defaultEventCalendar().catch(() => null);
+    const defaultEvents = await this.primaryCalendar().catch(() => null);
     return all.map((c) => ({
       id: c.href,
       slug: collectionSlug(c),
@@ -171,7 +144,8 @@ export class CalendarService {
       components: c.components,
       color: c.color,
       isTaskList: c.components.includes("VTODO"),
-      isReminderList: collectionSlug(c) === this.options.reminderListSlug,
+      isNotebook: c.components.includes("VJOURNAL"),
+      isReminderList: Boolean(defaultEvents && sameHref(defaultEvents.href, c.href)),
       isDefaultEventCalendar: defaultEvents ? sameHref(defaultEvents.href, c.href) : false,
     }));
   }
@@ -179,9 +153,8 @@ export class CalendarService {
   /** The collection an object path belongs to; refuses paths outside Edoardo's calendars. */
   async collectionOf(id: string): Promise<DavCollection> {
     const parent = id.replace(/[^/]+$/, "");
-    const all = await this.listCollections();
-    const collection = all.find((c) => sameHref(c.href, parent)) ?? (await this.listCollections(true)).find((c) => sameHref(c.href, parent));
-    if (!collection || !/\.ics$/i.test(id)) throw new Error(`Not a calendar item id: ${id}`);
+    const collection = await this.primaryCalendar();
+    if (!sameHref(collection.href, parent) || !/\.ics$/i.test(id)) throw new Error(`Not a calendar item id: ${id}`);
     return collection;
   }
 
@@ -197,19 +170,23 @@ export class CalendarService {
   private toTaskItem(obj: DavObject, collection: DavCollection): TaskItem | null {
     const task = parseTask(obj.data);
     if (!task) return null;
-    const isReminderList = collectionSlug(collection) === this.options.reminderListSlug;
     return {
       ...task,
       id: obj.href,
       list: collection.displayName,
       listSlug: collectionSlug(collection),
-      isReminder: isReminderList && Boolean(task.due) && task.status === "open",
+      isReminder: Boolean(task.due) && task.status === "open",
     };
   }
 
   /** Raw VTODO objects of one list (used by the reminder sync). */
   async listTaskObjects(list: DavCollection): Promise<DavObject[]> {
     return this.client.listCalendarObjects(list.href, "VTODO");
+  }
+
+  /** Raw VJOURNAL objects (notes, journal entries) of one notebook (used by the note sync). */
+  async listJournalObjects(notebook: DavCollection): Promise<DavObject[]> {
+    return this.client.listCalendarObjects(notebook.href, "VJOURNAL");
   }
 
   async listTasks(filter: {
@@ -219,23 +196,19 @@ export class CalendarService {
     query?: string;
     limit?: number;
   } = {}): Promise<TaskItem[]> {
-    const lists = filter.list
-      ? [await this.resolveCollection(filter.list, "VTODO")]
-      : (await this.ensureReminderList().then(() => this.listCollections())).filter((c) => c.components.includes("VTODO"));
+    const list = await this.resolveCollection(filter.list, "VTODO");
     const status = filter.status ?? "open";
     const dueBefore = filter.dueBefore ? new Date(filter.dueBefore).getTime() : null;
     const q = filter.query ? normalize(filter.query) : null;
 
     const items: TaskItem[] = [];
-    for (const list of lists) {
-      for (const obj of await this.client.listCalendarObjects(list.href, "VTODO")) {
-        const item = this.toTaskItem(obj, list);
-        if (!item) continue;
-        if (status !== "all" && item.status !== status) continue;
-        if (dueBefore !== null && (!item.due || new Date(item.due).getTime() > dueBefore)) continue;
-        if (q && !normalize(`${item.title} ${item.notes} ${item.categories.join(" ")}`).includes(q)) continue;
-        items.push(item);
-      }
+    for (const obj of await this.client.listCalendarObjects(list.href, "VTODO")) {
+      const item = this.toTaskItem(obj, list);
+      if (!item) continue;
+      if (status !== "all" && item.status !== status) continue;
+      if (dueBefore !== null && (!item.due || new Date(item.due).getTime() > dueBefore)) continue;
+      if (q && !normalize(`${item.title} ${item.notes} ${item.categories.join(" ")}`).includes(q)) continue;
+      items.push(item);
     }
     // Open tasks with a due date first (soonest first), then the rest by title
     items.sort((a, b) => {
@@ -308,25 +281,21 @@ export class CalendarService {
     const to = new Date(filter.to);
     if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) throw new Error("from/to must be ISO-8601 dates");
     if (to <= from) throw new Error("to must be after from");
-    const calendars = filter.calendar
-      ? [await this.resolveCollection(filter.calendar, "VEVENT")]
-      : (await this.listCollections()).filter((c) => c.components.includes("VEVENT"));
+    const calendar = await this.resolveCollection(filter.calendar, "VEVENT");
     const q = filter.query ? normalize(filter.query) : null;
 
     const items: EventItem[] = [];
-    for (const calendar of calendars) {
-      let objects: DavObject[];
-      try {
-        objects = await this.client.listCalendarObjects(calendar.href, "VEVENT", { start: from, end: to });
-      } catch (err) {
-        if (err instanceof DavError && err.status === 403) continue;
-        throw err;
-      }
-      for (const obj of objects) {
-        for (const occurrence of expandEvents(obj.data, from, to)) {
-          if (q && !normalize(`${occurrence.title} ${occurrence.location} ${occurrence.description}`).includes(q)) continue;
-          items.push({ ...occurrence, id: obj.href, calendar: calendar.displayName, calendarSlug: collectionSlug(calendar) });
-        }
+    let objects: DavObject[];
+    try {
+      objects = await this.client.listCalendarObjects(calendar.href, "VEVENT", { start: from, end: to });
+    } catch (err) {
+      if (err instanceof DavError && err.status === 403) return [];
+      throw err;
+    }
+    for (const obj of objects) {
+      for (const occurrence of expandEvents(obj.data, from, to)) {
+        if (q && !normalize(`${occurrence.title} ${occurrence.location} ${occurrence.description}`).includes(q)) continue;
+        items.push({ ...occurrence, id: obj.href, calendar: calendar.displayName, calendarSlug: collectionSlug(calendar) });
       }
     }
     const startMs = (e: EventItem) => (e.allDay ? new Date(`${e.start}T00:00:00`).getTime() : new Date(e.start).getTime());
@@ -345,6 +314,7 @@ export class CalendarService {
 
   async updateEvent(id: string, changes: EventChanges): Promise<EventItem> {
     const obj = await this.getObject(id);
+    if (!obj.data.includes("BEGIN:VEVENT")) throw new Error(`Not an event: ${id}`);
     const uid = /^UID:(.+)$/m.exec(obj.data.replace(/\r\n[ \t]/g, ""))?.[1]?.trim() ?? randomUUID();
     const data = buildEvent(obj.data, uid, changes);
     await this.client.putObject(id, data, "text/calendar", { ifMatch: obj.etag ?? "*" });

@@ -147,6 +147,8 @@ function unwrapZodToJsonProp(schema: ZodTypeAny): {
   } else if (typeName === "ZodArray") {
     const inner = unwrapZodToJsonProp(def!.type as ZodTypeAny);
     jsonProp = { type: "array", items: inner.jsonProp };
+  } else if (typeName === "ZodRecord") {
+    jsonProp = { type: "object", additionalProperties: true };
   } else {
     jsonProp = { type: "string" };
   }

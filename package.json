@@ -12,6 +12,7 @@
     "mcp": "tsx src/mcp-stdio.ts",
     "mcp:dist": "node dist/mcp-stdio.js",
     "cli": "tsx src/cli.ts",
+    "calendar:migrate": "node --import tsx src/migrate-calendar.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },

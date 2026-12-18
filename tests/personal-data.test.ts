@@ -1,3 +1,4 @@
+import { makeCalendar } from "./dav-fixture.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { loadConfig } from "../src/config/env.js";
@@ -211,6 +212,8 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     const config = loadConfig({
       TORO_DB_PATH: ":memory:",
       CALDAV_URL: liveUrl,
+      CALDAV_CALENDAR: "",
+      CALDAV_EVENT_CALENDAR: "",
       CALDAV_USERNAME: `test${Date.now()}${Math.floor(Math.random() * 1000)}`,
       CALDAV_PASSWORD: "x",
     });
@@ -219,20 +222,22 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
     const sync = new ReminderTaskSyncService(database, memoryService.reminders, calendarService!, createLogger("silent"), {
       intervalMs: 60_000,
-      defaultListSlug: "toro",
     });
     return { approvalService, memoryService, reminders: memoryService.reminders, calendarService: calendarService!, contactService: contactService!, sync };
   }
 
-  it("syncs reminders with every task list on the phone, both ways", async () => {
+  it("syncs task categories both ways without creating lists or following other calendars", async () => {
     const { reminders, calendarService, sync } = setup();
 
-    // Toro -> phone (default list "toro", created on first use)
+    const homes = await calendarService.client.discoverHomes();
+    await expect(sync.syncNow()).rejects.toThrow("CALDAV_CALENDAR");
+    expect(await calendarService.listCalendars()).toEqual([]);
+    await makeCalendar(calendarService.client, `${homes.calendar}main/`, "Main", ["VEVENT", "VTODO", "VJOURNAL"]);
     const rem = reminders.create({ title: "Chiamare il commercialista", dueAt: "2026-12-18T09:00:00Z" });
     const daily = reminders.create({ title: "Vitamine", dueAt: "2026-12-18T07:00:00Z", recurrence: "daily" });
     const undated = reminders.create({ title: "Idee regali" });
     expect((await sync.syncNow({ force: true })).created).toBe(3);
-    let tasks = await calendarService.listTasks({ list: "toro" });
+    let tasks = await calendarService.listTasks({ list: "main" });
     expect(tasks.map((t) => t.title).sort()).toEqual(["Chiamare il commercialista", "Idee regali", "Vitamine"]);
     expect(tasks.find((t) => t.title === "Vitamine")!.recurrence).toBe("daily");
     expect(tasks.find((t) => t.title === "Idee regali")!.due).toBeNull();
@@ -263,23 +268,25 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     expect(next.taskHref).toBe(dailyTask.id);
     expect(await calendarService.getTask(dailyTask.id)).toMatchObject({ status: "open", due: "2026-12-19T07:00:00.000Z" });
 
-    // Phone adds tasks, with or without a date, in Toro's list or in its own list
-    const homes = await calendarService.client.discoverHomes();
-    await calendarService.client.makeCalendar(`${homes.calendar}casa/`, "Casa", ["VTODO"]);
-    calendarService.invalidate();
-    await calendarService.createTask({ title: "Ritirare pacco", due: "2026-12-20T16:00:00Z" });
-    await calendarService.createTask({ title: "Comprare lampadine", list: "casa" });
-    expect((await sync.syncNow()).imported).toBe(2);
-    const pacco = reminders.list({ status: "open", query: "pacco" })[0]!;
-    expect(pacco).toMatchObject({ source: "app", listSlug: null });
-    expect(reminders.list({ status: "open", listSlug: "casa" }).map((r) => r.title)).toEqual(["Comprare lampadine"]);
-
-    // A TODO moved to another list moves on the phone too; a new list is created there
-    reminders.update(undated.id, { listSlug: "spesa" });
-    const moved = await sync.syncNow();
-    expect(moved.moved).toBe(1);
-    expect((await calendarService.listTasks({ list: "spesa" })).map((t) => t.title)).toEqual(["Idee regali"]);
-    expect((await calendarService.listTasks({ list: "toro" })).map((t) => t.title)).not.toContain("Idee regali");
+    // Other collections are ignored. A category change edits the same resource in place.
+    await makeCalendar(calendarService.client, `${homes.calendar}casa/`, "Casa", ["VTODO"]);
+    await calendarService.client.putObject(`${homes.calendar}casa/x.ics`, buildTask(null, "x", { title: "Other" }), "text/calendar");
+    await calendarService.createTask({ title: "Ritirare pacco", due: "2026-12-20T16:00:00Z", categories: ["Casa", "Servizi"] });
+    expect((await sync.syncNow()).imported).toBe(1);
+    const pacco = reminders.list({ status: "open", category: "servizi" })[0]!;
+    expect(pacco).toMatchObject({ source: "app", categories: ["Casa", "Servizi"] });
+    const href = reminders.require(undated.id).taskHref!;
+    reminders.update(undated.id, { categories: ["Spesa", "Produce"] });
+    expect((await sync.syncNow()).pushed).toBe(1);
+    expect((await calendarService.getTask(href)).categories).toEqual(["Spesa", "Produce"]);
+    await calendarService.updateTask(href, { categories: ["Città", "Spesa"] });
+    expect((await sync.syncNow()).pulled).toBe(1);
+    expect(reminders.require(undated.id).categories).toEqual(["Città", "Spesa"]);
+    reminders.update(undated.id, { listSlug: "urgente" });
+    await sync.syncNow();
+    expect((await calendarService.getTask(href)).categories).toEqual(["Urgente", "Spesa"]);
+    expect((await calendarService.listCollections(true)).map((c) => c.displayName).sort()).toEqual(["Casa", "Main"]);
+    await expect(calendarService.createTask({ title: "Wrong", list: "Casa" })).rejects.toThrow("Only");
 
     // Phone deletes a task -> reminder deleted; Toro deletes one -> gone from the phone
     await calendarService.deleteTask(remTask.id);
@@ -287,21 +294,21 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     expect(reminders.require(rem.id).status).toBe("cancelled");
     reminders.delete(undated.id);
     expect((await sync.syncNow()).deleted).toBe(1);
-    expect(await calendarService.listTasks({ list: "spesa" })).toEqual([]);
+    expect(await calendarService.client.getObject(href)).toBeNull();
 
     // Toro completes a reminder -> task completed on the phone
     reminders.complete(pacco.id);
     expect((await sync.syncNow()).pushed).toBe(1);
-    tasks = await calendarService.listTasks({ list: "toro", status: "all" });
+    tasks = await calendarService.listTasks({ list: "main", status: "all" });
     expect(tasks.find((t) => t.title === "Ritirare pacco")!.status).toBe("completed");
   });
 
   it("serves events and contacts through the tools", async () => {
     const { approvalService, calendarService, contactService } = setup();
-    await calendarService.client.makeCalendar(
+    await makeCalendar(calendarService.client,
       `${(await calendarService.client.discoverHomes()).calendar}personale/`,
       "Personale",
-      ["VEVENT", "VTODO"]
+      ["VEVENT", "VTODO", "VJOURNAL"]
     );
     calendarService.invalidate();
     const tools = new Map(

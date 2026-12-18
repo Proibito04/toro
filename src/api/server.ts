@@ -17,6 +17,8 @@ import type { EmailService } from "../services/email.service.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
 import { reminderSourceOfMessage, type ReminderRecurrence, type ReminderStatusFilter } from "../services/reminder.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
+import type { NoteService } from "../services/note.service.js";
+import type { NotebookCatalog } from "../services/notebooks.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
@@ -25,6 +27,7 @@ import type { OAuthService } from "../services/oauth.service.js";
 import type { JobTrackerService } from "../services/job-tracker.service.js";
 import { createToroMcpServer } from "../mcp/server.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
+import { registerNoteRoutes } from "./notes.routes.js";
 import type { Logger } from "../utils/logger.js";
 
 export interface ApiServerDeps {
@@ -45,6 +48,9 @@ export interface ApiServerDeps {
   oauthService?: OAuthService;
   jobTracker?: JobTrackerService;
   reminderLists?: ReminderListCatalog;
+  /** Edoardo's notes; absent = no /api/notes routes */
+  noteService?: NoteService;
+  notebooks?: NotebookCatalog;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -283,17 +289,19 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     notes?: string;
     recurrence?: ReminderRecurrence;
     list?: string | null;
+    categories?: string[];
     projectSlug?: string | null;
     goalId?: string;
   };
 
   app.get<{
-    Querystring: { status?: ReminderStatusFilter; list?: string; projectSlug?: string; contactId?: string; dueBefore?: string; q?: string; limit?: string };
+    Querystring: { status?: ReminderStatusFilter; list?: string; category?: string; projectSlug?: string; contactId?: string; dueBefore?: string; q?: string; limit?: string };
   }>("/api/reminders", async (req) =>
     reminders.list({
       status: req.query.status ?? "open",
       contactId: req.query.contactId,
       listSlug: await listSlugOf(req.query.list),
+      category: req.query.category,
       projectId: projectIdOf(req.query.projectSlug) ?? undefined,
       dueBefore: req.query.dueBefore,
       query: req.query.q,
@@ -301,8 +309,9 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     })
   );
 
+  app.get("/api/reminder-categories", async () => reminders.categoriesInUse());
   app.get("/api/reminder-lists", async () =>
-    deps.reminderLists ? deps.reminderLists.lists() : reminders.listsInUse()
+    deps.reminderLists ? deps.reminderLists.lists() : reminders.categoriesInUse()
   );
 
   app.get<{ Params: { id: string } }>("/api/reminders/:id", async (req) => reminders.require(req.params.id));
@@ -314,6 +323,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       dueAt: body.dueAt ?? null,
       notes: body.notes,
       recurrence: body.recurrence,
+      categories: body.categories,
       listSlug: (await listSlugOf(body.list)) ?? null,
       projectId: projectIdOf(body.projectSlug) ?? null,
       goalId: body.goalId ?? null,
@@ -332,6 +342,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       dueAt: body.dueAt,
       notes: body.notes,
       recurrence: body.recurrence,
+      categories: body.categories,
       listSlug: await listSlugOf(body.list),
       projectId: projectIdOf(body.projectSlug),
     });
@@ -350,6 +361,11 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   );
 
   app.delete<{ Params: { id: string } }>("/api/reminders/:id", async (req) => reminders.delete(req.params.id));
+
+  // ---- Notes: the same NoteService the tools and the phone sync use ----
+  if (deps.noteService) {
+    registerNoteRoutes(app, { noteService: deps.noteService, notebooks: deps.notebooks, codexService: deps.codexService });
+  }
 
   // ---- Goals ----
   app.get<{ Querystring: { status?: GoalStatus; projectSlug?: string; limit?: string } }>(
@@ -896,6 +912,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       emailService: deps.emailService,
       codexService: deps.codexService,
       chatContextService: deps.chatContextService,
+      noteService: deps.noteService,
     });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,

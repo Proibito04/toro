@@ -5,17 +5,19 @@ import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
+import { categoryKey, categoryLabel, normalizeCategories, taggedTitle } from "../services/categories.js";
 import { parseQuickReminder } from "../services/reminder-time.js";
 import {
   isOpenReminder,
   reminderInputFromPayload,
-  projectListSlug,
   REMINDER_RECURRENCES,
   type ReminderRecurrence,
   type ReminderService,
 } from "../services/reminder.service.js";
 import type { Logger } from "../utils/logger.js";
 import {
+  categoryToken,
+  formatCategories,
   datePickerKeyboard,
   formatDue,
   listPickerKeyboard,
@@ -36,7 +38,7 @@ import {
  * - a pinned board that redraws itself on every change (from Telegram, the phone, MCP, the API);
  * - writing in the topic adds a TODO ("chiamare Rossi domani 15 #lavoro");
  * - due pings, "added" confirmations and TODO proposals are cards with buttons;
- * - every message redraws in place (open a TODO, pick a date or a list, go back).
+ * - every message redraws in place (open a TODO, pick a date or categories, go back).
  * All writes go through ReminderService, like the tools and the REST API.
  */
 
@@ -64,10 +66,11 @@ type MessageState =
       filter: string | null | undefined;
       mode: BoardMode;
       itemId?: string;
-      fixedList?: boolean;
+      projectId?: string;
+      categoryPage?: number;
       heading?: string;
     }
-  | { type: "card"; kind: CardKind; reminderId: string; mode: "card" | "item" | "date" | "listpick" }
+  | { type: "card"; categoryPage?: number; kind: CardKind; reminderId: string; mode: "card" | "item" | "date" | "listpick" }
   | { type: "proposal"; actionId: string; mode: "card" | "date" };
 
 type PendingInput =
@@ -157,7 +160,7 @@ export class ReminderBoardController {
   }
 
   private projectBoardState(project: ProjectRow): MessageState {
-    return { type: "board", filter: projectListSlug(project.slug), mode: "list", fixedList: true, heading: `📂 ${project.slug} · TODO` };
+    return { type: "board", filter: undefined, mode: "list", projectId: project.id, heading: `📂 ${project.slug} · TODO` };
   }
 
   // ------------------------------------------------------------------ data
@@ -171,7 +174,13 @@ export class ReminderBoardController {
   private proposalOf(action: PendingActionRow): BoardProposal {
     const p = JSON.parse(action.payloadJson) as Record<string, unknown>;
     const input = reminderInputFromPayload(p);
+    const project = input.projectId ? this.deps.codexService.getProjectById(input.projectId) : null;
     return {
+      categories: normalizeCategories([
+        ...(project ? [categoryLabel(project.slug)] : []),
+        ...(input.listSlug ? [this.deps.reminderLists.nameOf(input.listSlug)] : []),
+        ...(input.categories ?? []),
+      ]),
       id: action.id,
       title: String(p.title ?? "TODO"),
       dueAt: typeof p.dueAt === "string" && p.dueAt ? p.dueAt : null,
@@ -181,11 +190,10 @@ export class ReminderBoardController {
     };
   }
 
-  private viewHelpers(): Pick<BoardData, "listName" | "projectSlug" | "now"> {
+  private viewHelpers(): Pick<BoardData, "listName" | "now"> {
     return {
       now: this.now(),
       listName: (slug) => this.deps.reminderLists.nameOf(slug),
-      projectSlug: (id) => (id ? (this.deps.codexService.getProjectById(id)?.slug ?? null) : null),
     };
   }
 
@@ -212,7 +220,7 @@ export class ReminderBoardController {
         return { html: renderItem(r, helpers).html + "<p><i>Pick a time:</i></p>", keyboard: datePickerKeyboard("ri", r.id, helpers.now, r.dueAt) };
       }
       if (state.mode === "listpick") {
-        return { html: renderItem(r, helpers).html + "<p><i>Move to:</i></p>", keyboard: listPickerKeyboard(r, await this.deps.reminderLists.lists()) };
+        return { html: renderItem(r, helpers).html + "<p><i>Tocca una categoria per aggiungerla o rimuoverla.</i></p>", keyboard: listPickerKeyboard(r, await this.deps.reminderLists.lists(), state.categoryPage) };
       }
       return renderCard(r, state.kind, helpers);
     }
@@ -223,27 +231,25 @@ export class ReminderBoardController {
       if (r) {
         const item = renderItem(r, helpers);
         if (state.mode === "date") return { html: item.html + "<p><i>Pick a time:</i></p>", keyboard: datePickerKeyboard("ri", r.id, helpers.now, r.dueAt) };
-        if (state.mode === "listpick") return { html: item.html + "<p><i>Move to:</i></p>", keyboard: listPickerKeyboard(r, await this.deps.reminderLists.lists()) };
+        if (state.mode === "listpick") return { html: item.html + "<p><i>Tocca una categoria per aggiungerla o rimuoverla.</i></p>", keyboard: listPickerKeyboard(r, await this.deps.reminderLists.lists(), state.categoryPage) };
         return item;
       }
       state.mode = "list";
     }
+    const selection = { category: state.filter, projectId: state.projectId };
     if (state.mode === "done") {
-      const done = this.deps.reminderService.list({ status: "done", listSlug: state.filter, limit: 15 });
+      const done = this.deps.reminderService.list({ status: "done", ...selection, limit: 15 });
       return renderDoneView(done, helpers.now);
     }
     const lists = await this.deps.reminderLists.lists();
-    if (state.mode === "lists") return renderListFilter({ lists, filter: state.filter });
-    const reminders = this.deps.reminderService.list({ status: "open", listSlug: state.filter, limit: 200 });
+    if (state.mode === "lists") return renderListFilter({ lists, filter: state.filter }, state.categoryPage);
+    const reminders = this.deps.reminderService.list({ status: "open", ...selection, limit: 200 });
     const proposals = this.pendingProposals()
-      .filter((a) => !state.fixedList || a.projectId === this.projectIdOfList(state.filter))
-      .map((a) => this.proposalOf(a));
-    return renderBoard({ ...helpers, reminders, proposals, lists, filter: state.filter, fixedList: state.fixedList, heading: state.heading });
-  }
-
-  private projectIdOfList(listSlug: string | null | undefined): string | null {
-    const slug = listSlug?.startsWith("project-") ? listSlug.slice(8) : null;
-    return slug ? (this.deps.codexService.getProjectBySlug(slug)?.id ?? null) : null;
+      .filter((a) => !state.projectId || a.projectId === state.projectId)
+      .map((a) => this.proposalOf(a))
+      .filter((p) => state.filter === undefined || (state.filter === null
+        ? !p.categories?.length : p.categories?.some((name) => categoryKey(name) === state.filter)));
+    return renderBoard({ ...helpers, reminders, proposals, lists, filter: state.filter, fixedList: !!state.projectId, heading: state.heading });
   }
 
   private async redraw(chatId: number | string, messageId: number, state: MessageState): Promise<void> {
@@ -323,7 +329,7 @@ export class ReminderBoardController {
     }
   }
 
-  /** A project's TODOs inside its topic (one list, add goes to that project). */
+  /** The project topic keeps its scope even when a task has several categories. */
   async sendProjectView(chatId: number | string, project: ProjectRow, threadId?: number): Promise<void> {
     const state = this.projectBoardState(project);
     const { html, keyboard } = await this.render(state);
@@ -375,13 +381,13 @@ export class ReminderBoardController {
 
   private async createFromText(text: string, defaults: { listSlug?: string | null; projectId?: string | null }): Promise<ReminderRow> {
     const parsed = parseQuickReminder(text, this.now());
-    const list = parsed.listTag ? await this.deps.reminderLists.resolve(parsed.listTag) : null;
     return this.deps.reminderService.create({
       title: parsed.title,
       dueAt: parsed.dueAt,
       recurrence: parsed.recurrence,
-      listSlug: list ? list.slug : (defaults.listSlug ?? null),
-      projectId: list ? null : (defaults.projectId ?? null),
+      categories: parsed.categories,
+      listSlug: defaults.listSlug,
+      projectId: defaults.projectId,
       source: "me",
     });
   }
@@ -405,7 +411,7 @@ export class ReminderBoardController {
     const created: ReminderRow[] = [];
     for (const line of lines) created.push(await this.createFromText(line, defaults));
     const helpers = this.viewHelpers();
-    const items = created.map((r) => `• ${escapeText(r.title)}${r.dueAt ? ` · <i>${escapeText(formatDue(r.dueAt, helpers.now))}</i>` : ""}`);
+    const items = created.map((r) => `• ${escapeText(r.title)} ${escapeText(formatCategories(r.categories))}${r.dueAt ? ` · <i>${escapeText(formatDue(r.dueAt, helpers.now))}</i>` : ""}`);
     await this.deps.port.sendHtml(chatId, `<p>➕ Added ${created.length} TODOs:<br>${items.join("<br>")}</p>`, undefined, threadId);
     return created;
   }
@@ -453,7 +459,10 @@ export class ReminderBoardController {
         await this.quickAdd(chatId, threadId, text, { listSlug: input.listSlug, projectId: input.projectId });
         return true;
       }
-      if (input.kind === "rename") reminders.update(input.reminderId, { title: text });
+      if (input.kind === "rename") {
+        const current = reminders.require(input.reminderId);
+        reminders.update(current.id, taggedTitle(text, current.categories));
+      }
       if (input.kind === "notes") reminders.update(input.reminderId, { notes: text === "-" ? "" : text });
       if (input.kind === "due") {
         const parsed = parseQuickReminder(text, this.now());
@@ -464,15 +473,17 @@ export class ReminderBoardController {
         reminders.update(input.reminderId, { dueAt: parsed.dueAt });
       }
       if (input.kind === "newlist") {
-        const list = await this.deps.reminderLists.resolve(text);
-        reminders.update(input.reminderId, { listSlug: list.slug });
+        const added = normalizeCategories(text.split(/[,\n]|\s+(?=#)/u)).map(categoryLabel);
+        const current = reminders.require(input.reminderId);
+        reminders.update(current.id, { categories: [...current.categories, ...added] });
       }
       if (input.kind === "prop_title" || input.kind === "prop_due") {
         const action = this.deps.approvalService.getAction(input.actionId);
         if (action && action.status === "pending") {
           const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
-          if (input.kind === "prop_title") payload.title = text.trim();
-          else {
+          if (input.kind === "prop_title") {
+            Object.assign(payload, taggedTitle(text, reminderInputFromPayload(payload).categories));
+          } else {
             const parsed = parseQuickReminder(text, this.now());
             if (parsed.dueAt) payload.dueAt = parsed.dueAt;
           }
@@ -545,10 +556,15 @@ export class ReminderBoardController {
     const state = this.stateOf(chatId, messageId, threadId, "board");
     if (state.type !== "board") return void toast();
     if (act === "f") {
-      state.filter = arg === "all" ? undefined : arg === "-" ? null : arg;
+      if (state.projectId) return void toast();
+      const choice = (await this.deps.reminderLists.lists()).find((l) => categoryToken(l.slug) === arg);
+      if (!choice && arg !== "all") return void toast("Categoria non disponibile. Aggiorna la bacheca.");
+      state.filter = choice?.slug;
       state.mode = "list";
-    } else if (act === "lists") state.mode = "lists";
-    else if (act === "done") state.mode = "done";
+    } else if (act === "lists" && !state.projectId) {
+      state.categoryPage = Number(arg) || 0;
+      state.mode = "lists";
+    } else if (act === "done") state.mode = "done";
     else if (act === "b") state.mode = "list";
     else if (act === "r") state.mode = "list";
     else if (act === "new") {
@@ -557,10 +573,10 @@ export class ReminderBoardController {
       await this.ask(
         chatId,
         threadId,
-        { kind: "new", listSlug, projectId: this.projectIdOfList(listSlug) },
+        { kind: "new", listSlug, projectId: state.projectId ?? null },
         null,
-        `➕ New TODO${listSlug ? ` in ${this.deps.reminderLists.nameOf(listSlug)}` : ""}: write it, with a time if it has one.`,
-        "es. chiamare Rossi domani 15"
+        `➕ New TODO${listSlug ? ` · 🏷 ${this.deps.reminderLists.nameOf(listSlug)}` : ""}: write it, with a time if it has one.`,
+        "es. chiamare Rossi domani 15 #lavoro #urgente"
       );
       return;
     }
@@ -663,6 +679,7 @@ export class ReminderBoardController {
         await ask({ kind: "due", reminderId }, `📅 When is “${r.title}”?`, "es. ven 15:30 · 20/12 9 · tra 2 ore");
         return;
       case "l":
+        if (state.type !== "proposal") state.categoryPage = Number(arg) || 0;
         if (state.type === "board") {
           state.mode = "listpick";
           state.itemId = reminderId;
@@ -670,15 +687,21 @@ export class ReminderBoardController {
         await toast();
         break;
       case "L": {
-        const slug = arg === "-" ? null : (arg ?? null);
-        reminders.update(reminderId, { listSlug: slug });
-        await toast(`📋 ${this.deps.reminderLists.nameOf(slug)}`);
-        if (state.type === "board") state.mode = "item";
-        else afterChange();
+        const choice = (await this.deps.reminderLists.lists()).find((l) => categoryToken(l.slug) === arg);
+        if (!choice) return void toast("Categoria non disponibile. Aggiorna la bacheca.");
+        const current = reminders.require(reminderId);
+        const remove = current.categories.some((v) => categoryKey(v) === choice.slug);
+        const categories = choice.slug === null ? [] : remove
+          ? current.categories.filter((v) => categoryKey(v) !== choice.slug)
+          : [...current.categories, choice.name];
+        reminders.update(reminderId, { categories });
+        if (state.type === "board" || state.type === "card") state.mode = "listpick";
+        if (state.type === "board") state.itemId = reminderId;
+        await toast(choice.slug === null ? "Senza categoria" : `${remove ? "−" : "+"} ${choice.name}`);
         break;
       }
       case "Ln":
-        await ask({ kind: "newlist", reminderId }, "📋 Name of the list (new or existing):", "es. Spesa");
+        await ask({ kind: "newlist", reminderId }, "🏷 Aggiungi categorie con # o separate da virgole.", "#produce #urgente");
         return;
       case "e":
         await ask({ kind: "rename", reminderId }, `✏️ New title for “${r.title}”:`, r.title.slice(0, 64));

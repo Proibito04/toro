@@ -24,6 +24,8 @@ import { readFile } from "node:fs/promises";
 import { createPersonalDataServices } from "./services/personal-data.js";
 import { collectionSlug } from "./services/calendar.service.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
+import { NoteService } from "./services/note.service.js";
+import { NoteSyncService } from "./services/note-sync.service.js";
 
 function getFlag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
@@ -235,7 +237,7 @@ async function main() {
       return;
     }
 
-    if (group === "caldav" || group === "contacts" || group === "tasks") {
+    if (group === "caldav" || group === "contacts" || group === "tasks" || group === "notes") {
       const { calendarService, contactService } = createPersonalDataServices(config);
       if (!calendarService || !contactService) {
         console.error("❌ Set CALDAV_URL, CALDAV_USERNAME and CALDAV_PASSWORD in .env first (e.g. CALDAV_URL=http://127.0.0.1:5232).");
@@ -244,18 +246,23 @@ async function main() {
       }
 
       if (group === "caldav" && cmd === "status") {
-        const list = await calendarService.ensureReminderList();
+        const list = await calendarService.primaryCalendar();
         const book = await contactService.ensureAddressBook();
         console.log(`✅ Connected to ${config.CALDAV_URL} as ${config.CALDAV_USERNAME}\n`);
         for (const c of await calendarService.listCalendars()) {
-          const tags = [c.isReminderList ? "reminder list" : "", c.isDefaultEventCalendar ? "default for events" : ""].filter(Boolean).join(", ");
+          const tags = [
+            c.isReminderList ? "tasks and notes" : "",
+            c.isDefaultEventCalendar ? "default for events" : "",
+          ]
+            .filter(Boolean)
+            .join(", ");
           console.log(`📅 ${c.name} (${c.slug}) [${c.components.join(",")}]${tags ? ` - ${tags}` : ""}`);
         }
         for (const b of await contactService.listAddressBooks(true)) {
           const count = (await contactService.allContacts(collectionSlug(b))).length;
           console.log(`👤 ${b.displayName} (${collectionSlug(b)}) - ${count} contacts${collectionSlug(b) === collectionSlug(book) ? " - default" : ""}`);
         }
-        console.log(`\nReminders sync with: ${list.displayName}`);
+        console.log(`\nEvents, tasks and notes sync with ${list.displayName}`);
         return;
       }
 
@@ -290,7 +297,15 @@ async function main() {
       if (group === "tasks" && cmd === "sync") {
         const sync = new ReminderTaskSyncService(database, memoryService.reminders, calendarService, logger, {
           intervalMs: 60_000,
-          defaultListSlug: config.CALDAV_REMINDER_LIST,
+        });
+        const report = await sync.syncNow({ force: true });
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+
+      if (group === "notes" && cmd === "sync") {
+        const sync = new NoteSyncService(database, new NoteService(database), calendarService, logger, {
+          intervalMs: 60_000,
         });
         const report = await sync.syncNow({ force: true });
         console.log(JSON.stringify(report, null, 2));
@@ -499,7 +514,8 @@ async function main() {
         "  caldav status                                   Check Radicale (calendars, task lists, address books)",
         "  contacts import <file.vcf> [--book <slug>]      Import a contacts export (e.g. Google Contacts vCard)",
         "  contacts search <text>                          Find contacts by name, email or phone",
-        "  tasks sync                                      Sync reminders <-> the phone's task lists now",
+        "  tasks sync                                      Sync reminders <-> the shared calendar now",
+        "  notes sync                                      Sync notes <-> the shared calendar now",
         "  oauth clients                                   List registered OAuth 2.1 clients",
         "  oauth client-add <name> <redirect_uri> [--secret] Pre-register a static OAuth 2.1 client",
         "  oauth revoke <client_id>                        Revoke tokens & remove an OAuth 2.1 client",

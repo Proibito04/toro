@@ -39,12 +39,12 @@ describe("quick-add parser (no AI)", () => {
     });
   }
 
-  it("reads a list tag and a repetition", () => {
-    expect(parseQuickReminder("vitamine ogni giorno alle 8 #salute", NOW)).toEqual({
+  it("reads categories and a repetition", () => {
+    expect(parseQuickReminder("vitamine ogni giorno alle 8 #salute #Urgente #SALUTE", NOW)).toEqual({
       title: "vitamine",
       dueAt: at(2026, 12, 18, 8),
       recurrence: "daily",
-      listTag: "salute",
+      categories: ["Salute", "Urgente"],
     });
     expect(parseQuickReminder("palestra ogni lunedì alle 19", NOW)).toMatchObject({
       title: "palestra",

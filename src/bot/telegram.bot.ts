@@ -68,6 +68,7 @@ import {
   type EnsureTopicResult,
   type FixedTopicKind,
 } from "../services/telegram-topics.service.js";
+import { formatCategories } from "./reminder-board.view.js";
 import { ReminderListCatalog } from "../services/reminder-lists.js";
 import { ReminderBoardController } from "./reminder-board.js";
 import {
@@ -138,7 +139,7 @@ export interface TelegramBotDeps {
   chatContextService?: ChatContextService;
   /** Manages Telegram private-chat subtopics (fixed Reminders + one per followed project) */
   topicsService?: TelegramTopicsService;
-  /** Lists reminders (TODOs) are organized in, shared with the phone sync */
+  /** Reminder categories for the board */
   reminderLists?: ReminderListCatalog;
   /** Optional Bot factory override (used in tests) */
   createBot?: (token: string) => Bot;
@@ -419,7 +420,7 @@ export class TelegramBotService {
     const reminderService = this.deps.memoryService.reminders;
     const reminderLists =
       this.deps.reminderLists ??
-      new ReminderListCatalog(reminderService, { defaultSlug: this.deps.config.CALDAV_REMINDER_LIST });
+      new ReminderListCatalog(reminderService);
     const boardKey = (chatId: number | string) => `telegram_reminder_board:${chatId}`;
     return new ReminderBoardController({
       reminderService,
@@ -1592,6 +1593,7 @@ export class TelegramBotService {
     const text = [
       `Reminder due: ${reminder.title}`,
       ...(reminder.sourceLabel ? [`🔗 ${reminder.sourceLabel}`] : []),
+      ...(reminder.categories.length ? [formatCategories(reminder.categories)] : []),
       ...(reminder.notes ? [`Notes: ${reminder.notes}`] : []),
       `Scheduled: ${reminder.dueAt ?? "no date"}`,
     ].join("\n");
@@ -3736,7 +3738,7 @@ export class TelegramBotService {
       "",
       `**Open TODOs (${reminders.length}):**`,
       reminders.length > 0
-        ? reminders.map((r) => `- ${r.dueAt ? `\`${r.dueAt}\` — ` : ""}${r.title}`).join("\n")
+        ? reminders.map((r) => `- ${r.dueAt ? `\`${r.dueAt}\` — ` : ""}${r.title} ${formatCategories(r.categories)}`).join("\n")
         : "- None",
       "",
       `**Active Goals (${goals.length}):**`,
@@ -3768,7 +3770,7 @@ export class TelegramBotService {
       return;
     }
     const lines = list.map(
-      (r) => `- ${r.dueAt ? `\`${r.dueAt}\` — ` : ""}**${r.title}**${r.notes ? ` _(${r.notes})_` : ""}`
+      (r) => `- ${r.dueAt ? `\`${r.dueAt}\` — ` : ""}**${r.title}** ${formatCategories(r.categories)}${r.notes ? ` _(${r.notes})_` : ""}`
     );
     await this.sendMarkdown(chatId, `### ⏰ Pending Reminders (${list.length})\n\n${lines.join("\n")}`, kb, threadId);
   }

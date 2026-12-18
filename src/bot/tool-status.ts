@@ -10,6 +10,7 @@
 /** [in progress, done] */
 const VERBS: Record<string, [string, string]> = {
   add: ["Adding", "Added"],
+  append: ["Appending", "Appended"],
   approve: ["Approving", "Approved"],
   cancel: ["Cancelling", "Cancelled"],
   check: ["Checking", "Checked"],
@@ -31,6 +32,7 @@ const VERBS: Record<string, [string, string]> = {
   reject: ["Rejecting", "Rejected"],
   remove: ["Removing", "Removed"],
   resolve: ["Resolving", "Resolved"],
+  restore: ["Restoring", "Restored"],
   run: ["Running", "Ran"],
   save: ["Saving", "Saved"],
   schedule: ["Scheduling", "Scheduled"],
@@ -67,6 +69,7 @@ const ICONS: Array<[string, string]> = [
   ["email", "📧"],
   ["memor", "🧠"],
   ["reminder", "⏰"],
+  ["note", "🗒️"],
   ["task", "✅"],
   ["calendar", "📅"],
   ["contact", "👤"],

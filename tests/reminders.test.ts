@@ -158,7 +158,7 @@ describe("Reminders board (Telegram, no AI)", () => {
     const memory = new MemoryService(database);
     const approvals = new ApprovalService(database);
     approvals.registerHandler("create_reminder", async (p) => memory.reminders.create(reminderInputFromPayload(p)));
-    const lists = new ReminderListCatalog(memory.reminders, { defaultSlug: "toro" });
+    const lists = new ReminderListCatalog(memory.reminders);
 
     let nextId = 100;
     const sent: Sent[] = [];
@@ -284,6 +284,56 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(t.memory.reminders.require(added.id).status).toBe("pending");
   });
 
+  it("shows multiple categories on cards, filters by any tag and toggles only the selected tag", async () => {
+    const t = setup();
+    const [task] = await t.board.quickAdd(42, 7, "Comprare dominio domani #produce #urgente #PRODUCE");
+    expect(task).toMatchObject({ title: "Comprare dominio", categories: ["Produce", "Urgente"] });
+    const card = t.sent.at(-1)!;
+    expect(card.html).toContain("#Produce");
+    expect(card.html).toContain("#Urgente");
+    expect(card.html).not.toContain("📋");
+    t.memory.reminders.create({ title: "Altro", categories: ["Produce"] });
+    await t.board.syncBoards();
+    const pinned = t.sent.at(-1)!;
+    expect(pinned.html).toContain("#Urgente");
+    const filters = buttons(pinned.keyboard);
+    expect(filters.map((b) => b.text)).toContain("Produce 2");
+    await t.tap(pinned.messageId, filters.find((b) => b.text === "Urgente 1")!.data);
+    expect(t.edits.get(pinned.messageId)!.html).not.toContain("Altro");
+    expect(t.edits.get(pinned.messageId)!.html).toContain("#Produce");
+    const long = "Città: <test> " + "🌄".repeat(30);
+    t.memory.reminders.create({ title: "Altro 2", categories: [long] });
+    await t.tap(card.messageId, `ri:l:${task.id}`);
+    const choices = buttons(t.edits.get(card.messageId)!.keyboard);
+    expect(choices.every((b) => Buffer.byteLength(b.data) <= 64)).toBe(true);
+    await t.tap(card.messageId, choices.find((b) => b.text === "✓ Produce")!.data);
+    expect(t.memory.reminders.require(task.id).categories).toEqual(["Urgente"]);
+    await t.tap(card.messageId, choices.find((b) => b.text.includes("Città"))!.data);
+    expect(t.edits.get(card.messageId)!.html).toContain("&lt;test&gt;");
+    await t.tap(card.messageId, `ri:Ln:${task.id}`);
+    await t.board.consumeInput(42, 7, "#casa #urgente, tempo libero");
+    expect(t.memory.reminders.require(task.id).categories).toEqual(["Urgente", long, "Casa", "Tempo libero"]);
+    await t.tap(card.messageId, `ri:L:${task.id}:-`);
+    expect(t.memory.reminders.require(task.id).categories).toEqual([]);
+    expect(t.memory.reminders.list({ category: null })).toHaveLength(1);
+    await t.tap(pinned.messageId, "rb:f:all");
+    expect(t.edits.get(pinned.messageId)!.html).toContain("Altro");
+  });
+
+  it("keeps the project category and topic even with extra hashtags", async () => {
+    const t = setup();
+    const project = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    await t.board.sendProjectView(42, project, 7);
+    await t.tap(t.sent.at(-1)!.messageId, "rb:new");
+    await t.board.consumeInput(42, 7, "Test checkout #urgente");
+    const [r] = t.memory.reminders.list({ projectId: project.id });
+    expect(r.categories).toEqual(["Shop", "Urgente"]);
+    expect(t.memory.reminders.list({ category: "#URGENTE" })).toHaveLength(1);
+    t.memory.reminders.update(r.id, { categories: ["Urgente"] }, "sync");
+    expect(t.memory.reminders.require(r.id).projectId).toBeNull();
+    expect(t.memory.reminders.update(r.id, { categories: ["Urgente", "Shop"] }, "sync").projectId).toBe(project.id);
+  });
+
   it("renames, notes and re-dates through typed answers, and undoes a delete", async () => {
     const t = setup();
     const [r] = await t.board.quickAdd(42, 7, "comprare latte");
@@ -292,7 +342,8 @@ describe("Reminders board (Telegram, no AI)", () => {
     await t.tap(cardId, `ri:e:${r.id}`);
     expect(t.port.askText).toHaveBeenCalled();
     expect(t.board.hasPendingInput(42, 7)).toBe(true);
-    expect(await t.board.consumeInput(42, 7, "comprare latte e pane")).toBe(true);
+    expect(await t.board.consumeInput(42, 7, "comprare latte e pane #spesa #urgente")).toBe(true);
+    expect(t.memory.reminders.require(r.id).categories).toEqual(["Spesa", "Urgente"]);
     expect(t.memory.reminders.require(r.id).title).toBe("comprare latte e pane");
     expect(t.edits.get(cardId)!.html).toContain("comprare latte e pane");
 
@@ -357,6 +408,7 @@ describe("board view", () => {
       status: "pending",
       recurrence: "none",
       listSlug: null,
+      categories: [] as string[],
       source: "me",
       sourceLabel: null,
       contactId: null,
@@ -383,10 +435,9 @@ describe("board view", () => {
         row("rem_d", "Someday <b>", null),
       ],
       proposals: [],
-      lists: [{ slug: null, name: "Toro", projectSlug: null, open: 4 }],
+      lists: [{ slug: null, name: "Senza categoria", open: 4 }],
       filter: undefined,
       listName: () => "Toro",
-      projectSlug: () => null,
     });
     expect(html.indexOf("Overdue")).toBeLessThan(html.indexOf("Today"));
     expect(html).toContain("No date");
@@ -409,7 +460,7 @@ describe("reminder tools (MCP and brain)", () => {
     const codexService = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
     const memory = new MemoryService(database);
     const approvalService = new ApprovalService(database);
-    const reminderLists = new ReminderListCatalog(memory.reminders, { defaultSlug: "toro" });
+    const reminderLists = new ReminderListCatalog(memory.reminders);
     const tools = new Map(
       buildReminderTools({ reminderService: memory.reminders, reminderLists, approvalService, codexService }).map((t) => [t.name, t])
     );
@@ -438,8 +489,14 @@ describe("reminder tools (MCP and brain)", () => {
     await call("delete_reminder", { reminder_id: latte.id });
     expect(((await call("list_reminders", { status: "deleted" })) as unknown[])).toHaveLength(1);
 
-    const proposal = (await call("propose_reminder", { title: "Rinnovare dominio", notes: "Scade a gennaio" })) as { status: string; actionId: string };
+    const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
+    const chat = { ...ctx, source: "brain" as const, projectScope: { id: project.id, slug: project.slug, rootPath: project.rootPath } };
+    const tool = tools.get("create_reminder")!;
+    const created = await tool.execute(tool.schema.parse({ title: "Test #città #urgente", categories: ["Casa"] }), chat);
+    expect(created).toMatchObject({ title: "Test", categories: ["Demo", "Casa", "Città", "Urgente"], project: "demo" });
+
+    const proposal = (await call("propose_reminder", { title: "Rinnovare dominio", notes: "Scade a gennaio", categories: ["Casa", "Urgente"] })) as { status: string; actionId: string };
     expect(proposal.status).toBe("pending_confirmation");
-    expect(JSON.parse(approvalService.getAction(proposal.actionId)!.payloadJson)).toMatchObject({ source: "toro", title: "Rinnovare dominio" });
+    expect(JSON.parse(approvalService.getAction(proposal.actionId)!.payloadJson)).toMatchObject({ source: "toro", title: "Rinnovare dominio", categories: ["Casa", "Urgente"] });
   });
 });

@@ -17,9 +17,7 @@ export function createPersonalDataServices(
   if (!isDavConfigured(config)) return {};
   const client = createDavClient(config, fetchImpl);
   const calendarService = new CalendarService(client, {
-    reminderListSlug: config.CALDAV_REMINDER_LIST,
-    reminderListName: "Toro",
-    defaultEventCalendar: config.CALDAV_EVENT_CALENDAR,
+    calendar: config.CALDAV_CALENDAR ?? config.CALDAV_EVENT_CALENDAR,
   });
   const contactService = new ContactService(client, {
     defaultAddressBookSlug: config.CARDDAV_ADDRESS_BOOK,

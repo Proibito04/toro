@@ -17,6 +17,9 @@ import { ToolRegistry } from "./tools/registry.js";
 import { McpHubService } from "./mcp/hub.service.js";
 import { createToroMcpServer } from "./mcp/server.js";
 import { createPersonalDataServices } from "./services/personal-data.js";
+import { NoteService } from "./services/note.service.js";
+import { ReminderListCatalog } from "./services/reminder-lists.js";
+import { NotebookCatalog } from "./services/notebooks.js";
 
 async function main() {
   const config = loadConfig();
@@ -51,6 +54,10 @@ async function main() {
     projectsDirs: config.resolvedProjectsDirs,
   });
 
+  // Notes are written to the shared database; the daemon's sync notices them and pushes them to the phone
+  const noteService = new NoteService(database);
+  const notebooks = new NotebookCatalog(noteService);
+
   const toolRegistry = new ToolRegistry({
     conversationService,
     memoryService,
@@ -65,6 +72,9 @@ async function main() {
     chatContextService,
     calendarService,
     contactService,
+    reminderLists: new ReminderListCatalog(memoryService.reminders),
+    noteService,
+    notebooks,
   });
 
   const mcpServer = createToroMcpServer({
@@ -74,6 +84,7 @@ async function main() {
     emailService,
     codexService,
     chatContextService,
+    noteService,
   });
 
   const transport = new StdioServerTransport();

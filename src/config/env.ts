@@ -87,13 +87,13 @@ const envSchema = z.object({
   CALDAV_URL: emptyToUndefined(z.string().url().optional()),
   CALDAV_USERNAME: emptyToUndefined(z.string().optional()),
   CALDAV_PASSWORD: emptyToUndefined(z.string().optional()),
-  // Default task list for reminders (created if missing); every task list on the server is synced
-  CALDAV_REMINDER_LIST: z.string().default("toro"),
-  // Calendar new events go to (name or slug); empty = the first calendar that accepts events
+  // One existing calendar for events, tasks and notes. Empty requires exactly one compatible collection.
+  CALDAV_CALENDAR: emptyToUndefined(z.string().optional()),
+  // Backwards-compatible selector for installations with an explicit event calendar.
   CALDAV_EVENT_CALENDAR: emptyToUndefined(z.string().optional()),
   // Address book for new and imported contacts (created if missing)
   CARDDAV_ADDRESS_BOOK: z.string().default("contatti"),
-  // How often Toro checks the phone's task lists for changes (cheap: one PROPFIND unless something changed)
+  // How often Toro checks the shared calendar for changes (cheap: one PROPFIND unless something changed)
   CALDAV_SYNC_INTERVAL_MS: z.coerce.number().int().min(5000).default(15000),
   // Radicale storage folder on this machine: watching it makes phone changes arrive within seconds
   CALDAV_WATCH_DIR: emptyToUndefined(z.string().optional()),

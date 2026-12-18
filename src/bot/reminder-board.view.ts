@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { categoryKey } from "../services/categories.js";
 import { InlineKeyboard } from "grammy";
 import type { ReminderRow } from "../db/schema.js";
 import type { ReminderList } from "../services/reminder-lists.js";
@@ -20,6 +22,7 @@ export interface BoardProposal {
   dueAt: string | null;
   sourceLabel: string | null;
   sourceMessageId?: string | null;
+  categories?: string[];
   notes: string;
 }
 
@@ -29,13 +32,12 @@ export interface BoardData {
   reminders: ReminderRow[];
   proposals: BoardProposal[];
   lists: ReminderList[];
-  /** undefined = all lists; null = default list; else a list slug */
+  /** undefined = all, null = uncategorized, otherwise a category key */
   filter: string | null | undefined;
   listName: (slug: string | null) => string;
-  projectSlug: (projectId: string | null) => string | null;
   /** Heading, e.g. "⏰ Reminders" or "📂 toro · TODO" */
   heading?: string;
-  /** Hide list filters (project topic views are already one list) */
+  /** The project topic is already filtered */
   fixedList?: boolean;
 }
 
@@ -66,7 +68,7 @@ export function formatDue(iso: string, now: Date = new Date()): string {
 }
 
 function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  return text.length > max ? `${text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text;
 }
 
 type SectionKey = "overdue" | "today" | "tomorrow" | "week" | "later" | "undated";
@@ -98,14 +100,20 @@ const RECURRENCE_LABEL: Record<ReminderRecurrence, string> = {
   monthly: "every month",
 };
 
-function itemMeta(r: ReminderRow, data: Pick<BoardData, "now" | "listName" | "projectSlug" | "filter">, showList: boolean): string {
+/** Short stable callbacks even for long, non-ASCII names and labels containing colons. */
+export function categoryToken(slug: string | null): string {
+  return slug === null ? "-" : createHash("sha256").update(categoryKey(slug)).digest("base64url").slice(0, 16);
+}
+
+export function formatCategories(names: readonly string[] = [], limit = 1000): string {
+  return clip(names.map((name) => /\s/u.test(name) ? `🏷 ${name}` : `#${name}`).join("  "), limit);
+}
+
+function itemMeta(r: ReminderRow, data: Pick<BoardData, "now">): string {
   const meta: string[] = [];
   if (r.dueAt) meta.push(formatDue(r.dueAt, data.now));
   if (r.recurrence !== "none") meta.push("🔁");
-  if (showList) {
-    const project = data.projectSlug(r.projectId);
-    meta.push(project ? `📂 ${project}` : `📋 ${data.listName(r.listSlug)}`);
-  }
+  if (r.categories?.length) meta.push(formatCategories(r.categories, 70));
   if (r.contactId && r.sourceLabel) meta.push(clip(r.sourceLabel, 55));
   if (r.notes) meta.push("📝");
   return meta.length ? ` · <i>${esc(meta.join(" · "))}</i>` : "";
@@ -117,16 +125,24 @@ function proposalLetter(i: number): string {
 
 /** Short label of a list for a filter button */
 function listButtonLabel(l: ReminderList): string {
-  return clip(l.projectSlug ? `📂 ${l.projectSlug}` : l.name, 18) + (l.open ? ` ${l.open}` : "");
+  return clip(l.name, 18) + (l.open ? ` ${l.open}` : "");
 }
 
 export function renderBoard(data: BoardData): { html: string; keyboard: InlineKeyboard } {
   const total = data.reminders.length;
-  const shown = data.reminders.slice(0, MAX_ITEMS);
-  const filterName = data.filter === undefined ? null : data.listName(data.filter);
+  // Reserve space for headings, proposals and Telegram's plain-text fallback.
+  const proposals = data.proposals.slice(0, 8);
+  let remaining = 3600 - proposals.length * 190;
+  const shown: ReminderRow[] = [];
+  for (const r of data.reminders.slice(0, MAX_ITEMS)) {
+    remaining -= clip(r.title, 90).length + itemMeta(r, data).length + 8;
+    if (remaining < 0) break;
+    shown.push(r);
+  }
+  const filterName = data.filter === undefined ? null : data.lists.find((l) => l.slug === data.filter)?.name ?? data.listName(data.filter);
   const heading = data.heading ?? "⏰ Reminders";
   const blocks: string[] = [`<h3>${esc(heading)} · ${total} open</h3>`];
-  if (filterName && !data.fixedList) blocks.push(`<p><i>List: ${esc(filterName)}</i></p>`);
+  if (filterName && !data.fixedList) blocks.push(`<p><i>🏷 ${esc(clip(filterName, 100))}</i></p>`);
 
   const ordered: ReminderRow[] = [];
   if (total === 0) {
@@ -140,17 +156,16 @@ export function renderBoard(data: BoardData): { html: string; keyboard: InlineKe
       const lines = items.map((r) => {
         ordered.push(r);
         const n = ordered.length;
-        return `<b>${n}.</b> ${esc(clip(r.title, 90))}${itemMeta(r, data, data.filter === undefined)}`;
+        return `<b>${n}.</b> ${esc(clip(r.title, 90))}${itemMeta(r, data)}`;
       });
       blocks.push(`<h4>${section.title}</h4><p>${lines.join("<br>")}</p>`);
     }
-    if (total > shown.length) blocks.push(`<p><i>…and ${total - shown.length} more (pick a list)</i></p>`);
+    if (total > shown.length) blocks.push(`<p><i>…and ${total - shown.length} more (filter by category)</i></p>`);
   }
 
-  const proposals = data.proposals.slice(0, 8);
   if (proposals.length > 0) {
     const lines = proposals.map((p, i) => {
-      const meta = [p.dueAt ? formatDue(p.dueAt, data.now) : null, p.sourceLabel].filter(Boolean).join(" · ");
+      const meta = [p.dueAt ? formatDue(p.dueAt, data.now) : null, formatCategories(p.categories, 45), p.sourceLabel && clip(p.sourceLabel, 28)].filter(Boolean).join(" · ");
       return `<b>${proposalLetter(i)}.</b> ${esc(clip(p.title, 80))}${meta ? ` · <i>${esc(meta)}</i>` : ""}`;
     });
     blocks.push(`<h4>💡 To approve · ${data.proposals.length}</h4><p>${lines.join("<br>")}</p>`);
@@ -169,39 +184,53 @@ export function renderBoard(data: BoardData): { html: string; keyboard: InlineKe
   if (proposals.length > 0) kb.row();
 
   if (!data.fixedList) {
-    const withItems = data.lists.filter((l) => l.open > 0 || l.slug === null);
-    if (withItems.length > 1) {
-      const current = data.filter;
-      kb.text(current === undefined ? "• All" : "All", "rb:f:all");
-      const inline = withItems.slice(0, 3);
-      for (const l of inline) {
-        const selected = current !== undefined && current === l.slug;
-        kb.text(`${selected ? "• " : ""}${listButtonLabel(l)}`, `rb:f:${l.slug ?? "-"}`);
+    const withItems = data.lists.filter((l) => l.open > 0);
+    if (withItems.some((l) => l.slug !== null) || data.filter !== undefined) {
+      kb.text(data.filter === undefined ? "• Tutte" : "Tutte", "rb:f:all");
+      for (const l of withItems.filter((l) => l.slug).slice(0, 2)) {
+        kb.text(`${data.filter === l.slug ? "• " : ""}${listButtonLabel(l)}`, `rb:f:${categoryToken(l.slug)}`);
       }
-      if (data.lists.length > inline.length) kb.text("📋 Lists…", "rb:lists");
-      kb.row();
+      kb.row().text("🏷 Categorie", "rb:lists").row();
     }
   }
   kb.text("➕ New", "rb:new").text("✔️ Done", "rb:done").text("🔄", "rb:r");
   return { html: blocks.join(""), keyboard: kb };
 }
 
-/** Every list as a filter choice (when they do not fit on the board) */
-export function renderListFilter(data: Pick<BoardData, "lists" | "filter">): { html: string; keyboard: InlineKeyboard } {
-  const kb = new InlineKeyboard().text(data.filter === undefined ? "• All lists" : "All lists", "rb:f:all").row();
-  data.lists.forEach((l, i) => {
+/** Keep category keyboards short, with stable callbacks across reordering and restarts. */
+function categoryPage(lists: ReminderList[], requested: number, prefix: string) {
+  const size = 16;
+  const last = Math.max(0, Math.ceil(lists.length / size) - 1);
+  const page = Math.max(0, Math.min(last, Math.trunc(requested)));
+  return {
+    items: lists.slice(page * size, (page + 1) * size),
+    navigation(kb: InlineKeyboard) {
+      if (!last) return;
+      kb.row();
+      if (page > 0) kb.text("‹", `${prefix}:${page - 1}`);
+      kb.text(`${page + 1}/${last + 1}`, `${prefix}:${page}`);
+      if (page < last) kb.text("›", `${prefix}:${page + 1}`);
+    },
+  };
+}
+
+export function renderListFilter(data: Pick<BoardData, "lists" | "filter">, index = 0): { html: string; keyboard: InlineKeyboard } {
+  const kb = new InlineKeyboard().text(data.filter === undefined ? "• Tutte" : "Tutte", "rb:f:all").row();
+  const page = categoryPage(data.lists, index, "rb:lists");
+  page.items.forEach((l, i) => {
     if (i > 0 && i % 2 === 0) kb.row();
     const selected = data.filter !== undefined && data.filter === l.slug;
-    kb.text(`${selected ? "• " : ""}${listButtonLabel(l)}`, `rb:f:${l.slug ?? "-"}`);
+    kb.text(`${selected ? "• " : ""}${listButtonLabel(l)}`, `rb:f:${categoryToken(l.slug)}`);
   });
+  page.navigation(kb);
   kb.row().text("⬅ Back", "rb:b");
-  return { html: "<h3>📋 Lists</h3><p>Show only one list:</p>", keyboard: kb };
+  return { html: "<h3>🏷 Categorie</h3><p>Seleziona una categoria per filtrare i task.</p>", keyboard: kb };
 }
 
 export function renderDoneView(rows: ReminderRow[], now: Date): { html: string; keyboard: InlineKeyboard } {
   const shown = rows.slice(0, 15);
   const lines = shown.map(
-    (r, i) => `<b>${i + 1}.</b> <s>${esc(clip(r.title, 80))}</s>${r.completedAt ? ` · <i>${esc(formatDue(r.completedAt, now))}</i>` : ""}`
+    (r, i) => `<b>${i + 1}.</b> <s>${esc(clip(r.title, 80))}</s> ${esc(formatCategories(r.categories, 65))}${r.completedAt ? ` · <i>${esc(formatDue(r.completedAt, now))}</i>` : ""}`
   );
   const kb = new InlineKeyboard();
   shown.forEach((r, i) => {
@@ -216,18 +245,17 @@ export function renderDoneView(rows: ReminderRow[], now: Date): { html: string; 
   };
 }
 
-function reminderDetails(r: ReminderRow, data: Pick<BoardData, "now" | "listName" | "projectSlug">): string[] {
+function reminderDetails(r: ReminderRow, data: Pick<BoardData, "now">): string[] {
   const lines: string[] = [];
   lines.push(r.dueAt ? `📅 ${esc(formatDue(r.dueAt, data.now))}` : "📅 <i>no date</i>");
   if (r.recurrence !== "none") lines.push(`🔁 ${RECURRENCE_LABEL[r.recurrence as ReminderRecurrence]}`);
-  const project = data.projectSlug(r.projectId);
-  lines.push(project ? `📂 ${esc(project)}` : `📋 ${esc(data.listName(r.listSlug))}`);
+  lines.push(r.categories?.length ? esc(formatCategories(r.categories)) : "🏷 <i>Senza categoria</i>");
   if (r.sourceLabel && (r.source !== "me" || r.contactId)) lines.push(`🔗 ${esc(r.sourceLabel)}`);
   return lines;
 }
 
 /** A reminder's own view (in the board message or in a card), with every action. */
-export function renderItem(r: ReminderRow, data: Pick<BoardData, "now" | "listName" | "projectSlug">): { html: string; keyboard: InlineKeyboard } {
+export function renderItem(r: ReminderRow, data: Pick<BoardData, "now">): { html: string; keyboard: InlineKeyboard } {
   const open = r.status === "pending" || r.status === "notified";
   const status = r.status === "done" ? " · ✔️ done" : r.status === "cancelled" ? " · 🗑 deleted" : "";
   const blocks = [`<h3>${open ? "📌" : r.status === "done" ? "✔️" : "🗑"} ${esc(r.title)}</h3>`, `<p>${reminderDetails(r, data).join("<br>")}${esc(status)}</p>`];
@@ -236,7 +264,7 @@ export function renderItem(r: ReminderRow, data: Pick<BoardData, "now" | "listNa
   const kb = new InlineKeyboard();
   if (open) {
     kb.text("✅ Done", `ri:d:${r.id}`).text("⏰ +1h", `ri:z:${r.id}:60`).text("🌅 Tomorrow", `ri:T:${r.id}:m9`).row();
-    kb.text("📅 Date", `ri:t:${r.id}`).text("📋 List", `ri:l:${r.id}`).text(`🔁 ${r.recurrence === "none" ? "Repeat" : r.recurrence}`, `ri:p:${r.id}`).row();
+    kb.text("📅 Date", `ri:t:${r.id}`).text("🏷 Categorie", `ri:l:${r.id}`).text(`🔁 ${r.recurrence === "none" ? "Repeat" : r.recurrence}`, `ri:p:${r.id}`).row();
     kb.text("✏️ Rename", `ri:e:${r.id}`).text("📝 Notes", `ri:n:${r.id}`).text("🗑 Delete", `ri:x:${r.id}`).row();
   } else {
     kb.text(r.status === "done" ? "↩ Reopen" : "↩ Restore", `ri:u:${r.id}`).row();
@@ -252,13 +280,13 @@ export type CardKind = "due" | "added" | "updated";
 export function renderCard(
   r: ReminderRow,
   kind: CardKind,
-  data: Pick<BoardData, "now" | "listName" | "projectSlug">
+  data: Pick<BoardData, "now">
 ): { html: string; keyboard: InlineKeyboard } {
   const open = r.status === "pending" || r.status === "notified";
   if (!open) {
     const label = r.status === "done" ? "✔️ Done" : "🗑 Deleted";
     return {
-      html: `<p>${label}: <s>${esc(r.title)}</s></p>`,
+      html: `<p>${label}: <s>${esc(r.title)}</s> ${esc(formatCategories(r.categories))}</p>`,
       keyboard: new InlineKeyboard().text(r.status === "done" ? "↩ Undo" : "↩ Restore", `ri:u:${r.id}`),
     };
   }
@@ -269,7 +297,7 @@ export function renderCard(
     kb.text("✅ Done", `ri:d:${r.id}`).text("+15m", `ri:z:${r.id}:15`).text("+1h", `ri:z:${r.id}:60`).row();
     kb.text("🌙 Tonight", `ri:T:${r.id}:t21`).text("🌅 Tomorrow", `ri:T:${r.id}:m9`).text("📅 Other…", `ri:t:${r.id}`);
   } else {
-    kb.text("📅 Date", `ri:t:${r.id}`).text("📋 List", `ri:l:${r.id}`).text("✏️ Rename", `ri:e:${r.id}`).row();
+    kb.text("📅 Date", `ri:t:${r.id}`).text("🏷 Categorie", `ri:l:${r.id}`).text("✏️ Rename", `ri:e:${r.id}`).row();
     kb.text("✅ Done", `ri:d:${r.id}`).text("⋯ More", `ri:o:${r.id}`).text("🗑 Undo", `ri:x:${r.id}`);
   }
   if (r.sourceMessageId) kb.row().text("💬 Message preview", `ri:msg:${r.id}`);
@@ -334,14 +362,17 @@ export function datePickerKeyboard(prefix: "ri" | "rp", id: string, now: Date, c
   return kb;
 }
 
-export function listPickerKeyboard(r: ReminderRow, lists: ReminderList[]): InlineKeyboard {
+export function listPickerKeyboard(r: ReminderRow, lists: ReminderList[], index = 0): InlineKeyboard {
   const kb = new InlineKeyboard();
-  lists.slice(0, 16).forEach((l, i) => {
+  const selected = new Set(r.categories.map(categoryKey));
+  const page = categoryPage(lists.filter((l) => l.slug), index, `ri:l:${r.id}`);
+  page.items.forEach((l, i) => {
     if (i > 0 && i % 2 === 0) kb.row();
-    const current = (l.slug ?? null) === (r.listSlug ?? null);
-    kb.text(`${current ? "• " : ""}${clip(l.projectSlug ? `📂 ${l.projectSlug}` : l.name, 22)}`, `ri:L:${r.id}:${l.slug ?? "-"}`);
+    kb.text(`${selected.has(l.slug!) ? "✓ " : ""}${clip(l.name, 22)}`, `ri:L:${r.id}:${categoryToken(l.slug)}`);
   });
-  kb.row().text("➕ New list…", `ri:Ln:${r.id}`).text("⬅ Back", `ri:back:${r.id}`);
+  page.navigation(kb);
+  if (selected.size) kb.row().text("Rimuovi tutte", `ri:L:${r.id}:-`);
+  kb.row().text("➕ Aggiungi", `ri:Ln:${r.id}`).text("✓ Fine", `ri:back:${r.id}`);
   return kb;
 }
 
@@ -350,7 +381,7 @@ export function renderProposal(
   p: BoardProposal & { status: string; resultReminder?: ReminderRow | null },
   now: Date
 ): { html: string; keyboard?: InlineKeyboard } {
-  const meta = [p.dueAt ? `📅 ${formatDue(p.dueAt, now)}` : "📅 no date", p.sourceLabel ? `🔗 ${p.sourceLabel}` : null]
+  const meta = [p.dueAt ? `📅 ${formatDue(p.dueAt, now)}` : "📅 no date", formatCategories(p.categories), p.sourceLabel ? `🔗 ${p.sourceLabel}` : null]
     .filter(Boolean)
     .join(" · ");
   if (p.status === "approved" || p.status === "executed") {

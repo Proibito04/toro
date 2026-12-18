@@ -2,7 +2,7 @@ import { XMLParser } from "fast-xml-parser";
 
 /**
  * Minimal WebDAV / CalDAV / CardDAV client (RFC 4918, 4791, 6352), enough for Radicale:
- * discovery, collections, objects with ETags, MKCALENDAR / extended MKCOL.
+ * discovery, collections, objects with ETags and address books.
  */
 
 export interface DavClientOptions {
@@ -249,7 +249,7 @@ export class DavClient {
   /** Calendar objects of one component type, optionally only those overlapping [start, end). */
   async listCalendarObjects(
     collectionHref: string,
-    component: "VEVENT" | "VTODO",
+    component: "VEVENT" | "VTODO" | "VJOURNAL",
     range?: { start: Date; end: Date }
   ): Promise<DavObject[]> {
     const toIcalUtc = (d: Date) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
@@ -325,16 +325,20 @@ export class DavClient {
     });
   }
 
-  async makeCalendar(href: string, displayName: string, components: string[], color?: string): Promise<void> {
-    const comps = components.map((c) => `<c:comp name="${xmlEscape(c)}"/>`).join("");
-    const body =
-      `<?xml version="1.0" encoding="utf-8"?>` +
-      `<c:mkcalendar xmlns:d="${NS.dav}" xmlns:c="${NS.caldav}" xmlns:ic="${NS.ical}"><d:set><d:prop>` +
-      `<d:displayname>${xmlEscape(displayName)}</d:displayname>` +
-      `<c:supported-calendar-component-set>${comps}</c:supported-calendar-component-set>` +
-      (color ? `<ic:calendar-color>${xmlEscape(color)}</ic:calendar-color>` : "") +
-      `</d:prop></d:set></c:mkcalendar>`;
-    await this.request("MKCALENDAR", href, { body, okStatuses: [201] });
+  /** Inventory with ETags, including any resources that a component-specific REPORT would omit. */
+  async inventory(href: string) {
+    const entries = await this.propfind(href, "1", "<d:getetag/>");
+    const resources = entries.map((entry) => ({
+      href: entry.href,
+      etag: textOf(entry.props.getetag)?.trim() || null,
+    }));
+    const collection = resources.find((item) => sameHref(item.href, href));
+    if (!collection) throw new Error(`Incomplete inventory for ${href}`);
+    const items = resources.filter((item) => item !== collection);
+    if (items.some((item) => !sameHref(item.href.replace(/[^/]+$/, ""), href) || !item.etag)) {
+      throw new Error(`Unsafe or unversioned resources in ${href}`);
+    }
+    return { etag: collection.etag, items };
   }
 
   async makeAddressBook(href: string, displayName: string): Promise<void> {

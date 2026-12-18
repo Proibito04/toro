@@ -127,30 +127,52 @@ Toro uses Telegram's private-chat subtopics (**Threaded Mode** — auto-configur
   - Photos and files you send are saved to `data/attachments/<project>/`. With a caption they go straight to the brain. Without one they wait for your next message. Workers receive images as visual inputs and other files by path.
 
 ### Reminders (TODOs)
-A reminder is a TODO: a title, an optional due time (Toro pings you on Telegram when it is due), a list, and where it came from. The same `ReminderService` is behind the Telegram buttons, the REST API and the tools, so every path behaves the same and every change shows everywhere at once.
 
-- **Where TODOs come from:** you write them in **⏰ Reminders** or add them on your phone (added right away); you ask Toro in any chat (*"ricordami di pagare l'F24 lunedì"*); Toro proposes one (`propose_reminder`), or finds one reading your WhatsApp/Telegram chats. Those last two wait for your ✅ in a proposal card (source and quote shown, date and title editable) and in the board's *💡 To approve* section.
-- **Writing in ⏰ Reminders = a new TODO, no AI:** `chiamare Rossi domani 15`, `latte #spesa`, `palestra ogni lunedì 19`, `ricordami di pagare la bolletta il 20/12`, `buttare la pasta tra 10 minuti`. `#tag` picks (or creates) a list; several lines add several TODOs. A line ending with `?` goes to Toro instead.
-- **The pinned board** groups open TODOs (⚠️ Overdue, 📅 Today, 🌅 Tomorrow, 🗓 Next 7 days, 🔭 Later, 📝 No date) and redraws itself on every change, from Telegram, the phone, MCP or the API. Tap a number to open a TODO in place: ✅ Done, ⏰ +1h, 🌅 Tomorrow, 📅 date presets or ⌨️ type a date, 📋 move to a list, 🔁 repeat, ✏️ rename, 📝 notes, 🗑 delete (↩ undo). Filter by list, ✔️ see what you completed, ➕ add. `⏰ Reminders` / `/reminders` re-posts it at the bottom.
-- **Lists = your phone's task lists:** the default list *Toro*, one list per project (`project-<slug>`, shown as `📂 <slug>`; TODOs made in a project topic go there and the `✅ TODO` button shows them), and any list you create on the phone or with `#tag`.
-- **REST API** (`Authorization: Bearer $TORO_API_KEY`): `GET /api/reminders?status=open|done|cancelled|all&list=&projectSlug=&dueBefore=&q=`, `GET /api/reminders/:id`, `POST /api/reminders {title, dueAt?, notes?, recurrence?, list?, projectSlug?}`, `PATCH /api/reminders/:id`, `POST /api/reminders/:id/complete`, `/reopen`, `/snooze {minutes|until}`, `DELETE /api/reminders/:id` (undo with `/reopen`), `GET /api/reminder-lists`.
-- **Tools** (bot and MCP): `list_reminders`, `list_reminder_lists`, `create_reminder`, `propose_reminder`, `update_reminder`, `complete_reminder`, `reopen_reminder`, `snooze_reminder`, `delete_reminder`.
+A reminder is a task with a title, optional due time, categories and a source. The Telegram bot, REST API, MCP tools and phone sync use the same `ReminderService`. Dated tasks trigger Telegram notifications.
 
-### Calendar, tasks & contacts (Radicale, CalDAV/CardDAV)
-Toro reads and writes your calendars, task lists and address books on a self-hosted [Radicale](https://radicale.org) server (`~/radicale`, also at `https://calendar.example.com` over Tailscale), the same data your phone shows.
+- **Quick entry.** Write `Comprare il dominio domani #produce #urgente` in **⏰ Reminders**. Toro saves the title, sets the due date and adds both categories. Repeating a hashtag with different capitalization has no effect. Use one line per task. A line ending with `?` goes to the assistant.
+- **Categories.** Open a task and tap **🏷 Categorie** to toggle individual labels, add new ones or clear them. In the pinned board, the category buttons filter open tasks. A task appears once on the board and counts towards each of its categories. **Senza categoria** selects untagged tasks. The **Tutte** button clears the filter.
+- **Projects.** Tasks created in a project topic automatically carry that project's category alongside other tags. The **✅ TODO** button opens the project's tasks. An unambiguous project slug in phone categories links the task to the project. Removing the category removes the link.
+- **Board.** Use `/reminders` to show tasks by due date. Tap a number to complete, snooze, reschedule, rename, annotate, repeat or delete a task. Open **✔️ Done** to reopen one. Proposals from Toro and monitored conversations need approval before they become tasks.
+- **REST API** uses `Authorization: Bearer $TORO_API_KEY`. Use `GET /api/reminders?status=open&category=Produce`, `GET /api/reminder-categories`, `GET /api/reminders/:id`, `POST /api/reminders` and `PATCH /api/reminders/:id`. Send `categories` as a string array. An empty array clears labels. Other fields include `title`, `dueAt`, `notes`, `recurrence` and `projectSlug`. Actions include `POST /api/reminders/:id/complete`, `/reopen`, `/snooze` and `DELETE /api/reminders/:id`.
+- **Bot and MCP tools** include `list_reminders`, `list_reminder_lists`, `create_reminder`, `propose_reminder`, `update_reminder`, `complete_reminder`, `reopen_reminder`, `snooze_reminder` and `delete_reminder`. Legacy `list` inputs and `/api/reminder-lists` refer to categories.
+
+### Notes
+
+Notes hold your own writing. Use `create_note` for personal notes and `save_memory` for facts Toro should recall. A note needs a title or a body. Its optional journal date distinguishes a dated journal entry from an undated note.
+
+- **Categories.** Note `tags` map to iCalendar `CATEGORIES`. Project topics add the project category automatically. Legacy `notebook` inputs select a category. On Android use jtx Board with DAVx⁵.
+- **REST API** supports `GET /api/notes?status=active&tag=Casa`, full-text search with `q`, filters for `projectSlug` and `dated`, `GET /api/notes/:id`, `POST /api/notes`, `PATCH /api/notes/:id`, `POST /api/notes/:id/append`, `DELETE /api/notes/:id`, `POST /api/notes/:id/restore` and `GET /api/notebooks`. Note fields include `title`, `body`, `tags`, `date` and `projectSlug`.
+- **Bot and MCP tools** include `list_notes`, `get_note`, `list_notebooks`, `create_note`, `update_note`, `append_to_note`, `delete_note` and `restore_note`. Recent notes are available at `toro://notes/recent`.
+
+### Calendar, tasks and contacts on Radicale
+
+Set `CALDAV_URL`, `CALDAV_USERNAME` and `CALDAV_PASSWORD` in `.env`. Set `CALDAV_CALENDAR` to the stable slug or exact name of one existing calendar supporting events (`VEVENT`), tasks (`VTODO`) and notes (`VJOURNAL`). Without a selector Toro requires exactly one compatible calendar. The old explicit `CALDAV_EVENT_CALENDAR` selector is still accepted as a fallback. Toro never creates calendars or writes project-specific collections. Contacts remain in the CardDAV address book.
+
+Changes sync both ways. Toro pushes local changes, watches `CALDAV_WATCH_DIR` for Radicale writes and checks every `CALDAV_SYNC_INTERVAL_MS` (default 15 seconds). Phone changes reach Toro after the phone syncs with Radicale. The newest edit wins a conflict. Completing a recurring task advances it to its next occurrence. Deleting a note removes it from the phone and restoring it puts it back.
 
 ```bash
-# .env: CALDAV_URL=http://127.0.0.1:5232, CALDAV_USERNAME=demo, CALDAV_PASSWORD=<your Radicale password>
-npm run cli -- caldav status                      # calendars, task lists, address books (creates "Toro" and "Contatti")
-npm run cli -- contacts import ~/contacts.vcf     # Google Contacts export (vCard); re-importing overwrites, never duplicates
+npm run cli -- caldav status
+npm run cli -- tasks sync
+npm run cli -- notes sync
+npm run cli -- contacts import ~/contacts.vcf
 npm run cli -- contacts search rossi
-npm run cli -- tasks sync                         # reminders <-> the phone's task lists, right now
 ```
 
-- **Tools** (bot and MCP): `list_calendars`, `list_calendar_events`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event` (needs your approval), `search_contacts`, `get_contact`, `create_contact`, `update_contact`. They appear only once `CALDAV_*` is set.
-- **Every task list on the phone = reminders**, synced both ways (`[tasks]` in the log). A change made in Toro is pushed right away; a change made on the phone arrives within ~2 s, because Toro watches Radicale's storage folder (`CALDAV_WATCH_DIR`, e.g. `~/radicale/data/collections/collection-root`). Without it, or as a safety net, a cheap check runs every `CALDAV_SYNC_INTERVAL_MS` (15 s; it skips the work when nothing changed). Completing, moving, renaming or deleting a task on the phone updates the reminder; a task you add (with or without a due time) becomes a reminder in its list. `CALDAV_REMINDER_LIST` (`toro`) is the default list. A repeating reminder is one repeating task: completing it moves it to the next occurrence. If both sides changed, the newer edit wins.
-- **Phone:** iPhone → Settings → Calendar/Contacts → Accounts → Add CalDAV and CardDAV account, server `calendar.example.com`, user `demo`. Android → DAVx⁵ (base URL `https://calendar.example.com/`) + Tasks.org or jtx Board for tasks. The `*.example.com` certificates come from Caddy's local CA, which the phone must trust.
-- **Tests against a real server:** start a throwaway Radicale with `[auth] type = none` on port 5299 and run `TORO_TEST_CALDAV_URL=http://127.0.0.1:5299 npm test`.
+**Phone setup.** The local server in `~/radicale` is available at `https://calendar.example.com/` over Tailscale. Trust the local Caddy CA on the phone. On Android add the account in DAVx⁵ and enable the shared calendar for your calendar and task apps. On iPhone add CalDAV and CardDAV accounts in Settings. Apple's built-in apps do not show CalDAV journal notes.
+
+**Calendar and contact tools.** Once CalDAV is configured, the bot and MCP expose `list_calendars`, `list_calendar_events`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event` (requires approval), `search_contacts`, `get_contact`, `create_contact` and `update_contact`.
+
+**Migrating existing collections.** Stop the old daemon before applying the migration. Pass the slugs of the dedicated task and note collections explicitly. The first command inventories the calendars without making changes. The second saves a private database and calendar backup next to the database, copies the resources and updates local links after verification.
+
+```bash
+npm run calendar:migrate -- --from toro,notes,produce
+npm run calendar:migrate -- --from toro,notes,produce --apply
+```
+
+By default the originals remain on Radicale. If you also want to remove the source collections, add `--cleanup` to `--apply`. The migration reuses identical copies, refuses conflicting UIDs or paths, checks ETags, and removes only verified originals and empty source collections. It preserves existing categories and adds the old custom collection or project name as a category. The old defaults `toro` and `notes` contribute no extra label. Restart the daemon and refresh the phone's calendar selection. The sync stops if existing links point outside the selected calendar.
+
+**Integration tests.** Use a throwaway Radicale with `[auth] type = none` bound to loopback. Run `TORO_TEST_CALDAV_URL=http://127.0.0.1:5299 npm test`. Only the test fixtures provision calendars.
 
 ### 4. Aggregate external MCP servers (MCP Hub)
 Add any external Stdio or HTTP MCP servers to `mcp-servers.json` (see `mcp-servers.example.json`) or via CLI:
@@ -193,6 +215,6 @@ tailscale funnel --bg 3456
 - `npm run build` — Compile TypeScript to `dist/`
 - `npm start` — Run compiled daemon (`node dist/index.js`)
 - `npm run mcp` — Run stdio MCP server directly (`tsx src/mcp-stdio.ts`)
-- `npm run cli -- <command>` — Admin CLI (`telegram login`, `telegram chats`, `project add`, `link`, `email add`, `caldav status`, `contacts import`, `tasks sync`, `mcp-cmd`)
+- `npm run cli -- <command>` — Admin CLI (`telegram login`, `telegram chats`, `project add`, `link`, `email add`, `caldav status`, `contacts import`, `tasks sync`, `notes sync`, `mcp-cmd`)
 - `npm test` — Run Vitest test suite
 - `npm run typecheck` — TypeScript typecheck

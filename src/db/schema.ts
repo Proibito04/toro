@@ -191,7 +191,7 @@ export const goals = sqliteTable("goals", {
   updatedAt: text("updated_at").notNull(),
 });
 
-/** Edoardo's TODOs ("reminders"): optional due time (pings on Telegram when due), synced with his phone's task lists. */
+/** Edoardo's TODOs ("reminders"): optional due time (pings on Telegram when due), synced with his phone. */
 export const reminders = sqliteTable("reminders", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
@@ -200,7 +200,8 @@ export const reminders = sqliteTable("reminders", {
   dueAt: text("due_at"),
   status: text("status").notNull().default("pending"), // pending | notified | done | cancelled
   recurrence: text("recurrence").notNull().default("none"), // none | daily | weekly | monthly
-  /** Task list it belongs to (slug of the CalDAV list, e.g. "toro", "project-toro"); null = default list */
+  categories: text("categories_json", { mode: "json" }).$type<string[]>().notNull().default([]),
+  /** Primary category for legacy clients. Never a CalDAV destination. */
   listSlug: text("list_slug"),
   /** Who created it: me | app | toro | whatsapp | telegram | email | api | mcp */
   source: text("source").notNull().default("me"),
@@ -216,10 +217,40 @@ export const reminders = sqliteTable("reminders", {
   }),
   notifiedAt: text("notified_at"),
   completedAt: text("completed_at"),
-  /** CalDAV task mirroring this reminder (Toro task list): server path, ETag, hash of the synced fields */
+  /** CalDAV task mirroring this reminder: server path, ETag, hash of the synced fields */
   taskHref: text("task_href"),
   taskEtag: text("task_etag"),
   taskSyncedHash: text("task_synced_hash"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+/** Edoardo's notes, synced as VJOURNAL entries on his calendar. */
+export const notes = sqliteTable("notes", {
+  id: text("id").primaryKey(),
+  /** May be empty: a note can be only a body (phone notes often are) */
+  title: text("title").notNull().default(""),
+  body: text("body").notNull().default(""),
+  tagsJson: text("tags_json").notNull().default("[]"),
+  /** Optional legacy category alias. Never a CalDAV destination. */
+  notebookSlug: text("notebook_slug"),
+  /** Journal date (YYYY-MM-DD or ISO date-time, the VJOURNAL DTSTART); null = a plain note */
+  noteDate: text("note_date"),
+  status: text("status").notNull().default("active"), // active | deleted
+  /** Who wrote it: me | app | toro | telegram | whatsapp | email | api | mcp */
+  source: text("source").notNull().default("me"),
+  /** Human label of the source, e.g. "Phone · Toro Notes" */
+  sourceLabel: text("source_label"),
+  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+  sourceConversationId: text("source_conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  deletedAt: text("deleted_at"),
+  /** CalDAV journal mirroring this note: server path, ETag, UID (to follow a move on the phone), hash of the synced fields */
+  davHref: text("dav_href"),
+  davEtag: text("dav_etag"),
+  davUid: text("dav_uid"),
+  davSyncedHash: text("dav_synced_hash"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
@@ -392,6 +423,7 @@ export type LinkRequestRow = typeof linkRequests.$inferSelect;
 export type MemoryRow = typeof memories.$inferSelect;
 export type GoalRow = typeof goals.$inferSelect;
 export type ReminderRow = typeof reminders.$inferSelect;
+export type NoteRow = typeof notes.$inferSelect;
 export type EmailAccountRow = typeof emailAccounts.$inferSelect;
 export type EmailCacheRow = typeof emailCache.$inferSelect;
 export type CodexSessionRow = typeof codexSessions.$inferSelect;

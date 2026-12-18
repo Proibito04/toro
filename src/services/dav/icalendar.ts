@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import ICAL from "ical.js";
 
 /**
- * iCalendar (VTODO / VEVENT) and vCard helpers on top of ical.js.
+ * iCalendar (VTODO / VEVENT / VJOURNAL) and vCard helpers on top of ical.js.
  * Updates edit the stored item in place, so properties Toro does not know
  * (alarms, Apple/Google extensions, attendees, photos) survive a round trip.
  */
@@ -106,6 +106,32 @@ export interface ContactChanges {
   note?: string;
 }
 
+/** A VJOURNAL: a note (no DTSTART) or a journal entry (with DTSTART), as jtx Board writes them. */
+export interface JournalData {
+  uid: string;
+  title: string;
+  /** All DESCRIPTIONs joined (RFC 5545 allows several in a VJOURNAL) */
+  body: string;
+  categories: string[];
+  /** DTSTART: YYYY-MM-DD for a date, ISO-8601 for a date-time; null = a plain note */
+  date: string | null;
+  /** DRAFT / FINAL / CANCELLED, or null when unset */
+  status: "draft" | "final" | "cancelled" | null;
+  createdAt: string | null;
+  lastModified: string | null;
+  /** X-TORO-NOTE-ID: the Toro note this journal mirrors */
+  toroNoteId: string | null;
+}
+
+export interface JournalChanges {
+  title?: string;
+  body?: string;
+  categories?: string[];
+  /** YYYY-MM-DD, ISO-8601 date-time, or null to remove */
+  date?: string | null;
+  toroNoteId?: string | null;
+}
+
 // ---------------------------------------------------------------- shared
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -201,7 +227,7 @@ function newCalendar(): Component {
 }
 
 /** The master component (no RECURRENCE-ID) of the first item of a kind. */
-function masterOf(calendar: Component, kind: "vtodo" | "vevent"): Component | null {
+function masterOf(calendar: Component, kind: "vtodo" | "vevent" | "vjournal"): Component | null {
   const all = calendar.getAllSubcomponents(kind);
   return all.find((c) => !c.hasProperty("recurrence-id")) ?? all[0] ?? null;
 }
@@ -328,6 +354,110 @@ export function buildTask(existing: string | null, uid: string, changes: TaskCha
   }
 
   touch(todo);
+  return calendar.toString() + "\r\n";
+}
+
+// ---------------------------------------------------------------- journals (notes)
+
+function categoriesOf(comp: Component): string[] {
+  return comp
+    .getAllProperties("categories")
+    .flatMap((p) => p.getValues().map(String))
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+function journalDateOf(comp: Component): string | null {
+  const start = timeValue(comp, "dtstart");
+  if (!start) return null;
+  return start.isDate ? dateString(start) : toIso(start);
+}
+
+/** A journal date as Toro stores it: YYYY-MM-DD, or a normalized ISO date-time. */
+export function normalizeJournalDate(value: string | null | undefined): string | null {
+  if (value === null || value === undefined || value.trim() === "") return null;
+  const v = value.trim();
+  if (DATE_ONLY.test(v)) return v;
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) throw new Error(`Invalid date: ${value}`);
+  return d.toISOString();
+}
+
+export function parseJournal(text: string): JournalData | null {
+  let calendar: Component;
+  try {
+    calendar = parseComponent(text);
+  } catch {
+    return null;
+  }
+  registerTimezones(calendar);
+  const journal = masterOf(calendar, "vjournal");
+  if (!journal) return null;
+
+  const statusRaw = stringValue(journal, "status").toUpperCase();
+  const created = timeValue(journal, "created");
+  const lastModified = timeValue(journal, "last-modified") ?? timeValue(journal, "dtstamp");
+  return {
+    uid: stringValue(journal, "uid"),
+    title: stringValue(journal, "summary"),
+    body: journal
+      .getAllProperties("description")
+      .map((p) => String(p.getFirstValue() ?? ""))
+      .filter((d) => d.trim() !== "")
+      .join("\n\n"),
+    categories: categoriesOf(journal),
+    date: journalDateOf(journal),
+    status: statusRaw === "DRAFT" ? "draft" : statusRaw === "FINAL" ? "final" : statusRaw === "CANCELLED" ? "cancelled" : null,
+    createdAt: created ? toIso(created) : null,
+    lastModified: lastModified ? toIso(lastModified) : null,
+    toroNoteId: stringValue(journal, "x-toro-note-id") || null,
+  };
+}
+
+/** New VJOURNAL (existing = null) or the stored one with the changes applied. */
+export function buildJournal(existing: string | null, uid: string, changes: JournalChanges): string {
+  const calendar = existing ? parseComponent(existing) : newCalendar();
+  let journal = masterOf(calendar, "vjournal");
+  if (!journal) {
+    journal = new ICAL.Component("vjournal");
+    journal.updatePropertyWithValue("uid", uid);
+    journal.updatePropertyWithValue("created", nowUtc());
+    calendar.addSubcomponent(journal);
+  }
+
+  setText(journal, "summary", changes.title);
+
+  if (changes.body !== undefined) {
+    // One DESCRIPTION holding the whole body (parseJournal joined any extra ones)
+    journal.removeAllProperties("description");
+    if (changes.body.trim() !== "") journal.addPropertyWithValue("description", changes.body);
+  }
+
+  if (changes.categories !== undefined) {
+    journal.removeAllProperties("categories");
+    const values = changes.categories.map((c) => c.trim()).filter(Boolean);
+    if (values.length > 0) {
+      const prop = new ICAL.Property("categories");
+      prop.setValues(values);
+      journal.addProperty(prop);
+    }
+  }
+
+  if (changes.date !== undefined) {
+    const wanted = normalizeJournalDate(changes.date);
+    // Unchanged: keep the stored DTSTART as it is (its TZID, its date-only form)
+    if (wanted !== journalDateOf(journal)) {
+      journal.removeAllProperties("dtstart");
+      if (wanted) journal.addPropertyWithValue("dtstart", timeFromInput(wanted));
+    }
+  }
+
+  if (changes.toroNoteId !== undefined) {
+    if (changes.toroNoteId) journal.updatePropertyWithValue("x-toro-note-id", changes.toroNoteId);
+    else journal.removeAllProperties("x-toro-note-id");
+  }
+
+  touch(journal);
   return calendar.toString() + "\r\n";
 }
 

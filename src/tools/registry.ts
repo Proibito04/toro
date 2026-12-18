@@ -31,8 +31,11 @@ import {
 import { defineTool, type ToolDefinition } from "./define.js";
 import { buildPersonalDataTools } from "./personal-data.tools.js";
 import { buildReminderTools } from "./reminder.tools.js";
+import { buildNoteTools } from "./note.tools.js";
 import type { CalendarService } from "../services/calendar.service.js";
 import type { ContactService } from "../services/contact.service.js";
+import type { NoteService } from "../services/note.service.js";
+import type { NotebookCatalog } from "../services/notebooks.js";
 
 export type { ToolDefinition } from "./define.js";
 
@@ -56,12 +59,16 @@ export interface ToolServices {
   chatContextService?: ChatContextService;
   /** Optional: resolves project names/folders & opens a project's Telegram subtopic */
   projectModeService?: ProjectModeService;
-  /** Calendars and task lists on the CalDAV server (Radicale); absent = not configured */
+  /** Shared calendar on the CalDAV server (Radicale); absent = not configured */
   calendarService?: CalendarService;
   /** Address books on the CardDAV server; absent = not configured */
   contactService?: ContactService;
-  /** Lists reminders are organized in (names, #tag resolution) */
+  /** Reminder category names and counts */
   reminderLists?: ReminderListCatalog;
+  /** Edoardo's notes (synced with the shared calendar); absent = no note tools */
+  noteService?: NoteService;
+  /** Legacy notebook aliases for note categories */
+  notebooks?: NotebookCatalog;
   openProjectTopic?: (project: ProjectRow) => Promise<{
     topicName: string;
     topicUrl: string | null;
@@ -215,6 +222,9 @@ export class ToolRegistry {
         error: `"${name}" is not available in project mode (scoped to "${ctx.projectScope.slug}").`,
       };
     }
+    if (tool?.hideFromBrain && ctx.source === "brain") {
+      return { ok: false, error: `"${name}" is only available over MCP and the API.` };
+    }
     if (tool) {
       const parsed = tool.schema.safeParse(rawArgs ?? {});
       if (!parsed.success) {
@@ -291,6 +301,7 @@ export class ToolRegistry {
     const lines: string[] = [];
     for (const tool of this.listTools()) {
       if (options?.projectMode && PROJECT_MODE_EXCLUDED_TOOLS.has(tool.name)) continue;
+      if (tool.hideFromBrain) continue;
       const params = Object.entries(tool.shape)
         .map(([key, zodType]) => {
           const opt = isOptionalField(zodType) ? "?" : "";
@@ -383,7 +394,7 @@ export class ToolRegistry {
         title: "Toro Personal Life & Aggregated MCP API",
         version: "0.1.0",
         description:
-          "Unified personal assistant API exposing Telegram, WhatsApp, multi-account Email, Second Brain (memories, goals, reminders), Codex, and aggregated external MCP servers.",
+          "Unified personal assistant API exposing Telegram, WhatsApp, multi-account Email, Second Brain (memories, goals, reminders), notes, Codex, and aggregated external MCP servers.",
       },
       servers: [{ url: serverUrl }],
       components: {
@@ -1604,7 +1615,7 @@ export class ToolRegistry {
         category: "second_brain",
         kind: "safe_write",
         description:
-          "Save a persistent note, fact, preference, decision, person info, or project context into the second brain.",
+          "Save a persistent fact, preference, decision, person info, or project context into Toro's second brain (what Toro remembers about Edoardo). When Edoardo asks to write down a note for himself, use create_note instead (his notebook, on his phone).",
         shape: {
           title: z.string().min(1),
           content: z.string().min(1),
@@ -1651,6 +1662,15 @@ export class ToolRegistry {
         approvalService,
         codexService,
       }),
+
+      // ===================== NOTES (Edoardo's notebook, synced with the phone) =====================
+      ...(this.services.noteService
+        ? buildNoteTools({
+            noteService: this.services.noteService,
+            notebooks: this.services.notebooks,
+            codexService,
+          })
+        : []),
 
       defineTool({
         name: "list_goals",

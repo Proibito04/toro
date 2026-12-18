@@ -1,8 +1,9 @@
+import { taggedTitle } from "./categories.js";
 import type { ReminderRecurrence } from "./reminder.service.js";
 
 /**
  * Deterministic (no AI) reading of a quick-add line, in Italian or English:
- *   "Chiamare Rossi domani alle 15 #lavoro"  -> title "Chiamare Rossi", tomorrow 15:00, list "lavoro"
+ *   "Chiamare Rossi domani alle 15 #lavoro"  -> title "Chiamare Rossi", tomorrow 15:00, category "Lavoro"
  *   "pay rent every month 1/1 9:00"          -> monthly from 1 Jan 09:00
  *   "comprare latte"                          -> no date
  * Times are local (the process TZ, Europe/Rome). A date without a time means 09:00;
@@ -14,8 +15,7 @@ export interface QuickReminder {
   /** ISO-8601, or null when the text names no date/time */
   dueAt: string | null;
   recurrence: ReminderRecurrence;
-  /** "#spesa" -> "spesa" */
-  listTag: string | null;
+  categories: string[];
 }
 
 const DEFAULT_HOUR = 9;
@@ -87,9 +87,9 @@ function addDays(base: Date, days: number): Date {
 }
 
 export function parseQuickReminder(input: string, now: Date = new Date()): QuickReminder {
-  let text = ` ${input.replace(/\s+/g, " ").trim()} `;
+  const parsed = taggedTitle(input);
+  let text = ` ${parsed.title.replace(/\s+/g, " ")} `;
   const parts: Parts = { day: null, time: null, relativeMinutes: null, dayPartHour: null, recurrence: "none" };
-  let listTag: string | null = null;
 
   /** Applies a rule once: on a match the matched text is cut out of the title. */
   const take = (pattern: string, handler: (m: RegExpExecArray) => boolean | void): boolean => {
@@ -100,11 +100,6 @@ export function parseQuickReminder(input: string, now: Date = new Date()): Quick
     text = `${text.slice(0, m.index)} ${text.slice(m.index + m[0].length)}`;
     return true;
   };
-
-  // #list
-  take(`(?:^|\\s)#([\\p{L}\\d_-]+)`, (m) => {
-    listTag = m[1]!.toLowerCase();
-  });
 
   // Repetition
   take(`${B}(?:ogni|every)\\s+(${weekdayAlt})${E}`, (m) => {
@@ -250,8 +245,8 @@ export function parseQuickReminder(input: string, now: Date = new Date()): Quick
 
   const dueAt = resolveDue(parts, now);
   let title = cleanTitle(text);
-  if (!title) title = input.trim();
-  return { title, dueAt, recurrence: dueAt ? parts.recurrence : "none", listTag };
+  if (!title) title = parsed.title;
+  return { title, dueAt, recurrence: dueAt ? parts.recurrence : "none", categories: parsed.categories };
 }
 
 function dayPartHour(word: string): number {

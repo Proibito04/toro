@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { categoryKey, selectCategories } from "../services/categories.js";
 
 const BOOTSTRAP_SQL = `
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -205,6 +206,29 @@ CREATE TABLE IF NOT EXISTS reminders (
 CREATE INDEX IF NOT EXISTS reminders_status_due_idx
   ON reminders (status, due_at);
 
+CREATE TABLE IF NOT EXISTS notes (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  notebook_slug TEXT,
+  note_date TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  source TEXT NOT NULL DEFAULT 'me',
+  source_label TEXT,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  source_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  deleted_at TEXT,
+  dav_href TEXT,
+  dav_etag TEXT,
+  dav_uid TEXT,
+  dav_synced_hash TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notes_status_updated_idx
+  ON notes (status, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS email_accounts (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
@@ -396,6 +420,28 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF category, title, conten
   VALUES (new.id, new.category, new.title, new.content, new.tags_json);
 END;
 
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+  note_id UNINDEXED,
+  title,
+  body,
+  tags
+);
+
+CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
+  INSERT INTO notes_fts (note_id, title, body, tags)
+  VALUES (new.id, new.title, new.body, new.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
+  DELETE FROM notes_fts WHERE note_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE OF title, body, tags_json ON notes BEGIN
+  DELETE FROM notes_fts WHERE note_id = old.id;
+  INSERT INTO notes_fts (note_id, title, body, tags)
+  VALUES (new.id, new.title, new.body, new.tags_json);
+END;
+
 CREATE VIRTUAL TABLE IF NOT EXISTS email_cache_fts USING fts5(
   email_id UNINDEXED,
   account_id UNINDEXED,
@@ -479,6 +525,28 @@ function migrateRemindersTable(sqlite: Database.Database): void {
 export function bootstrapDatabase(sqlite: Database.Database): void {
   sqlite.exec(BOOTSTRAP_SQL);
   migrateRemindersTable(sqlite);
+  sqlite.function("category_key", { deterministic: true }, categoryKey);
+
+  // Upgrade local aliases once, including completed items, with no change to dates or status.
+  if (!sqlite.prepare("SELECT 1 FROM pragma_table_info('reminders') WHERE name = 'categories_json'").get()) {
+    sqlite.transaction(() => {
+      sqlite.exec("ALTER TABLE reminders ADD COLUMN categories_json TEXT NOT NULL DEFAULT '[]'");
+      const rows = sqlite.prepare("SELECT id, list_slug AS slug, project_id AS projectId FROM reminders").all() as
+        { id: string; slug: string | null; projectId: string | null }[];
+      const update = sqlite.prepare("UPDATE reminders SET categories_json = ?, list_slug = ?, project_id = ?, task_etag = NULL, task_synced_hash = NULL WHERE id = ?");
+      for (const row of rows) {
+        const c = selectCategories(sqlite, "task", row);
+        update.run(JSON.stringify(c.categories), c.slug, c.projectId, row.id);
+      }
+      const notes = sqlite.prepare("SELECT id, notebook_slug AS slug, project_id AS projectId, tags_json FROM notes").all() as
+        { id: string; slug: string | null; projectId: string | null; tags_json: string }[];
+      const updateNote = sqlite.prepare("UPDATE notes SET tags_json = ?, notebook_slug = ?, project_id = ? WHERE id = ?");
+      for (const row of notes) {
+        const c = selectCategories(sqlite, "note", { ...row, categories: JSON.parse(row.tags_json) });
+        updateNote.run(JSON.stringify(c.categories), c.slug, c.projectId, row.id);
+      }
+    })();
+  }
 
   // Additive column migrations for existing local databases
   const reminderCols = new Set(

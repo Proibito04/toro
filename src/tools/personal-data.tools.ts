@@ -8,7 +8,7 @@ import { defineTool, type ToolDefinition } from "./define.js";
 
 /**
  * Calendar and contact tools (Edoardo's Radicale CalDAV/CardDAV server). TODOs are reminders
- * (reminder.tools.ts): their task lists are synced with the phone by ReminderTaskSyncService.
+ * (reminder.tools.ts): ReminderTaskSyncService syncs tasks and categories on the same calendar.
  * Exposed to the Telegram brain and over MCP like every other registry tool.
  */
 
@@ -83,7 +83,7 @@ export function buildPersonalDataTools(services: PersonalDataToolServices): Tool
         shape: {
           from: z.string().min(1).describe("ISO-8601 start of the range"),
           to: z.string().min(1).describe("ISO-8601 end of the range"),
-          calendar: z.string().optional().describe("Calendar name or slug; default all calendars"),
+          calendar: z.string().optional().describe("Optional exact name or slug of the configured calendar"),
           query: z.string().optional().describe("Only events whose title/location/description contain this"),
           limit: z.number().int().min(1).max(500).optional(),
         },
@@ -95,7 +95,7 @@ export function buildPersonalDataTools(services: PersonalDataToolServices): Tool
         name: "create_calendar_event",
         category: "calendar",
         kind: "safe_write",
-        description: "Create an event in Edoardo's calendar (default calendar unless one is named). Without end it lasts 1 hour (or 1 day if all-day).",
+        description: "Create an event on Edoardo's configured calendar. Without end it lasts 1 hour (or 1 day if all-day).",
         shape: {
           title: z.string().min(1),
           start: z.string().min(1).describe(DATE_OR_DATETIME),

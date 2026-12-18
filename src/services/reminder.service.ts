@@ -1,13 +1,14 @@
 import { and, asc, desc, eq, inArray, isNotNull, lte, sql, type SQL } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
-import { chatExclusions, conversations, messages, projects, reminders, type ReminderRow } from "../db/schema.js";
+import { chatExclusions, conversations, messages, reminders, type ReminderRow } from "../db/schema.js";
+import { categoryKey, selectCategories } from "./categories.js";
 import { newId, nowIso } from "../utils/ids.js";
 import { senderLabel, type ChatMessage, type SenderContactService } from "./sender-contact.service.js";
 import type { ConversationService } from "./conversation.service.js";
 
 /**
  * Edoardo's reminders, i.e. his TODOs: a title, an optional due time (Toro pings on Telegram
- * when it is due), a task list, and where it came from. The Telegram board, the REST API and the
+ * when it is due), categories, and where it came from. The Telegram board, the REST API and the
  * MCP/brain tools all go through this service; every change is announced to listeners
  * (the board redraws, the CalDAV sync pushes it to the phone).
  */
@@ -28,7 +29,8 @@ export interface ReminderInput {
   dueAt?: string | null;
   notes?: string;
   recurrence?: ReminderRecurrence;
-  /** Task list slug; null/undefined = default list (or the project's list when projectId is set) */
+  categories?: string[];
+  /** Legacy primary category */
   listSlug?: string | null;
   projectId?: string | null;
   goalId?: string | null;
@@ -45,6 +47,7 @@ export interface ReminderPatch {
   dueAt?: string | null;
   notes?: string;
   recurrence?: ReminderRecurrence;
+  categories?: string[];
   listSlug?: string | null;
   projectId?: string | null;
 }
@@ -52,7 +55,8 @@ export interface ReminderPatch {
 export interface ReminderFilter {
   status?: ReminderStatusFilter;
   contactId?: string;
-  /** undefined = every list; null = the default list */
+  category?: string | null;
+  /** Legacy category filter */
   listSlug?: string | null;
   projectId?: string;
   /** Only reminders due before this ISO time (undated ones excluded) */
@@ -111,7 +115,7 @@ export function isOpenReminder(r: Pick<ReminderRow, "status">): boolean {
   return r.status === "pending" || r.status === "notified";
 }
 
-/** Slug of the task list that holds a project's reminders. */
+/** Legacy alias for a project's task category. */
 export function projectListSlug(projectSlug: string): string {
   return `project-${projectSlug}`;
 }
@@ -164,6 +168,7 @@ export function reminderInputFromPayload(payload: Record<string, unknown>): Remi
     notes: str(payload.notes) ?? "",
     dueAt: str(payload.dueAt),
     recurrence,
+    categories: Array.isArray(payload.categories) ? payload.categories.filter((s): s is string => typeof s === "string") : [],
     listSlug: str(payload.listSlug),
     projectId: str(payload.projectId),
     source: (str(payload.source) as ReminderSource | null) ?? "toro",
@@ -195,21 +200,15 @@ export class ReminderService {
     }
   }
 
-  /** A project's reminders live in its own list ("project-<slug>"), so the phone shows them apart. */
-  private resolveListAndProject(listSlug: string | null, projectId: string | null): {
-    listSlug: string | null;
-    projectId: string | null;
-  } {
-    const listProject = projectSlugOfList(listSlug);
-    if (listProject) {
-      const project = this.database.db.select().from(projects).where(eq(projects.slug, listProject)).get();
-      return { listSlug, projectId: project?.id ?? projectId };
+  private classification(input: ReminderPatch, current?: ReminderRow) {
+    if (input.categories !== undefined && (!Array.isArray(input.categories) || !input.categories.every((v) => typeof v === "string"))) {
+      throw new ReminderInputError("categories must be an array of strings");
     }
-    if (!listSlug && projectId) {
-      const project = this.database.db.select().from(projects).where(eq(projects.id, projectId)).get();
-      return { listSlug: project ? projectListSlug(project.slug) : null, projectId };
-    }
-    return { listSlug, projectId: listSlug ? null : projectId };
+    const { categories, slug, projectId } = selectCategories(this.database.sqlite, "task",
+      { categories: input.categories, slug: input.listSlug, projectId: input.projectId },
+      current && { categories: current.categories, slug: current.listSlug, projectId: current.projectId }
+    );
+    return { categories, listSlug: slug, projectId };
   }
 
   /** Resolve current names and manual corrections without editing tasks or triggering calendar sync.
@@ -264,7 +263,6 @@ export class ReminderService {
     const title = input.title.trim();
     if (!title) throw new ReminderInputError("A reminder needs a title");
     const ts = nowIso();
-    const { listSlug, projectId } = this.resolveListAndProject(input.listSlug ?? null, input.projectId ?? null);
     // A proposal can outlive its message (retention or ignoring a chat).
     const source = input.sourceMessageId && input.sourceConversationId
       ? this.database.sqlite.prepare(`
@@ -280,11 +278,10 @@ export class ReminderService {
       dueAt: normalizeDueAt(input.dueAt),
       status: "pending",
       recurrence: input.recurrence ?? "none",
-      listSlug,
+      ...this.classification(input),
       source: input.source ?? "me",
       sourceLabel: input.sourceLabel ?? null,
       goalId: input.goalId ?? null,
-      projectId,
       sourceConversationId: (input.sourceMessageId ? source?.id : input.sourceConversationId) ?? null,
       sourceMessageId: source?.messageId ?? null,
       contactId: input.contactId ?? null,
@@ -306,8 +303,9 @@ export class ReminderService {
     const status = filter.status ?? "all";
     if (status === "open") conditions.push(inArray(reminders.status, OPEN_STATUSES));
     else if (status !== "all") conditions.push(eq(reminders.status, status));
-    if (filter.listSlug === null) conditions.push(sql`${reminders.listSlug} IS NULL`);
-    else if (filter.listSlug !== undefined) conditions.push(eq(reminders.listSlug, filter.listSlug));
+    const category = filter.category !== undefined ? filter.category : projectSlugOfList(filter.listSlug) ?? filter.listSlug;
+    if (category === null || category === "") conditions.push(sql`json_array_length(${reminders.categories}) = 0`);
+    else if (category) conditions.push(sql`EXISTS (SELECT 1 FROM json_each(${reminders.categories}) WHERE category_key(value) = ${categoryKey(category)})`);
     if (filter.projectId) conditions.push(eq(reminders.projectId, filter.projectId));
     if (filter.contactId) conditions.push(sql`(${reminders.sourceConversationId} IS NOT NULL OR ${reminders.contactId} IS NOT NULL)`);
     if (filter.dueBefore) conditions.push(lte(reminders.dueAt, normalizeDueAt(filter.dueBefore)!));
@@ -326,7 +324,7 @@ export class ReminderService {
     // Apply the limit after matching current CardDAV names, including older DM reminders.
     return this.withSenders(ordered.all()).filter((r) =>
       (!filter.contactId || r.contactId === filter.contactId) &&
-      (!text || [r.title, r.notes, r.sourceLabel].some((s) => s?.toLowerCase().includes(text)))
+      (!text || [r.title, r.notes, r.sourceLabel, ...r.categories].some((s) => s?.toLowerCase().includes(text)))
     ).slice(0, limit);
   }
 
@@ -362,14 +360,8 @@ export class ReminderService {
     }
     if (patch.notes !== undefined) set.notes = patch.notes.trim();
     if (patch.recurrence !== undefined) set.recurrence = patch.recurrence;
-    if (patch.listSlug !== undefined || patch.projectId !== undefined) {
-      // Moving to a project's list makes it that project's, and the other way round
-      const resolved = this.resolveListAndProject(
-        patch.listSlug !== undefined ? patch.listSlug : patch.projectId !== undefined ? null : existing.listSlug,
-        patch.projectId !== undefined ? patch.projectId : patch.listSlug !== undefined ? null : existing.projectId
-      );
-      set.listSlug = resolved.listSlug;
-      set.projectId = resolved.projectId;
+    if (patch.categories !== undefined || patch.listSlug !== undefined || patch.projectId !== undefined) {
+      Object.assign(set, this.classification(patch, existing));
     }
     if (patch.dueAt !== undefined) {
       const dueAt = normalizeDueAt(patch.dueAt);
@@ -482,15 +474,15 @@ export class ReminderService {
     return this.reopen(id);
   }
 
-  /** Lists that hold open reminders, with counts (null = default list). */
-  listsInUse(): Array<{ listSlug: string | null; open: number }> {
-    const rows = this.database.db
-      .select({ listSlug: reminders.listSlug, open: sql<number>`count(*)` })
-      .from(reminders)
-      .where(inArray(reminders.status, OPEN_STATUSES))
-      .groupBy(reminders.listSlug)
-      .all();
-    return rows.map((r) => ({ listSlug: r.listSlug, open: Number(r.open) }));
+  /** Each open task is counted once in every category it belongs to. */
+  categoriesInUse(): Array<{ name: string | null; open: number }> {
+    return this.database.sqlite.prepare(`
+      SELECT min(j.value) AS name, count(*) AS open
+      FROM reminders r LEFT JOIN json_each(r.categories_json) j
+      WHERE r.status IN ('pending', 'notified')
+      GROUP BY CASE WHEN j.value IS NOT NULL THEN category_key(j.value) END
+      ORDER BY name COLLATE NOCASE
+    `).all() as Array<{ name: string | null; open: number }>;
   }
 
   /** Latest change time of any reminder: lets another process (stdio MCP) be noticed. */

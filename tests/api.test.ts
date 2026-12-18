@@ -114,6 +114,18 @@ describe("Local Fastify REST API", () => {
     expect(chatRes.statusCode).toBe(200);
     expect(chatRes.json().reply).toBe("Hello from Toro!");
 
+    const task = await app.inject({
+      method: "POST", url: "/api/reminders",
+      payload: { title: "Check", projectSlug: "demo", categories: ["#Casa", "casa", "Città"] },
+    });
+    expect(task.json().categories).toEqual(["Demo", "Casa", "Città"]);
+    const selected = await app.inject({ method: "GET", url: "/api/reminders?category=CITT%C3%80" });
+    expect(selected.json().map((r: { id: string }) => r.id)).toEqual([task.json().id]);
+    const edit = await app.inject({ method: "PATCH", url: "/api/reminders/" + task.json().id, payload: { categories: [] } });
+    expect(edit.json()).toMatchObject({ categories: [], projectId: null });
+    expect((await app.inject({ method: "GET", url: "/api/reminder-categories" })).json()).toEqual([{ name: null, open: 1 }]);
+    expect((await app.inject({ method: "POST", url: "/api/reminders", payload: { title: "Bad", categories: "Home" } })).statusCode).toBe(400);
+
     const chat = conversationService.getOrCreateConversation({ source: "whatsapp", externalId: "555@s.whatsapp.net" });
     const { message } = conversationService.appendMessage({ conversationId: chat.id, role: "member", senderName: "Anna", content: "Call me" });
     const fromChat = await app.inject({

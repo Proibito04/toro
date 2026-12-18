@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ReminderRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
+import { taggedTitle } from "../services/categories.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
@@ -40,12 +41,15 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
   const messageId = z.string().min(1).optional().describe("For a task from an incoming chat message, pass its Toro id (msg_...) to retain the sender and source.");
   const fromMessage = (id: string) => reminderSourceOfMessage(services.conversationService, id);
 
-  const listName = (slug: string | null) => reminderLists?.nameOf(slug) ?? slug ?? "Toro";
+  const titleFields = (args: { title: string; categories?: string[] }, ctx: ToolExecutionContext) =>
+    ctx.source === "brain" ? taggedTitle(args.title, args.categories) : { title: args.title, categories: args.categories };
+  const listName = (slug: string | null) => reminderLists?.nameOf(slug) ?? slug ?? "Senza categoria";
   const compact = (r: ReminderRow) => ({
     id: r.id,
     title: r.title,
     due: r.dueAt,
     status: r.status === "pending" || r.status === "notified" ? "open" : r.status === "cancelled" ? "deleted" : "done",
+    categories: r.categories,
     list: listName(r.listSlug),
     ...(r.notes ? { notes: r.notes } : {}),
     ...(r.recurrence !== "none" ? { recurrence: r.recurrence } : {}),
@@ -80,12 +84,13 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
         "List Edoardo's reminders, i.e. his TODOs (also on his phone's task app). Default: open ones, dated first by due time, then undated. In project mode, defaults to the active project.",
       shape: {
         status: z.enum(["open", "done", "deleted", "all"]).optional(),
-        list: z.string().optional().describe("List name or slug (see list_reminder_lists)"),
+        category: z.string().optional().describe("Exact category, case insensitive. Empty for uncategorized."),
+        list: z.string().optional().describe("Legacy alias for category"),
         project_slug: z.string().optional(),
         due_before: z.string().optional().describe("ISO-8601: only reminders due before this (e.g. end of today)"),
         dated: z.boolean().optional().describe("true = only with a date, false = only without"),
         contact_id: z.string().optional().describe("Only tasks from this sender's CardDAV contact, across platforms"),
-        query: z.string().optional().describe("Text in the title, notes or source, including sender names"),
+        query: z.string().optional().describe("Text in the title, notes, categories or source, including sender names"),
         limit: z.number().int().min(1).max(200).optional(),
       },
       execute: async (args, ctx) => {
@@ -95,6 +100,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
           status,
           contactId: args.contact_id,
           listSlug: await listSlugOf(args.list),
+          category: args.category,
           projectId: projectIdOf(args.project_slug, ctx) ?? undefined,
           dueBefore: args.due_before,
           dated: args.dated,
@@ -109,9 +115,9 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
       name: "list_reminder_lists",
       category: "second_brain",
       kind: "read",
-      description: "The lists Edoardo's reminders are organized in (default Toro, one per project, his own lists), with open counts.",
+      description: "Reminder categories with open counts. A task may have several categories on the same calendar.",
       shape: {},
-      execute: async () => (reminderLists ? reminderLists.lists() : reminderService.listsInUse()),
+      execute: async () => (reminderLists ? reminderLists.lists() : reminderService.categoriesInUse()),
     }),
 
     defineTool({
@@ -125,7 +131,8 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
         due_at: z.string().optional().describe(DUE),
         notes: z.string().optional(),
         recurrence: RECURRENCE.optional(),
-        list: z.string().optional().describe("List name/slug; a new name creates the list. Default: Toro (or the project's list)"),
+        categories: z.array(z.string()).optional().describe("All categories, including hashtags from the request. Use [] to clear."),
+        list: z.string().optional().describe("Legacy category alias"),
         project_slug: z.string().optional(),
         goal_id: z.string().optional(),
         source_message_id: messageId,
@@ -133,7 +140,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
       execute: async (args, ctx) =>
         compact(
           reminderService.create({
-            title: args.title,
+            ...titleFields(args, ctx),
             dueAt: args.due_at ?? null,
             notes: args.notes,
             recurrence: (args.recurrence as ReminderRecurrence | undefined) ?? "none",
@@ -157,7 +164,8 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
         due_at: z.string().optional().describe(DUE),
         notes: z.string().optional().describe("Why / where it comes from"),
         source_message_id: messageId,
-        list: z.string().optional(),
+        categories: z.array(z.string()).optional().describe("All categories, including hashtags from the request. Use [] to clear."),
+        list: z.string().optional().describe("Legacy category alias"),
         project_slug: z.string().optional(),
       },
       execute: async (args, ctx) => {
@@ -169,7 +177,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
           projectId,
           sourceConversationId: origin.sourceConversationId,
           payload: {
-            title: args.title,
+            ...titleFields(args, ctx),
             dueAt: args.due_at ?? null,
             notes: args.notes ?? "",
             listSlug: (await listSlugOf(args.list)) ?? null,
@@ -189,20 +197,23 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
       name: "update_reminder",
       category: "second_brain",
       kind: "safe_write",
-      description: "Change a reminder: title, due_at (null removes the date), notes, recurrence, list or project.",
+      description: "Change a reminder: title, due_at (null removes the date), notes, recurrence, categories or project.",
       shape: {
         reminder_id: z.string().min(1),
         title: z.string().optional(),
         due_at: z.string().nullable().optional().describe(DUE),
         notes: z.string().optional(),
         recurrence: RECURRENCE.optional(),
-        list: z.string().optional(),
+        categories: z.array(z.string()).optional().describe("All categories, including hashtags from the request. Use [] to clear."),
+        list: z.string().optional().describe("Legacy category alias"),
         project_slug: z.string().nullable().optional(),
       },
-      execute: async (args) =>
+      execute: async (args, ctx) =>
         compact(
           reminderService.update(args.reminder_id, {
-            title: args.title,
+            ...(ctx.source === "brain" && args.title?.includes("#")
+              ? taggedTitle(args.title, args.categories ?? reminderService.require(args.reminder_id).categories)
+              : { title: args.title, categories: args.categories }),
             dueAt: args.due_at,
             notes: args.notes,
             recurrence: args.recurrence as ReminderRecurrence | undefined,

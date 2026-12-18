@@ -32,6 +32,10 @@ import { SchedulerService } from "./services/scheduler.service.js";
 import { createPersonalDataServices } from "./services/personal-data.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
+import { NoteService } from "./services/note.service.js";
+import { NotebookCatalog } from "./services/notebooks.js";
+import { NoteSyncService } from "./services/note-sync.service.js";
+import { DavStorageWatcher } from "./services/dav/storage-watcher.js";
 import { createApiServer } from "./api/server.js";
 
 async function main() {
@@ -146,15 +150,23 @@ async function main() {
   let telegramBotServiceRef: TelegramBotService | null = null;
 
   const reminderService = memoryService.reminders;
-  const reminderLists = new ReminderListCatalog(reminderService, {
-    defaultSlug: config.CALDAV_REMINDER_LIST,
-    calendarService,
-  });
+  const reminderLists = new ReminderListCatalog(reminderService);
+  // One watch on Radicale's storage folder makes phone changes (tasks and notes) arrive within seconds
+  const davWatcher = calendarService && config.CALDAV_WATCH_DIR ? new DavStorageWatcher(config.CALDAV_WATCH_DIR, logger) : undefined;
   const reminderTaskSync = calendarService
     ? new ReminderTaskSyncService(database, reminderService, calendarService, logger, {
         intervalMs: config.CALDAV_SYNC_INTERVAL_MS,
-        defaultListSlug: config.CALDAV_REMINDER_LIST,
-        watchDir: config.CALDAV_WATCH_DIR,
+        watcher: davWatcher,
+      })
+    : undefined;
+
+  // Edoardo's notes, synced as VJOURNAL entries on the same calendar
+  const noteService = new NoteService(database);
+  const notebooks = new NotebookCatalog(noteService);
+  const noteSync = calendarService
+    ? new NoteSyncService(database, noteService, calendarService, logger, {
+        intervalMs: config.CALDAV_SYNC_INTERVAL_MS,
+        watcher: davWatcher,
       })
     : undefined;
 
@@ -175,6 +187,8 @@ async function main() {
     calendarService,
     contactService,
     reminderLists,
+    noteService,
+    notebooks,
     openProjectTopic: (project) =>
       telegramBotServiceRef
         ? telegramBotServiceRef.openProjectTopicForOwner(project)
@@ -277,6 +291,8 @@ async function main() {
     oauthService,
     jobTracker,
     reminderLists,
+    noteService,
+    notebooks,
   });
 
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
@@ -299,6 +315,7 @@ async function main() {
 
   scheduler.start();
   reminderTaskSync?.start();
+  noteSync?.start();
   // Monitored chats: resume windows left open by a restart, adopt messages queued by other processes
   triageService.start();
   attentionService.start();
@@ -310,6 +327,8 @@ async function main() {
     logger.info("Shutting down Toro...");
     scheduler.stop();
     reminderTaskSync?.stop();
+    noteSync?.stop();
+    davWatcher?.stop();
     triageService.stop();
     attentionService.stop();
     chatContextService.stop();

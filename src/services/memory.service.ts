@@ -250,7 +250,7 @@ export class MemoryService {
       lines.push("\n## Open Reminders (TODOs)");
       for (const r of pendingReminders) {
         const source = r.contactId && r.sourceLabel ? ` [${r.sourceLabel}]` : "";
-        lines.push(`- [${r.id}] ${r.dueAt ?? "no date"} — ${r.title}${source}${r.notes ? ` (${r.notes})` : ""}`);
+        lines.push(`- [${r.id}] ${r.dueAt ?? "no date"} — ${r.title}${r.categories.map((c) => ` #${c}`).join("")}${source}${r.notes ? ` (${r.notes})` : ""}`);
       }
     }
 
