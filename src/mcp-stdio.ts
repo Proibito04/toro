@@ -20,6 +20,7 @@ import { createPersonalDataServices } from "./services/personal-data.js";
 import { NoteService } from "./services/note.service.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NotebookCatalog } from "./services/notebooks.js";
+import { createGarminService } from "./services/garmin/garmin.service.js";
 
 async function main() {
   const config = loadConfig();
@@ -75,6 +76,8 @@ async function main() {
     reminderLists: new ReminderListCatalog(memoryService.reminders),
     noteService,
     notebooks,
+    // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
+    garminService: createGarminService(config, logger),
   });
 
   const mcpServer = createToroMcpServer({

@@ -32,10 +32,12 @@ import { defineTool, type ToolDefinition } from "./define.js";
 import { buildPersonalDataTools } from "./personal-data.tools.js";
 import { buildReminderTools } from "./reminder.tools.js";
 import { buildNoteTools } from "./note.tools.js";
+import { buildGarminTools } from "./garmin.tools.js";
 import type { CalendarService } from "../services/calendar.service.js";
 import type { ContactService } from "../services/contact.service.js";
 import type { NoteService } from "../services/note.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
+import type { GarminService } from "../services/garmin/garmin.service.js";
 
 export type { ToolDefinition } from "./define.js";
 
@@ -69,6 +71,8 @@ export interface ToolServices {
   noteService?: NoteService;
   /** Legacy notebook aliases for note categories */
   notebooks?: NotebookCatalog;
+  /** Garmin Connect Personal API; absent = GARMIN_PERSONAL_API_KEY not set (no garmin_ tools) */
+  garminService?: GarminService;
   openProjectTopic?: (project: ProjectRow) => Promise<{
     topicName: string;
     topicUrl: string | null;
@@ -1671,6 +1675,9 @@ export class ToolRegistry {
             codexService,
           })
         : []),
+
+      // ===================== GARMIN (Garmin Connect Personal API, MCP/API only for now) =====================
+      ...(this.services.garminService ? buildGarminTools({ garminService: this.services.garminService }) : []),
 
       defineTool({
         name: "list_goals",

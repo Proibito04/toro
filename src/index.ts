@@ -34,6 +34,7 @@ import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.j
 import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NoteService } from "./services/note.service.js";
 import { NotebookCatalog } from "./services/notebooks.js";
+import { createGarminService } from "./services/garmin/garmin.service.js";
 import { NoteSyncService } from "./services/note-sync.service.js";
 import { DavStorageWatcher } from "./services/dav/storage-watcher.js";
 import { createApiServer } from "./api/server.js";
@@ -189,6 +190,8 @@ async function main() {
     reminderLists,
     noteService,
     notebooks,
+    // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
+    garminService: createGarminService(config, logger),
     openProjectTopic: (project) =>
       telegramBotServiceRef
         ? telegramBotServiceRef.openProjectTopicForOwner(project)

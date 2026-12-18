@@ -98,6 +98,16 @@ const envSchema = z.object({
   // Radicale storage folder on this machine: watching it makes phone changes arrive within seconds
   CALDAV_WATCH_DIR: emptyToUndefined(z.string().optional()),
 
+  // Garmin Connect Personal API key (https://connect.garmin.com/app/settings/personalApiToken); empty = off
+  GARMIN_PERSONAL_API_KEY: emptyToUndefined(z.string().optional()),
+  // Garmin's China region is https://personal.connectapi.garmin.cn
+  GARMIN_API_BASE_URL: emptyToUndefined(z.string().url().optional()).default("https://personal.connectapi.garmin.com"),
+  GARMIN_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30000),
+  // Parallel requests to Garmin: low keeps the Pi and Garmin's (undocumented) rate limits happy
+  GARMIN_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(3),
+  // In-memory cache of Garmin responses (health data is never written to disk); 0 disables it
+  GARMIN_CACHE_MAX_MB: z.coerce.number().min(0).max(512).default(24),
+
   // Messages (and chats left without messages) older than this are deleted
   RETENTION_DAYS: z.coerce.number().int().min(1).default(90),
   REMINDER_POLL_INTERVAL_MS: z.coerce.number().int().min(5000).default(30000),

@@ -174,6 +174,21 @@ By default the originals remain on Radicale. If you also want to remove the sour
 
 **Integration tests.** Use a throwaway Radicale with `[auth] type = none` bound to loopback. Run `TORO_TEST_CALDAV_URL=http://127.0.0.1:5299 npm test`. Only the test fixtures provision calendars.
 
+### Garmin Connect (MCP tools)
+
+Set `GARMIN_PERSONAL_API_KEY` in `.env` with a key from [Garmin Connect → Personal API token](https://connect.garmin.com/app/settings/personalApiToken) and restart Toro. Toro uses Garmin's official read-only Personal API. It turns the key into 24-hour bearer tokens automatically, renews them before they expire or when Garmin rejects one, and shares them between the daemon and `npm run mcp` through `data/garmin-token.json` (mode 0600). When a key expires, the tools say so and link to the page where you create a new one. Without a key, no `garmin_` tool is registered.
+
+The 27 `garmin_` tools are available over MCP (stdio and `/mcp`) and `POST /api/tools/<name>`. They are hidden from the Telegram brain for now.
+
+- **Health and wellness**: `garmin_get_day`, `garmin_get_daily_summary`, `garmin_get_recovery`, `garmin_get_sleep`, `garmin_get_hrv`, `garmin_get_heart_rate` (intraday), `garmin_get_body_battery`, `garmin_get_spo2`, `garmin_get_body_composition`, `garmin_get_nutrition`, `garmin_get_fitness_metrics` (VO2 max, Fitness Age), `garmin_get_wellness_activities`, `garmin_get_menstrual_cycle`
+- **Activities and training**: `garmin_list_activities` (filters and pagination), `garmin_get_activity` (laps, splits, HR zones, planned workout and recording device from the FIT file), `garmin_get_activity_track` (GPS polyline or points), `garmin_get_activity_series`, `garmin_get_training_summary` (weekly/monthly volume and acute/chronic load), `garmin_get_personal_records`, `garmin_export_activity_file` (saves the original file to `data/garmin-exports/`)
+- **History and trends**: `garmin_get_metric_series` (44 daily metrics by day/week/month/year with trends), `garmin_compare_periods`
+- **Account**: `garmin_status`, `garmin_get_profile` (settings and HR zones), `garmin_list_devices` (devices such as the Forerunner 255 and CIRQA band, inferred from recorded data, plus last sync), `garmin_list_activity_types`, and `garmin_api_get` for raw access to any documented Personal API path
+
+Dates accept `YYYY-MM-DD`, `today`/`yesterday` (or `oggi`/`ieri`), relative forms like `-7d` or `2 weeks ago`, and presets like `this_week` or `last_month`. Days are calendar days in your Garmin profile's time zone. Sleep and HRV are filed under the morning you woke up. Long ranges are split into the windows Garmin accepts. Each answer starts with `meta`, which gives the time zone, the range, when the data was fetched and any notes. Units are part of each key name (`_km`, `_bpm`, `_min`). An absent key means Garmin recorded nothing, while `0` is a real zero.
+
+Responses are cached in memory only, for 3 minutes for today's data and up to 6 hours for older days; pass `refresh: true` to bypass the cache. Requests are limited to `GARMIN_MAX_CONCURRENCY` in parallel, retried on 429/5xx and they respect `Retry-After`. A Garmin failure only affects the `garmin_` tool that was called. The Personal API has no write endpoints and offers no device list, battery level, training status or readiness. `garmin_status` lists every gap.
+
 ### 4. Aggregate external MCP servers (MCP Hub)
 Add any external Stdio or HTTP MCP servers to `mcp-servers.json` (see `mcp-servers.example.json`) or via CLI:
 
