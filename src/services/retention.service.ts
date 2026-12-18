@@ -1,6 +1,7 @@
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { Logger } from "../utils/logger.js";
+import { pruneSenderPhones } from "./sender-contact.service.js";
 
 const RUN_EVERY_MS = 6 * 3600_000;
 
@@ -52,6 +53,7 @@ export class RetentionService {
     try {
       const result = sql.transaction((): RetentionResult => {
         const messages = sql.prepare(`DELETE FROM messages WHERE sent_at < ?`).run(cutoff).changes;
+        pruneSenderPhones(this.database);
         const conversations = sql
           .prepare(
             `DELETE FROM conversations

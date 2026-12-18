@@ -2,10 +2,13 @@ import type { Context, InlineKeyboard } from "grammy";
 import type { PendingActionRow, ProjectRow, ReminderRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexService } from "../services/codex.service.js";
+import type { ConversationService } from "../services/conversation.service.js";
+import { senderLabel } from "../services/sender-contact.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import { parseQuickReminder } from "../services/reminder-time.js";
 import {
   isOpenReminder,
+  reminderInputFromPayload,
   projectListSlug,
   REMINDER_RECURRENCES,
   type ReminderRecurrence,
@@ -94,6 +97,7 @@ export class ReminderBoardController {
   constructor(
     private readonly deps: {
       reminderService: ReminderService;
+      conversationService?: ConversationService;
       reminderLists: ReminderListCatalog;
       approvalService: ApprovalService;
       codexService: CodexService;
@@ -166,11 +170,13 @@ export class ReminderBoardController {
 
   private proposalOf(action: PendingActionRow): BoardProposal {
     const p = JSON.parse(action.payloadJson) as Record<string, unknown>;
+    const input = reminderInputFromPayload(p);
     return {
       id: action.id,
       title: String(p.title ?? "TODO"),
       dueAt: typeof p.dueAt === "string" && p.dueAt ? p.dueAt : null,
       sourceLabel: typeof p.sourceLabel === "string" ? p.sourceLabel : null,
+      sourceMessageId: input.sourceMessageId,
       notes: typeof p.notes === "string" ? p.notes : "",
     };
   }
@@ -506,7 +512,20 @@ export class ReminderBoardController {
     const toast = (text?: string) => ctx.answerCallbackQuery(text ? { text: text.slice(0, 180) } : undefined).catch(() => undefined);
 
     try {
-      if (prefix === "rb") await this.onBoardButton(chatId, messageId, threadId, act ?? "", id, toast);
+      if (act === "msg" && (prefix === "ri" || prefix === "rp")) {
+        const action = prefix === "rp" ? this.deps.approvalService.getAction(id) : null;
+        const origin = prefix === "ri" ? this.deps.reminderService.get(id)
+          : action?.actionType === "create_reminder" ? reminderInputFromPayload(JSON.parse(action.payloadJson)) : null;
+        const message = origin?.sourceMessageId && this.deps.conversationService?.getMessage(origin.sourceMessageId);
+        if (!message || message.role !== "member" || message.conversationId !== origin?.sourceConversationId) {
+          await toast("The original message is no longer available.");
+        } else {
+          const who = senderLabel(message)?.slice(0, 60) || "Message";
+          const preview = `${who} · ${formatDue(message.sentAt, this.now())}\n${message.content}`;
+          const text = preview.length > 200 ? `${preview.slice(0, 199)}…` : preview;
+          await ctx.answerCallbackQuery({ text, show_alert: true });
+        }
+      } else if (prefix === "rb") await this.onBoardButton(chatId, messageId, threadId, act ?? "", id, toast);
       else if (prefix === "ri") await this.onReminderButton(chatId, messageId, threadId, act ?? "", id ?? "", arg, toast);
       else await this.onProposalButton(chatId, messageId, threadId, act ?? "", id ?? "", arg, toast);
     } catch (err) {

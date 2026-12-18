@@ -41,6 +41,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS messages_conv_ext_msg_idx
   ON messages (conversation_id, external_msg_id)
   WHERE external_msg_id IS NOT NULL;
 
+-- A sender can appear in both DMs and groups. Store only a lookup key for
+-- visible phone numbers and the owner's explicit CardDAV choices.
+CREATE TABLE IF NOT EXISTS sender_contacts (
+  source TEXT NOT NULL,
+  sender_id TEXT NOT NULL,
+  phone_key TEXT,
+  mode TEXT NOT NULL DEFAULT 'auto' CHECK(mode IN ('auto', 'manual', 'off')),
+  contact_id TEXT,
+  PRIMARY KEY (source, sender_id)
+);
+
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
@@ -470,6 +481,16 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   migrateRemindersTable(sqlite);
 
   // Additive column migrations for existing local databases
+  const reminderCols = new Set(
+    (sqlite.prepare("PRAGMA table_info(reminders)").all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!reminderCols.has("source_message_id")) {
+    sqlite.exec("ALTER TABLE reminders ADD COLUMN source_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL");
+  }
+  if (!reminderCols.has("contact_id")) {
+    sqlite.exec("ALTER TABLE reminders ADD COLUMN contact_id TEXT");
+  }
+
   const emailCols = sqlite.prepare(`PRAGMA table_info(email_accounts)`).all() as Array<{
     name: string;
   }>;

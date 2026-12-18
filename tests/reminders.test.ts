@@ -191,6 +191,7 @@ describe("Reminders board (Telegram, no AI)", () => {
     };
     const board = new ReminderBoardController({
       reminderService: memory.reminders,
+      conversationService: conv,
       reminderLists: lists,
       approvalService: approvals,
       codexService: codex,
@@ -209,8 +210,37 @@ describe("Reminders board (Telegram, no AI)", () => {
       expect(await board.handleCallback(ctx, 7)).toBe(true);
       return answer;
     };
-    return { memory, approvals, board, sent, edits, port, tap, pinned: () => pinned };
+    return { conv, codex, memory, approvals, board, sent, edits, port, tap, pinned: () => pinned };
   }
+
+  it("previews only the stored source message on proposals and due cards and handles expired originals", async () => {
+    const t = setup();
+    const chat = t.conv.getOrCreateConversation({ source: "telegram_user", externalId: "123" });
+    const { message } = t.conv.appendMessage({ conversationId: chat.id, role: "member", senderName: "Vale", content: "Call me at noon" });
+    const action = t.approvals.createPendingAction({
+      actionType: "create_reminder", previewText: "Call",
+      payload: {
+        title: "Call", source: "telegram", sourceLabel: "Telegram · Valentina & Co", contactId: "/v.vcf",
+        sourceConversationId: chat.id, sourceMessageId: message.id,
+      },
+    });
+    await t.board.sendProposalCard(action);
+    const proposal = t.sent.at(-1)!;
+    expect(proposal.html).toContain("Valentina &amp; Co");
+    const preview = await t.tap(proposal.messageId, `rp:msg:${action.id}`);
+    expect(preview).toHaveBeenCalledWith({ show_alert: true, text: expect.stringContaining(message.content) });
+    expect(t.memory.reminders.list()).toHaveLength(0);
+    await t.tap(proposal.messageId, `rp:ok:${action.id}`);
+    const r = t.memory.reminders.list()[0];
+    await t.board.sendDueCard(r);
+    const card = t.sent.at(-1)!;
+    expect(card.html).not.toContain(message.content);
+    expect(card.html).toContain("Valentina &amp; Co");
+    expect(JSON.stringify(card.keyboard)).toContain(`ri:msg:${r.id}`);
+    expect(await t.tap(card.messageId, `ri:msg:${r.id}`)).toHaveBeenCalledWith({ show_alert: true, text: expect.stringContaining(message.content) });
+    t.conv.clearConversationMessages(chat.id);
+    expect(await t.tap(card.messageId, `ri:msg:${r.id}`)).toHaveBeenCalledWith({ text: expect.stringContaining("no longer available") });
+  });
 
   it("adds a written TODO, posts and pins the board, and acts on buttons in place", async () => {
     const t = setup();
@@ -329,6 +359,8 @@ describe("board view", () => {
       listSlug: null,
       source: "me",
       sourceLabel: null,
+      contactId: null,
+      sourceMessageId: null,
       projectId: null,
       goalId: null,
       sourceConversationId: null,

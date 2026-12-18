@@ -18,6 +18,7 @@ import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
+import type { SenderContact } from "./sender-contact.service.js";
 
 export interface WhatsAppChatSummary {
   externalId: string; // JID, e.g. 120363...@g.us or 39333...@s.whatsapp.net
@@ -34,6 +35,7 @@ export interface ReadWhatsAppChatResult {
     id: string;
     externalMsgId: string | null;
     senderName: string | null;
+    contact?: SenderContact;
     role: string;
     content: string;
     sentAt: string;
@@ -313,6 +315,7 @@ export class WhatsAppService {
         id: m.id,
         externalMsgId: m.externalMsgId,
         senderName: m.senderName,
+        ...(m.contact ? { contact: m.contact } : {}),
         role: m.role,
         content: m.content,
         sentAt: m.sentAt,
@@ -382,7 +385,7 @@ export class WhatsAppService {
 
     const isGroup = Boolean(isJidGroup(jid));
     const fromMe = Boolean(msg.key.fromMe);
-    const senderJid = msg.key.participant || jid;
+    const senderJid = isGroup ? msg.key.participant || msg.key.participantAlt || jid : jid;
     const senderName = fromMe
       ? "Me"
       : msg.pushName || this.contactNameCache.get(senderJid) || jidToFallbackTitle(senderJid);
@@ -433,6 +436,11 @@ export class WhatsAppService {
       ...(mentionsMe ? { metadata: { mentionsMe: true } } : {}),
     });
 
+    if (!fromMe && this.conversationService.senderContacts && senderJid.endsWith("@lid")) {
+      const alternate = isGroup ? msg.key.participantAlt : msg.key.remoteJidAlt;
+      if (alternate?.endsWith("@s.whatsapp.net")) this.observeLid(senderJid, alternate);
+      else if (inserted && this.sock) void this.resolveLids(this.sock, [senderJid]);
+    }
     if (!inserted) return false;
 
     const monitored = this.conversationService
@@ -465,6 +473,26 @@ export class WhatsAppService {
     return true;
   }
 
+  private observeLid(lid: string, phoneJid: string): void {
+    const number = /^(\d+)(?::\d+)?@s\.whatsapp\.net$/.exec(phoneJid)?.[1];
+    if (number) {
+      this.conversationService.senderContacts?.observePhone("whatsapp", { role: "member", senderId: lid }, number);
+    }
+  }
+
+  private async resolveLids(sock: WASocket, lids: string[]): Promise<void> {
+    try {
+      // Local reverse lookups only. Do not query WhatsApp for anyone's number.
+      for (let i = 0; i < lids.length; i += 100) {
+        const pairs = await sock.signalRepository.lidMapping.getPNsForLIDs(lids.slice(i, i + 100));
+        if (this.sock !== sock || this.stopping) return;
+        for (const pair of pairs ?? []) this.observeLid(pair.lid, pair.pn);
+      }
+    } catch {
+      this.logger.debug("WhatsApp sender numbers unavailable. Keeping existing names.");
+    }
+  }
+
   private async connectSocket(): Promise<void> {
     fs.mkdirSync(this.config.resolvedWhatsAppAuthDir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(this.config.resolvedWhatsAppAuthDir);
@@ -486,6 +514,8 @@ export class WhatsAppService {
       if (update.connection === "open") {
         this.connected = true;
         this.setSelfJids([sock.user?.id, sock.user?.lid, sock.user?.phoneNumber]);
+        const contacts = this.conversationService.senderContacts;
+        if (contacts) void this.resolveLids(sock, contacts.whatsappLids());
         this.logger.info("Connected to personal WhatsApp account (Baileys Linked Device)");
         void this.refreshGroupMetadata(sock).catch((err) => {
           this.logger.debug({ err }, "Could not refresh WhatsApp group metadata");

@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CalendarService, EventItem } from "../services/calendar.service.js";
 import type { ContactItem, ContactService } from "../services/contact.service.js";
+import type { ConversationService } from "../services/conversation.service.js";
 import type { SimpleRecurrence } from "../services/dav/icalendar.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
@@ -12,6 +13,7 @@ import { defineTool, type ToolDefinition } from "./define.js";
  */
 
 export interface PersonalDataToolServices {
+  conversationService?: ConversationService;
   calendarService?: CalendarService;
   contactService?: ContactService;
   approvalService: ApprovalService;
@@ -55,7 +57,7 @@ const CONTACT_VALUES = z
   .optional();
 
 export function buildPersonalDataTools(services: PersonalDataToolServices): ToolDefinition[] {
-  const { calendarService, contactService, approvalService } = services;
+  const { calendarService, contactService, approvalService, conversationService } = services;
   const tools: ToolDefinition[] = [];
 
   if (calendarService) {
@@ -167,6 +169,46 @@ export function buildPersonalDataTools(services: PersonalDataToolServices): Tool
         },
       })
     );
+  }
+
+  const senders = conversationService?.senderContacts;
+  if (senders && conversationService) {
+    tools.push(defineTool({
+      name: "get_contact_messages",
+      category: "contacts",
+      kind: "read",
+      description:
+        "Recent incoming messages from one saved contact across Telegram and WhatsApp DMs and groups. Each result identifies the original chat. Use list_reminders with the same contact_id for related tasks.",
+      shape: {
+        contact_id: z.string().min(1).describe("Exact contact id from search_contacts"),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      execute: async (args) => {
+        if (!senders.ready) await senders.refresh();
+        return conversationService.getRecentMessagesAcrossAll(args.limit ?? 20, args.contact_id);
+      },
+    }));
+
+    tools.push(defineTool({
+      name: "set_sender_contact",
+      category: "contacts",
+      kind: "safe_write",
+      description:
+        "Only on Edoardo's request, associate a WhatsApp or Telegram sender with a CardDAV contact in every chat on that platform. Read the specific incoming message and search_contacts first. If either is ambiguous, ask Edoardo. Never match by display name alone.",
+      shape: {
+        message_id: z.string().min(1).describe("Toro message ID from read_whatsapp_chat, read_telegram_chat or search_conversations"),
+        mode: z.enum(["manual", "off", "auto"]).describe("manual links the sender, off unlinks and prevents matching, auto restores phone matching"),
+        contact_id: z.string().min(1).optional().describe("Required for manual mode, from search_contacts"),
+      },
+      execute: async (args) => {
+        if (args.mode === "manual") await senders.refresh();
+        const message = conversationService.getMessage(args.message_id);
+        const chat = message && conversationService.getConversationById(message.conversationId);
+        if (!message || !chat) throw new Error("Message unavailable. Choose a stored incoming message.");
+        const contact = senders.setLink(chat.source, message, args.mode, args.contact_id);
+        return { mode: args.mode, source: chat.source, sender: message.senderName, contact: contact ?? null };
+      },
+    }));
   }
 
   if (contactService) {

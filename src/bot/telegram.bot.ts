@@ -9,6 +9,7 @@ import type { ApprovalService } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
+import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
 import type { MemoryService } from "../services/memory.service.js";
 import {
@@ -422,6 +423,7 @@ export class TelegramBotService {
     const boardKey = (chatId: number | string) => `telegram_reminder_board:${chatId}`;
     return new ReminderBoardController({
       reminderService,
+      conversationService: this.deps.conversationService,
       reminderLists,
       approvalService: this.deps.approvalService,
       codexService: this.deps.codexService,
@@ -1074,7 +1076,11 @@ export class TelegramBotService {
 
   async sendTriageNotification(notification: TriageNotification): Promise<void> {
     const reply = notification.replyMessage;
-    const header = `**${reply?.senderName ?? "Someone"}** needs your answer in "${notification.conversation.title}" [${notification.project.slug}]`;
+    const who = reply && senderLabel(reply);
+    const where = notification.conversation.chatType === "dm" && reply?.contact
+      ? (notification.conversation.source === "whatsapp" ? " on WhatsApp" : " on Telegram")
+      : ` in "${notification.conversation.title}"`;
+    const header = `**${who ?? "Someone"}** needs your answer${where} [${notification.project.slug}]`;
     const lines = [header, "", notification.summary];
     if (reply) {
       lines.push("", quoteLines(reply.content));
@@ -1480,7 +1486,8 @@ export class TelegramBotService {
       if (n.alerts.length === 0) return;
     }
     const isDm = n.conversation.chatType === "dm";
-    const chat = `**${n.conversation.title}**`;
+    const dmSender = isDm && n.alerts[0]?.message.contact ? senderLabel(n.alerts[0].message) : null;
+    const chat = `**${dmSender ?? n.conversation.title}**`;
     const anyNeedsReply = n.alerts.some((a) => a.needsReply);
     const mixed = anyNeedsReply && !n.alerts.every((a) => a.needsReply);
     let header: string;
@@ -1492,7 +1499,7 @@ export class TelegramBotService {
       const label = mixed ? (a.needsReply ? "*Needs your answer:* " : "*FYI:* ") : "";
       const content = clipText(a.message.content, 600);
       // In a DM the sender is the chat itself: no need to repeat the name in the quote.
-      const quoted = isDm ? content : `**${a.message.senderName ?? "?"}:** ${content}`;
+      const quoted = isDm ? content : `**${senderLabel(a.message) ?? "?"}:** ${content}`;
       lines.push("", `${label}${a.text}`, quoteLines(quoted));
     }
     if (board && n.actions.length > 0) {
@@ -1584,6 +1591,7 @@ export class TelegramBotService {
     }
     const text = [
       `Reminder due: ${reminder.title}`,
+      ...(reminder.sourceLabel ? [`🔗 ${reminder.sourceLabel}`] : []),
       ...(reminder.notes ? [`Notes: ${reminder.notes}`] : []),
       `Scheduled: ${reminder.dueAt ?? "no date"}`,
     ].join("\n");

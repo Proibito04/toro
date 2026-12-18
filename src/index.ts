@@ -3,6 +3,7 @@ import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
 import { CodexCliProvider } from "./providers/codex-cli-provider.js";
 import { ConversationService } from "./services/conversation.service.js";
+import { SenderContactService } from "./services/sender-contact.service.js";
 import { MemoryService } from "./services/memory.service.js";
 import { ApprovalService } from "./services/approval.service.js";
 import { EmailService } from "./services/email.service.js";
@@ -40,9 +41,12 @@ async function main() {
 
   const jobTracker = new JobTrackerService();
   const aiProvider = new CodexCliProvider(config, logger);
-  const conversationService = new ConversationService(database);
-  const memoryService = new MemoryService(database);
   const approvalService = new ApprovalService(database);
+  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
+  const senderContacts = contactService && new SenderContactService(database, contactService, logger);
+  senderContacts?.start();
+  const conversationService = new ConversationService(database, senderContacts);
+  const memoryService = new MemoryService(database, senderContacts);
   const emailService = new EmailService(database, approvalService, logger);
   const codexService = new CodexService(database, conversationService, config, logger, jobTracker);
   const triageService = new TriageService(
@@ -141,8 +145,6 @@ async function main() {
 
   let telegramBotServiceRef: TelegramBotService | null = null;
 
-  // Calendar, tasks and contacts on the CalDAV/CardDAV server (when CALDAV_* is set)
-  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
   const reminderService = memoryService.reminders;
   const reminderLists = new ReminderListCatalog(reminderService, {
     defaultSlug: config.CALDAV_REMINDER_LIST,
@@ -304,6 +306,7 @@ async function main() {
   retentionService.start();
 
   const shutdown = async () => {
+    senderContacts?.stop();
     logger.info("Shutting down Toro...");
     scheduler.stop();
     reminderTaskSync?.stop();

@@ -114,6 +114,19 @@ describe("Local Fastify REST API", () => {
     expect(chatRes.statusCode).toBe(200);
     expect(chatRes.json().reply).toBe("Hello from Toro!");
 
+    const chat = conversationService.getOrCreateConversation({ source: "whatsapp", externalId: "555@s.whatsapp.net" });
+    const { message } = conversationService.appendMessage({ conversationId: chat.id, role: "member", senderName: "Anna", content: "Call me" });
+    const fromChat = await app.inject({
+      method: "POST", url: "/api/reminders", payload: { title: "Phone Anna", sourceMessageId: message.id, contactId: "fake" },
+    });
+    expect(fromChat.json()).toMatchObject({
+      sourceMessageId: message.id, sourceConversationId: chat.id, sourceLabel: "WhatsApp · Anna", contactId: null,
+    });
+    const missing = await app.inject({
+      method: "POST", url: "/api/reminders", payload: { title: "Call", sourceMessageId: "missing" },
+    });
+    expect(missing.statusCode).toBe(400);
+
     // Smoke test Streamable HTTP /mcp initialize handshake
     const mcpRes = await app.inject({
       method: "POST",

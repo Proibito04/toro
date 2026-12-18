@@ -15,6 +15,7 @@ import {
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso } from "../utils/ids.js";
+import { pruneSenderPhones, trackedSenders, type ChatMessage, type SenderContact, type SenderContactService } from "./sender-contact.service.js";
 
 export type ConversationSource =
   | "telegram_user"
@@ -52,6 +53,7 @@ export interface ConversationSearchHit {
   conversationTitle: string;
   source: string;
   senderName: string | null;
+  contact?: SenderContact;
   role: string;
   content: string;
   sentAt: string;
@@ -71,7 +73,10 @@ export interface ProjectLinkWithDetails {
 export class ConversationService {
   private onProjectLinked: ((projectId: string) => void) | null = null;
 
-  constructor(private readonly database: ToroDatabase) {}
+  constructor(
+    private readonly database: ToroDatabase,
+    readonly senderContacts?: SenderContactService
+  ) {}
 
   /** Registers a hook invoked whenever a chat is linked to a project. */
   setOnProjectLinked(fn: (projectId: string) => void): void {
@@ -221,7 +226,33 @@ export class ConversationService {
     return { message: row, inserted: true };
   }
 
-  getMessages(conversationId: string, limit: number = 30): MessageRow[] {
+  /** Resolve at read time so a manual link also works for earlier messages and queued windows. */
+  withContacts(source: string, rows: MessageRow[]): ChatMessage[] {
+    const directory = this.senderContacts;
+    if (!directory || (source !== "whatsapp" && source !== "telegram_user")) return rows;
+    const senders = new Map<string, SenderContact | undefined>();
+    return rows.map((row) => {
+      if (row.role !== "member" || !row.senderId) return row;
+      if (!senders.has(row.senderId)) senders.set(row.senderId, directory.resolve(source, row));
+      const contact = senders.get(row.senderId);
+      return contact ? { ...row, contact } : row;
+    });
+  }
+
+  directContact(chat: ConversationRow): SenderContact | undefined {
+    if (!this.senderContacts || chat.chatType !== "dm" || this.isExcluded(chat.source, chat.externalId)) return;
+    return this.senderContacts.resolve(chat.source, { role: "member", senderId: chat.externalId });
+  }
+
+  getMessage(id: string): ChatMessage | null {
+    const row = this.database.db.select().from(messages).where(eq(messages.id, id)).get();
+    if (!row) return null;
+    const conversation = this.getConversationById(row.conversationId);
+    if (!conversation || this.isExcluded(conversation.source, conversation.externalId)) return null;
+    return this.withContacts(conversation.source, [row])[0];
+  }
+
+  getMessages(conversationId: string, limit: number = 30): ChatMessage[] {
     const rows = this.database.db
       .select()
       .from(messages)
@@ -229,7 +260,10 @@ export class ConversationService {
       .orderBy(desc(messages.sentAt), desc(messages.createdAt))
       .limit(limit)
       .all();
-    return rows.reverse();
+    rows.reverse();
+    return this.senderContacts
+      ? this.withContacts(this.getConversationById(conversationId)?.source ?? "", rows)
+      : rows;
   }
 
   /** Deletes stored messages for one conversation (FTS synced by trigger) without touching the chat itself. */
@@ -239,6 +273,7 @@ export class ConversationService {
       .where(eq(messages.conversationId, conversationId))
       .run();
     if (res.changes > 0) {
+      pruneSenderPhones(this.database);
       this.database.db
         .update(conversations)
         .set({ summary: null, summaryUntil: null, summaryUpdatedAt: null, updatedAt: nowIso() })
@@ -392,23 +427,45 @@ export class ConversationService {
     return row;
   }
 
-  getRecentMessagesAcrossAll(limit: number = 30): ConversationSearchHit[] {
+  private searchHits(rows: unknown[]): ConversationSearchHit[] {
+    return (rows as Array<ConversationSearchHit & { senderId: string | null }>).map(({ senderId, ...hit }) => {
+      const contact = this.senderContacts?.resolve(hit.source, { senderId, role: hit.role });
+      return contact ? { ...hit, contact } : hit;
+    });
+  }
+
+  getRecentMessagesAcrossAll(limit: number = 30, contactId?: string): ConversationSearchHit[] {
+    // Resolve each distinct sender once, before applying the limit, so a busy
+    // unrelated group cannot push a contact's messages out of the results.
+    const params: (string | number)[] = [];
+    if (contactId) {
+      if (!this.senderContacts) return [];
+      const matches = trackedSenders(this.database).filter(({ source, senderId }) =>
+        this.senderContacts?.resolve(source, { role: "member", senderId })?.id === contactId
+      );
+      if (!matches.length) return [];
+      params.push(JSON.stringify(matches));
+    }
     const stmt = this.database.sqlite.prepare(`
       SELECT
         m.id AS messageId,
         m.conversation_id AS conversationId,
         c.title AS conversationTitle,
         c.source AS source,
+        m.sender_id AS senderId,
         m.sender_name AS senderName,
         m.role AS role,
         m.content AS content,
         m.sent_at AS sentAt
       FROM messages m
       JOIN conversations c ON c.id = m.conversation_id
+      ${contactId ? `WHERE m.role = 'member' AND (c.source, m.sender_id) IN (
+        SELECT json_extract(value, '$.source'), json_extract(value, '$.senderId') FROM json_each(?)
+      ) AND NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)` : ""}
       ORDER BY m.sent_at DESC, m.created_at DESC
       LIMIT ?
     `);
-    return stmt.all(limit) as ConversationSearchHit[];
+    return this.searchHits(stmt.all(...params, limit));
   }
 
   searchConversations(
@@ -438,6 +495,7 @@ export class ConversationService {
           m.conversation_id AS conversationId,
           c.title AS conversationTitle,
           c.source AS source,
+          m.sender_id AS senderId,
           m.sender_name AS senderName,
           m.role AS role,
           m.content AS content,
@@ -449,7 +507,7 @@ export class ConversationService {
         ORDER BY bm25(messages_fts), m.sent_at DESC
         LIMIT ?
       `;
-      return this.database.sqlite.prepare(sql).all(...params) as ConversationSearchHit[];
+      return this.searchHits(this.database.sqlite.prepare(sql).all(...params));
     };
 
     const hits = runQuery(ftsQuery);

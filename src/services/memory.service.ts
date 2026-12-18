@@ -10,6 +10,7 @@ import {
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { ReminderService } from "./reminder.service.js";
+import type { SenderContactService } from "./sender-contact.service.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 
 export type MemoryCategory = "fact" | "preference" | "context" | "decision" | "person" | "project";
@@ -32,8 +33,8 @@ export class MemoryService {
   /** Edoardo's TODOs: the dedicated reminder service (one instance per database handle) */
   readonly reminders: ReminderService;
 
-  constructor(private readonly database: ToroDatabase) {
-    this.reminders = new ReminderService(database);
+  constructor(private readonly database: ToroDatabase, senders?: SenderContactService) {
+    this.reminders = new ReminderService(database, senders);
   }
 
   // ---- Memories ----
@@ -248,7 +249,8 @@ export class MemoryService {
     if (pendingReminders.length > 0) {
       lines.push("\n## Open Reminders (TODOs)");
       for (const r of pendingReminders) {
-        lines.push(`- [${r.id}] ${r.dueAt ?? "no date"} — ${r.title}${r.notes ? ` (${r.notes})` : ""}`);
+        const source = r.contactId && r.sourceLabel ? ` [${r.sourceLabel}]` : "";
+        lines.push(`- [${r.id}] ${r.dueAt ?? "no date"} — ${r.title}${source}${r.notes ? ` (${r.notes})` : ""}`);
       }
     }
 

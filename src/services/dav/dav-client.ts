@@ -278,7 +278,11 @@ export class DavClient {
       `<card:addressbook-query xmlns:d="${NS.dav}" xmlns:card="${NS.carddav}">` +
       `<d:prop><d:getetag/><card:address-data/></d:prop>` +
       `</card:addressbook-query>`;
-    const res = await this.request("REPORT", collectionHref, { body, headers: { Depth: "1" } });
+    // Node 22's fetch can abort the process in Parser.finish when Radicale
+    // closes a large compressed response while the decompressor is paused.
+    const res = await this.request("REPORT", collectionHref, {
+      body, headers: { Depth: "1", "Accept-Encoding": "identity" },
+    });
     return parseMultistatus(await res.text())
       .map((e) => ({
         href: e.href,

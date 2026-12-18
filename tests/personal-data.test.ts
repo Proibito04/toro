@@ -5,6 +5,8 @@ import { createLogger } from "../src/utils/logger.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { createPersonalDataServices } from "../src/services/personal-data.js";
+import { SenderContactService } from "../src/services/sender-contact.service.js";
+import { DavClient } from "../src/services/dav/dav-client.js";
 import { ReminderTaskSyncService } from "../src/services/reminder-task-sync.service.js";
 import { buildPersonalDataTools } from "../src/tools/personal-data.tools.js";
 import {
@@ -20,6 +22,19 @@ import {
 } from "../src/services/dav/icalendar.js";
 
 describe("iCalendar / vCard helpers", () => {
+  it("requests uncompressed address books so large card reports do not crash Node's HTTP parser", async () => {
+    let encoding: string | null = null;
+    const client = new DavClient({
+      baseUrl: "http://localhost", username: "test", password: "x",
+      fetchImpl: async (_url, init) => {
+        encoding = new Headers(init?.headers).get("accept-encoding");
+        return new Response("<multistatus/>", { status: 207 });
+      },
+    });
+    expect(await client.listAddressObjects("/book/")).toEqual([]);
+    expect(encoding).toBe("identity");
+  });
+
   it("builds and parses a task, keeping unknown properties on update", () => {
     const created = buildTask(null, "uid-1", {
       title: "Pagare bolletta",
@@ -314,5 +329,15 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     expect(await call("search_contacts", { query: "bianchi giulia" })).toEqual([
       expect.objectContaining({ emails: ["giulia@example.it"] }),
     ]);
+    const senders = new SenderContactService(database, contactService, createLogger("silent"));
+    const sender = { role: "member", senderId: "393471112233@s.whatsapp.net" };
+    await senders.refresh();
+    expect(senders.resolve("whatsapp", sender)).toEqual({ id: contact.id, name: "Giulia Bianchi" });
+    await call("update_contact", { contact_id: contact.id, organization: "Studio" });
+    await senders.refresh();
+    expect(senders.resolve("whatsapp", sender)?.organization).toBe("Studio");
+    await call("create_contact", { full_name: "Another card", phones: [{ value: "00393471112233" }] });
+    await senders.refresh();
+    expect(senders.resolve("whatsapp", sender)).toBeUndefined();
   });
 });

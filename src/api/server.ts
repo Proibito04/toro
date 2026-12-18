@@ -15,7 +15,7 @@ import type { CodexSandboxMode, CodexService } from "../services/codex.service.j
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
-import type { ReminderRecurrence, ReminderStatusFilter } from "../services/reminder.service.js";
+import { reminderSourceOfMessage, type ReminderRecurrence, type ReminderStatusFilter } from "../services/reminder.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
@@ -278,6 +278,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   };
   type ReminderBody = {
     title?: string;
+    sourceMessageId?: string;
     dueAt?: string | null;
     notes?: string;
     recurrence?: ReminderRecurrence;
@@ -287,10 +288,11 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   };
 
   app.get<{
-    Querystring: { status?: ReminderStatusFilter; list?: string; projectSlug?: string; dueBefore?: string; q?: string; limit?: string };
+    Querystring: { status?: ReminderStatusFilter; list?: string; projectSlug?: string; contactId?: string; dueBefore?: string; q?: string; limit?: string };
   }>("/api/reminders", async (req) =>
     reminders.list({
       status: req.query.status ?? "open",
+      contactId: req.query.contactId,
       listSlug: await listSlugOf(req.query.list),
       projectId: projectIdOf(req.query.projectSlug) ?? undefined,
       dueBefore: req.query.dueBefore,
@@ -315,7 +317,9 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       listSlug: (await listSlugOf(body.list)) ?? null,
       projectId: projectIdOf(body.projectSlug) ?? null,
       goalId: body.goalId ?? null,
-      source: "api",
+      ...(body.sourceMessageId !== undefined
+        ? reminderSourceOfMessage(deps.conversationService, body.sourceMessageId)
+        : { source: "api" as const }),
     });
     reply.code(201);
     return created;

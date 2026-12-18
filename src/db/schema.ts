@@ -43,6 +43,18 @@ export const messages = sqliteTable("messages", {
   createdAt: text("created_at").notNull(),
 });
 
+export const senderContacts = sqliteTable(
+  "sender_contacts",
+  {
+    source: text("source").notNull(),
+    senderId: text("sender_id").notNull(),
+    phoneKey: text("phone_key"),
+    mode: text("mode", { enum: ["auto", "manual", "off"] }).notNull().default("auto"),
+    contactId: text("contact_id"),
+  },
+  (table) => [primaryKey({ columns: [table.source, table.senderId] })]
+);
+
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
   slug: text("slug").notNull().unique(),
@@ -194,6 +206,9 @@ export const reminders = sqliteTable("reminders", {
   source: text("source").notNull().default("me"),
   /** Human label of the source, e.g. "WhatsApp · Mario Rossi" */
   sourceLabel: text("source_label"),
+  /** The approved attribution survives message retention. The original text stays in messages. */
+  contactId: text("contact_id"),
+  sourceMessageId: text("source_message_id").references(() => messages.id, { onDelete: "set null" }),
   goalId: text("goal_id").references(() => goals.id, { onDelete: "set null" }),
   projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
   sourceConversationId: text("source_conversation_id").references(() => conversations.id, {

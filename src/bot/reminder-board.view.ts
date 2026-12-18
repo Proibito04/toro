@@ -19,6 +19,7 @@ export interface BoardProposal {
   title: string;
   dueAt: string | null;
   sourceLabel: string | null;
+  sourceMessageId?: string | null;
   notes: string;
 }
 
@@ -105,6 +106,7 @@ function itemMeta(r: ReminderRow, data: Pick<BoardData, "now" | "listName" | "pr
     const project = data.projectSlug(r.projectId);
     meta.push(project ? `📂 ${project}` : `📋 ${data.listName(r.listSlug)}`);
   }
+  if (r.contactId && r.sourceLabel) meta.push(clip(r.sourceLabel, 55));
   if (r.notes) meta.push("📝");
   return meta.length ? ` · <i>${esc(meta.join(" · "))}</i>` : "";
 }
@@ -220,7 +222,7 @@ function reminderDetails(r: ReminderRow, data: Pick<BoardData, "now" | "listName
   if (r.recurrence !== "none") lines.push(`🔁 ${RECURRENCE_LABEL[r.recurrence as ReminderRecurrence]}`);
   const project = data.projectSlug(r.projectId);
   lines.push(project ? `📂 ${esc(project)}` : `📋 ${esc(data.listName(r.listSlug))}`);
-  if (r.sourceLabel && r.source !== "me") lines.push(`🔗 ${esc(r.sourceLabel)}`);
+  if (r.sourceLabel && (r.source !== "me" || r.contactId)) lines.push(`🔗 ${esc(r.sourceLabel)}`);
   return lines;
 }
 
@@ -239,6 +241,7 @@ export function renderItem(r: ReminderRow, data: Pick<BoardData, "now" | "listNa
   } else {
     kb.text(r.status === "done" ? "↩ Reopen" : "↩ Restore", `ri:u:${r.id}`).row();
   }
+  if (r.sourceMessageId) kb.text("💬 Message preview", `ri:msg:${r.id}`).row();
   kb.text("⬅ Back", `ri:back:${r.id}`);
   return { html: blocks.join(""), keyboard: kb };
 }
@@ -269,6 +272,7 @@ export function renderCard(
     kb.text("📅 Date", `ri:t:${r.id}`).text("📋 List", `ri:l:${r.id}`).text("✏️ Rename", `ri:e:${r.id}`).row();
     kb.text("✅ Done", `ri:d:${r.id}`).text("⋯ More", `ri:o:${r.id}`).text("🗑 Undo", `ri:x:${r.id}`);
   }
+  if (r.sourceMessageId) kb.row().text("💬 Message preview", `ri:msg:${r.id}`);
   return { html, keyboard: kb };
 }
 
@@ -366,5 +370,6 @@ export function renderProposal(
     .text("📅 Date", `rp:t:${p.id}`)
     .text("✏️ Edit", `rp:e:${p.id}`)
     .text("❌ No", `rp:no:${p.id}`);
+  if (p.sourceMessageId) kb.row().text("💬 Message preview", `rp:msg:${p.id}`);
   return { html, keyboard: kb };
 }

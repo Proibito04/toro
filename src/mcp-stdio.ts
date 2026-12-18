@@ -4,6 +4,7 @@ import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
 import { CodexCliProvider } from "./providers/codex-cli-provider.js";
 import { ConversationService } from "./services/conversation.service.js";
+import { SenderContactService } from "./services/sender-contact.service.js";
 import { MemoryService } from "./services/memory.service.js";
 import { ApprovalService } from "./services/approval.service.js";
 import { EmailService } from "./services/email.service.js";
@@ -24,9 +25,12 @@ async function main() {
   const database = createDatabase(config.resolvedDbPath);
 
   const aiProvider = new CodexCliProvider(config, logger);
-  const conversationService = new ConversationService(database);
-  const memoryService = new MemoryService(database);
   const approvalService = new ApprovalService(database);
+  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
+  const senderContacts = contactService && new SenderContactService(database, contactService, logger);
+  senderContacts?.start();
+  const conversationService = new ConversationService(database, senderContacts);
+  const memoryService = new MemoryService(database, senderContacts);
   const emailService = new EmailService(database, approvalService, logger);
   const codexService = new CodexService(database, conversationService, config, logger);
   const importanceRules = new ImportanceRulesStore(database);
@@ -46,9 +50,6 @@ async function main() {
   const linkService = new LinkService(database, conversationService, codexService, {
     projectsDirs: config.resolvedProjectsDirs,
   });
-
-  // Calendar, tasks and contacts (reminders <-> tasks are synced by the daemon)
-  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
 
   const toolRegistry = new ToolRegistry({
     conversationService,
@@ -80,6 +81,7 @@ async function main() {
   logger.info({ db: config.resolvedDbPath }, "Toro MCP stdio server ready");
 
   const shutdown = async () => {
+    senderContacts?.stop();
     await mcpServer.close().catch(() => undefined);
     await mcpHub.stop().catch(() => undefined);
     database.close();

@@ -2,8 +2,10 @@ import { z } from "zod";
 import type { ReminderRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexService } from "../services/codex.service.js";
+import type { ConversationService } from "../services/conversation.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import {
+  reminderSourceOfMessage,
   type ReminderRecurrence,
   type ReminderService,
   type ReminderSource,
@@ -18,6 +20,7 @@ import type { ToolExecutionContext } from "./registry.js";
  */
 
 export interface ReminderToolServices {
+  conversationService?: ConversationService;
   reminderService: ReminderService;
   reminderLists?: ReminderListCatalog;
   approvalService: ApprovalService;
@@ -34,6 +37,8 @@ function sourceOf(ctx: ToolExecutionContext): ReminderSource {
 
 export function buildReminderTools(services: ReminderToolServices): ToolDefinition[] {
   const { reminderService, reminderLists, approvalService, codexService } = services;
+  const messageId = z.string().min(1).optional().describe("For a task from an incoming chat message, pass its Toro id (msg_...) to retain the sender and source.");
+  const fromMessage = (id: string) => reminderSourceOfMessage(services.conversationService, id);
 
   const listName = (slug: string | null) => reminderLists?.nameOf(slug) ?? slug ?? "Toro";
   const compact = (r: ReminderRow) => ({
@@ -45,7 +50,9 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
     ...(r.notes ? { notes: r.notes } : {}),
     ...(r.recurrence !== "none" ? { recurrence: r.recurrence } : {}),
     ...(r.projectId ? { project: codexService.getProjectById(r.projectId)?.slug ?? r.projectId } : {}),
-    ...(r.source !== "me" ? { source: r.sourceLabel ?? r.source } : {}),
+    ...(r.source !== "me" || r.contactId ? { source: r.sourceLabel ?? r.source } : {}),
+    ...(r.contactId ? { contactId: r.contactId } : {}),
+    ...(r.sourceMessageId ? { sourceConversationId: r.sourceConversationId, sourceMessageId: r.sourceMessageId } : {}),
     ...(r.completedAt ? { completedAt: r.completedAt } : {}),
   });
 
@@ -77,7 +84,8 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
         project_slug: z.string().optional(),
         due_before: z.string().optional().describe("ISO-8601: only reminders due before this (e.g. end of today)"),
         dated: z.boolean().optional().describe("true = only with a date, false = only without"),
-        query: z.string().optional().describe("Text in the title or notes"),
+        contact_id: z.string().optional().describe("Only tasks from this sender's CardDAV contact, across platforms"),
+        query: z.string().optional().describe("Text in the title, notes or source, including sender names"),
         limit: z.number().int().min(1).max(200).optional(),
       },
       execute: async (args, ctx) => {
@@ -85,6 +93,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
           args.status === "deleted" ? "cancelled" : ((args.status ?? "open") as ReminderStatusFilter);
         const rows = reminderService.list({
           status,
+          contactId: args.contact_id,
           listSlug: await listSlugOf(args.list),
           projectId: projectIdOf(args.project_slug, ctx) ?? undefined,
           dueBefore: args.due_before,
@@ -119,6 +128,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
         list: z.string().optional().describe("List name/slug; a new name creates the list. Default: Toro (or the project's list)"),
         project_slug: z.string().optional(),
         goal_id: z.string().optional(),
+        source_message_id: messageId,
       },
       execute: async (args, ctx) =>
         compact(
@@ -130,8 +140,8 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
             listSlug: (await listSlugOf(args.list)) ?? null,
             projectId: projectIdOf(args.project_slug, ctx) ?? null,
             goalId: args.goal_id ?? null,
-            source: sourceOf(ctx),
-            sourceConversationId: ctx.conversationId ?? null,
+            ...(args.source_message_id ? fromMessage(args.source_message_id)
+              : { source: sourceOf(ctx), sourceConversationId: ctx.conversationId ?? null }),
           })
         ),
     }),
@@ -146,26 +156,27 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
         title: z.string().min(1),
         due_at: z.string().optional().describe(DUE),
         notes: z.string().optional().describe("Why / where it comes from"),
+        source_message_id: messageId,
         list: z.string().optional(),
         project_slug: z.string().optional(),
       },
       execute: async (args, ctx) => {
         const projectId = projectIdOf(args.project_slug, ctx) ?? null;
+        const origin = args.source_message_id ? fromMessage(args.source_message_id)
+          : { source: "toro", sourceLabel: "Toro", sourceConversationId: ctx.conversationId ?? null };
         const action = approvalService.createPendingAction({
           actionType: "create_reminder",
           projectId,
-          sourceConversationId: ctx.conversationId ?? null,
+          sourceConversationId: origin.sourceConversationId,
           payload: {
             title: args.title,
             dueAt: args.due_at ?? null,
             notes: args.notes ?? "",
             listSlug: (await listSlugOf(args.list)) ?? null,
             projectId,
-            source: "toro",
-            sourceLabel: "Toro",
-            sourceConversationId: ctx.conversationId ?? null,
+            ...origin,
           },
-          previewText: `TODO${args.due_at ? ` (${args.due_at})` : ""}: ${args.title}`,
+          previewText: `TODO${args.due_at ? ` (${args.due_at})` : ""}: ${args.title}${args.source_message_id ? ` · ${origin.sourceLabel}` : ""}`,
           requestedBy: ctx.source === "mcp" ? "mcp" : ctx.source === "api" ? "api" : "brain",
           ttlMinutes: 7 * 24 * 60,
         });

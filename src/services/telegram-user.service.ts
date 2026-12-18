@@ -8,6 +8,25 @@ import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
+import type { SenderContact } from "./sender-contact.service.js";
+
+interface TelegramSender {
+  id?: unknown;
+  firstName?: string;
+  lastName?: string;
+  username?: string;
+  title?: string;
+  phone?: string;
+  bot?: boolean;
+  className?: string;
+}
+
+function telegramSenderId(sender: TelegramSender | null, fallback: unknown): string | null {
+  // Anonymous channel posts can share their unmarked numeric ID with a user.
+  if (sender?.className === "Channel" || sender?.className === "Chat") return null;
+  const id = sender?.id ?? fallback;
+  return id ? String(id) : null;
+}
 
 export interface TelegramDialogSummary {
   externalId: string;
@@ -26,6 +45,7 @@ export interface ReadTelegramChatResult {
     id: string;
     externalMsgId: string | null;
     senderName: string | null;
+    contact?: SenderContact;
     role: string;
     content: string;
     sentAt: string;
@@ -173,7 +193,7 @@ export class TelegramUserService {
         : d.isGroup
           ? "group"
           : "dm";
-      const entity = d.entity as { username?: string } | undefined;
+      const entity = d.entity as TelegramSender | undefined;
       const title = d.title || d.name || entity?.username || externalId;
 
       const conv = this.conversationService.getOrCreateConversation({
@@ -183,6 +203,9 @@ export class TelegramUserService {
         title,
         username: entity?.username ?? null,
       });
+      if (chatType === "dm" && conv.lastSyncedMsgId && entity?.phone && !entity.bot && !this.conversationService.isExcluded("telegram_user", externalId)) {
+        this.conversationService.senderContacts?.observePhone("telegram_user", { role: "member", senderId: externalId }, entity.phone);
+      }
 
       results.push({
         externalId,
@@ -246,15 +269,8 @@ export class TelegramUserService {
       const text = (msg.message ?? "").trim();
       if (!text) continue;
 
-      const sender = (await msg.getSender().catch(() => null)) as {
-        id?: unknown;
-        firstName?: string;
-        lastName?: string;
-        username?: string;
-        title?: string;
-      } | null;
-
-      const senderId = sender?.id ? String(sender.id) : msg.senderId ? String(msg.senderId) : null;
+      const sender = (await msg.getSender().catch(() => null)) as TelegramSender | null;
+      const senderId = telegramSenderId(sender, msg.senderId);
       const senderName =
         [sender?.firstName, sender?.lastName].filter(Boolean).join(" ").trim() ||
         sender?.title ||
@@ -262,7 +278,7 @@ export class TelegramUserService {
         (msg.out ? "Me" : "Unknown");
 
       const sentAt = msg.date ? new Date(msg.date * 1000).toISOString() : undefined;
-      const { inserted } = this.conversationService.appendMessage({
+      const { message, inserted } = this.conversationService.appendMessage({
         conversationId: conv.id,
         externalMsgId: String(msg.id),
         role: msg.out ? "user" : "member",
@@ -271,6 +287,7 @@ export class TelegramUserService {
         content: text,
         sentAt,
       });
+      if (sender?.phone && !sender.bot) this.conversationService.senderContacts?.observePhone("telegram_user", message, sender.phone);
       if (inserted) insertedCount++;
     }
 
@@ -350,6 +367,7 @@ export class TelegramUserService {
         id: m.id,
         externalMsgId: m.externalMsgId,
         senderName: m.senderName,
+        ...(m.contact ? { contact: m.contact } : {}),
         role: m.role,
         content: m.content,
         sentAt: m.sentAt,
@@ -447,16 +465,8 @@ export class TelegramUserService {
     if (chat?.className === "Chat") chatType = "group";
     else if (chat?.className === "Channel") chatType = chat.megagroup ? "supergroup" : "channel";
 
-    const sender = (await msg.getSender().catch(() => null)) as {
-      id?: unknown;
-      firstName?: string;
-      lastName?: string;
-      username?: string;
-      title?: string;
-      bot?: boolean;
-    } | null;
-
-    const senderId = sender?.id ? String(sender.id) : msg.senderId ? String(msg.senderId) : null;
+    const sender = (await msg.getSender().catch(() => null)) as TelegramSender | null;
+    const senderId = telegramSenderId(sender, msg.senderId);
     const senderName =
       [sender?.firstName, sender?.lastName].filter(Boolean).join(" ").trim() ||
       sender?.title ||
@@ -490,6 +500,7 @@ export class TelegramUserService {
       ...(mentionsMe ? { metadata: { mentionsMe: true } } : {}),
     });
 
+    if (sender?.phone && !sender.bot) this.conversationService.senderContacts?.observePhone("telegram_user", message, sender.phone);
     if (!inserted) return;
 
     // Monitored chats (linked to a project with monitoring on) go through Smart Triage

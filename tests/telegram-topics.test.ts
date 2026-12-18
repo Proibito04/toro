@@ -611,6 +611,7 @@ describe("TelegramBotService subtopics integration", () => {
             role: "member",
             senderId: null,
             senderName: "Sara",
+            contact: { id: "/book/sara.vcf", name: "Sara Rossi", organization: "Studio" },
             content: "Consegna venerdi",
             metadataJson: null,
             sentAt: new Date().toISOString(),
@@ -624,6 +625,8 @@ describe("TelegramBotService subtopics integration", () => {
     });
     const ctxSend = s.calls.find((c) => isSendCall(c) && callText(c).includes("Deadline Friday"));
     expect(ctxSend?.payload.message_thread_id).toBe(alertsTopic.threadId);
+    expect(callText(ctxSend!)).toContain("Sara Rossi (Studio)");
+    expect(callText(ctxSend!)).not.toContain("sara.vcf");
 
     // 4. Project triage notification -> Shop App subtopic
     s.calls.length = 0;

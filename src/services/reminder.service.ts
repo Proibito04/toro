@@ -1,7 +1,9 @@
 import { and, asc, desc, eq, inArray, isNotNull, lte, sql, type SQL } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
-import { projects, reminders, type ReminderRow } from "../db/schema.js";
+import { chatExclusions, conversations, messages, projects, reminders, type ReminderRow } from "../db/schema.js";
 import { newId, nowIso } from "../utils/ids.js";
+import { senderLabel, type ChatMessage, type SenderContactService } from "./sender-contact.service.js";
+import type { ConversationService } from "./conversation.service.js";
 
 /**
  * Edoardo's reminders, i.e. his TODOs: a title, an optional due time (Toro pings on Telegram
@@ -33,6 +35,8 @@ export interface ReminderInput {
   source?: ReminderSource;
   sourceLabel?: string | null;
   sourceConversationId?: string | null;
+  sourceMessageId?: string | null;
+  contactId?: string | null;
 }
 
 export interface ReminderPatch {
@@ -47,6 +51,7 @@ export interface ReminderPatch {
 
 export interface ReminderFilter {
   status?: ReminderStatusFilter;
+  contactId?: string;
   /** undefined = every list; null = the default list */
   listSlug?: string | null;
   projectId?: string;
@@ -116,13 +121,36 @@ export function projectSlugOfList(listSlug: string | null | undefined): string |
 }
 
 /** Where a reminder proposed from a chat comes from, e.g. { whatsapp, "WhatsApp · Mario Rossi" }. */
-export function reminderSourceOfConversation(conversation: { source: string; title: string | null }): {
+export function reminderSourceOfConversation(
+  conversation: { source: string; title: string | null; chatType?: string },
+  message?: Pick<ChatMessage, "senderName" | "contact" | "role"> & { id?: string }
+): {
   source: ReminderSource;
   sourceLabel: string;
+  sourceMessageId: string | null;
+  contactId: string | null;
 } {
   const source: ReminderSource = conversation.source === "whatsapp" ? "whatsapp" : "telegram";
   const platform = source === "whatsapp" ? "WhatsApp" : "Telegram";
-  return { source, sourceLabel: conversation.title ? `${platform} · ${conversation.title}` : platform };
+  const incoming = message?.role === "member" ? message : null;
+  const who = incoming && senderLabel(incoming);
+  const group = conversation.chatType !== "dm" && conversation.title !== who ? conversation.title : null;
+  return {
+    source,
+    sourceLabel: [platform, who || conversation.title, who && group].filter(Boolean).join(" · "),
+    sourceMessageId: incoming?.id ?? null,
+    contactId: incoming?.contact?.id ?? null,
+  };
+}
+
+/** Only Toro's stored incoming messages can supply a reminder's chat and sender. */
+export function reminderSourceOfMessage(conversations: ConversationService | undefined, id: string) {
+  const message = typeof id === "string" && conversations?.getMessage(id);
+  const chat = message && conversations?.getConversationById(message.conversationId);
+  if (!message || !chat || message.role !== "member" || (chat.source !== "telegram_user" && chat.source !== "whatsapp")) {
+    throw new ReminderInputError("Choose a stored incoming WhatsApp or Telegram message.");
+  }
+  return { sourceConversationId: chat.id, ...reminderSourceOfConversation(chat, message) };
 }
 
 /** Reminder input carried by a create_reminder approval (triage, chat context, propose_reminder). */
@@ -141,13 +169,15 @@ export function reminderInputFromPayload(payload: Record<string, unknown>): Remi
     source: (str(payload.source) as ReminderSource | null) ?? "toro",
     sourceLabel: str(payload.sourceLabel),
     sourceConversationId: str(payload.sourceConversationId),
+    sourceMessageId: str(payload.sourceMessageId),
+    contactId: str(payload.contactId),
   };
 }
 
 export class ReminderService {
   private readonly listeners = new Set<(change: ReminderChange) => void>();
 
-  constructor(private readonly database: ToroDatabase) {}
+  constructor(private readonly database: ToroDatabase, private readonly senders?: SenderContactService) {}
 
   onChange(listener: (change: ReminderChange) => void): () => void {
     this.listeners.add(listener);
@@ -182,8 +212,46 @@ export class ReminderService {
     return { listSlug, projectId: listSlug ? null : projectId };
   }
 
+  /** Resolve current names and manual corrections without editing tasks or triggering calendar sync.
+   * Legacy reminders identify a chat only. Only a DM has a single possible counterpart.
+   */
+  private withSenders(rows: ReminderRow[]): ReminderRow[] {
+    const senders = this.senders;
+    if (!senders?.ready) return rows;
+    const ids = rows.filter((r) => r.sourceConversationId)
+      .map((r) => r.id);
+    if (!ids.length) return rows;
+    const sources = this.database.db.select({
+      id: reminders.id, source: conversations.source, chatType: conversations.chatType,
+      externalId: conversations.externalId, title: conversations.title,
+      messageId: messages.id, senderId: messages.senderId, senderName: messages.senderName,
+    }).from(reminders)
+      .innerJoin(conversations, eq(reminders.sourceConversationId, conversations.id))
+      .leftJoin(messages, eq(reminders.sourceMessageId, messages.id))
+      .leftJoin(chatExclusions, and(eq(conversations.source, chatExclusions.source), eq(conversations.externalId, chatExclusions.externalId)))
+      .where(and(
+        inArray(reminders.id, ids),
+        inArray(conversations.source, ["whatsapp", "telegram_user"]),
+        sql`${chatExclusions.id} IS NULL`
+      )).all();
+    const byId = new Map(sources.map((source) => [source.id, source]));
+    return rows.map((row) => {
+      const chat = byId.get(row.id);
+      if (!chat) return row;
+      if (!chat.messageId && (chat.chatType !== "dm" || row.contactId)) return row;
+      const senderId = chat.messageId ? chat.senderId : chat.externalId;
+      const contact = senders.resolve(chat.source, { role: "member", senderId });
+      if (!contact && !row.contactId) return row;
+      const origin = reminderSourceOfConversation(chat, {
+        role: "member", senderName: chat.senderName, contact,
+      });
+      return { ...row, contactId: contact?.id ?? null, sourceLabel: origin.sourceLabel };
+    });
+  }
+
   get(id: string): ReminderRow | null {
-    return this.database.db.select().from(reminders).where(eq(reminders.id, id)).get() ?? null;
+    const row = this.database.db.select().from(reminders).where(eq(reminders.id, id)).get();
+    return row ? this.withSenders([row])[0] : null;
   }
 
   require(id: string): ReminderRow {
@@ -197,6 +265,14 @@ export class ReminderService {
     if (!title) throw new ReminderInputError("A reminder needs a title");
     const ts = nowIso();
     const { listSlug, projectId } = this.resolveListAndProject(input.listSlug ?? null, input.projectId ?? null);
+    // A proposal can outlive its message (retention or ignoring a chat).
+    const source = input.sourceMessageId && input.sourceConversationId
+      ? this.database.sqlite.prepare(`
+          SELECT c.id, m.id AS messageId FROM conversations c
+          LEFT JOIN messages m ON m.conversation_id = c.id AND m.id = ? AND m.role = 'member'
+          WHERE c.id = ?
+        `).get(input.sourceMessageId, input.sourceConversationId) as { id: string; messageId: string | null } | undefined
+      : undefined;
     const row: ReminderRow = {
       id: newId("rem"),
       title,
@@ -209,7 +285,9 @@ export class ReminderService {
       sourceLabel: input.sourceLabel ?? null,
       goalId: input.goalId ?? null,
       projectId,
-      sourceConversationId: input.sourceConversationId ?? null,
+      sourceConversationId: (input.sourceMessageId ? source?.id : input.sourceConversationId) ?? null,
+      sourceMessageId: source?.messageId ?? null,
+      contactId: input.contactId ?? null,
       notifiedAt: null,
       completedAt: null,
       taskHref: null,
@@ -231,14 +309,10 @@ export class ReminderService {
     if (filter.listSlug === null) conditions.push(sql`${reminders.listSlug} IS NULL`);
     else if (filter.listSlug !== undefined) conditions.push(eq(reminders.listSlug, filter.listSlug));
     if (filter.projectId) conditions.push(eq(reminders.projectId, filter.projectId));
+    if (filter.contactId) conditions.push(sql`(${reminders.sourceConversationId} IS NOT NULL OR ${reminders.contactId} IS NOT NULL)`);
     if (filter.dueBefore) conditions.push(lte(reminders.dueAt, normalizeDueAt(filter.dueBefore)!));
     if (filter.dated === true) conditions.push(isNotNull(reminders.dueAt));
     if (filter.dated === false) conditions.push(sql`${reminders.dueAt} IS NULL`);
-    if (filter.query?.trim()) {
-      const like = `%${filter.query.trim().toLowerCase()}%`;
-      conditions.push(sql`(lower(${reminders.title}) LIKE ${like} OR lower(${reminders.notes}) LIKE ${like})`);
-    }
-
     const base = this.database.db.select().from(reminders);
     const query = conditions.length > 0 ? base.where(and(...conditions)) : base;
     const ordered =
@@ -246,17 +320,24 @@ export class ReminderService {
         ? query.orderBy(desc(reminders.completedAt), desc(reminders.updatedAt))
         : // Dated first (soonest first), then undated (newest first)
           query.orderBy(sql`${reminders.dueAt} IS NULL`, asc(reminders.dueAt), desc(reminders.createdAt));
-    return ordered.limit(filter.limit ?? 100).all();
+    const limit = filter.limit ?? 100;
+    const text = filter.query?.trim().toLowerCase();
+    if (!filter.contactId && !text) return this.withSenders(ordered.limit(limit).all());
+    // Apply the limit after matching current CardDAV names, including older DM reminders.
+    return this.withSenders(ordered.all()).filter((r) =>
+      (!filter.contactId || r.contactId === filter.contactId) &&
+      (!text || [r.title, r.notes, r.sourceLabel].some((s) => s?.toLowerCase().includes(text)))
+    ).slice(0, limit);
   }
 
   /** Open reminders whose due time has come (the scheduler pings them). */
   getDue(referenceIso: string = nowIso()): ReminderRow[] {
-    return this.database.db
+    return this.withSenders(this.database.db
       .select()
       .from(reminders)
       .where(and(eq(reminders.status, "pending"), isNotNull(reminders.dueAt), lte(reminders.dueAt, referenceIso)))
       .orderBy(asc(reminders.dueAt))
-      .all();
+      .all());
   }
 
   markNotified(id: string): ReminderRow | null {

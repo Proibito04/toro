@@ -72,6 +72,22 @@ Besides monitored chats, every live Telegram/WhatsApp message goes through `atte
 
 Messages of one chat are collected for `ATTENTION_BURST_MS` (5 minutes by default) and sent as one notification. Windows and reminders are stored in `attention_items`, so restarts lose nothing. Every timer is logged in the console with a `[timer]` prefix (started, closed, cancelled, fired).
 
+#### Recognizing people in WhatsApp and Telegram
+
+With CardDAV configured, Toro checks your address books at startup and every minute. A unique full phone number identifies the sender. WhatsApp can supply the number directly or through its local mapping for a private ID. Telegram must expose the number to your account. Include the country code on the card for automatic matching. Shared numbers, partial matches and display names never create an automatic link.
+
+Alerts, follow-ups and summaries use the saved name and organization. In a group, Toro identifies each participant separately. A reminder can show **WhatsApp · Giulia Rossi (Studio) · Team**. Tap **💬 Message preview** on a proposal or task to see the original request while it is still stored. Older direct-chat tasks can show a saved name even when Toro has no reference to a specific message.
+
+In **💬 Generale**, try asking Toro in your own words.
+
+- “Associa chi ha scritto ‘mandami il preventivo’ nel gruppo Telegram Team al contatto Giulia Rossi.”
+- “Cosa mi ha scritto Giulia Rossi su WhatsApp e Telegram? Che promemoria ho per lei?”
+- “Scollega il mittente di quel messaggio” disables matching for that sender. “Ripristina il riconoscimento automatico” enables phone matching again.
+
+Manual choices apply to that sender ID in all chats on the same platform. The original sender name stays intact. The chat tools return a compact `contact` with the CardDAV ID, name and optional organization. Toro stores phone lookup hashes and manual choices locally. The source link and message preview stay out of CalDAV. Once a message is removed, an approved reminder keeps its saved attribution but loses the preview.
+
+The bot and MCP expose `get_contact_messages(contact_id)` and `set_sender_contact(message_id, mode, contact_id?)`. Use the internal message ID and a contact ID from `search_contacts`. Modes are `manual`, `off` and `auto`. Pass `source_message_id` to `create_reminder` or `propose_reminder`, and `contact_id` to `list_reminders`. The REST equivalents are `sourceMessageId` on `POST /api/reminders` and `contactId` on `GET /api/reminders`.
+
 #### Every chat is tracked, except your blacklist
 - **Blacklist (from Telegram):** `/ignore <name>` stops tracking a person or group on Telegram or WhatsApp; `/ignore` alone lists your 10 busiest chats as buttons; every alert has an **Ignore this chat** button; `/ignored` lists them with a button to track one again. Or just say *"non tracciare più il gruppo GAMES CLUB"*. A blacklisted chat is not stored, summarized or notified, and its stored messages and context are deleted.
 - **Chat context:** every other chat gets a short running context (`conversations.summary`), updated once it has been quiet for `CONTEXT_IDLE_MS` (20 min) or has 20+ new messages, at most once per `CONTEXT_MIN_INTERVAL_MS` (1 h) per chat. Up to 8 chats share one AI call. The brain uses it for *"cosa mi sono perso?"* (`list_chat_contexts`) and *"cosa si dice in Viaggio?"* (`get_chat_context`).

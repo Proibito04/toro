@@ -15,6 +15,7 @@ import type { ConversationService } from "./conversation.service.js";
 import { platformLabel, platformOfSource } from "./link.service.js";
 import { ASK_PATTERN } from "./attention-patterns.js";
 import { ImportanceRulesStore } from "./importance-rules.js";
+import { senderLabel, type ChatMessage } from "./sender-contact.service.js";
 
 /**
  * Why a message may need Edoardo:
@@ -258,7 +259,7 @@ export class AttentionService {
     const pending = this.findItem(conversation.id, "pending");
     if (pending) {
       // The open window already collects every message of this chat until it closes.
-      if (RANK[reason] > RANK[pending.reason as AttentionReason]) this.update(pending.id, { reason });
+      if (RANK[reason] > RANK[pending.reason as AttentionReason]) this.update(pending.id, { reason, messageId: message.id });
       return;
     }
     const dueMs = this.now() + this.config.ATTENTION_BURST_MS;
@@ -304,6 +305,8 @@ export class AttentionService {
     const waiting = recent
       .filter((m) => m.role !== "user" && m.sentAt >= item.firstMessageAt)
       .slice(-MAX_WAITING_MESSAGES);
+    const request = item.messageId ? this.conversationService.getMessage(item.messageId) : null;
+    if (request && !waiting.some((m) => m.id === request.id)) waiting.unshift(request);
     const earlier = recent.filter((m) => m.sentAt < item.firstMessageAt).slice(-CONTEXT_MESSAGES);
     if (waiting.length === 0) {
       this.update(item.id, { status: "ignored", dueAt: null });
@@ -329,8 +332,8 @@ export class AttentionService {
     let firstMessageAt = item.firstMessageAt;
     if (open) {
       this.update(open.id, {
-        summary: summary || open.summary,
-        messageId: waiting[waiting.length - 1].id,
+        summary,
+        messageId: item.messageId,
         reason: RANK[item.reason as AttentionReason] > RANK[open.reason as AttentionReason] ? item.reason : open.reason,
       });
       this.database.db.delete(attentionItems).where(eq(attentionItems.id, item.id)).run();
@@ -345,7 +348,6 @@ export class AttentionService {
       this.update(item.id, {
         status: dueMs === null ? "done" : "open",
         summary,
-        messageId: waiting[waiting.length - 1].id,
         dueAt: dueMs === null ? null : new Date(dueMs).toISOString(),
       });
       if (first !== undefined && dueMs !== null) this.logFollowupStarted(conversation, first, dueMs);
@@ -357,6 +359,7 @@ export class AttentionService {
       reason: item.reason as AttentionReason,
       conversation,
       waiting,
+      request,
       summary,
       waitingMs: this.now() - Date.parse(firstMessageAt),
     });
@@ -380,6 +383,7 @@ export class AttentionService {
     let index = item.followupsSent;
     while (index + 1 < steps.length && steps[index + 1] * 60_000 <= waitingMs) index++;
 
+    const request = item.messageId ? this.conversationService.getMessage(item.messageId) : null;
     const waiting = this.conversationService
       .getMessages(conversation.id, MAX_WAITING_MESSAGES + 20)
       .filter((m) => m.role !== "user" && m.sentAt >= item.firstMessageAt)
@@ -405,7 +409,9 @@ export class AttentionService {
       kind: "followup",
       reason: item.reason as AttentionReason,
       conversation,
-      waiting,
+      // Other people may have spoken in the group since the request.
+      waiting: request && conversation.chatType !== "dm" ? [request] : waiting,
+      request,
       summary: item.summary,
       waitingMs,
     });
@@ -414,12 +420,12 @@ export class AttentionService {
   private async classify(
     conversation: ConversationRow,
     reason: AttentionReason,
-    earlier: MessageRow[],
-    waiting: MessageRow[]
+    earlier: ChatMessage[],
+    waiting: ChatMessage[]
   ): Promise<AttentionDecision> {
     const platform = this.platformName(conversation);
-    const line = (m: MessageRow, n?: number) => {
-      const who = m.role === "user" ? "Edoardo (me)" : (m.senderName ?? "someone");
+    const line = (m: ChatMessage, n?: number) => {
+      const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "someone");
       return `${n !== undefined ? `#${n} ` : ""}[${m.sentAt}] ${who}: ${clip(m.content, MAX_CHARS)}`;
     };
 
@@ -466,21 +472,22 @@ export class AttentionService {
     kind: "new" | "followup";
     reason: AttentionReason;
     conversation: ConversationRow;
-    waiting: MessageRow[];
+    waiting: ChatMessage[];
+    request: ChatMessage | null;
     summary: string;
     waitingMs: number;
   }): Promise<void> {
     if (!this.notifier) return;
-    const last = input.waiting[input.waiting.length - 1];
+    const request = input.request ?? input.waiting[0];
     await this.notifier({
       itemId: input.itemId,
       kind: input.kind,
       reason: input.reason,
       platform: this.platformName(input.conversation),
       conversation: input.conversation,
-      senderName: last?.senderName ?? null,
+      senderName: request ? senderLabel(request) : null,
       messages: input.waiting.map((m) => ({
-        senderName: m.senderName,
+        senderName: senderLabel(m),
         content: clip(m.content, MAX_CHARS),
         sentAt: m.sentAt,
       })),
@@ -519,7 +526,8 @@ export class AttentionService {
   private isVip(conversation: ConversationRow, message: MessageRow): boolean {
     const vip = this.config.resolvedVipWhatsApp;
     if (vip.length === 0) return false;
-    const names = [message.senderName, conversation.chatType === "dm" ? conversation.title : null]
+    const contact = this.conversationService.senderContacts?.resolve(conversation.source, message);
+    const names = [contact?.name, message.senderName, conversation.chatType === "dm" ? conversation.title : null]
       .filter((n): n is string => Boolean(n))
       .map(words);
     const ids = [message.senderId, conversation.chatType === "dm" ? conversation.externalId : null]

@@ -2,6 +2,7 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import { buildChatContextView, type ChatContextService } from "../services/chat-context.service.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
+import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
 import type { MemoryService } from "../services/memory.service.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
@@ -115,7 +116,7 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
             .reverse()
             .map(
               (h) =>
-                `[${h.sentAt}] (${h.source} | ${h.conversationTitle}) ${h.senderName ?? h.role}: ${h.content}`
+                `[${h.sentAt}] (${h.source} | ${h.conversationTitle}) ${senderLabel(h) ?? h.role}: ${h.content}`
             )
             .join("\n")
         : "(No conversation messages recorded yet.)";

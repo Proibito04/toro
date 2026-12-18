@@ -655,6 +655,7 @@ export class ToolRegistry {
               id: m.id,
               externalMsgId: m.externalMsgId,
               senderName: m.senderName,
+              ...(m.contact ? { contact: m.contact } : {}),
               role: m.role,
               content: m.content,
               sentAt: m.sentAt,
@@ -826,6 +827,7 @@ export class ToolRegistry {
               id: m.id,
               externalMsgId: m.externalMsgId,
               senderName: m.senderName,
+              ...(m.contact ? { contact: m.contact } : {}),
               role: m.role,
               content: m.content,
               sentAt: m.sentAt,
@@ -907,10 +909,14 @@ export class ToolRegistry {
         description: "Read recent messages from a specific conversationId.",
         shape: {
           conversation_id: z.string().min(1).describe("Internal conversation ID (e.g. conv_...)"),
+          message_id: z.string().optional().describe("Return just this message, e.g. a reminder's sourceMessageId"),
           limit: z.number().int().min(1).max(100).optional(),
         },
-        execute: async (args) =>
-          conversationService.getMessages(args.conversation_id, args.limit ?? 30),
+        execute: async (args) => {
+          if (!args.message_id) return conversationService.getMessages(args.conversation_id, args.limit ?? 30);
+          const message = conversationService.getMessage(args.message_id);
+          return message?.conversationId === args.conversation_id ? [message] : [];
+        },
       }),
 
       defineTool({
@@ -1508,6 +1514,7 @@ export class ToolRegistry {
           return rows.map((c) => ({
             conversation_id: c.id,
             title: c.title,
+            contact: conversationService.directContact(c),
             platform: platformOfSource(c.source) ? platformLabel(platformOfSource(c.source)!) : c.source,
             chat_type: c.chatType,
             context: c.summary,
@@ -1639,6 +1646,7 @@ export class ToolRegistry {
       // ===================== REMINDERS (TODOs) =====================
       ...buildReminderTools({
         reminderService: memoryService.reminders,
+        conversationService,
         reminderLists: this.services.reminderLists,
         approvalService,
         codexService,
@@ -2194,6 +2202,7 @@ export class ToolRegistry {
 
       // ===================== CALENDAR, TASKS & CONTACTS (CalDAV / CardDAV) =====================
       ...buildPersonalDataTools({
+        conversationService,
         calendarService: this.services.calendarService,
         contactService: this.services.contactService,
         approvalService,
