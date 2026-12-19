@@ -1,6 +1,6 @@
-import { TelegramClient } from "telegram";
+import { Api, TelegramClient, utils } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
-import { NewMessage, type NewMessageEvent } from "telegram/events/index.js";
+import { NewMessage, Raw, type NewMessageEvent } from "telegram/events/index.js";
 import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
@@ -26,6 +26,43 @@ function telegramSenderId(sender: TelegramSender | null, fallback: unknown): str
   if (sender?.className === "Channel" || sender?.className === "Chat") return null;
   const id = sender?.id ?? fallback;
   return id ? String(id) : null;
+}
+
+/** Extracts message text or a concise placeholder for non-text media (voice notes, files, photos, stickers). */
+export function extractTelegramMessageContent(msg: {
+  message?: string | null;
+  voice?: unknown;
+  videoNote?: unknown;
+  audio?: unknown;
+  sticker?: unknown;
+  gif?: unknown;
+  photo?: unknown;
+  video?: unknown;
+  document?: unknown;
+  file?: { name?: string | null } | null;
+  poll?: unknown;
+  contact?: unknown;
+  geo?: unknown;
+  venue?: unknown;
+} | null | undefined): string {
+  if (!msg) return "";
+  const text = (msg.message ?? "").trim();
+  if (text) return text;
+  if (msg.voice) return "[voice note]";
+  if (msg.videoNote) return "[video note]";
+  if (msg.audio) return "[audio]";
+  if (msg.sticker) return "[sticker]";
+  if (msg.gif) return "[GIF]";
+  if (msg.photo) return "[photo]";
+  if (msg.video) return "[video]";
+  if (msg.document) {
+    const fileName = typeof msg.file?.name === "string" ? msg.file.name.trim() : "";
+    return fileName ? `[file: ${fileName.slice(0, 80)}]` : "[file]";
+  }
+  if (msg.poll) return "[poll]";
+  if (msg.contact) return "[contact]";
+  if (msg.geo || msg.venue) return "[location]";
+  return "";
 }
 
 export interface TelegramDialogSummary {
@@ -142,6 +179,23 @@ export class TelegramUserService {
         });
       },
       new NewMessage({})
+    );
+
+    // Count Edoardo's own emoji reactions (e.g. 👍) as answering/acknowledging the chat
+    client.addEventHandler(
+      (update: unknown) => {
+        if (!(update instanceof Api.UpdateMessageReactions)) return;
+        const choseReaction = update.reactions?.results?.some((r) => r.chosenOrder !== undefined);
+        if (!choseReaction) return;
+        try {
+          const peerId = String(utils.getPeerId(update.peer));
+          if (!peerId || (this.ignoredBotUserId && peerId === this.ignoredBotUserId)) return;
+          this.attentionService?.markAnsweredByExternalId("telegram_user", peerId);
+        } catch {
+          // Ignore unresolvable peer types
+        }
+      },
+      new Raw({})
     );
 
     this.logger.info(
@@ -266,7 +320,7 @@ export class TelegramUserService {
     let insertedCount = 0;
 
     for (const msg of [...msgs].reverse()) {
-      const text = (msg.message ?? "").trim();
+      const text = extractTelegramMessageContent(msg);
       if (!text) continue;
 
       const sender = (await msg.getSender().catch(() => null)) as TelegramSender | null;
@@ -407,7 +461,7 @@ export class TelegramUserService {
       source: "telegram_user",
       externalId: input.externalChatId,
     });
-    this.conversationService.appendMessage({
+    const { message: sentRecord } = this.conversationService.appendMessage({
       conversationId: conv.id,
       externalMsgId: sentMsg?.id ? String(sentMsg.id) : null,
       role: "user",
@@ -415,6 +469,14 @@ export class TelegramUserService {
       senderName: "Me",
       content: input.text,
       metadata: { sentByToroApproved: true },
+    });
+    this.attentionService?.onIncoming({
+      platform: "telegram",
+      conversation: conv,
+      message: sentRecord,
+      fromMe: true,
+      mentionsMe: false,
+      monitored: false,
     });
 
     this.logger.info(
@@ -431,7 +493,7 @@ export class TelegramUserService {
 
   private async handleIncomingMessage(event: NewMessageEvent): Promise<void> {
     const msg = event.message;
-    const text = (msg?.message ?? "").trim();
+    const text = extractTelegramMessageContent(msg);
     if (!text) return;
 
     const chatId = msg.chatId ? String(msg.chatId) : event.chatId ? String(event.chatId) : null;

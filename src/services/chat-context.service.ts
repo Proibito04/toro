@@ -604,15 +604,18 @@ export class ChatContextService {
 
   private async handleFindings(chat: DueChat, r: RawChatResult): Promise<void> {
     const now = this.now();
+    const muted = this.attention?.isMuted(chat.conversation) ?? false;
     const alerts: ContextAlert[] = [];
     const used = new Set<string>();
-    for (const a of r.alerts ?? []) {
-      const message = chat.fresh[a.message_number - 1];
-      if (!message || message.role === "user" || used.has(message.id)) continue;
-      if (chat.previousSummaryUntil && message.sentAt <= chat.previousSummaryUntil) continue;
-      if (now - Date.parse(message.sentAt) > ALERT_MAX_AGE_MS) continue; // history, not news
-      used.add(message.id);
-      alerts.push({ text: a.text.trim(), needsReply: a.needs_reply, message });
+    if (!muted) {
+      for (const a of r.alerts ?? []) {
+        const message = chat.fresh[a.message_number - 1];
+        if (!message || message.role === "user" || used.has(message.id)) continue;
+        if (chat.previousSummaryUntil && message.sentAt <= chat.previousSummaryUntil) continue;
+        if (now - Date.parse(message.sentAt) > ALERT_MAX_AGE_MS) continue; // history, not news
+        used.add(message.id);
+        alerts.push({ text: a.text.trim(), needsReply: a.needs_reply, message });
+      }
     }
 
     const reminders = (r.reminders ?? []).filter((rem) => {
@@ -651,14 +654,15 @@ export class ChatContextService {
       actions = batch.actions;
     }
 
-    const toAnswer = alerts.find((a) => a.needsReply);
+    const primaryAlert = alerts.find((a) => a.needsReply) ?? alerts[0];
     const attentionItemId =
-      toAnswer && this.attention
+      primaryAlert && this.attention
         ? this.attention.trackNotified({
             conversation: chat.conversation,
-            message: toAnswer.message,
-            summary: toAnswer.text,
+            message: primaryAlert.message,
+            summary: primaryAlert.needsReply ? primaryAlert.text : `FYI: ${primaryAlert.text}`,
             reason: "context",
+            priority: "normal",
           })
         : null;
 

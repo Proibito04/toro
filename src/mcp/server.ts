@@ -6,6 +6,8 @@ import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
 import type { MemoryService } from "../services/memory.service.js";
 import { noteDisplayTitle, type NoteService } from "../services/note.service.js";
+import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import { formatMetricsForPrompt } from "../services/style/metrics.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
 import { jsonSchemaToZodShape } from "./json-schema-to-zod.js";
 
@@ -17,6 +19,7 @@ export interface McpServerDeps {
   codexService: CodexService;
   chatContextService?: ChatContextService;
   noteService?: NoteService;
+  messageHumanizer?: MessageHumanizerService;
 }
 
 export function createToroMcpServer(deps: McpServerDeps): McpServer {
@@ -171,6 +174,30 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
       ],
     };
   });
+
+  if (deps.messageHumanizer) {
+    const humanizer = deps.messageHumanizer;
+    server.resource("writing-style-profile", "toro://style/profile", async (uri) => {
+      const profiles = humanizer.store.listProfiles();
+      const stats = humanizer.store.getStats();
+      const blocks = [
+        "# Edoardo's Personal Writing Style Profiles",
+        `Enabled: ${humanizer.isEnabled()} | Stored examples: ${stats.totalExamples} | Edit corrections: ${stats.correctionsCount}`,
+        "",
+        ...(profiles.length > 0
+          ? profiles.flatMap((p) => [
+              `## ${p.scopeType}:${p.scopeId} (${p.sampleCount} samples${p.manualOverride ? ", manual" : ""})`,
+              p.profileText || "(no distilled text yet — run `style analyze`)",
+              ...(p.metrics ? ["", formatMetricsForPrompt(p.metrics)] : []),
+              "",
+            ])
+          : ["(No style profiles built yet. Drop exports into data/style-imports/ and run `npm run cli -- style import && npm run cli -- style analyze`.)"]),
+      ];
+      return {
+        contents: [{ uri: uri.href, mimeType: "text/markdown", text: blocks.join("\n") }],
+      };
+    });
+  }
 
   server.resource(
     "chat-context",

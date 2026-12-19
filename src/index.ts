@@ -2,7 +2,12 @@ import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
 import { CodexCliProvider } from "./providers/codex-cli-provider.js";
+import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
 import { ConversationService } from "./services/conversation.service.js";
+import { StyleStoreService } from "./services/style/style-store.service.js";
+import { StyleAnalyzerService } from "./services/style/style-analyzer.service.js";
+import { MessageHumanizerService } from "./services/style/message-humanizer.service.js";
+import { ensureStyleImportFolders } from "./services/style/style-importers.js";
 import { SenderContactService } from "./services/sender-contact.service.js";
 import { MemoryService } from "./services/memory.service.js";
 import { ApprovalService } from "./services/approval.service.js";
@@ -77,6 +82,22 @@ async function main() {
   // Edoardo's general rule of what is important: every AI check reads it
   const importanceRules = new ImportanceRulesStore(database);
   triageService.setImportanceRules(importanceRules);
+  // Personal writing-style archive, analyzer & outgoing message humanizer (defaults to Codex CLI)
+  ensureStyleImportFolders(config.resolvedStyleImportsDir);
+  const styleAiProvider = resolveStyleAiProvider(config, aiProvider, logger);
+  const styleStore = new StyleStoreService(database);
+  const styleAnalyzer = new StyleAnalyzerService(styleStore, styleAiProvider, logger, config.STYLE_MODEL);
+  const messageHumanizer = new MessageHumanizerService(
+    config,
+    styleStore,
+    styleAnalyzer,
+    conversationService,
+    styleAiProvider,
+    logger,
+    emailService
+  );
+  triageService.setMessageHumanizer(messageHumanizer);
+  attentionService.setMessageHumanizer(messageHumanizer);
   // Running context of every tracked chat (alerts + reminder proposals by the rule)
   const chatContextService = new ChatContextService(
     config,
@@ -190,6 +211,7 @@ async function main() {
     reminderLists,
     noteService,
     notebooks,
+    messageHumanizer,
     // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
     garminService: createGarminService(config, logger),
     openProjectTopic: (project) =>
@@ -236,6 +258,7 @@ async function main() {
     chatContextService,
     topicsService,
     reminderLists,
+    messageHumanizer,
   });
   telegramBotServiceRef = telegramBotService;
 
@@ -253,6 +276,9 @@ async function main() {
   });
   attentionService.setNotifier(async (notification) => {
     await telegramBotService.sendAttentionNotification(notification);
+  });
+  attentionService.setDigestNotifier(async (digest) => {
+    await telegramBotService.sendAttentionDigest(digest);
   });
   chatContextService.setNotifier(async (notification) => {
     await telegramBotService.sendContextNotification(notification);
@@ -296,6 +322,7 @@ async function main() {
     reminderLists,
     noteService,
     notebooks,
+    messageHumanizer,
   });
 
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
@@ -324,6 +351,7 @@ async function main() {
   attentionService.start();
   chatContextService.start();
   retentionService.start();
+  messageHumanizer.start();
 
   const shutdown = async () => {
     senderContacts?.stop();
@@ -336,6 +364,7 @@ async function main() {
     attentionService.stop();
     chatContextService.stop();
     retentionService.stop();
+    messageHumanizer.stop();
     await mcpHub.stop();
     await whatsappService.stop();
     await telegramUserService.stop();

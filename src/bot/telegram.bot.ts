@@ -22,13 +22,19 @@ import {
 } from "../services/link.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { TriageNotification, TriageService } from "../services/triage.service.js";
-import type { AttentionNotification, AttentionService } from "../services/attention.service.js";
+import type {
+  AttentionDigestNotification,
+  AttentionNotification,
+  AttentionService,
+} from "../services/attention.service.js";
 import {
   buildChatContextView,
   type ChatContextService,
   type ContextNotification,
 } from "../services/chat-context.service.js";
 import type { ImportanceRulesStore } from "../services/importance-rules.js";
+import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import type { StylePlatform, StyleRegister } from "../services/style/types.js";
 import {
   parseOrigin,
   proposeChatReply,
@@ -71,6 +77,7 @@ import {
 import { formatCategories } from "./reminder-board.view.js";
 import { ReminderListCatalog } from "../services/reminder-lists.js";
 import { ReminderBoardController } from "./reminder-board.js";
+import { AlertsBoardController } from "./alerts-board.js";
 import {
   MediaGroupCollector,
   PendingAttachmentBuffer,
@@ -141,6 +148,8 @@ export interface TelegramBotDeps {
   topicsService?: TelegramTopicsService;
   /** Reminder categories for the board */
   reminderLists?: ReminderListCatalog;
+  /** Outgoing personal-style humanizer middleware */
+  messageHumanizer?: MessageHumanizerService;
   /** Optional Bot factory override (used in tests) */
   createBot?: (token: string) => Bot;
 }
@@ -177,6 +186,7 @@ export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: st
   { command: "projects", description: "Registered projects" },
   { command: "emails", description: "Sync and show unread emails" },
   { command: "reminders", description: "Pending reminders" },
+  { command: "alerts", description: "Live waiting-on-you alerts board" },
   { command: "goals", description: "Active goals" },
   { command: "memory", description: "Search memories (/memory <query>)" },
   { command: "chats", description: "Your Telegram chats" },
@@ -225,6 +235,8 @@ export class TelegramBotService {
   private unsubJobsListeners: Array<() => void> = [];
   /** ⏰ Reminders: pinned live board, TODO cards and quick add (no AI in the loop) */
   private reminderBoard: ReminderBoardController | null = null;
+  /** 🔔 Alerts: pinned live waiting-on-you board, urgent VIP/mention pings, draft & manual reply */
+  private alertsBoard: AlertsBoardController | null = null;
 
   constructor(private readonly deps: TelegramBotDeps) {
     this.jobTracker = deps.jobTracker ?? new JobTrackerService();
@@ -359,8 +371,8 @@ export class TelegramBotService {
     await this.sendMarkdown(
       chatId,
       [
-        "**🔔 Alerts** — messages you should not miss (WhatsApp, Telegram, email): who writes to you, tags you, or is still waiting for an answer.",
-        "TODOs found in those messages go to **⏰ Reminders**, for you to approve.",
+        "**🔔 Alerts** — live waiting-on-you board pinned here.",
+        "Instant pings only for **VIPs** and **@mentions**; everything else updates the board quietly (with calm daytime check-ins). Tap any number to open, draft/send a reply, snooze, move to **⏰ Reminders**, or mute a chat.",
       ].join("\n"),
       buildAlertsTopicKeyboard(),
       threadId
@@ -463,6 +475,69 @@ export class TelegramBotService {
         },
       },
     });
+  }
+
+  private createAlertsBoard(): AlertsBoardController | null {
+    const attentionService = this.deps.attentionService;
+    if (!attentionService) return null;
+    const boardKey = (chatId: number | string) => `telegram_alerts_board:${chatId}`;
+    const digestKey = (chatId: number | string) => `telegram_alerts_digest:${chatId}`;
+    return new AlertsBoardController({
+      attentionService,
+      conversationService: this.deps.conversationService,
+      reminderService: this.deps.memoryService.reminders,
+      approvalService: this.deps.approvalService,
+      messageHumanizer: this.deps.messageHumanizer,
+      logger: this.deps.logger,
+      port: {
+        ownerChatId: () => this.getOwnerChatId(),
+        sendToAlerts: async (html, keyboard) => {
+          const chatId = this.getOwnerChatId();
+          if (!chatId) return { messageId: null };
+          return this.sendHtmlToFixedTopic(chatId, "alerts", html, keyboard);
+        },
+        sendHtml: (chatId, html, keyboard, threadId) => this.sendRichHtml(chatId, html, keyboard, threadId),
+        editHtml: (chatId, messageId, html, keyboard) => this.editRichHtml(chatId, messageId, html, keyboard),
+        deleteMessage: async (chatId, messageId) => {
+          await this.bot?.api.deleteMessage(chatId, messageId).catch(() => undefined);
+        },
+        pin: (chatId, messageId, previousId) => this.pinProjectBanner(chatId, messageId, previousId),
+        getPinnedBoardId: (chatId) => {
+          const value = Number(this.deps.database.getSetting(boardKey(chatId)));
+          return Number.isInteger(value) && value > 0 ? value : null;
+        },
+        setPinnedBoardId: (chatId, messageId) => this.deps.database.setSetting(boardKey(chatId), String(messageId)),
+        getDigestMessageId: (chatId) => {
+          const value = Number(this.deps.database.getSetting(digestKey(chatId)));
+          return Number.isInteger(value) && value > 0 ? value : null;
+        },
+        setDigestMessageId: (chatId, messageId) =>
+          this.deps.database.setSetting(digestKey(chatId), messageId ? String(messageId) : ""),
+        askText: async (chatId, threadId, prompt, placeholder) => {
+          if (!this.bot) return null;
+          const sent = await this.bot.api.sendMessage(chatId, prompt, {
+            ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+            reply_markup: { force_reply: true, input_field_placeholder: placeholder.slice(0, 64) },
+          });
+          return sent.message_id;
+        },
+      },
+    });
+  }
+
+  /** 🔔 Alerts / `/alerts`: posts & pins the live board in Alerts, or opens a live view here. */
+  private async showAlerts(chatId: number | string, threadId?: number): Promise<void> {
+    const board = this.alertsBoard;
+    if (!board) {
+      await this.sendMarkdown(chatId, "No active alerts monitor.", undefined, threadId);
+      return;
+    }
+    const topic = this.resolveTopic(chatId, threadId);
+    if (topic?.kind === "alerts" || !this.topicsEnabled) {
+      await board.postBoard(chatId);
+      return;
+    }
+    await board.sendBoardHere(chatId, threadId);
   }
 
   /** ⏰ Reminders / `/reminders`: the board where it is useful (re-posted and pinned in its topic). */
@@ -671,6 +746,7 @@ export class TelegramBotService {
       }
       await this.syncJobsTopicDashboard(targetChatId);
       this.reminderBoard?.scheduleSync(0);
+      this.alertsBoard?.scheduleSync(0);
       for (const entry of synced.projects) {
         if (entry.created) {
           await this.postProjectTopicBanner(targetChatId, entry.project, entry.topic);
@@ -783,6 +859,9 @@ export class TelegramBotService {
     this.reminderBoard?.stop();
     this.reminderBoard = this.createReminderBoard();
     this.reminderBoard.start();
+    this.alertsBoard?.stop();
+    this.alertsBoard = this.createAlertsBoard();
+    this.alertsBoard?.start();
 
     this.running = true;
     void bot.start({
@@ -801,6 +880,7 @@ export class TelegramBotService {
     for (const unsub of this.unsubJobsListeners) unsub();
     this.unsubJobsListeners = [];
     this.reminderBoard?.stop();
+    this.alertsBoard?.stop();
     if (this.bot && this.running) {
       this.running = false;
       await this.bot.stop();
@@ -1133,17 +1213,68 @@ export class TelegramBotService {
     );
   }
 
-  /** A suggested chat reply with Send / Edit / Skip. */
+  private isOutgoingMessageAction(actionType: string): boolean {
+    return (
+      actionType === "send_telegram_message" ||
+      actionType === "send_whatsapp_message" ||
+      actionType === "send_email"
+    );
+  }
+
+  private buildOutgoingMessagePreview(
+    action: PendingActionRow,
+    payload: Record<string, unknown>,
+    nextText: string
+  ): string {
+    if (action.actionType === "send_email") {
+      const headerLines = action.previewText.split("\n");
+      const bodyIdx = headerLines.findIndex((l) => l.startsWith("Body:"));
+      if (bodyIdx >= 0) {
+        return [
+          ...headerLines.slice(0, bodyIdx + 1),
+          `${nextText.slice(0, 600)}${nextText.length > 600 ? "..." : ""}`,
+        ].join("\n");
+      }
+      return `Send email to ${String(payload.to ?? "")}\nSubject: ${String(payload.subject ?? "")}\nBody:\n${nextText.slice(0, 600)}`;
+    }
+    const firstLine = action.previewText.split("\n")[0];
+    return `${firstLine}\n"${nextText}"`;
+  }
+
+  private buildReplySuggestionKeyboard(action: PendingActionRow): InlineKeyboard {
+    const payload = JSON.parse(action.payloadJson) as {
+      text?: string;
+      originalText?: string;
+      showingOriginal?: boolean;
+    };
+    const kb = new InlineKeyboard()
+      .text("Send", `rp_send:${action.id}`)
+      .text("Edit", `rp_edit:${action.id}`)
+      .text("Skip", `act_no:${action.id}`);
+    const hasOriginalDiff =
+      typeof payload.originalText === "string" &&
+      payload.originalText.trim().length > 0 &&
+      payload.originalText.trim() !== (payload.text ?? "").trim();
+    if (this.deps.messageHumanizer || hasOriginalDiff || payload.showingOriginal) {
+      kb.row();
+      if (this.deps.messageHumanizer) {
+        kb.text("🔄 Restyle", `rp_restyle:${action.id}`);
+      }
+      if (hasOriginalDiff || payload.showingOriginal) {
+        kb.text(payload.showingOriginal ? "✨ Styled" : "📄 Original", `rp_orig:${action.id}`);
+      }
+    }
+    return kb;
+  }
+
+  /** A suggested chat reply with Send / Edit / Restyle / Original / Skip. */
   private async sendReplySuggestion(
     chatId: number | string,
     heading: string,
     action: PendingActionRow,
     threadId?: number
   ): Promise<void> {
-    const kb = new InlineKeyboard()
-      .text("Send", `rp_send:${action.id}`)
-      .text("Edit", `rp_edit:${action.id}`)
-      .text("Skip", `act_no:${action.id}`);
+    const kb = this.buildReplySuggestionKeyboard(action);
     await this.sendMarkdown(chatId, `${heading}\n\n${quoteLines(replyTextOf(action))}`, kb, threadId);
   }
 
@@ -1243,11 +1374,32 @@ export class TelegramBotService {
 
     const origin = parseOrigin((JSON.parse(action.payloadJson) as { origin?: unknown }).origin);
     if (origin?.ackReply) {
+      const chat = this.deps.conversationService.getConversationById(origin.conversationId);
+      const plat = chat ? platformOfSource(chat.source) : null;
+      const styledAck =
+        this.deps.messageHumanizer && chat
+          ? await this.deps.messageHumanizer.humanize({
+              text: origin.ackReply,
+              platform: plat ?? "telegram",
+              conversationId: chat.id,
+              chatTitle: chat.title,
+              chatType: chat.chatType,
+            })
+          : null;
       const replyAction = proposeChatReply(
         { approvalService: this.deps.approvalService, conversationService: this.deps.conversationService },
-        { origin, text: origin.ackReply }
+        {
+          origin,
+          text: styledAck ? styledAck.text : origin.ackReply,
+          ...(styledAck
+            ? {
+                originalText: origin.ackReply,
+                humanized: styledAck.changed,
+                register: styledAck.register,
+              }
+            : {}),
+        }
       );
-      const chat = this.deps.conversationService.getConversationById(origin.conversationId);
       if (replyAction) {
         await this.sendReplySuggestion(
           chatId,
@@ -1324,8 +1476,34 @@ export class TelegramBotService {
         return true;
       }
       const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
-      const preview = action.previewText.split("\n")[0];
-      this.deps.approvalService.updatePendingAction(action.id, { ...payload, text }, `${preview}\n${text}`);
+      const previousText = typeof payload.text === "string" ? payload.text : "";
+      const originalDraft = typeof payload.originalText === "string" ? payload.originalText : previousText;
+      const nextPreview = this.buildOutgoingMessagePreview(action, payload, text);
+      this.deps.approvalService.updatePendingAction(action.id, { ...payload, text }, nextPreview);
+
+      // Record PRELUDE/CIPHER style edit feedback before sending
+      if (this.deps.messageHumanizer && previousText.trim() && previousText.trim() !== text.trim()) {
+        const stylePlatform: StylePlatform =
+          action.actionType === "send_email"
+            ? "email"
+            : action.actionType === "send_whatsapp_message"
+              ? "whatsapp"
+              : "telegram";
+        const conv = action.sourceConversationId
+          ? this.deps.conversationService.getConversationById(action.sourceConversationId)
+          : null;
+        this.deps.messageHumanizer.recordEdit({
+          platform: stylePlatform,
+          register: typeof payload.register === "string" ? (payload.register as StyleRegister) : undefined,
+          conversationId: conv?.id ?? action.sourceConversationId ?? null,
+          chatTitle: conv?.title ?? (typeof payload.to === "string" ? payload.to : ""),
+          contextSummary: typeof payload.subject === "string" ? `Subject: ${payload.subject}` : "",
+          rawDraft: originalDraft,
+          humanizedDraft: previousText,
+          finalText: text,
+        });
+      }
+
       await this.sendChatReply(chatId, action.id, threadId);
       return true;
     }
@@ -1447,6 +1625,10 @@ export class TelegramBotService {
 
   /** VIP messages, tags, direct questions and the "still unanswered" reminders. */
   async sendAttentionNotification(n: AttentionNotification): Promise<void> {
+    if (this.alertsBoard) {
+      await this.alertsBoard.handleNotification(n);
+      return;
+    }
     const who = n.senderName ?? "Someone";
     const where =
       n.conversation.chatType === "dm" ? n.platform : `**${n.conversation.title}** · ${n.platform}`;
@@ -1479,12 +1661,24 @@ export class TelegramBotService {
     await this.sendOwnerTopicMessage({ kind: "alerts" }, lines.join("\n"), kb);
   }
 
+  /** Calm daytime or morning check-in digest of waiting chats (replaces previous digest ping). */
+  async sendAttentionDigest(digest: AttentionDigestNotification): Promise<void> {
+    if (this.alertsBoard) {
+      await this.alertsBoard.sendDigest(digest);
+    }
+  }
+
   /** Alerts (to 🔔 Alerts) and TODO proposals (cards in ⏰ Reminders) found while updating a chat's context. */
   async sendContextNotification(n: ContextNotification): Promise<void> {
     const board = this.reminderBoard;
     if (board) {
       for (const action of n.actions) await board.sendProposalCard(action);
       if (n.alerts.length === 0) return;
+    }
+    // Live Alerts board is active: ChatContextService already tracked alerts on AttentionService silently.
+    if (this.alertsBoard) {
+      this.alertsBoard.scheduleSync(0);
+      return;
     }
     const isDm = n.conversation.chatType === "dm";
     const dmSender = isDm && n.alerts[0]?.message.contact ? senderLabel(n.alerts[0].message) : null;
@@ -1624,6 +1818,25 @@ export class TelegramBotService {
     const kb = new InlineKeyboard()
       .text("✅ Approve", `act_ok:${action.id}`)
       .text("❌ Reject", `act_no:${action.id}`);
+
+    if (this.isOutgoingMessageAction(action.actionType)) {
+      const payload = JSON.parse(action.payloadJson) as {
+        text?: string;
+        originalText?: string;
+        showingOriginal?: boolean;
+      };
+      const hasOriginalDiff =
+        typeof payload.originalText === "string" &&
+        payload.originalText.trim().length > 0 &&
+        payload.originalText.trim() !== (payload.text ?? "").trim();
+      kb.row().text("✏️ Edit", `rp_edit:${action.id}`);
+      if (this.deps.messageHumanizer) {
+        kb.text("🔄 Restyle", `rp_restyle:${action.id}`);
+      }
+      if (hasOriginalDiff || payload.showingOriginal) {
+        kb.text(payload.showingOriginal ? "✨ Styled" : "📄 Original", `rp_orig:${action.id}`);
+      }
+    }
 
     await this.sendMarkdown(
       chatId,
@@ -2433,6 +2646,10 @@ export class TelegramBotService {
       await this.showReminders(ctx.chat.id, this.extractThreadId(ctx));
     });
 
+    bot.command("alerts", async (ctx) => {
+      await this.showAlerts(ctx.chat.id, this.extractThreadId(ctx));
+    });
+
     bot.command("goals", async (ctx) => {
       await this.sendGoalsList(ctx.chat.id, this.extractThreadId(ctx));
     });
@@ -2550,6 +2767,11 @@ export class TelegramBotService {
 
       if (this.reminderBoard && (prefix === "rb" || prefix === "ri" || prefix === "rp")) {
         await this.reminderBoard.handleCallback(ctx, threadId);
+        return;
+      }
+
+      if (this.alertsBoard && (prefix === "ab" || prefix === "ai")) {
+        await this.alertsBoard.handleCallback(ctx, threadId);
         return;
       }
 
@@ -2764,6 +2986,109 @@ export class TelegramBotService {
           return;
         }
 
+        if ((prefix === "rp_restyle" || prefix === "rp_orig") && arg1) {
+          const action = this.deps.approvalService.getAction(arg1);
+          if (!action || action.status !== "pending") {
+            await ctx.answerCallbackQuery({ text: `Already ${action?.status ?? "handled"}` });
+            await this.updateCallbackMessageStatus(
+              ctx,
+              `ℹ️ **Already ${action?.status ?? "handled"}**`
+            );
+            return;
+          }
+          const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
+          const currentText = typeof payload.text === "string" ? payload.text : "";
+          const originalText = typeof payload.originalText === "string" ? payload.originalText : currentText;
+          let nextText = currentText;
+          let nextPayload: Record<string, unknown> = { ...payload };
+
+          if (prefix === "rp_orig") {
+            const showingOrig = Boolean(payload.showingOriginal);
+            if (showingOrig && typeof payload.styledText === "string" && payload.styledText.trim()) {
+              nextText = payload.styledText;
+              nextPayload = { ...payload, text: nextText, showingOriginal: false };
+              await ctx.answerCallbackQuery({ text: "✨ Showing humanized draft" });
+            } else {
+              nextText = originalText;
+              nextPayload = {
+                ...payload,
+                text: nextText,
+                styledText: currentText,
+                originalText,
+                showingOriginal: true,
+              };
+              await ctx.answerCallbackQuery({ text: "📄 Showing original draft" });
+            }
+          } else {
+            if (!this.deps.messageHumanizer) {
+              await ctx.answerCallbackQuery({ text: "Style humanizer is not configured" });
+              return;
+            }
+            await ctx.answerCallbackQuery({ text: "🔄 Restyling in your voice…" });
+            const stylePlatform: StylePlatform =
+              action.actionType === "send_email"
+                ? "email"
+                : action.actionType === "send_whatsapp_message"
+                  ? "whatsapp"
+                  : "telegram";
+            const conv = action.sourceConversationId
+              ? this.deps.conversationService.getConversationById(action.sourceConversationId)
+              : null;
+            const res = await this.deps.messageHumanizer.humanize({
+              text: originalText,
+              platform: stylePlatform,
+              conversationId: conv?.id ?? action.sourceConversationId ?? null,
+              externalChatId:
+                typeof payload.externalChatId === "string"
+                  ? payload.externalChatId
+                  : typeof payload.jid === "string"
+                    ? payload.jid
+                    : null,
+              chatTitle: conv?.title ?? null,
+              chatType: conv?.chatType ?? null,
+              recipient: typeof payload.to === "string" ? payload.to : null,
+              subject: typeof payload.subject === "string" ? payload.subject : null,
+              variationHint: `Provide a fresh natural variation in Edoardo's voice, phrased differently from: "${currentText.slice(0, 200)}"`,
+            });
+            nextText = res.text;
+            nextPayload = {
+              ...payload,
+              text: nextText,
+              originalText,
+              styledText: nextText,
+              humanized: res.changed,
+              register: res.register,
+              showingOriginal: false,
+            };
+          }
+
+          const nextPreview = this.buildOutgoingMessagePreview(action, nextPayload, nextText);
+          const updated = this.deps.approvalService.updatePendingAction(action.id, nextPayload, nextPreview);
+          if (updated) {
+            const label = formatActionTypeLabel(updated.actionType);
+            const kb = new InlineKeyboard()
+              .text("✅ Approve", `act_ok:${updated.id}`)
+              .text("❌ Reject", `act_no:${updated.id}`)
+              .row()
+              .text("✏️ Edit", `rp_edit:${updated.id}`);
+            if (this.deps.messageHumanizer) kb.text("🔄 Restyle", `rp_restyle:${updated.id}`);
+            if (originalText.trim() && (originalText.trim() !== nextText.trim() || nextPayload.showingOriginal)) {
+              kb.text(nextPayload.showingOriginal ? "✨ Styled" : "📄 Original", `rp_orig:${updated.id}`);
+            }
+            const msgId = ctx.callbackQuery?.message?.message_id;
+            if (msgId && this.bot) {
+              const md = `**⏳ ${label}**\n\n${updated.previewText}\n\n_(Tap a button or reply naturally in chat.)_`;
+              const html = this.deps.config.TELEGRAM_RICH_MESSAGES
+                ? prepareRichMarkdown(md)
+                : markdownToTelegramHtml(md);
+              await this.bot.api
+                .editMessageText(chatId, msgId, html, { parse_mode: "HTML", reply_markup: kb })
+                .catch(() => undefined);
+            }
+          }
+          return;
+        }
+
         if (["cx_more", "cx_stop", "cx_show"].includes(prefix) && arg1 &&
             !this.sessionInScope(chatId, threadId, arg1)) {
           await ctx.answerCallbackQuery({ text: "Codex session not found in this project." });
@@ -2808,6 +3133,7 @@ export class TelegramBotService {
         if (prefix === "in_cancel") {
           this.pendingInputs.delete(this.threadScopeKey(chatId, threadId));
           this.reminderBoard?.cancelInput(chatId, threadId);
+          this.alertsBoard?.cancelInput(chatId, threadId);
           await ctx.answerCallbackQuery({ text: "Cancelled" });
           return;
         }
@@ -2840,8 +3166,12 @@ export class TelegramBotService {
         if (prefix === "att_done" && arg1) {
           const stopped = this.deps.attentionService?.dismiss(arg1) ?? false;
           await ctx.answerCallbackQuery({
-            text: stopped ? "No more reminders for this" : "Already answered or finished",
+            text: stopped ? "✅ Done — no more alerts for this" : "Already answered or finished",
           });
+          await this.updateCallbackMessageStatus(
+            ctx,
+            stopped ? "✅ **Done**" : "ℹ️ **Already handled**"
+          );
           return;
         }
 
@@ -3864,6 +4194,10 @@ export class TelegramBotService {
       await this.showReminders(chatId, threadId);
       return true;
     }
+    if (shortcut === "alerts") {
+      await this.showAlerts(chatId, threadId);
+      return true;
+    }
     if (shortcut === "goals") {
       await this.sendGoalsList(chatId, threadId);
       return true;
@@ -3894,6 +4228,8 @@ export class TelegramBotService {
       if (await this.consumePendingInput(ctx.chat.id, text, threadId)) return;
       // Answer to a TODO button (✏️ Rename, 📝 Notes, ⌨️ date, ➕ New)
       if (await this.reminderBoard?.consumeInput(ctx.chat.id, threadId, text)) return;
+      // Answer to an Alerts reply/edit button (💬 Reply, ✏️ Edit)
+      if (await this.alertsBoard?.consumeInput(ctx.chat.id, threadId, text)) return;
       if (await this.handleTopicShortcut(ctx.chat.id, text, threadId)) return;
       if (await this.handleProjectModeShortcut(ctx.chat.id, text, threadId)) return;
       if (await this.handleRemindersTopicText(ctx.chat.id, text, threadId)) return;

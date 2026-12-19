@@ -4,6 +4,7 @@ import type { ApprovalService } from "./approval.service.js";
 import type { CodexExecutionResult } from "./codex.service.js";
 import type { ConversationService } from "./conversation.service.js";
 import { platformLabel, platformOfSource } from "./link.service.js";
+import type { MessageHumanizerService } from "./style/message-humanizer.service.js";
 
 /**
  * Codex work that answers a message in a project chat ("puoi provare le verifiche?",
@@ -65,7 +66,13 @@ function safeParse(text: string): unknown {
  */
 export function proposeChatReply(
   deps: { approvalService: ApprovalService; conversationService: ConversationService },
-  input: { origin: CodexOrigin; text: string }
+  input: {
+    origin: CodexOrigin;
+    text: string;
+    originalText?: string;
+    humanized?: boolean;
+    register?: string;
+  }
 ): PendingActionRow | null {
   const text = input.text.trim();
   if (!text) return null;
@@ -77,14 +84,23 @@ export function proposeChatReply(
   const request = deps.conversationService
     .getMessages(conversation.id, 300)
     .find((m) => m.id === input.origin.messageId);
+  const styleMeta =
+    input.originalText !== undefined
+      ? {
+          originalText: input.originalText,
+          humanized: Boolean(input.humanized),
+          ...(input.register ? { register: input.register } : {}),
+        }
+      : {};
   const payload =
     platform === "telegram"
       ? {
           externalChatId: conversation.externalId,
           text,
+          ...styleMeta,
           ...(request?.externalMsgId ? { replyToMsgId: request.externalMsgId } : {}),
         }
-      : { jid: conversation.externalId, text };
+      : { jid: conversation.externalId, text, ...styleMeta };
 
   return deps.approvalService.createPendingAction({
     actionType: platform === "telegram" ? "send_telegram_message" : "send_whatsapp_message",
@@ -112,7 +128,14 @@ const REPLY_SCHEMA: Record<string, unknown> = {
 /** Drafts what Edoardo answers in the chat, from what Codex found or did. */
 export async function draftReplyFromCodex(
   aiProvider: AiProvider,
-  input: { origin: CodexOrigin; chatTitle: string; codexResponse: string; failed: boolean }
+  input: {
+    origin: CodexOrigin;
+    chatTitle: string;
+    codexResponse: string;
+    failed: boolean;
+    platform?: "telegram" | "whatsapp";
+    messageHumanizer?: MessageHumanizerService;
+  }
 ): Promise<string> {
   const out = await aiProvider.completeStructured<{ reply: string }>({
     systemPrompt: [
@@ -132,5 +155,15 @@ export async function draftReplyFromCodex(
     schemaName: "chat_reply",
     timeoutMs: 90_000,
   });
-  return out.reply.trim();
+  const raw = out.reply.trim();
+  if (raw && input.messageHumanizer) {
+    const styled = await input.messageHumanizer.humanize({
+      text: raw,
+      platform: input.platform ?? "telegram",
+      conversationId: input.origin.conversationId,
+      chatTitle: input.chatTitle,
+    });
+    return styled.text;
+  }
+  return raw;
 }

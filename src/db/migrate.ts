@@ -132,15 +132,31 @@ CREATE TABLE IF NOT EXISTS attention_items (
   message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
   status TEXT NOT NULL,
   reason TEXT NOT NULL,
+  priority TEXT NOT NULL DEFAULT 'normal',
   summary TEXT NOT NULL DEFAULT '',
   first_message_at TEXT NOT NULL,
   due_at TEXT,
+  snoozed_until TEXT,
+  notified_at TEXT,
+  ping_message_id INTEGER,
   followups_sent INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS attention_items_due_idx ON attention_items (status, due_at);
 CREATE INDEX IF NOT EXISTS attention_items_conv_idx ON attention_items (conversation_id, status);
+
+-- Chats muted from Alerts only (messages and context stay tracked; reversible in the Alerts board)
+CREATE TABLE IF NOT EXISTS alert_mutes (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  chat_type TEXT NOT NULL DEFAULT '',
+  muted_until TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS alert_mutes_ext_idx ON alert_mutes (source, external_id);
 
 -- Chats Edoardo does not want tracked: nothing is stored, summarized or notified for them.
 -- Keyed by platform id (not conversation id) so it survives the 90-day cleanup.
@@ -155,6 +171,7 @@ CREATE TABLE IF NOT EXISTS chat_exclusions (
 CREATE UNIQUE INDEX IF NOT EXISTS chat_exclusions_ext_idx ON chat_exclusions (source, external_id);
 CREATE INDEX IF NOT EXISTS messages_conv_sent_idx ON messages (conversation_id, sent_at);
 CREATE INDEX IF NOT EXISTS messages_sent_idx ON messages (sent_at);
+CREATE INDEX IF NOT EXISTS messages_role_sent_idx ON messages (role, sent_at DESC);
 
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
@@ -374,6 +391,62 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 );
 CREATE INDEX IF NOT EXISTS oauth_tokens_family_idx ON oauth_tokens (family_id);
 
+-- Personal writing-style learning & humanizer tables (never purged by RetentionService)
+CREATE TABLE IF NOT EXISTS style_profiles (
+  id TEXT PRIMARY KEY,
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  profile_text TEXT NOT NULL DEFAULT '',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  sample_count INTEGER NOT NULL DEFAULT 0,
+  manual_override INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS style_profiles_scope_idx
+  ON style_profiles (scope_type, scope_id);
+
+CREATE TABLE IF NOT EXISTS style_examples (
+  id TEXT PRIMARY KEY,
+  content_hash TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL,
+  register TEXT NOT NULL,
+  chat_type TEXT NOT NULL DEFAULT 'dm',
+  conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  contact_id TEXT,
+  chat_title TEXT NOT NULL DEFAULT '',
+  context_text TEXT NOT NULL DEFAULT '',
+  my_reply TEXT NOT NULL,
+  language TEXT NOT NULL DEFAULT 'unknown',
+  origin TEXT NOT NULL DEFAULT 'db_harvest',
+  sent_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS style_examples_conv_sent_idx
+  ON style_examples (conversation_id, sent_at DESC);
+CREATE INDEX IF NOT EXISTS style_examples_reg_sent_idx
+  ON style_examples (register, sent_at DESC);
+CREATE INDEX IF NOT EXISTS style_examples_plat_sent_idx
+  ON style_examples (platform, sent_at DESC);
+
+CREATE TABLE IF NOT EXISTS style_corrections (
+  id TEXT PRIMARY KEY,
+  platform TEXT NOT NULL,
+  register TEXT NOT NULL,
+  conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  chat_title TEXT NOT NULL DEFAULT '',
+  context_summary TEXT NOT NULL DEFAULT '',
+  raw_draft TEXT NOT NULL,
+  humanized_draft TEXT NOT NULL,
+  final_text TEXT NOT NULL,
+  inferred_preference TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS style_corrections_conv_idx
+  ON style_corrections (conversation_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS style_corrections_reg_idx
+  ON style_corrections (register, created_at DESC);
+
 -- FTS5 Full-Text Search virtual tables (standalone with sync triggers)
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   message_id UNINDEXED,
@@ -464,6 +537,28 @@ CREATE TRIGGER IF NOT EXISTS email_cache_au AFTER UPDATE OF from_addr, to_addrs,
   DELETE FROM email_cache_fts WHERE email_id = old.id;
   INSERT INTO email_cache_fts (email_id, account_id, from_addr, to_addrs, subject, text_body)
   VALUES (new.id, new.account_id, new.from_addr, new.to_addrs, new.subject, new.text_body);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS style_examples_fts USING fts5(
+  example_id UNINDEXED,
+  chat_title,
+  context_text,
+  my_reply
+);
+
+CREATE TRIGGER IF NOT EXISTS style_examples_ai AFTER INSERT ON style_examples BEGIN
+  INSERT INTO style_examples_fts (example_id, chat_title, context_text, my_reply)
+  VALUES (new.id, new.chat_title, new.context_text, new.my_reply);
+END;
+
+CREATE TRIGGER IF NOT EXISTS style_examples_ad AFTER DELETE ON style_examples BEGIN
+  DELETE FROM style_examples_fts WHERE example_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS style_examples_au AFTER UPDATE OF chat_title, context_text, my_reply ON style_examples BEGIN
+  DELETE FROM style_examples_fts WHERE example_id = old.id;
+  INSERT INTO style_examples_fts (example_id, chat_title, context_text, my_reply)
+  VALUES (new.id, new.chat_title, new.context_text, new.my_reply);
 END;
 `;
 
@@ -590,5 +685,22 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   }
   if (!sessionCols.has("backend")) {
     sqlite.exec(`ALTER TABLE codex_sessions ADD COLUMN backend TEXT NOT NULL DEFAULT 'exec'`);
+  }
+
+  // Interactive Alerts board columns on attention_items
+  const attentionCols = new Set(
+    (sqlite.prepare(`PRAGMA table_info(attention_items)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!attentionCols.has("priority")) {
+    sqlite.exec(`ALTER TABLE attention_items ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'`);
+  }
+  if (!attentionCols.has("snoozed_until")) {
+    sqlite.exec(`ALTER TABLE attention_items ADD COLUMN snoozed_until TEXT`);
+  }
+  if (!attentionCols.has("notified_at")) {
+    sqlite.exec(`ALTER TABLE attention_items ADD COLUMN notified_at TEXT`);
+  }
+  if (!attentionCols.has("ping_message_id")) {
+    sqlite.exec(`ALTER TABLE attention_items ADD COLUMN ping_message_id INTEGER`);
   }
 }

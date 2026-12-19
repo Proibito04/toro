@@ -14,6 +14,8 @@ export const TOPIC_BUTTONS = {
   // Reminders
   reminders: "⏰ Reminders",
   goals: "🎯 Goals",
+  // Alerts
+  alerts: "🔔 Alerts",
   // Project
   todo: "✅ TODO",
   status: "📊 Status",
@@ -28,6 +30,7 @@ export type TopicShortcut =
   | "pending"
   | "reminders"
   | "goals"
+  | "alerts"
   | "todo"
   | "status"
   | "sessions"
@@ -61,11 +64,12 @@ export function buildRemindersTopicKeyboard(): Keyboard {
 
 export function buildAlertsTopicKeyboard(): Keyboard {
   return new Keyboard()
+    .text(TOPIC_BUTTONS.alerts)
     .text(TOPIC_BUTTONS.reminders)
     .text(TOPIC_BUTTONS.briefing)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder("🔔 Alerts · messaggi da non perdere"));
+    .placeholder(clipPlaceholder("🔔 Alerts · messaggi in attesa di risposta"));
 }
 
 export function buildJobsTopicKeyboard(): Keyboard {
@@ -111,6 +115,7 @@ export function parseTopicShortcut(text: string): TopicShortcut | null {
   if (trimmed === TOPIC_BUTTONS.pending) return "pending";
   if (trimmed === TOPIC_BUTTONS.reminders) return "reminders";
   if (trimmed === TOPIC_BUTTONS.goals) return "goals";
+  if (trimmed === TOPIC_BUTTONS.alerts) return "alerts";
   if (trimmed === TOPIC_BUTTONS.todo) return "todo";
   if (trimmed === TOPIC_BUTTONS.status) return "status";
   if (trimmed === TOPIC_BUTTONS.sessions) return "sessions";

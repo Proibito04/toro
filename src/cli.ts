@@ -26,6 +26,16 @@ import { collectionSlug } from "./services/calendar.service.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
 import { NoteService } from "./services/note.service.js";
 import { NoteSyncService } from "./services/note-sync.service.js";
+import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
+import { StyleStoreService } from "./services/style/style-store.service.js";
+import { StyleAnalyzerService } from "./services/style/style-analyzer.service.js";
+import { MessageHumanizerService } from "./services/style/message-humanizer.service.js";
+import {
+  ensureStyleImportFolders,
+  exportStyleJsonl,
+  importStyleFromDirectory,
+} from "./services/style/style-importers.js";
+import type { StylePlatform, StyleRegister, StyleScopeType } from "./services/style/types.js";
 
 function getFlag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
@@ -478,6 +488,189 @@ async function main() {
       return;
     }
 
+    if (group === "style") {
+      const styleAiProvider = resolveStyleAiProvider(config, aiProvider, logger);
+      const styleStore = new StyleStoreService(database);
+      const styleAnalyzer = new StyleAnalyzerService(styleStore, styleAiProvider, logger, config.STYLE_MODEL);
+      const messageHumanizer = new MessageHumanizerService(
+        config,
+        styleStore,
+        styleAnalyzer,
+        conversationService,
+        styleAiProvider,
+        logger,
+        emailService
+      );
+
+      if (cmd === "init") {
+        const dirs = ensureStyleImportFolders(config.resolvedStyleImportsDir);
+        console.log(`Style import folders ready at ${config.resolvedStyleImportsDir}:`);
+        for (const d of dirs) console.log(`  - ${path.relative(process.cwd(), d)}`);
+        return;
+      }
+
+      if (cmd === "status" || !cmd) {
+        ensureStyleImportFolders(config.resolvedStyleImportsDir);
+        const stats = styleStore.getStats();
+        console.log(`Style Humanizer: ${messageHumanizer.isEnabled() ? "enabled" : "disabled"} (provider: ${styleAiProvider.name})`);
+        console.log(`Imports dir:     ${config.resolvedStyleImportsDir}`);
+        console.log(`Examples:        ${stats.totalExamples}`);
+        if (Object.keys(stats.byPlatform).length > 0) console.log(`  By platform:   ${JSON.stringify(stats.byPlatform)}`);
+        if (Object.keys(stats.byRegister).length > 0) console.log(`  By register:   ${JSON.stringify(stats.byRegister)}`);
+        if (Object.keys(stats.byOrigin).length > 0) console.log(`  By origin:     ${JSON.stringify(stats.byOrigin)}`);
+        console.log(`Corrections:     ${stats.correctionsCount} (${stats.correctionsWithPreferenceCount} with learned preference)`);
+        console.log(`Profiles:        ${stats.profilesCount}`);
+        for (const p of stats.profiles) {
+          console.log(`  - ${p.scopeType}:${p.scopeId} (${p.sampleCount} samples${p.manualOverride ? ", manual" : ""}${p.hasProfileText ? "" : ", metrics only"})`);
+        }
+        return;
+      }
+
+      if (cmd === "import") {
+        const importsDir = path.resolve(process.cwd(), getFlag(rest, "--dir") ?? config.resolvedStyleImportsDir);
+        ensureStyleImportFolders(importsDir);
+        const meFlag = getFlag(rest, "--me");
+        const selfNames = meFlag
+          ? meFlag.split(",").map((s) => s.trim()).filter(Boolean)
+          : config.resolvedStyleSelfNames;
+        const skipDb = hasFlag(rest, "--no-db");
+        const skipEmail = hasFlag(rest, "--no-email");
+        const maxPerFileFlag = getFlag(rest, "--max-per-file");
+        const maxPerFile = maxPerFileFlag ? Number(maxPerFileFlag) : undefined;
+
+        console.log(`Scanning ${importsDir} (self names: ${selfNames.join(", ")})...`);
+        const dirReport = await importStyleFromDirectory(styleStore, conversationService, {
+          importsDir,
+          selfNames,
+          ...(maxPerFile && Number.isFinite(maxPerFile) ? { maxPerFile } : {}),
+        });
+        console.log(`Files processed: ${dirReport.filesProcessed} (+${dirReport.inserted} new, ${dirReport.skippedDuplicates} duplicates)`);
+        for (const f of dirReport.byFile) {
+          const match = f.matchedConversationId ? ` -> matched ${f.matchedConversationId}` : "";
+          console.log(`  - [${f.platform}/${f.register}] ${f.file}: +${f.inserted} (${f.skipped} dup)${match}`);
+          if (f.warning) console.log(`    ⚠️  ${f.warning}`);
+        }
+        for (const skipped of dirReport.filesSkipped) {
+          console.log(`  - skipped: ${skipped}`);
+        }
+
+        if (!skipDb) {
+          console.log(skipEmail ? "Harvesting authentic messages from Toro SQLite..." : "Syncing Sent emails (IMAP) & harvesting Toro SQLite...");
+          const harvested = await messageHumanizer.harvestNow({
+            syncSentEmail: !skipEmail,
+          });
+          for (const s of harvested.sentSync) {
+            if (s.error) console.log(`  - email [${s.accountSlug}] Sent sync failed: ${s.error}`);
+            else console.log(`  - email [${s.accountSlug}] synced ${s.syncedCount} from "${s.mailbox}"`);
+          }
+          console.log(
+            `DB harvest: chats +${harvested.chatInserted} (${harvested.chatSkipped} dup), emails +${harvested.emailInserted} (${harvested.emailSkipped} dup)`
+          );
+        }
+
+        const stats = styleStore.getStats();
+        console.log(`\nTotal durable style examples: ${stats.totalExamples} (${JSON.stringify(stats.byRegister)})`);
+        return;
+      }
+
+      if (cmd === "analyze") {
+        const scopeArg = getFlag(rest, "--scope");
+        const force = hasFlag(rest, "--force");
+        const skipLlm = hasFlag(rest, "--metrics-only");
+        if (scopeArg && scopeArg !== "all") {
+          const [scopeType, scopeId] = scopeArg.includes(":")
+            ? (scopeArg.split(":", 2) as [StyleScopeType, string])
+            : scopeArg === "global"
+              ? (["global", "default"] as [StyleScopeType, string])
+              : (["register", scopeArg] as [StyleScopeType, string]);
+          console.log(`Analyzing style scope ${scopeType}:${scopeId}...`);
+          const res = await styleAnalyzer.analyzeScope({ scopeType, scopeId, force, skipLlm });
+          if (!res.profile) {
+            console.log("No examples found for that scope.");
+            return;
+          }
+          console.log(`\n=== ${res.profile.scopeType}:${res.profile.scopeId} (${res.profile.sampleCount} samples) ===`);
+          console.log(res.profile.profileText || "(metrics only)");
+          return;
+        }
+
+        console.log("Analyzing global, register, and active conversation style profiles...");
+        const summary = await styleAnalyzer.analyzeAll({ force, skipLlm });
+        for (const p of summary.updatedProfiles) {
+          console.log(`  ✅ ${p.scopeType}:${p.scopeId} (${p.sampleCount} samples${p.skippedManualOverride ? ", kept manual override" : ""})`);
+        }
+        if (summary.skippedScopes.length > 0) {
+          console.log(`  Skipped (no data / errors): ${summary.skippedScopes.join(", ")}`);
+        }
+        return;
+      }
+
+      if (cmd === "test") {
+        const draft = rest.find((a) => !a.startsWith("--"));
+        if (!draft) {
+          console.error('Usage: npm run cli -- style test "<draft>" [--chat "<name>"] [--platform whatsapp|telegram|email] [--register casual_dm|work_group|...]');
+          process.exit(1);
+        }
+        const chatQuery = getFlag(rest, "--chat");
+        const platform = (getFlag(rest, "--platform") as StylePlatform | undefined) ?? "whatsapp";
+        const register = getFlag(rest, "--register") as StyleRegister | undefined;
+        let conversationId: string | undefined;
+        let chatTitle: string | undefined;
+        if (chatQuery) {
+          const conv = conversationService
+            .listConversations({ limit: 500 })
+            .find((c) => c.title.toLowerCase().includes(chatQuery.toLowerCase()));
+          if (conv) {
+            conversationId = conv.id;
+            chatTitle = conv.title;
+          } else {
+            chatTitle = chatQuery;
+          }
+        }
+        const out = await messageHumanizer.humanize({
+          text: draft,
+          platform,
+          register,
+          conversationId,
+          chatTitle,
+        });
+        console.log(`Platform: ${out.platform} | Register: ${out.register} | Profiles: [${out.usedProfileScopes.join(", ")}] | Examples: ${out.usedExampleCount} | Corrections: ${out.usedCorrectionCount}`);
+        if (out.warning) console.log(`⚠️  ${out.warning}`);
+        console.log(`\n--- RAW DRAFT ---\n${out.originalText}`);
+        console.log(`\n--- HUMANIZED (${out.changed ? "changed" : "unchanged"}) ---\n${out.text}`);
+        return;
+      }
+
+      if (cmd === "eval") {
+        const count = Number(getFlag(rest, "--count") ?? 10);
+        const register = getFlag(rest, "--register") as StyleRegister | undefined;
+        console.log(`Running holdout style evaluation on ${count} authentic message(s)...`);
+        const items = await styleAnalyzer.evaluateHoldout(
+          (inp) => messageHumanizer.humanize(inp),
+          { count, register }
+        );
+        if (items.length === 0) {
+          console.log("Not enough examples yet (need replies >= 25 chars). Run `npm run cli -- style import` first.");
+          return;
+        }
+        items.forEach((item, idx) => {
+          console.log(`\n[${idx + 1}/${items.length}] ${item.register}${item.chatTitle ? ` · ${item.chatTitle}` : ""}`);
+          if (item.contextText) console.log(`  Context:   ${item.contextText.replace(/\n/g, " | ").slice(0, 160)}`);
+          console.log(`  AI Draft:  ${item.neutralDraft}`);
+          console.log(`  Humanized: ${item.humanizedDraft}`);
+          console.log(`  Real You:  ${item.realEdoardo}`);
+        });
+        return;
+      }
+
+      if (cmd === "export-jsonl") {
+        const outFile = path.resolve(process.cwd(), rest[0] ?? "./data/style-dataset.jsonl");
+        const counts = exportStyleJsonl(styleStore, outFile);
+        console.log(`Exported ${counts.examples} example(s) and ${counts.corrections} correction(s) to ${outFile}`);
+        return;
+      }
+    }
+
     if (group === "mcp-cmd") {
       const __dirname = path.dirname(fileURLToPath(import.meta.url));
       const rootDir = path.resolve(__dirname, "..");
@@ -523,6 +716,13 @@ async function main() {
         "  mcp add <name> --cmd ... | --url ...            Add an external MCP server to the Hub",
         "  mcp remove <name>                               Remove an external MCP server from the Hub",
         "  mcp-cmd                                         Print Codex & ChatGPT MCP connection commands",
+        "  style init                                      Create data/style-imports/ folders for chat/email exports",
+        "  style status                                    Show stored style examples, profiles, and edit corrections",
+        '  style import [--me "Edoardo"] [--no-email]      Import exports + harvest Toro DB & IMAP Sent emails',
+        "  style analyze [--scope global|<register>]       Distill writing-style profiles (Codex CLI + metrics)",
+        '  style test "<draft>" [--chat "<name>"]          Dry-run humanizer on a sample draft',
+        "  style eval [--count 10] [--register <reg>]      Side-by-side holdout benchmark against your real messages",
+        "  style export-jsonl [path]                       Export collected examples & corrections to JSONL",
       ].join("\n")
     );
   } finally {

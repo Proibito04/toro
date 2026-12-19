@@ -1,0 +1,550 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { loadConfig } from "../src/config/env.js";
+import { createLogger } from "../src/utils/logger.js";
+import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { ConversationService } from "../src/services/conversation.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { EmailService } from "../src/services/email.service.js";
+import { CodexService } from "../src/services/codex.service.js";
+import { AttentionService } from "../src/services/attention.service.js";
+import { RetentionService } from "../src/services/retention.service.js";
+import { ToolRegistry } from "../src/tools/registry.js";
+import { createToroMcpServer } from "../src/mcp/server.js";
+import {
+  checkEntityPreservation,
+  computeLinguisticMetrics,
+  detectLanguage,
+  stripEmailQuotesAndSignature,
+} from "../src/services/style/metrics.js";
+import { StyleStoreService } from "../src/services/style/style-store.service.js";
+import { StyleAnalyzerService } from "../src/services/style/style-analyzer.service.js";
+import { MessageHumanizerService } from "../src/services/style/message-humanizer.service.js";
+import {
+  ensureStyleImportFolders,
+  importStyleFromDirectory,
+  parseTelegramJsonExport,
+  parseWhatsAppExport,
+} from "../src/services/style/style-importers.js";
+
+describe("Personal Style Learning & Outgoing Message Humanizer", () => {
+  let database: ToroDatabase;
+  let tmpDir: string | null = null;
+
+  afterEach(() => {
+    database?.close();
+    if (tmpDir && fs.existsSync(tmpDir)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      tmpDir = null;
+    }
+  });
+
+  it("computes deterministic linguistic metrics, strips email quotes, and checks protected entities", () => {
+    const metrics = computeLinguisticMetrics([
+      "si dai ci sono alle 20 😂",
+      "guarda arrivo tra 10 min",
+      "perfetto allora facciamo domani",
+      "ok top, ci sentiamo dopo 😂",
+    ]);
+
+    expect(metrics.sampleCount).toBe(4);
+    expect(metrics.lowercaseStartRate).toBe(1);
+    expect(metrics.trailingPeriodRate).toBe(0);
+    expect(metrics.emojiMessageRate).toBe(0.5);
+    expect(metrics.topEmojis).toContain("😂");
+    expect(detectLanguage("si dai ci sentiamo domani per pranzo")).toBe("it");
+    expect(detectLanguage("sounds good, let's check the deployment tomorrow")).toBe("en");
+
+    const cleanedEmail = stripEmailQuotesAndSignature(
+      [
+        "Ciao Marco,",
+        "ti mando il file aggiornato stasera.",
+        "",
+        "A presto",
+        "-- ",
+        "Edoardo Rossi",
+        "",
+        "Il giorno 18 dic 2026 alle 10:00 Marco ha scritto:",
+        "> Mi mandi il file?",
+      ].join("\n")
+    );
+    expect(cleanedEmail).toBe("Ciao Marco,\nti mando il file aggiornato stasera.\n\nA presto");
+
+    // Entity preservation guardrail (including URL followed by trailing sentence period)
+    expect(
+      checkEntityPreservation(
+        "Ci vediamo alle 18:30, link https://example.com/demo. @marco €50",
+        "dai ci vediamo alle 18:30, ecco il link https://example.com/demo @marco per €50"
+      ).ok
+    ).toBe(true);
+
+    const dropped = checkEntityPreservation(
+      "Controlla https://example.com/pr/42 entro le 18:30",
+      "dai controlla la PR stasera"
+    );
+    expect(dropped.ok).toBe(false);
+    expect(dropped.missing).toContain("https://example.com/pr/42");
+    expect(dropped.missing).toContain("18:30");
+  });
+
+  it("parses Android/iOS WhatsApp exports, Telegram JSON, and .eml/.mbox directories idempotently", async () => {
+    database = createDatabase(":memory:");
+    const conversationService = new ConversationService(database);
+    const store = new StyleStoreService(database);
+
+    const samConv = conversationService.getOrCreateConversation({
+      source: "whatsapp",
+      externalId: "39333111222@s.whatsapp.net",
+      chatType: "dm",
+      title: "Sam",
+    });
+
+    // Android Italian WhatsApp export with multi-bubble reply & skipped media
+    const waAndroid = [
+      "18/12/25, 14:20 - I messaggi e le chiamate sono crittografati end-to-end.",
+      "18/12/25, 14:21 - Sam: Bro stasera calcetto?",
+      "18/12/25, 14:22 - Edoardo: si dai ci sono",
+      "18/12/25, 14:22 - Edoardo: porto io il pallone",
+      "18/12/25, 14:23 - Edoardo: <Media omessi>",
+      "[18/12/25, 15:00:05] Sam: A che ora?",
+      "[18/12/25, 15:01:12] Edoardo: facciamo 21 al campetto solito",
+    ].join("\n");
+
+    const parsedWa = parseWhatsAppExport(waAndroid, {
+      register: "casual_dm",
+      chatTitle: "Sam",
+      selfNames: ["Edoardo"],
+    });
+    expect(parsedWa.examples).toHaveLength(2);
+    expect(parsedWa.examples[0].myReply).toBe("si dai ci sono\nporto io il pallone");
+    expect(parsedWa.examples[0].contextText).toContain("calcetto");
+
+    // US MM/DD/YY WhatsApp export (inferred per file so 12/3/26 is Dec 3, not Mar 12) + maxExamples cap
+    const waMdy = [
+      "11/19/25, 21:10 - Friend: Hey how is it going?",
+      "11/19/25, 21:11 - Edoardo: all good, busy week with work",
+      "12/3/26, 09:01 - Friend: Are we still on for today?",
+      "12/3/26, 09:02 - Edoardo: yep still on, see you later",
+    ].join("\n");
+    const parsedMdy = parseWhatsAppExport(waMdy, {
+      register: "casual_dm",
+      chatTitle: "Friend",
+      selfNames: ["Edoardo"],
+      maxExamples: 1,
+    });
+    expect(parsedMdy.examples).toHaveLength(1);
+    expect(parsedMdy.examples[0].myReply).toBe("yep still on, see you later");
+    expect(parsedMdy.examples[0].sentAt.startsWith("2026-12-03")).toBe(true);
+
+    // Telegram Desktop JSON export
+    const tgJson = JSON.stringify({
+      name: "Demo Lab",
+      type: "private_supergroup",
+      messages: [
+        { type: "message", from: "Marco", date: "2026-12-18T11:00:00", text: "Funziona la build?" },
+        {
+          type: "message",
+          from: "Edoardo",
+          date: "2026-12-18T11:01:00",
+          text: ["si tutto verde, ", { type: "code", text: "npm test" }, " passa senza errori"],
+        },
+      ],
+    });
+    const parsedTg = parseTelegramJsonExport(tgJson, {
+      register: "work_group",
+      fallbackTitle: "Demo Lab",
+      selfNames: ["Edoardo"],
+    });
+    expect(parsedTg.examples).toHaveLength(1);
+    expect(parsedTg.examples[0].myReply).toBe("si tutto verde, npm test passa senza errori");
+
+    // Full directory import + deduplication
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-style-imports-"));
+    ensureStyleImportFolders(tmpDir);
+    fs.writeFileSync(path.join(tmpDir, "whatsapp/casual_dm/Chat WhatsApp con Sam.txt"), waAndroid, "utf8");
+    fs.writeFileSync(path.join(tmpDir, "telegram/work_group/ai_lab.json"), tgJson, "utf8");
+    fs.writeFileSync(
+      path.join(tmpDir, "emails/informal/reply1.eml"),
+      [
+        "From: Edoardo <edoardo@example.com>",
+        "To: Marco <marco@example.com>",
+        "Subject: Re: API Toro",
+        "Date: Fri, 18 Dec 2026 09:30:00 +0100",
+        "",
+        "Ciao Marco, tutto ok lato mio, deployo nel pomeriggio.",
+        "",
+        "Il giorno 18 dic 2026 Marco ha scritto:",
+        "> Come siamo messi?",
+      ].join("\r\n"),
+      "utf8"
+    );
+
+    const first = await importStyleFromDirectory(store, conversationService, {
+      importsDir: tmpDir,
+      selfNames: ["Edoardo"],
+    });
+    expect(first.filesProcessed).toBe(3);
+    expect(first.inserted).toBe(4);
+    const waFileReport = first.byFile.find((f) => f.platform === "whatsapp")!;
+    expect(waFileReport.matchedConversationId).toBe(samConv.id);
+
+    // Re-running import is idempotent (0 new, 4 skipped duplicates)
+    const second = await importStyleFromDirectory(store, conversationService, {
+      importsDir: tmpDir,
+      selfNames: ["Edoardo"],
+    });
+    expect(second.inserted).toBe(0);
+    expect(second.skippedDuplicates).toBe(4);
+  });
+
+  it("survives 90-day RetentionService message cleanup", () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:", RETENTION_DAYS: "90" });
+    const logger = createLogger("silent");
+    const conversationService = new ConversationService(database);
+    const store = new StyleStoreService(database);
+
+    const conv = conversationService.getOrCreateConversation({
+      source: "whatsapp",
+      externalId: "39333000@s.whatsapp.net",
+      chatType: "dm",
+      title: "Vecchia Chat",
+    });
+    conversationService.appendMessage({
+      conversationId: conv.id,
+      role: "member",
+      senderName: "Amico",
+      content: "Come va?",
+      sentAt: "2025-01-01T10:00:00.000Z",
+    });
+    conversationService.appendMessage({
+      conversationId: conv.id,
+      role: "user",
+      senderName: "Me",
+      content: "tutto bene dai, un po incasinato col lavoro",
+      sentAt: "2025-01-01T10:01:00.000Z",
+    });
+
+    const harvested = store.harvestFromDatabase(conversationService);
+    expect(harvested.chatInserted).toBe(1);
+
+    const retention = new RetentionService(config, database, logger, () => Date.parse("2026-12-19T00:00:00.000Z"));
+    const purged = retention.run();
+    expect(purged.messages).toBe(2);
+
+    // Durable style_examples survives even after raw messages are purged
+    expect(store.getStats().totalExamples).toBe(1);
+  });
+
+  it("humanizes propose_send_*, AttentionService.draftReply, enforces entity guardrails, learns from edits, and exposes MCP style tools", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:", STYLE_HUMANIZER_ENABLED: "true" });
+    const logger = createLogger("silent");
+
+    const promptsSeen: Array<{ schemaName: string; userPrompt: string }> = [];
+    let forceBadEntityRewrite = false;
+
+    const mockAi: AiProvider = {
+      name: "mock-codex",
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      completeStructured: async <T>(p: StructuredCompletionParams): Promise<T> => {
+        promptsSeen.push({ schemaName: p.schemaName, userPrompt: p.userPrompt });
+        if (p.schemaName === "style_profile_distill") {
+          return { profile_text: "- Lowercase casual Italian, drop trailing periods, concise and direct." } as T;
+        }
+        if (p.schemaName === "style_edit_preference") {
+          return { preference: "Keep WhatsApp replies under 10 words and drop exclamation marks." } as T;
+        }
+        if (p.schemaName === "attention_reply_draft") {
+          return { reply: "Certamente! Ti confermo che alle 19:30 ci sono. Fammi sapere se hai bisogno di altro!" } as T;
+        }
+        if (p.schemaName === "humanize_outgoing_message") {
+          if (forceBadEntityRewrite) {
+            return { text: "dai ci vediamo dopo", changed: true } as T;
+          }
+          if (p.userPrompt.includes("19:30")) {
+            return { text: "si dai ci sono alle 19:30", changed: true } as T;
+          }
+          return { text: "si perfetto ci sentiamo alle 15:00", changed: true } as T;
+        }
+        throw new Error(`Unexpected schemaName: ${p.schemaName}`);
+      },
+    };
+
+    const conversationService = new ConversationService(database);
+    const memoryService = new MemoryService(database);
+    const approvalService = new ApprovalService(database);
+    const emailService = new EmailService(database, approvalService, logger);
+    emailService.addAccount({
+      slug: "personal",
+      emailAddress: "edoardo@example.com",
+      imapHost: "imap.example.com",
+      smtpHost: "smtp.example.com",
+      username: "edoardo@example.com",
+      password: "secret",
+    });
+    const codexService = new CodexService(database, conversationService, config, logger);
+    const store = new StyleStoreService(database);
+    const analyzer = new StyleAnalyzerService(store, mockAi, logger);
+    const humanizer = new MessageHumanizerService(
+      config,
+      store,
+      analyzer,
+      conversationService,
+      mockAi,
+      logger,
+      emailService
+    );
+
+    const wa = conversationService.getOrCreateConversation({
+      source: "whatsapp",
+      externalId: "39333111222@s.whatsapp.net",
+      chatType: "dm",
+      title: "Sam",
+    });
+    // Seed authentic examples & analyze profile
+    store.addExamples([
+      {
+        platform: "whatsapp",
+        register: "casual_dm",
+        conversationId: wa.id,
+        chatTitle: "Sam",
+        contextText: "Sam: Ci sei stasera?",
+        myReply: "si dai arrivo verso le 20",
+        origin: "whatsapp_export",
+        sentAt: "2026-12-17T18:00:00.000Z",
+      },
+      {
+        platform: "whatsapp",
+        register: "casual_dm",
+        conversationId: wa.id,
+        chatTitle: "Sam",
+        contextText: "Sam: Prenoto io?",
+        myReply: "vai prenota pure, ci penso io al vino",
+        origin: "whatsapp_export",
+        sentAt: "2026-12-17T19:00:00.000Z",
+      },
+      {
+        platform: "whatsapp",
+        register: "casual_dm",
+        conversationId: wa.id,
+        chatTitle: "Sam",
+        contextText: "Sam: Tutto ok?",
+        myReply: "si tutto bene dai, tu?",
+        origin: "whatsapp_export",
+        sentAt: "2026-12-17T20:00:00.000Z",
+      },
+    ]);
+
+    await analyzer.analyzeAll({ includeConversations: false });
+    expect(store.getProfile("global", "default")?.profileText).toContain("Lowercase casual Italian");
+
+    // Record an edit correction & run CIPHER preference extraction
+    const corr = humanizer.recordEdit({
+      platform: "whatsapp",
+      register: "casual_dm",
+      conversationId: wa.id,
+      chatTitle: "Sam",
+      rawDraft: "Certamente! A presto!",
+      humanizedDraft: "si dai a presto!",
+      finalText: "a dopo",
+      inferAsync: false,
+    });
+    const pref = await analyzer.inferCorrectionPreference(corr.id);
+    expect(pref).toContain("under 10 words");
+
+    // Wire into ToolRegistry & MCP
+    const toolRegistry = new ToolRegistry({
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      approvalService,
+      messageHumanizer: humanizer,
+    });
+
+    // 1. propose_send_whatsapp_message runs humanizer before creating PendingAction
+    const propCtx = { source: "brain" as const, createdPendingActions: [] as never[], spawnedCodexTasks: [] };
+    const propRes = await toolRegistry.invoke(
+      "propose_send_whatsapp_message",
+      {
+        jid: wa.externalId,
+        text: "Certamente! Ci sentiamo alle 15:00. Fammi sapere se hai bisogno di altro!",
+      },
+      propCtx
+    );
+    expect(propRes.ok).toBe(true);
+    const pending = approvalService.listPendingActions(5)[0];
+    const payload = JSON.parse(pending.payloadJson) as { text: string; originalText: string; humanized: boolean };
+    expect(payload.text).toBe("si perfetto ci sentiamo alle 15:00");
+    expect(payload.originalText).toContain("Certamente!");
+    expect(payload.humanized).toBe(true);
+    expect(pending.previewText).toContain("si perfetto ci sentiamo alle 15:00");
+
+    // Verify humanizer prompt included Voice Spec, few-shot examples, and CIPHER edit rule
+    const lastHumanizePrompt = [...promptsSeen].reverse().find((p) => p.schemaName === "humanize_outgoing_message")!;
+    expect(lastHumanizePrompt.userPrompt).toContain("VOICE SPEC");
+    expect(lastHumanizePrompt.userPrompt).toContain("vai prenota pure");
+    expect(lastHumanizePrompt.userPrompt).toContain("under 10 words");
+
+    // 2. Entity guardrail blocks dropping critical details and fails open to original draft
+    forceBadEntityRewrite = true;
+    const guarded = await humanizer.humanize({
+      text: "Ci vediamo alle 18:45, guarda https://example.com/map",
+      platform: "whatsapp",
+      conversationId: wa.id,
+    });
+    expect(guarded.changed).toBe(false);
+    expect(guarded.text).toBe("Ci vediamo alle 18:45, guarda https://example.com/map");
+    expect(guarded.warning).toContain("18:45");
+    forceBadEntityRewrite = false;
+
+    // 3. humanize: false opt-out sends draft untouched
+    const optOut = await toolRegistry.invoke(
+      "propose_send_whatsapp_message",
+      { jid: wa.externalId, text: "Testo esatto senza modifiche.", humanize: false },
+      { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] }
+    );
+    expect(optOut.ok).toBe(true);
+    const optOutData = (optOut as { ok: true; data: { preview: string } }).data;
+    expect(optOutData.preview).toContain("Testo esatto senza modifiche.");
+
+    // 4. AttentionService.draftReply uses the humanizer too
+    const attention = new AttentionService(config, database, conversationService, mockAi, logger);
+    attention.setMessageHumanizer(humanizer);
+    const incoming = conversationService.appendMessage({
+      conversationId: wa.id,
+      role: "member",
+      senderName: "Sam",
+      content: "Ci sei alle 19:30?",
+      sentAt: "2026-12-18T17:00:00.000Z",
+    }).message;
+    const itemId = attention.trackNotified({
+      conversation: wa,
+      message: incoming,
+      summary: "Chiede se ci sei alle 19:30",
+      reason: "vip",
+      priority: "urgent",
+    });
+    const drafted = await attention.draftReply(itemId);
+    expect(drafted?.reply).toBe("si dai ci sono alle 19:30");
+
+    // 5. MCP style tools & toro://style/profile resource
+    const mcpServer = createToroMcpServer({
+      toolRegistry,
+      conversationService,
+      memoryService,
+      emailService,
+      codexService,
+      messageHumanizer: humanizer,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(serverTransport);
+    const client = new Client({ name: "style-mcp-test", version: "1.0.0" });
+    await client.connect(clientTransport);
+
+    const { tools } = await client.listTools();
+    const names = tools.map((t) => t.name);
+    expect(names).toContain("humanize_message");
+    expect(names).toContain("get_style_profile");
+    expect(names).toContain("update_style_profile");
+    expect(names).toContain("refresh_style_profile");
+
+    // Manual style override is respected by update_style_profile
+    await client.callTool({
+      name: "update_style_profile",
+      arguments: {
+        scope_type: "register",
+        scope_id: "casual_dm",
+        profile_text: "Always ultra brief, never use exclamation marks.",
+      },
+    });
+    const manualRes = await analyzer.analyzeScope({ scopeType: "register", scopeId: "casual_dm" });
+    expect(manualRes.skippedManualOverride).toBe(true);
+    expect(manualRes.profile?.profileText).toBe("Always ultra brief, never use exclamation marks.");
+
+    const profileRes = await client.readResource({ uri: "toro://style/profile" });
+    const profileText = (profileRes.contents[0] as { text: string }).text;
+    expect(profileText).toContain("Edoardo's Personal Writing Style Profiles");
+    expect(profileText).toContain("Always ultra brief");
+
+    await client.close();
+    await mcpServer.close();
+  });
+
+  it("prioritizes matching-language examples in bilingual registers and instructs clean English without copying grammar errors", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:", STYLE_HUMANIZER_ENABLED: "true" });
+    const logger = createLogger("silent");
+    const conversationService = new ConversationService(database);
+    const store = new StyleStoreService(database);
+
+    store.addExamples([
+      {
+        platform: "whatsapp",
+        register: "work_dm",
+        chatTitle: "Italian Colleague",
+        myReply: "ciao, guardo subito il branch e ti aggiorno tra poco",
+        origin: "whatsapp_export",
+        sentAt: "2026-12-18T10:00:00.000Z",
+      },
+      {
+        platform: "whatsapp",
+        register: "work_dm",
+        chatTitle: "English Client",
+        myReply: "hey, looks good to me, I will check the deploy tomorrow morning",
+        origin: "whatsapp_export",
+        sentAt: "2026-12-17T10:00:00.000Z",
+      },
+    ]);
+
+    const enPicked = store.selectFewShotExamples({
+      platform: "whatsapp",
+      register: "work_dm",
+      language: "en",
+      limit: 1,
+    });
+    expect(enPicked).toHaveLength(1);
+    expect(enPicked[0].language).toBe("en");
+
+    const itPicked = store.selectFewShotExamples({
+      platform: "whatsapp",
+      register: "work_dm",
+      language: "it",
+      limit: 1,
+    });
+    expect(itPicked).toHaveLength(1);
+    expect(itPicked[0].language).toBe("it");
+
+    let capturedSystem = "";
+    let capturedUser = "";
+    const mockAi: AiProvider = {
+      name: "mock",
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      completeStructured: async <T>(p: StructuredCompletionParams): Promise<T> => {
+        capturedSystem = p.systemPrompt;
+        capturedUser = p.userPrompt;
+        return { text: "hey, sounds good, I'll take a look tomorrow", changed: true } as T;
+      },
+    };
+    const analyzer = new StyleAnalyzerService(store, mockAi, logger);
+    const humanizer = new MessageHumanizerService(config, store, analyzer, conversationService, mockAi, logger);
+
+    const out = await humanizer.humanize({
+      text: "Certainly! I would be delighted to review this tomorrow. Please let me know if you need anything else!",
+      platform: "whatsapp",
+      register: "work_dm",
+    });
+    expect(out.text).toBe("hey, sounds good, I'll take a look tomorrow");
+    expect(capturedSystem).toContain("NEVER imitate typos, spelling mistakes, broken grammar");
+    expect(capturedUser).toContain("Draft language: en");
+    expect(capturedUser).toContain("English note:");
+    expect(capturedUser).toContain("check the deploy tomorrow morning");
+  });
+});

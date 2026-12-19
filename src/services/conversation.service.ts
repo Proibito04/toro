@@ -14,7 +14,7 @@ import {
   type ProjectRow,
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
-import { newId, nowIso } from "../utils/ids.js";
+import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 import { pruneSenderPhones, trackedSenders, type ChatMessage, type SenderContact, type SenderContactService } from "./sender-contact.service.js";
 
 export type ConversationSource =
@@ -57,6 +57,113 @@ export interface ConversationSearchHit {
   role: string;
   content: string;
   sentAt: string;
+}
+
+export interface MultiMessageRecord extends ConversationSearchHit {
+  externalId: string;
+  chatType: string;
+  externalMsgId: string | null;
+  sentByToroApproved?: boolean;
+}
+
+export interface QueryMessagesOptions {
+  conversationIds?: string[];
+  sources?: ConversationSource[];
+  chatTypes?: ChatType[];
+  role?: "all" | "user" | "member";
+  excludeToroSent?: boolean;
+  contactId?: string;
+  since?: string;
+  until?: string;
+  cursor?: string;
+  limit?: number;
+  perChatLimit?: number;
+  groupByChat?: boolean;
+}
+
+export interface QueryMessagesResult {
+  messages: MultiMessageRecord[];
+  chats?: Array<{
+    conversationId: string;
+    externalId: string;
+    title: string;
+    source: string;
+    chatType: string;
+    messages: MultiMessageRecord[];
+  }>;
+  totalReturned: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+export interface MessageWindow {
+  messageId: string;
+  conversation: {
+    id: string;
+    externalId: string;
+    title: string;
+    source: string;
+    chatType: string;
+  };
+  target: ChatMessage;
+  before: ChatMessage[];
+  after: ChatMessage[];
+}
+
+export interface ReplyPairRecord {
+  conversationId: string;
+  externalId: string;
+  chatTitle: string;
+  source: string;
+  chatType: string;
+  contactId?: string;
+  contextText: string;
+  myReply: string;
+  sentAt: string;
+  messageIds: string[];
+}
+
+export interface ReplyPairsOptions {
+  conversationId?: string;
+  source?: "telegram_user" | "whatsapp" | "all";
+  chatType?: "dm" | "group" | "all";
+  query?: string;
+  minChars?: number;
+  since?: string;
+  until?: string;
+  limit?: number;
+  cursor?: string;
+  coalesceWindowMs?: number;
+}
+
+export interface ReplyPairsResult {
+  pairs: ReplyPairRecord[];
+  totalReturned: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+const MEDIA_PLACEHOLDER_RE =
+  /^\[(photo|video|audio|voice note|video note|sticker|gif|location|contact|poll|file(?::[^\]]+)?)\]$/i;
+
+export function isMediaPlaceholderText(text: string): boolean {
+  return MEDIA_PLACEHOLDER_RE.test(text.trim());
+}
+
+export function isToroApprovedMetadata(metadataJson: string | null | undefined): boolean {
+  if (!metadataJson) return false;
+  return safeJsonParse<{ sentByToroApproved?: boolean }>(metadataJson, {}).sentByToroApproved === true;
+}
+
+function parseCursor(cursor?: string): { sentAt: string; id: string } | null {
+  if (!cursor) return null;
+  const idx = cursor.lastIndexOf("|");
+  if (idx <= 0 || idx >= cursor.length - 1) return null;
+  return { sentAt: cursor.slice(0, idx), id: cursor.slice(idx + 1) };
+}
+
+function encodeCursor(sentAt: string, id: string): string {
+  return `${sentAt}|${id}`;
 }
 
 export interface LinkedProjectInfo {
@@ -518,6 +625,458 @@ export class ConversationService {
       return runQuery(relaxed);
     }
     return [];
+  }
+
+  /**
+   * Flexible, paginated multi-message reader across one, several, or all chats.
+   * Excludes blacklisted chats automatically.
+   */
+  queryMessages(options: QueryMessagesOptions = {}): QueryMessagesResult {
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
+    const sources: ConversationSource[] =
+      options.sources && options.sources.length > 0 ? options.sources : ["telegram_user", "whatsapp"];
+
+    const clauses: string[] = [
+      `NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)`,
+    ];
+    const params: unknown[] = [];
+
+    if (options.conversationIds && options.conversationIds.length > 0) {
+      const ids = [...new Set(options.conversationIds)];
+      clauses.push(`m.conversation_id IN (${ids.map(() => "?").join(", ")})`);
+      params.push(...ids);
+    } else {
+      clauses.push(`c.source IN (${sources.map(() => "?").join(", ")})`);
+      params.push(...sources);
+    }
+
+    if (options.chatTypes && options.chatTypes.length > 0) {
+      const types = [...new Set(options.chatTypes)];
+      clauses.push(`c.chat_type IN (${types.map(() => "?").join(", ")})`);
+      params.push(...types);
+    }
+
+    if (options.role && options.role !== "all") {
+      clauses.push(`m.role = ?`);
+      params.push(options.role);
+    }
+
+    if (options.excludeToroSent) {
+      clauses.push(`(m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"sentByToroApproved":true%')`);
+    }
+
+    if (options.contactId) {
+      if (!this.senderContacts) {
+        return { messages: [], ...(options.groupByChat ? { chats: [] } : {}), totalReturned: 0, nextCursor: null, hasMore: false };
+      }
+      const matches = trackedSenders(this.database).filter(
+        ({ source, senderId }) =>
+          this.senderContacts?.resolve(source, { role: "member", senderId })?.id === options.contactId
+      );
+      if (matches.length === 0) {
+        return { messages: [], ...(options.groupByChat ? { chats: [] } : {}), totalReturned: 0, nextCursor: null, hasMore: false };
+      }
+      clauses.push(
+        `((c.source, m.sender_id) IN (SELECT json_extract(value, '$.source'), json_extract(value, '$.senderId') FROM json_each(?))
+          OR (c.chat_type = 'dm' AND (c.source, c.external_id) IN (SELECT json_extract(value, '$.source'), json_extract(value, '$.senderId') FROM json_each(?))))`
+      );
+      const serialized = JSON.stringify(matches);
+      params.push(serialized, serialized);
+    }
+
+    if (options.since) {
+      clauses.push(`m.sent_at >= ?`);
+      params.push(options.since);
+    }
+    if (options.until) {
+      clauses.push(`m.sent_at <= ?`);
+      params.push(options.until);
+    }
+
+    const parsedCursor = parseCursor(options.cursor);
+    if (parsedCursor) {
+      clauses.push(`(m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))`);
+      params.push(parsedCursor.sentAt, parsedCursor.sentAt, parsedCursor.id);
+    }
+
+    const fetchLimit = limit + 1;
+    const rawRows = this.database.sqlite
+      .prepare(
+        `SELECT
+          m.id AS messageId,
+          m.conversation_id AS conversationId,
+          c.external_id AS externalId,
+          c.title AS conversationTitle,
+          c.source AS source,
+          c.chat_type AS chatType,
+          m.external_msg_id AS externalMsgId,
+          m.sender_id AS senderId,
+          m.sender_name AS senderName,
+          m.role AS role,
+          m.content AS content,
+          m.metadata_json AS metadataJson,
+          m.sent_at AS sentAt
+        FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY m.sent_at DESC, m.id DESC
+        LIMIT ?`
+      )
+      .all(...params, fetchLimit) as Array<{
+      messageId: string;
+      conversationId: string;
+      externalId: string;
+      conversationTitle: string;
+      source: string;
+      chatType: string;
+      externalMsgId: string | null;
+      senderId: string | null;
+      senderName: string | null;
+      role: string;
+      content: string;
+      metadataJson: string | null;
+      sentAt: string;
+    }>;
+
+    const hasMore = rawRows.length > limit;
+    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor = hasMore && lastRow ? encodeCursor(lastRow.sentAt, lastRow.messageId) : null;
+
+    const records: MultiMessageRecord[] = pageRows.map(({ senderId, metadataJson, ...row }) => {
+      const contact = this.senderContacts?.resolve(row.source, { senderId, role: row.role });
+      const sentByToroApproved = isToroApprovedMetadata(metadataJson);
+      return {
+        ...row,
+        ...(contact ? { contact } : {}),
+        ...(sentByToroApproved ? { sentByToroApproved: true } : {}),
+      };
+    });
+
+    if (options.groupByChat) {
+      const perChat = Math.max(1, Math.min(options.perChatLimit ?? limit, 200));
+      const grouped = new Map<
+        string,
+        {
+          conversationId: string;
+          externalId: string;
+          title: string;
+          source: string;
+          chatType: string;
+          messages: MultiMessageRecord[];
+        }
+      >();
+      for (const rec of records) {
+        let bucket = grouped.get(rec.conversationId);
+        if (!bucket) {
+          bucket = {
+            conversationId: rec.conversationId,
+            externalId: rec.externalId,
+            title: rec.conversationTitle,
+            source: rec.source,
+            chatType: rec.chatType,
+            messages: [],
+          };
+          grouped.set(rec.conversationId, bucket);
+        }
+        if (bucket.messages.length < perChat) {
+          bucket.messages.push(rec);
+        }
+      }
+      const chats = [...grouped.values()].map((c) => ({
+        ...c,
+        messages: [...c.messages].reverse(),
+      }));
+      const flattened = chats.flatMap((c) => c.messages);
+      return {
+        messages: flattened,
+        chats,
+        totalReturned: flattened.length,
+        nextCursor,
+        hasMore,
+      };
+    }
+
+    records.reverse();
+    return {
+      messages: records,
+      totalReturned: records.length,
+      nextCursor,
+      hasMore,
+    };
+  }
+
+  /** Fetches ±N surrounding messages for one or more message IDs in a single call. */
+  getMessageWindows(
+    messageIds: string[],
+    options?: { before?: number; after?: number }
+  ): MessageWindow[] {
+    const beforeLimit = Math.max(0, Math.min(options?.before ?? 5, 30));
+    const afterLimit = Math.max(0, Math.min(options?.after ?? 5, 30));
+    const uniqueIds = [...new Set(messageIds.map((id) => id.trim()).filter(Boolean))].slice(0, 20);
+    const out: MessageWindow[] = [];
+
+    const beforeStmt = this.database.sqlite.prepare(
+      `SELECT
+        id, conversation_id AS conversationId, external_msg_id AS externalMsgId,
+        role, sender_id AS senderId, sender_name AS senderName, content,
+        metadata_json AS metadataJson, sent_at AS sentAt, created_at AS createdAt
+       FROM messages
+       WHERE conversation_id = ?
+         AND (sent_at < ? OR (sent_at = ? AND id < ?))
+       ORDER BY sent_at DESC, id DESC
+       LIMIT ?`
+    );
+    const afterStmt = this.database.sqlite.prepare(
+      `SELECT
+        id, conversation_id AS conversationId, external_msg_id AS externalMsgId,
+        role, sender_id AS senderId, sender_name AS senderName, content,
+        metadata_json AS metadataJson, sent_at AS sentAt, created_at AS createdAt
+       FROM messages
+       WHERE conversation_id = ?
+         AND (sent_at > ? OR (sent_at = ? AND id > ?))
+       ORDER BY sent_at ASC, id ASC
+       LIMIT ?`
+    );
+
+    for (const msgId of uniqueIds) {
+      const targetRow = this.database.db.select().from(messages).where(eq(messages.id, msgId)).get();
+      if (!targetRow) continue;
+      const conv = this.getConversationById(targetRow.conversationId);
+      if (!conv || this.isExcluded(conv.source, conv.externalId)) continue;
+
+      const beforeRows =
+        beforeLimit > 0
+          ? (beforeStmt.all(conv.id, targetRow.sentAt, targetRow.sentAt, targetRow.id, beforeLimit) as MessageRow[]).reverse()
+          : [];
+      const afterRows =
+        afterLimit > 0
+          ? (afterStmt.all(conv.id, targetRow.sentAt, targetRow.sentAt, targetRow.id, afterLimit) as MessageRow[])
+          : [];
+
+      const [target] = this.withContacts(conv.source, [targetRow]);
+      out.push({
+        messageId: targetRow.id,
+        conversation: {
+          id: conv.id,
+          externalId: conv.externalId,
+          title: conv.title,
+          source: conv.source,
+          chatType: conv.chatType,
+        },
+        target,
+        before: this.withContacts(conv.source, beforeRows),
+        after: this.withContacts(conv.source, afterRows),
+      });
+    }
+
+    return out;
+  }
+
+  /**
+   * Extracts authentic (incoming context -> Edoardo's reply) pairs across personal chats,
+   * skipping Toro-generated replies, blacklisted chats, and media placeholders.
+   * Consecutive messages sent by Edoardo within coalesceWindowMs (default 90s) are merged.
+   */
+  getReplyPairs(options: ReplyPairsOptions = {}): ReplyPairsResult {
+    const limit = Math.max(1, Math.min(options.limit ?? 30, 200));
+    const minChars = Math.max(1, options.minChars ?? 15);
+    const coalesceMs = options.coalesceWindowMs ?? 90_000;
+
+    const clauses: string[] = [
+      `m.role = 'user'`,
+      `c.source IN ('telegram_user', 'whatsapp')`,
+      `NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)`,
+      `(m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"sentByToroApproved":true%')`,
+    ];
+    const params: unknown[] = [];
+
+    if (options.conversationId) {
+      clauses.push(`m.conversation_id = ?`);
+      params.push(options.conversationId);
+    }
+    if (options.source && options.source !== "all") {
+      clauses.push(`c.source = ?`);
+      params.push(options.source);
+    }
+    if (options.chatType === "dm") {
+      clauses.push(`c.chat_type = 'dm'`);
+    } else if (options.chatType === "group") {
+      clauses.push(`c.chat_type IN ('group', 'supergroup')`);
+    }
+    if (options.since) {
+      clauses.push(`m.sent_at >= ?`);
+      params.push(options.since);
+    }
+    if (options.until) {
+      clauses.push(`m.sent_at <= ?`);
+      params.push(options.until);
+    }
+
+    const parsedCursor = parseCursor(options.cursor);
+    if (parsedCursor) {
+      clauses.push(`(m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))`);
+      params.push(parsedCursor.sentAt, parsedCursor.sentAt, parsedCursor.id);
+    }
+
+    let fromClause = `FROM messages m JOIN conversations c ON c.id = m.conversation_id`;
+    if (options.query?.trim()) {
+      const fts = toSafeFtsQuery(options.query, "OR");
+      if (!fts) return { pairs: [], totalReturned: 0, nextCursor: null, hasMore: false };
+      fromClause = `FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id JOIN conversations c ON c.id = m.conversation_id`;
+      clauses.unshift(`messages_fts MATCH ?`);
+      params.unshift(fts);
+    }
+
+    // Over-fetch raw user bubbles so coalescing + filtering still yields `limit` full pairs
+    const rawLimit = Math.min(limit * 4 + 20, 1200);
+    const rawRows = this.database.sqlite
+      .prepare(
+        `SELECT
+          m.id AS id,
+          m.conversation_id AS conversationId,
+          c.external_id AS externalId,
+          c.title AS chatTitle,
+          c.source AS source,
+          c.chat_type AS chatType,
+          m.content AS content,
+          m.sent_at AS sentAt
+        ${fromClause}
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY m.sent_at DESC, m.id DESC
+        LIMIT ?`
+      )
+      .all(...params, rawLimit) as Array<{
+      id: string;
+      conversationId: string;
+      externalId: string;
+      chatTitle: string;
+      source: string;
+      chatType: string;
+      content: string;
+      sentAt: string;
+    }>;
+
+    // Group consecutive bubbles by conversation in chronological order
+    const byConv = new Map<string, typeof rawRows>();
+    for (const row of rawRows) {
+      const trimmed = row.content.trim();
+      if (!trimmed || isMediaPlaceholderText(trimmed)) continue;
+      let list = byConv.get(row.conversationId);
+      if (!list) {
+        list = [];
+        byConv.set(row.conversationId, list);
+      }
+      list.push(row);
+    }
+
+    const prevIncomingStmt = this.database.sqlite.prepare(
+      `SELECT role, sender_name AS senderName, content, sent_at AS sentAt
+       FROM messages
+       WHERE conversation_id = ? AND sent_at < ?
+       ORDER BY sent_at DESC, id DESC
+       LIMIT 4`
+    );
+
+    const pairs: ReplyPairRecord[] = [];
+    for (const [convId, convRowsDesc] of byConv) {
+      const convRows = [...convRowsDesc].reverse();
+      const conv = this.getConversationById(convId);
+      const direct = conv ? this.directContact(conv) : undefined;
+
+      // Coalesce consecutive user bubbles sent within coalesceMs
+      const clusters: Array<{
+        firstSentAt: string;
+        lastSentAt: string;
+        ids: string[];
+        parts: string[];
+        meta: (typeof convRows)[number];
+      }> = [];
+
+      for (const row of convRows) {
+        const last = clusters[clusters.length - 1];
+        const prevMs = last ? Date.parse(last.lastSentAt) : NaN;
+        const currMs = Date.parse(row.sentAt);
+        const canMerge =
+          last &&
+          Number.isFinite(prevMs) &&
+          Number.isFinite(currMs) &&
+          currMs - prevMs >= 0 &&
+          currMs - prevMs <= coalesceMs;
+        if (canMerge) {
+          // Ensure no incoming member message intervened between bubbles
+          const between = this.database.sqlite
+            .prepare(
+              `SELECT 1 FROM messages
+               WHERE conversation_id = ? AND role != 'user' AND sent_at > ? AND sent_at < ?
+               LIMIT 1`
+            )
+            .get(convId, last.lastSentAt, row.sentAt);
+          if (!between) {
+            last.parts.push(row.content.trim());
+            last.ids.push(row.id);
+            last.lastSentAt = row.sentAt;
+            continue;
+          }
+        }
+        clusters.push({
+          firstSentAt: row.sentAt,
+          lastSentAt: row.sentAt,
+          ids: [row.id],
+          parts: [row.content.trim()],
+          meta: row,
+        });
+      }
+
+      for (const cluster of clusters) {
+        const myReply = cluster.parts.join("\n").trim();
+        if (myReply.length < minChars) continue;
+
+        const prevRows = (
+          prevIncomingStmt.all(convId, cluster.firstSentAt) as Array<{
+            role: string;
+            senderName: string | null;
+            content: string;
+            sentAt: string;
+          }>
+        ).reverse();
+
+        // Keep up to 3 most recent non-empty messages right before Edoardo's reply
+        const contextLines: string[] = [];
+        for (const p of prevRows) {
+          const text = p.content.trim();
+          if (!text || isMediaPlaceholderText(text)) continue;
+          const who = p.role === "user" ? "Edoardo" : (p.senderName || "Other");
+          contextLines.push(`${who}: ${text.slice(0, 350)}`);
+        }
+
+        pairs.push({
+          conversationId: convId,
+          externalId: cluster.meta.externalId,
+          chatTitle: cluster.meta.chatTitle,
+          source: cluster.meta.source,
+          chatType: cluster.meta.chatType,
+          ...(direct ? { contactId: direct.id } : {}),
+          contextText: contextLines.slice(-3).join("\n"),
+          myReply,
+          sentAt: cluster.lastSentAt,
+          messageIds: cluster.ids,
+        });
+      }
+    }
+
+    pairs.sort((a, b) => b.sentAt.localeCompare(a.sentAt) || b.messageIds[0].localeCompare(a.messageIds[0]));
+    const hasMore = pairs.length > limit || rawRows.length >= rawLimit;
+    const page = pairs.slice(0, limit);
+    const tail = page[page.length - 1];
+    const nextCursor = hasMore && tail ? encodeCursor(tail.sentAt, tail.messageIds[0]) : null;
+
+    return {
+      pairs: page,
+      totalReturned: page.length,
+      nextCursor,
+      hasMore,
+    };
   }
 
   linkConversationToProject(input: {

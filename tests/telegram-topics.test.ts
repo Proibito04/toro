@@ -585,6 +585,8 @@ describe("TelegramBotService subtopics integration", () => {
       itemId: "att_1",
       kind: "followup",
       reason: "question",
+      priority: "normal",
+      silent: false,
       platform: "WhatsApp",
       conversation: waConv,
       senderName: "Luca",

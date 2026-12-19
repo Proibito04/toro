@@ -68,11 +68,17 @@ const envSchema = z.object({
   // Important-only notifications (attention.service.ts)
   // WhatsApp contacts whose every message pings you: names (all words must match) or numbers/JIDs, comma-separated
   ATTENTION_VIP_WHATSAPP: z.string().default(""),
+  // Telegram contacts whose every message pings you: names, @usernames or numeric IDs, comma-separated
+  ATTENTION_VIP_TELEGRAM: z.string().default(""),
   // A chat's messages that may need you are collected this long, then sent as one notification.
   // It is also how fast a monitored chat is checked when someone tags you there.
   ATTENTION_BURST_MS: z.coerce.number().int().min(500).default(300000),
-  // Reminders for a message you still have not answered, in minutes after it arrived
+  // Reminders for urgent (VIP / @mention) messages still unanswered, in minutes after alerting
   ATTENTION_FOLLOWUP_MINUTES: z.string().default("60,360"),
+  // Local quiet hours (HH:MM-HH:MM in TZ) when push pings stay silent on the board; empty or "off" disables
+  ATTENTION_QUIET_HOURS: z.string().default("22:30-08:30"),
+  // Local digest times (comma-separated HH:MM in TZ) for a single calm check-in when items are waiting; empty or "off" disables
+  ATTENTION_DIGEST_HOURS: z.string().default("13:00,19:00"),
 
   // Rolling context of every tracked chat (chat-context.service.ts)
   CONTEXT_ENABLED: boolString.default(true),
@@ -111,6 +117,20 @@ const envSchema = z.object({
   // Messages (and chats left without messages) older than this are deleted
   RETENTION_DAYS: z.coerce.number().int().min(1).default(90),
   REMINDER_POLL_INTERVAL_MS: z.coerce.number().int().min(5000).default(30000),
+
+  // Personal writing-style learning & outgoing message humanizer (src/services/style/)
+  STYLE_HUMANIZER_ENABLED: boolString.default(true),
+  STYLE_IMPORTS_DIR: z.string().default("./data/style-imports"),
+  // Comma-separated sender names recognized as Edoardo in WhatsApp/Telegram export files
+  STYLE_SELF_NAMES: z.string().default("Edoardo"),
+  STYLE_AUTO_HARVEST_ENABLED: boolString.default(true),
+  STYLE_HARVEST_INTERVAL_MS: z.coerce.number().int().min(60000).default(21600000),
+  // auto = OpenAI-compatible HTTP endpoint when STYLE_API_URL is set, else Toro's Codex CLI provider
+  STYLE_PROVIDER: z.enum(["auto", "codex", "openai_compat"]).default("auto"),
+  STYLE_API_URL: emptyToUndefined(z.string().url().optional()),
+  STYLE_API_KEY: emptyToUndefined(z.string().optional()),
+  STYLE_MODEL: emptyToUndefined(z.string().optional()),
+
   TZ: z.string().default("Europe/Rome"),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 });
@@ -120,12 +140,53 @@ export type AppConfig = z.infer<typeof envSchema> & {
   resolvedCodexSocket: string | null;
   resolvedWhatsAppAuthDir: string;
   resolvedMcpServersPath: string;
+  resolvedStyleImportsDir: string;
+  resolvedStyleSelfNames: string[];
   resolvedProjectsDirs: string[];
   /** ATTENTION_VIP_WHATSAPP split into entries */
   resolvedVipWhatsApp: string[];
+  /** ATTENTION_VIP_TELEGRAM split into entries */
+  resolvedVipTelegram: string[];
   /** ATTENTION_FOLLOWUP_MINUTES as ascending, positive minutes */
   resolvedFollowupMinutes: number[];
+  /** Local quiet-hours window in minutes since midnight, or null when disabled */
+  resolvedQuietHours: { startMin: number; endMin: number } | null;
+  /** Local digest times in ascending minutes since midnight */
+  resolvedDigestMinutes: number[];
 };
+
+function parseClockMinutes(raw: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
+}
+
+function parseQuietHours(raw: string): { startMin: number; endMin: number } | null {
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === "off" || clean === "none" || clean === "false") return null;
+  const parts = clean.split("-");
+  if (parts.length !== 2) return null;
+  const startMin = parseClockMinutes(parts[0]);
+  const endMin = parseClockMinutes(parts[1]);
+  if (startMin === null || endMin === null || startMin === endMin) return null;
+  return { startMin, endMin };
+}
+
+function parseDigestMinutes(raw: string): number[] {
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === "off" || clean === "none" || clean === "false") return [];
+  return [
+    ...new Set(
+      clean
+        .split(",")
+        .map(parseClockMinutes)
+        .filter((n): n is number => n !== null)
+    ),
+  ].sort((a, b) => a - b);
+}
 
 export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfig {
   const parsed = envSchema.parse({ ...process.env, ...overrides });
@@ -135,6 +196,10 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
       : path.resolve(process.cwd(), parsed.TORO_DB_PATH);
   const resolvedWhatsAppAuthDir = path.resolve(process.cwd(), parsed.WHATSAPP_AUTH_DIR);
   const resolvedMcpServersPath = path.resolve(process.cwd(), parsed.TORO_MCP_SERVERS_PATH);
+  const resolvedStyleImportsDir = path.resolve(process.cwd(), parsed.STYLE_IMPORTS_DIR);
+  const resolvedStyleSelfNames = parsed.STYLE_SELF_NAMES.split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
 
   const resolvedProjectsDirs = (
     parsed.TORO_PROJECTS_DIRS.trim()
@@ -148,6 +213,9 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
   const resolvedVipWhatsApp = parsed.ATTENTION_VIP_WHATSAPP.split(",")
     .map((v) => v.trim())
     .filter(Boolean);
+  const resolvedVipTelegram = parsed.ATTENTION_VIP_TELEGRAM.split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
   const resolvedFollowupMinutes = [
     ...new Set(
       parsed.ATTENTION_FOLLOWUP_MINUTES.split(",")
@@ -155,6 +223,8 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
         .filter((n) => Number.isFinite(n) && n > 0)
     ),
   ].sort((a, b) => a - b);
+  const resolvedQuietHours = parseQuietHours(parsed.ATTENTION_QUIET_HOURS);
+  const resolvedDigestMinutes = parseDigestMinutes(parsed.ATTENTION_DIGEST_HOURS);
 
   return {
     ...parsed,
@@ -167,8 +237,13 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
         )),
     resolvedWhatsAppAuthDir,
     resolvedMcpServersPath,
+    resolvedStyleImportsDir,
+    resolvedStyleSelfNames,
     resolvedProjectsDirs,
     resolvedVipWhatsApp,
+    resolvedVipTelegram,
     resolvedFollowupMinutes,
+    resolvedQuietHours,
+    resolvedDigestMinutes,
   };
 }

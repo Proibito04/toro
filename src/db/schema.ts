@@ -116,16 +116,39 @@ export const attentionItems = sqliteTable("attention_items", {
     .references(() => conversations.id, { onDelete: "cascade" }),
   messageId: text("message_id").references(() => messages.id, { onDelete: "set null" }),
   status: text("status").notNull(), // pending | open | answered | ignored | dismissed | done
-  reason: text("reason").notNull(), // vip | mention | question | monitored
+  reason: text("reason").notNull(), // vip | mention | question | monitored | context
+  /** urgent = instant ping (VIP / @mention), normal = silent board + calm digest */
+  priority: text("priority").notNull().default("normal"),
   summary: text("summary").notNull().default(""),
-  /** sentAt of the oldest message still waiting for Edoardo: follow-ups count from here */
+  /** sentAt of the oldest message still waiting for Edoardo */
   firstMessageAt: text("first_message_at").notNull(),
-  /** pending: when the collection window closes; open: when the next follow-up is due */
+  /** pending: when the collection window closes; open: when the next urgent follow-up is due */
   dueAt: text("due_at"),
+  /** Hidden from the main waiting list until this ISO timestamp */
+  snoozedUntil: text("snoozed_until"),
+  /** When the item was first surfaced on the board / alerted */
+  notifiedAt: text("notified_at"),
+  /** Telegram message_id of an active instant ping card (auto-deleted once resolved) */
+  pingMessageId: integer("ping_message_id"),
   followupsSent: integer("followups_sent").notNull().default(0),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
+
+/** Chats muted from Alerts only: messages and running context are still tracked. */
+export const alertMutes = sqliteTable(
+  "alert_mutes",
+  {
+    id: text("id").primaryKey(),
+    source: text("source").notNull(), // telegram_user | whatsapp
+    externalId: text("external_id").notNull(),
+    title: text("title").notNull().default(""),
+    chatType: text("chat_type").notNull().default(""),
+    mutedUntil: text("muted_until"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [uniqueIndex("alert_mutes_ext_idx").on(table.source, table.externalId)]
+);
 
 export const chatExclusions = sqliteTable(
   "chat_exclusions",
@@ -415,6 +438,60 @@ export const oauthTokens = sqliteTable("oauth_tokens", {
   createdAt: integer("created_at").notNull(),
 });
 
+/** Distilled personal writing-style profiles (global, per register, per conversation/contact). Survives retention. */
+export const styleProfiles = sqliteTable(
+  "style_profiles",
+  {
+    id: text("id").primaryKey(),
+    scopeType: text("scope_type").notNull(), // global | register | conversation | contact
+    scopeId: text("scope_id").notNull(), // default | casual_dm | work_group | conv_... | contact_...
+    profileText: text("profile_text").notNull().default(""),
+    metricsJson: text("metrics_json").notNull().default("{}"),
+    sampleCount: integer("sample_count").notNull().default(0),
+    manualOverride: integer("manual_override", { mode: "boolean" }).notNull().default(false),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [uniqueIndex("style_profiles_scope_idx").on(table.scopeType, table.scopeId)]
+);
+
+/** Durable archive of Edoardo's authentic writing samples (immune to 90-day message retention). */
+export const styleExamples = sqliteTable("style_examples", {
+  id: text("id").primaryKey(),
+  contentHash: text("content_hash").notNull().unique(),
+  platform: text("platform").notNull(), // whatsapp | telegram | email
+  register: text("register").notNull(), // casual_dm | casual_group | work_dm | work_group | email_informal | email_formal
+  chatType: text("chat_type").notNull().default("dm"), // dm | group | email
+  conversationId: text("conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  contactId: text("contact_id"),
+  chatTitle: text("chat_title").notNull().default(""),
+  contextText: text("context_text").notNull().default(""),
+  myReply: text("my_reply").notNull(),
+  language: text("language").notNull().default("unknown"), // it | en | mixed | unknown
+  origin: text("origin").notNull().default("db_harvest"), // db_harvest | whatsapp_export | telegram_export | imap_sent | email_export
+  sentAt: text("sent_at").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+/** PRELUDE/CIPHER edit-feedback log: captures how Edoardo edited AI/humanized drafts before sending. */
+export const styleCorrections = sqliteTable("style_corrections", {
+  id: text("id").primaryKey(),
+  platform: text("platform").notNull(), // telegram | whatsapp | email
+  register: text("register").notNull(),
+  conversationId: text("conversation_id").references(() => conversations.id, {
+    onDelete: "set null",
+  }),
+  chatTitle: text("chat_title").notNull().default(""),
+  contextSummary: text("context_summary").notNull().default(""),
+  rawDraft: text("raw_draft").notNull(),
+  humanizedDraft: text("humanized_draft").notNull(),
+  finalText: text("final_text").notNull(),
+  inferredPreference: text("inferred_preference"),
+  createdAt: text("created_at").notNull(),
+});
+
 export type ConversationRow = typeof conversations.$inferSelect;
 export type MessageRow = typeof messages.$inferSelect;
 export type ProjectRow = typeof projects.$inferSelect;
@@ -431,5 +508,9 @@ export type CodexRunRow = typeof codexRuns.$inferSelect;
 export type PendingActionRow = typeof pendingActions.$inferSelect;
 export type TriageRunRow = typeof triageRuns.$inferSelect;
 export type AttentionItemRow = typeof attentionItems.$inferSelect;
+export type AlertMuteRow = typeof alertMutes.$inferSelect;
 export type ChatExclusionRow = typeof chatExclusions.$inferSelect;
 export type TelegramTopicRow = typeof telegramTopics.$inferSelect;
+export type StyleProfileRow = typeof styleProfiles.$inferSelect;
+export type StyleExampleRow = typeof styleExamples.$inferSelect;
+export type StyleCorrectionRow = typeof styleCorrections.$inferSelect;

@@ -85,7 +85,23 @@ export function extractWhatsAppMessageText(msg: WAMessage): string {
     content.listResponseMessage?.title ||
     "";
 
-  return text.trim();
+  const trimmed = text.trim();
+  if (trimmed) return trimmed;
+
+  if (content.audioMessage) return content.audioMessage.ptt ? "[voice note]" : "[audio]";
+  if (content.imageMessage) return "[photo]";
+  if (content.videoMessage) return "[video]";
+  if (content.documentMessage) {
+    const fileName = content.documentMessage.fileName?.trim();
+    return fileName ? `[file: ${fileName.slice(0, 80)}]` : "[file]";
+  }
+  if (content.stickerMessage) return "[sticker]";
+  if (content.contactMessage || content.contactsArrayMessage) return "[contact]";
+  if (content.locationMessage || content.liveLocationMessage) return "[location]";
+  if (content.pollCreationMessage || content.pollCreationMessageV2 || content.pollCreationMessageV3) {
+    return "[poll]";
+  }
+  return "";
 }
 
 /** Who the message @-mentions, and whose message it quotes (replies to). */
@@ -355,13 +371,21 @@ export class WhatsAppService {
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
     });
 
-    this.conversationService.appendMessage({
+    const { message: sentRecord } = this.conversationService.appendMessage({
       conversationId: conv.id,
       externalMsgId: msgId || null,
       role: "user",
       senderName: "Me",
       content: input.text,
       metadata: { sentByToroApproved: true },
+    });
+    this.attentionService?.onIncoming({
+      platform: "whatsapp",
+      conversation: conv,
+      message: sentRecord,
+      fromMe: true,
+      mentionsMe: false,
+      monitored: false,
     });
 
     this.logger.info({ jid: input.jid, msgId }, "Sent approved message via WhatsApp");
@@ -379,6 +403,24 @@ export class WhatsAppService {
 
     // Blacklisted by Edoardo: not stored, not summarized, never notified
     if (this.conversationService.isExcluded("whatsapp", jid)) return false;
+
+    const rawTs = msg.messageTimestamp;
+    const tsSeconds =
+      typeof rawTs === "number"
+        ? rawTs
+        : typeof rawTs === "bigint"
+          ? Number(rawTs)
+          : rawTs && typeof rawTs === "object" && "toNumber" in rawTs
+            ? (rawTs as { toNumber(): number }).toNumber()
+            : Math.floor(Date.now() / 1000);
+    const sentAt = new Date(tsSeconds * 1000).toISOString();
+
+    // Outgoing emoji reaction (e.g. 👍) acknowledges the chat and clears waiting alerts
+    const reactionText = unwrapContent(msg)?.reactionMessage?.text?.trim();
+    if (msg.key.fromMe && reactionText) {
+      this.attentionService?.markAnsweredByExternalId("whatsapp", jid, sentAt);
+      return false;
+    }
 
     const text = extractWhatsAppMessageText(msg);
     if (!text) return false;
@@ -405,17 +447,6 @@ export class WhatsAppService {
       chatType: isGroup ? "group" : "dm",
       ...(title ? { title } : {}),
     });
-
-    const rawTs = msg.messageTimestamp;
-    const tsSeconds =
-      typeof rawTs === "number"
-        ? rawTs
-        : typeof rawTs === "bigint"
-          ? Number(rawTs)
-          : rawTs && typeof rawTs === "object" && "toNumber" in rawTs
-            ? (rawTs as { toNumber(): number }).toNumber()
-            : Math.floor(Date.now() / 1000);
-    const sentAt = new Date(tsSeconds * 1000).toISOString();
 
     const isSelf = (j: string | null | undefined) => {
       const user = jidUser(j);

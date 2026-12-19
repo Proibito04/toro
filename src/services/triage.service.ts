@@ -30,6 +30,8 @@ import type { MemoryCategory, MemoryService, GoalPriority } from "./memory.servi
 import type { TriageQueueStore } from "./triage-queue.js";
 import type { JobTrackerService } from "./job-tracker.service.js";
 import { senderLabel, type ChatMessage } from "./sender-contact.service.js";
+import type { MessageHumanizerService } from "./style/message-humanizer.service.js";
+import { platformOfSource } from "./link.service.js";
 
 export interface TriageNotification {
   verdict: "notify_only" | "propose_actions";
@@ -166,6 +168,7 @@ export class TriageService {
   private codexCompletionNotifier: ((completion: CodexCompletion) => Promise<void>) | null = null;
   private attention: AttentionService | null = null;
   private rules: ImportanceRulesStore | null = null;
+  private messageHumanizer: MessageHumanizerService | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -202,6 +205,11 @@ export class TriageService {
   /** Edoardo's general rule of what is important (shared by every AI check). */
   setImportanceRules(rules: ImportanceRulesStore): void {
     this.rules = rules;
+  }
+
+  /** Outgoing personal-style humanizer applied to Codex handoff replies before approval preview. */
+  setMessageHumanizer(humanizer: MessageHumanizerService): void {
+    this.messageHumanizer = humanizer;
   }
 
   /** How soon a monitored chat is checked when someone tags Edoardo there. */
@@ -541,6 +549,8 @@ export class TriageService {
             conversation: entry.conversation,
             message: replyMessage,
             summary: decision.summary,
+            reason: "monitored",
+            priority: mentionsMe(replyMessage) ? "urgent" : "normal",
           })
         : null;
 
@@ -672,16 +682,38 @@ export class TriageService {
     let replyAction: CodexCompletion["replyAction"] = null;
     if (origin) {
       try {
-        const chatTitle = this.conversationService.getConversationById(origin.conversationId)?.title ?? "";
-        const text = await draftReplyFromCodex(this.aiProvider, {
+        const conv = this.conversationService.getConversationById(origin.conversationId);
+        const chatTitle = conv?.title ?? "";
+        const rawText = await draftReplyFromCodex(this.aiProvider, {
           origin,
           chatTitle,
           codexResponse: res.responseText,
           failed: res.exitCode !== 0,
         });
+        const plat = conv ? platformOfSource(conv.source) : null;
+        const styled =
+          this.messageHumanizer && rawText
+            ? await this.messageHumanizer.humanize({
+                text: rawText,
+                platform: plat ?? "telegram",
+                conversationId: origin.conversationId,
+                chatTitle,
+                chatType: conv?.chatType ?? null,
+              })
+            : null;
         replyAction = proposeChatReply(
           { approvalService: this.approvalService, conversationService: this.conversationService },
-          { origin, text }
+          {
+            origin,
+            text: styled ? styled.text : rawText,
+            ...(styled
+              ? {
+                  originalText: rawText,
+                  humanized: styled.changed,
+                  register: styled.register,
+                }
+              : {}),
+          }
         );
       } catch (err) {
         this.logger.warn({ err, sessionId: res.session.id }, "Could not draft the chat reply from Codex's result");

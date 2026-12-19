@@ -23,11 +23,13 @@ const VERBS: Record<string, [string, string]> = {
   fetch: ["Fetching", "Fetched"],
   find: ["Finding", "Found"],
   get: ["Fetching", "Fetched"],
+  humanize: ["Humanizing", "Humanized"],
   link: ["Linking", "Linked"],
   list: ["Listing", "Listed"],
   move: ["Moving", "Moved"],
   query: ["Querying", "Queried"],
   read: ["Reading", "Read"],
+  refresh: ["Refreshing", "Refreshed"],
   register: ["Registering", "Registered"],
   reject: ["Rejecting", "Rejected"],
   remove: ["Removing", "Removed"],
@@ -54,6 +56,11 @@ const OVERRIDES: Record<string, [string, string]> = {
   propose_send_telegram_message: ["Drafting a Telegram message", "Drafted a Telegram message"],
   propose_send_whatsapp_message: ["Drafting a WhatsApp message", "Drafted a WhatsApp message"],
   propose_codex_session: ["Preparing a Codex session", "Prepared a Codex session"],
+  read_messages: ["Reading messages", "Read messages"],
+  get_message_context: ["Loading message context", "Loaded message context"],
+  read_reply_pairs: ["Sampling writing style replies", "Sampled writing style replies"],
+  read_emails_batch: ["Reading emails", "Read emails"],
+  humanize_message: ["Applying your writing style", "Applied your writing style"],
 };
 
 const WORDS: Record<string, string> = {
@@ -79,6 +86,9 @@ const ICONS: Array<[string, string]> = [
   ["project", "📁"],
   ["pending_action", "📝"],
   ["conversation", "🗂️"],
+  ["message", "💬"],
+  ["style", "✍️"],
+  ["humanize", "✍️"],
   ["search", "🔎"],
 ];
 

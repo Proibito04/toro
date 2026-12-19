@@ -3,7 +3,11 @@ import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
 import { CodexCliProvider } from "./providers/codex-cli-provider.js";
+import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
 import { ConversationService } from "./services/conversation.service.js";
+import { StyleStoreService } from "./services/style/style-store.service.js";
+import { StyleAnalyzerService } from "./services/style/style-analyzer.service.js";
+import { MessageHumanizerService } from "./services/style/message-humanizer.service.js";
 import { SenderContactService } from "./services/sender-contact.service.js";
 import { MemoryService } from "./services/memory.service.js";
 import { ApprovalService } from "./services/approval.service.js";
@@ -59,6 +63,19 @@ async function main() {
   const noteService = new NoteService(database);
   const notebooks = new NotebookCatalog(noteService);
 
+  const styleAiProvider = resolveStyleAiProvider(config, aiProvider, logger);
+  const styleStore = new StyleStoreService(database);
+  const styleAnalyzer = new StyleAnalyzerService(styleStore, styleAiProvider, logger, config.STYLE_MODEL);
+  const messageHumanizer = new MessageHumanizerService(
+    config,
+    styleStore,
+    styleAnalyzer,
+    conversationService,
+    styleAiProvider,
+    logger,
+    emailService
+  );
+
   const toolRegistry = new ToolRegistry({
     conversationService,
     memoryService,
@@ -76,6 +93,7 @@ async function main() {
     reminderLists: new ReminderListCatalog(memoryService.reminders),
     noteService,
     notebooks,
+    messageHumanizer,
     // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
     garminService: createGarminService(config, logger),
   });
@@ -88,6 +106,7 @@ async function main() {
     codexService,
     chatContextService,
     noteService,
+    messageHumanizer,
   });
 
   const transport = new StdioServerTransport();

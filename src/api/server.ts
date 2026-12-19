@@ -19,6 +19,7 @@ import { reminderSourceOfMessage, type ReminderRecurrence, type ReminderStatusFi
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { NoteService } from "../services/note.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
+import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
@@ -51,6 +52,7 @@ export interface ApiServerDeps {
   /** Edoardo's notes; absent = no /api/notes routes */
   noteService?: NoteService;
   notebooks?: NotebookCatalog;
+  messageHumanizer?: MessageHumanizerService;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -913,6 +915,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       codexService: deps.codexService,
       chatContextService: deps.chatContextService,
       noteService: deps.noteService,
+      messageHumanizer: deps.messageHumanizer,
     });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,

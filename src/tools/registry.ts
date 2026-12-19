@@ -33,11 +33,14 @@ import { buildPersonalDataTools } from "./personal-data.tools.js";
 import { buildReminderTools } from "./reminder.tools.js";
 import { buildNoteTools } from "./note.tools.js";
 import { buildGarminTools } from "./garmin.tools.js";
+import { buildMessageTools } from "./messages.tools.js";
+import { buildStyleTools } from "./style.tools.js";
 import type { CalendarService } from "../services/calendar.service.js";
 import type { ContactService } from "../services/contact.service.js";
 import type { NoteService } from "../services/note.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
 import type { GarminService } from "../services/garmin/garmin.service.js";
+import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 
 export type { ToolDefinition } from "./define.js";
 
@@ -73,6 +76,8 @@ export interface ToolServices {
   notebooks?: NotebookCatalog;
   /** Garmin Connect Personal API; absent = GARMIN_PERSONAL_API_KEY not set (no garmin_ tools) */
   garminService?: GarminService;
+  /** Outgoing personal-style humanizer middleware (sits in front of propose_send_*) */
+  messageHumanizer?: MessageHumanizerService;
   openProjectTopic?: (project: ProjectRow) => Promise<{
     topicName: string;
     topicUrl: string | null;
@@ -441,6 +446,7 @@ export class ToolRegistry {
       triageService,
       importanceRules,
       chatContextService,
+      messageHumanizer,
     } = this.services;
     const triageQueue = this.services.triageQueue ?? triageService?.queue;
 
@@ -696,12 +702,17 @@ export class ToolRegistry {
         category: "conversations",
         kind: "permission_required",
         description:
-          "Draft a reply to send as Edoardo in a personal Telegram group or DM, and queue a confirmation request so Edoardo can approve it before sending.",
+          "Draft a reply to send as Edoardo in a personal Telegram group or DM, automatically humanize it into Edoardo's personal writing style (unless humanize=false), and queue a confirmation request so Edoardo can approve it before sending.",
         shape: {
           external_chat_id: z.string().min(1).describe("Telegram chat/group externalId"),
           chat_title: z.string().optional().describe("Human-readable chat/group title for the preview"),
-          text: z.string().min(1).describe("Exact message text to send"),
+          text: z.string().min(1).describe("Message text to send (humanized into Edoardo's style before preview)"),
           reply_to_msg_id: z.string().optional().describe("Optional externalMsgId to reply to"),
+          humanize: z
+            .boolean()
+            .optional()
+            .describe("Rewrite in Edoardo's personal style before queueing approval (default true)"),
+          tone_hint: z.string().optional().describe("Optional tone tweak for the style humanizer"),
         },
         execute: async (args, ctx) => {
           const conv = conversationService.getConversationByExternalId(
@@ -709,15 +720,35 @@ export class ToolRegistry {
             args.external_chat_id
           );
           const label = args.chat_title || conv?.title || args.external_chat_id;
+          const humanized =
+            messageHumanizer && args.humanize !== false
+              ? await messageHumanizer.humanize({
+                  text: args.text,
+                  platform: "telegram",
+                  conversationId: conv?.id ?? null,
+                  externalChatId: args.external_chat_id,
+                  chatTitle: label,
+                  chatType: conv?.chatType ?? null,
+                  toneHint: args.tone_hint,
+                })
+              : null;
+          const finalText = humanized ? humanized.text : args.text;
           const action = approvalService.createPendingAction({
             actionType: "send_telegram_message",
             sourceConversationId: conv?.id ?? ctx.conversationId ?? null,
             payload: {
               externalChatId: args.external_chat_id,
-              text: args.text,
+              text: finalText,
+              ...(humanized
+                ? {
+                    originalText: args.text,
+                    humanized: humanized.changed,
+                    register: humanized.register,
+                  }
+                : {}),
               replyToMsgId: args.reply_to_msg_id,
             },
-            previewText: `Reply in Telegram "${label}":\n"${args.text}"`,
+            previewText: `Reply in Telegram "${label}":\n"${finalText}"`,
             requestedBy: ctx.source,
             ttlMinutes: 120,
           });
@@ -726,6 +757,9 @@ export class ToolRegistry {
             status: "pending_confirmation",
             actionId: action.id,
             preview: action.previewText,
+            ...(humanized ? { humanized: humanized.changed, register: humanized.register } : {}),
+            ...(humanized?.changed ? { originalText: args.text } : {}),
+            ...(humanized?.warning ? { styleWarning: humanized.warning } : {}),
           };
         },
       }),
@@ -868,23 +902,48 @@ export class ToolRegistry {
         category: "conversations",
         kind: "permission_required",
         description:
-          "Draft a reply to send as Edoardo in a personal WhatsApp group or DM, and queue a confirmation request so Edoardo can approve it before sending.",
+          "Draft a reply to send as Edoardo in a personal WhatsApp group or DM, automatically humanize it into Edoardo's personal writing style (unless humanize=false), and queue a confirmation request so Edoardo can approve it before sending.",
         shape: {
           jid: z.string().min(1).describe("WhatsApp JID (externalId, e.g. 120363...@g.us or 39...@s.whatsapp.net)"),
           chat_title: z.string().optional().describe("Human-readable chat/group title for the preview"),
-          text: z.string().min(1).describe("Exact WhatsApp message text to send"),
+          text: z.string().min(1).describe("WhatsApp message text to send (humanized into Edoardo's style before preview)"),
+          humanize: z
+            .boolean()
+            .optional()
+            .describe("Rewrite in Edoardo's personal style before queueing approval (default true)"),
+          tone_hint: z.string().optional().describe("Optional tone tweak for the style humanizer"),
         },
         execute: async (args, ctx) => {
           const conv = conversationService.getConversationByExternalId("whatsapp", args.jid);
           const label = args.chat_title || conv?.title || args.jid;
+          const humanized =
+            messageHumanizer && args.humanize !== false
+              ? await messageHumanizer.humanize({
+                  text: args.text,
+                  platform: "whatsapp",
+                  conversationId: conv?.id ?? null,
+                  externalChatId: args.jid,
+                  chatTitle: label,
+                  chatType: conv?.chatType ?? null,
+                  toneHint: args.tone_hint,
+                })
+              : null;
+          const finalText = humanized ? humanized.text : args.text;
           const action = approvalService.createPendingAction({
             actionType: "send_whatsapp_message",
             sourceConversationId: conv?.id ?? ctx.conversationId ?? null,
             payload: {
               jid: args.jid,
-              text: args.text,
+              text: finalText,
+              ...(humanized
+                ? {
+                    originalText: args.text,
+                    humanized: humanized.changed,
+                    register: humanized.register,
+                  }
+                : {}),
             },
-            previewText: `Reply on WhatsApp "${label}":\n"${args.text}"`,
+            previewText: `Reply on WhatsApp "${label}":\n"${finalText}"`,
             requestedBy: ctx.source,
             ttlMinutes: 120,
           });
@@ -893,9 +952,16 @@ export class ToolRegistry {
             status: "pending_confirmation",
             actionId: action.id,
             preview: action.previewText,
+            ...(humanized ? { humanized: humanized.changed, register: humanized.register } : {}),
+            ...(humanized?.changed ? { originalText: args.text } : {}),
+            ...(humanized?.warning ? { styleWarning: humanized.warning } : {}),
           };
         },
       }),
+
+      // ===================== MULTI-MESSAGE READING & STYLE TOOLS =====================
+      ...buildMessageTools({ conversationService, emailService, linkService }),
+      ...(messageHumanizer ? buildStyleTools({ messageHumanizer, conversationService }) : []),
 
       defineTool({
         name: "list_conversations",
@@ -1793,17 +1859,21 @@ export class ToolRegistry {
         name: "list_emails",
         category: "email",
         kind: "read",
-        description: "List cached emails across all or one email account (returns headers & snippets).",
+        description: "List cached emails across all or one email account (returns headers & snippets; optionally filter by mailbox such as 'INBOX' or 'Sent' and since timestamp).",
         shape: {
           account_slug: z.string().optional(),
+          mailbox: z.string().optional().describe("Optional mailbox name filter (e.g. 'INBOX', 'Sent', '[Gmail]/Sent Mail')"),
           unread_only: z.boolean().optional(),
+          since: z.string().optional().describe("Optional ISO-8601 lower bound for sentAt"),
           limit: z.number().int().min(1).max(50).optional(),
         },
         execute: async (args) =>
           emailService
             .listEmails({
               accountSlug: args.account_slug,
+              mailbox: args.mailbox,
               unreadOnly: args.unread_only,
+              since: args.since,
               limit: args.limit ?? 20,
             })
             .map(({ textBody: _body, ...summary }) => summary),
@@ -1848,24 +1918,47 @@ export class ToolRegistry {
         category: "email",
         kind: "permission_required",
         description:
-          "Draft an outgoing SMTP email and queue a confirmation request so Edoardo can tap Confirm Send in Telegram before it is actually transmitted.",
+          "Draft an outgoing SMTP email, automatically humanize it into Edoardo's email writing style (unless humanize=false), and queue a confirmation request so Edoardo can tap Confirm Send in Telegram before it is actually transmitted.",
         shape: {
           account_slug: z.string().min(1).describe("Slug of the email account to send from"),
           to: z.string().min(1).describe("Recipient email address(es)"),
           cc: z.string().optional(),
           subject: z.string().min(1),
-          text: z.string().min(1).describe("Plain-text email body"),
+          text: z.string().min(1).describe("Plain-text email body (humanized into Edoardo's style before preview)"),
           in_reply_to: z.string().optional(),
+          humanize: z
+            .boolean()
+            .optional()
+            .describe("Rewrite in Edoardo's personal email style before queueing approval (default true)"),
+          tone_hint: z.string().optional().describe("Optional tone tweak (e.g. 'formale', 'informale')"),
         },
         execute: async (args, ctx) => {
+          const humanized =
+            messageHumanizer && args.humanize !== false
+              ? await messageHumanizer.humanize({
+                  text: args.text,
+                  platform: "email",
+                  recipient: args.to,
+                  subject: args.subject,
+                  toneHint: args.tone_hint,
+                })
+              : null;
+          const finalText = humanized ? humanized.text : args.text;
           const action = emailService.proposeSendEmail(
             {
               accountSlug: args.account_slug,
               to: args.to,
               cc: args.cc,
               subject: args.subject,
-              text: args.text,
+              text: finalText,
               inReplyTo: args.in_reply_to,
+              ...(humanized
+                ? {
+                    originalText: args.text,
+                    humanized: humanized.changed,
+                    register: humanized.register,
+                  }
+                : {}),
             },
             ctx.source
           );
@@ -1874,6 +1967,9 @@ export class ToolRegistry {
             status: "pending_confirmation",
             actionId: action.id,
             preview: action.previewText,
+            ...(humanized ? { humanized: humanized.changed, register: humanized.register } : {}),
+            ...(humanized?.changed ? { originalText: args.text } : {}),
+            ...(humanized?.warning ? { styleWarning: humanized.warning } : {}),
           };
         },
       }),

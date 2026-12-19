@@ -43,6 +43,15 @@ export interface SendEmailInput {
   subject: string;
   text: string;
   inReplyTo?: string;
+  /** Raw pre-humanizer draft (optional, stored on PendingAction for Restyle/Original toggle) */
+  originalText?: string;
+  humanized?: boolean;
+  register?: string;
+}
+
+export interface EmailMailboxInfo {
+  path: string;
+  specialUse?: string;
 }
 
 export interface FetchedImapMessage {
@@ -62,6 +71,7 @@ export interface EmailTransportAdapter {
     account: EmailAccountRow,
     options: { mailbox: string; limit: number }
   ): Promise<FetchedImapMessage[]>;
+  listMailboxes?(account: EmailAccountRow): Promise<EmailMailboxInfo[]>;
   sendMessage(
     account: EmailAccountRow,
     input: SendEmailInput
@@ -173,6 +183,23 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     }
 
     return results;
+  }
+
+  async listMailboxes(account: EmailAccountRow): Promise<EmailMailboxInfo[]> {
+    const client = this.imapClient(account);
+    try {
+      await client.connect();
+      const boxes = await client.list();
+      return boxes.map((b) => ({
+        path: b.path,
+        ...(b.specialUse ? { specialUse: b.specialUse } : {}),
+      }));
+    } catch (err) {
+      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP mailbox listing failed");
+      throw err;
+    } finally {
+      await client.logout().catch(() => undefined);
+    }
   }
 
   async sendMessage(
@@ -495,9 +522,71 @@ export class EmailService {
     return results;
   }
 
+  /** Finds the Sent folder for an IMAP account using \\Sent specialUse or common folder names. */
+  async findSentMailbox(slug: string): Promise<string | null> {
+    const acct = this.getAccountBySlug(slug);
+    if (!acct) throw new Error(`Email account not found: ${slug}`);
+
+    const fallbacks = [
+      "[Gmail]/Sent Mail",
+      "[Gmail]/Posta inviata",
+      "Sent",
+      "Sent Messages",
+      "Sent Items",
+      "INBOX.Sent",
+      "Posta inviata",
+    ];
+
+    if (this.transport.listMailboxes) {
+      try {
+        const boxes = await this.transport.listMailboxes(acct);
+        const bySpecialUse = boxes.find((b) => b.specialUse?.toLowerCase() === "\\sent");
+        if (bySpecialUse) return bySpecialUse.path;
+
+        const lowerMap = new Map(boxes.map((b) => [b.path.toLowerCase(), b.path]));
+        for (const name of fallbacks) {
+          const hit = lowerMap.get(name.toLowerCase());
+          if (hit) return hit;
+        }
+        const fuzzy = boxes.find((b) => /\b(sent|inviat[ae])\b/i.test(b.path));
+        if (fuzzy) return fuzzy.path;
+      } catch (err) {
+        this.logger.warn({ err, slug }, "Could not list IMAP mailboxes; falling back to default Sent names");
+      }
+    }
+
+    return "Sent";
+  }
+
+  /** Syncs the Sent mailbox for one account or all enabled accounts (used for style harvesting). */
+  async syncSentEmails(options?: {
+    accountSlug?: string;
+    limit?: number;
+  }): Promise<Array<{ accountSlug: string; syncedCount: number; mailbox: string; error?: string }>> {
+    const limit = options?.limit ?? 80;
+    const accounts = options?.accountSlug
+      ? [this.getAccountBySlug(options.accountSlug)].filter((a): a is EmailAccountRow => a !== null)
+      : this.database.db.select().from(emailAccounts).where(eq(emailAccounts.enabled, true)).all();
+
+    const results: Array<{ accountSlug: string; syncedCount: number; mailbox: string; error?: string }> = [];
+    for (const acct of accounts) {
+      try {
+        const mailbox = (await this.findSentMailbox(acct.slug)) ?? "Sent";
+        results.push(await this.syncAccount(acct.slug, { mailbox, limit }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn({ err, slug: acct.slug }, "Failed syncing Sent mailbox");
+        results.push({ accountSlug: acct.slug, syncedCount: 0, mailbox: "Sent", error: msg });
+      }
+    }
+    return results;
+  }
+
   listEmails(filter?: {
     accountSlug?: string;
+    mailbox?: string;
     unreadOnly?: boolean;
+    since?: string;
     limit?: number;
   }): Array<EmailCacheRow & { accountSlug: string }> {
     const limit = filter?.limit ?? 20;
@@ -508,8 +597,16 @@ export class EmailService {
       clauses.push("a.slug = ?");
       params.push(filter.accountSlug.trim().toLowerCase());
     }
+    if (filter?.mailbox) {
+      clauses.push("LOWER(e.mailbox) = LOWER(?)");
+      params.push(filter.mailbox.trim());
+    }
     if (filter?.unreadOnly) {
       clauses.push("e.is_read = 0");
+    }
+    if (filter?.since) {
+      clauses.push("e.sent_at >= ?");
+      params.push(filter.since);
     }
     params.push(limit);
 
@@ -652,6 +749,55 @@ export class EmailService {
       isRead: Boolean(row.isRead),
       isFlagged: Boolean(row.isFlagged),
     };
+  }
+
+  /** Reads full bodies of up to 20 cached emails in a single query. */
+  readEmailsBatch(
+    ids: string[],
+    options?: { maxBodyChars?: number }
+  ): Array<EmailCacheRow & { accountSlug: string }> {
+    const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))].slice(0, 20);
+    if (unique.length === 0) return [];
+    const maxChars = options?.maxBodyChars;
+    const rows = this.database.sqlite
+      .prepare(
+        `
+        SELECT
+          e.id,
+          e.account_id AS accountId,
+          a.slug AS accountSlug,
+          e.mailbox,
+          e.uid,
+          e.message_id AS messageId,
+          e.from_addr AS fromAddr,
+          e.to_addrs AS toAddrs,
+          e.subject,
+          e.snippet,
+          e.text_body AS textBody,
+          e.sent_at AS sentAt,
+          e.is_read AS isRead,
+          e.is_flagged AS isFlagged,
+          e.fetched_at AS fetchedAt
+        FROM email_cache e
+        JOIN email_accounts a ON a.id = e.account_id
+        WHERE e.id IN (${unique.map(() => "?").join(", ")})
+        ORDER BY e.sent_at DESC
+      `
+      )
+      .all(...unique) as Array<
+      Omit<EmailCacheRow, "isRead" | "isFlagged"> & {
+        isRead: number;
+        isFlagged: number;
+        accountSlug: string;
+      }
+    >;
+
+    return rows.map((r) => ({
+      ...r,
+      textBody: maxChars && r.textBody.length > maxChars ? `${r.textBody.slice(0, maxChars)}…` : r.textBody,
+      isRead: Boolean(r.isRead),
+      isFlagged: Boolean(r.isFlagged),
+    }));
   }
 
   proposeSendEmail(

@@ -1,8 +1,10 @@
-import { and, asc, eq, inArray, lte } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lte } from "drizzle-orm";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import {
+  alertMutes,
   attentionItems,
+  type AlertMuteRow,
   type AttentionItemRow,
   type ConversationRow,
   type MessageRow,
@@ -13,19 +15,21 @@ import type { Logger } from "../utils/logger.js";
 import { formatClock, formatDuration } from "../utils/time.js";
 import type { ConversationService } from "./conversation.service.js";
 import { platformLabel, platformOfSource } from "./link.service.js";
-import { ASK_PATTERN } from "./attention-patterns.js";
+import { ASK_PATTERN, MEDIA_ATTENTION_PATTERN } from "./attention-patterns.js";
 import { ImportanceRulesStore } from "./importance-rules.js";
+import type { MessageHumanizerService } from "./style/message-humanizer.service.js";
 import { senderLabel, type ChatMessage } from "./sender-contact.service.js";
 
 /**
  * Why a message may need Edoardo:
- * - vip: a WhatsApp contact from ATTENTION_VIP_WHATSAPP wrote to him (always notified)
- * - mention: someone tagged him / replied to him in a group (AI checks it needs an answer)
- * - question: a private chat message that looks like a question, request or meeting proposal (AI checks)
- * - monitored: Smart Triage flagged it in a monitored chat (it already notified; only follow-ups here)
- * - context: the chat context update found it (it already notified; only follow-ups here)
+ * - vip: a VIP contact (Telegram or WhatsApp) wrote to him (instant ping)
+ * - mention: someone tagged him / replied to him in a group (instant ping if AI confirms)
+ * - question: a private chat message (or voice note/file) that may need him (silent on board)
+ * - monitored: Smart Triage flagged it in a monitored chat
+ * - context: the chat context update found it (silent on board)
  */
 export type AttentionReason = "vip" | "mention" | "question" | "monitored" | "context";
+export type AttentionPriority = "urgent" | "normal";
 
 export interface IncomingChatMessage {
   platform: "telegram" | "whatsapp";
@@ -43,6 +47,9 @@ export interface AttentionNotification {
   itemId: string;
   kind: "new" | "followup";
   reason: AttentionReason;
+  priority: AttentionPriority;
+  /** True when the alert should update the board silently without a push buzz */
+  silent: boolean;
   /** "Telegram" | "WhatsApp" */
   platform: string;
   conversation: ConversationRow;
@@ -54,6 +61,44 @@ export interface AttentionNotification {
   summary: string;
   /** Since the first unanswered message */
   waitingMs: number;
+}
+
+export interface AttentionBoardEntry {
+  item: AttentionItemRow;
+  conversation: ConversationRow;
+  platform: string;
+  reason: AttentionReason;
+  priority: AttentionPriority;
+  senderName: string | null;
+  summary: string;
+  messages: Array<{ id: string; externalMsgId: string | null; senderName: string | null; content: string; sentAt: string }>;
+  waitingMs: number;
+  snoozedUntil: string | null;
+  /** Safe https:// deep link to open the chat/message directly, or null when unavailable */
+  deepLink: string | null;
+}
+
+export interface AttentionChangeEvent {
+  kind:
+    | "created"
+    | "updated"
+    | "answered"
+    | "dismissed"
+    | "snoozed"
+    | "unsnoozed"
+    | "muted"
+    | "unmuted"
+    | "ignored"
+    | "done";
+  itemId?: string;
+  conversationId?: string;
+  /** Telegram ping message IDs that should be deleted now that the item left active state */
+  pingMessageIds?: number[];
+}
+
+export interface AttentionDigestNotification {
+  reason: "scheduled" | "morning";
+  entries: AttentionBoardEntry[];
 }
 
 interface AttentionDecision {
@@ -73,11 +118,24 @@ const ATTENTION_JSON_SCHEMA: Record<string, unknown> = {
   },
 };
 
+const DRAFT_REPLY_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["reply"],
+  properties: { reply: { type: "string" } },
+};
+
 const RANK: Record<AttentionReason, number> = { question: 1, context: 1, mention: 2, monitored: 2, vip: 3 };
 const SWEEP_INTERVAL_MS = 10_000;
 const CONTEXT_MESSAGES = 10;
 const MAX_WAITING_MESSAGES = 8;
 const MAX_CHARS = 600;
+const DIGEST_WINDOW_MIN = 30;
+/** Auto-expire untouched normal board items after 72h so the board stays clean */
+const NORMAL_EXPIRE_MS = 72 * 3600_000;
+
+const SETTING_LAST_DIGEST = "attention_last_digest_slot";
+const SETTING_LAST_WAKE = "attention_last_wake_slot";
 
 function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
@@ -86,7 +144,7 @@ function clip(text: string, max: number): string {
 function words(text: string): string[] {
   return text
     .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
@@ -97,16 +155,98 @@ function idDigits(value: string): string {
   return value.split("@")[0].split(":")[0].replace(/[^0-9]/g, "");
 }
 
+function mediaSummary(content: string): string {
+  const lower = content.trim().toLowerCase();
+  if (lower === "[voice note]") return "Ti ha mandato un vocale";
+  if (lower === "[video note]") return "Ti ha mandato un videomessaggio";
+  if (lower === "[audio]") return "Ti ha mandato un audio";
+  if (lower.startsWith("[file")) return `Ti ha mandato un file (${content.slice(1, -1)})`;
+  return content;
+}
+
+function priorityForReason(reason: AttentionReason): AttentionPriority {
+  return reason === "vip" || reason === "mention" ? "urgent" : "normal";
+}
+
+function higherPriority(a: string | null | undefined, b: AttentionPriority): AttentionPriority {
+  return a === "urgent" || b === "urgent" ? "urgent" : "normal";
+}
+
 /**
- * Decides which chat messages are worth a notification, collects them per chat for a short
- * window, and reminds Edoardo when he still has not answered after ATTENTION_FOLLOWUP_MINUTES.
- * Everything lives in `attention_items`, so restarts lose neither windows nor reminders.
+ * Builds a safe HTTPS deep link to jump to a Telegram or WhatsApp chat/message.
+ * Never uses `tg://user?id=` because Telegram Bot API rejects it when the bot has not seen the user.
+ */
+export function buildChatDeepLink(
+  conversation: ConversationRow,
+  targetMsg?: { externalMsgId?: string | null } | null,
+  contactPhone?: string | null
+): string | null {
+  if (conversation.source === "telegram_user") {
+    const username = conversation.username?.trim().replace(/^@/, "");
+    const msgId = targetMsg?.externalMsgId && /^\d+$/.test(targetMsg.externalMsgId) ? targetMsg.externalMsgId : null;
+    if (username) {
+      // Public groups/supergroups support direct message links; DMs open via username
+      return conversation.chatType !== "dm" && msgId
+        ? `https://t.me/${username}/${msgId}`
+        : `https://t.me/${username}`;
+    }
+    if (conversation.externalId.startsWith("-100") && msgId) {
+      const internalId = conversation.externalId.slice(4);
+      if (/^\d+$/.test(internalId)) return `https://t.me/c/${internalId}/${msgId}`;
+    }
+    return null;
+  }
+
+  if (conversation.source === "whatsapp" && conversation.chatType === "dm") {
+    const raw =
+      conversation.externalId.endsWith("@s.whatsapp.net")
+        ? idDigits(conversation.externalId)
+        : contactPhone
+          ? idDigits(contactPhone)
+          : "";
+    if (raw.length >= 7) return `https://wa.me/${raw}`;
+  }
+  return null;
+}
+
+/** Local YYYY-MM-DD and minutes-since-midnight in `timeZone`. */
+function localClockParts(tsMs: number, timeZone: string): { date: string; minutes: number } {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(tsMs));
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+    const h = Number(get("hour")) % 24;
+    const m = Number(get("minute"));
+    return { date: `${get("year")}-${get("month")}-${get("day")}`, minutes: h * 60 + m };
+  } catch {
+    const d = new Date(tsMs);
+    return {
+      date: d.toISOString().slice(0, 10),
+      minutes: d.getUTCHours() * 60 + d.getUTCMinutes(),
+    };
+  }
+}
+
+/**
+ * Decides which chat messages need Edoardo, keeps a single deduplicated live inbox per chat
+ * (`attention_items`), sends instant pings ONLY for urgent items (VIPs & @mentions) outside
+ * quiet hours, and surfaces everything else quietly on the pinned Alerts board + calm digests.
  */
 export class AttentionService {
   private sweepTimer: NodeJS.Timeout | null = null;
   private notifier: ((notification: AttentionNotification) => Promise<void>) | null = null;
+  private digestNotifier: ((digest: AttentionDigestNotification) => Promise<void>) | null = null;
+  private readonly listeners = new Set<(event: AttentionChangeEvent) => void>();
   private ticking = false;
   private readonly rules: ImportanceRulesStore;
+  private messageHumanizer: MessageHumanizerService | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -124,8 +264,63 @@ export class AttentionService {
     this.notifier = fn;
   }
 
+  setDigestNotifier(fn: (digest: AttentionDigestNotification) => Promise<void>): void {
+    this.digestNotifier = fn;
+  }
+
+  /** Outgoing personal-style humanizer applied to AI reply drafts on the Alerts board. */
+  setMessageHumanizer(humanizer: MessageHumanizerService): void {
+    this.messageHumanizer = humanizer;
+  }
+
+  /** Subscribes to live board state changes (returns unsubscribe function). */
+  onChange(fn: (event: AttentionChangeEvent) => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  private emit(event: AttentionChangeEvent): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(event);
+      } catch (err) {
+        this.logger.debug({ err }, "Attention onChange listener failed");
+      }
+    }
+  }
+
   get followupMinutes(): number[] {
     return this.config.resolvedFollowupMinutes;
+  }
+
+  isQuietHours(tsMs: number = this.now()): boolean {
+    const window = this.config.resolvedQuietHours;
+    if (!window) return false;
+    const { minutes } = localClockParts(tsMs, this.config.TZ);
+    if (window.startMin > window.endMin) {
+      return minutes >= window.startMin || minutes < window.endMin;
+    }
+    return minutes >= window.startMin && minutes < window.endMin;
+  }
+
+  /** Next timestamp (epoch ms) when quiet hours end, starting from `fromMs`. */
+  nextQuietEndMs(fromMs: number = this.now()): number {
+    const window = this.config.resolvedQuietHours;
+    if (!window) return fromMs;
+    const { minutes } = localClockParts(fromMs, this.config.TZ);
+    const deltaMin =
+      minutes < window.endMin ? window.endMin - minutes : 24 * 60 - minutes + window.endMin;
+    return fromMs + Math.max(1, deltaMin) * 60_000;
+  }
+
+  /** Next tomorrow-morning timestamp (09:00 local time in `TZ`). */
+  tomorrowMorningIso(fromMs: number = this.now(), hour = 9, minute = 0): string {
+    const { minutes } = localClockParts(fromMs, this.config.TZ);
+    const targetMin = hour * 60 + minute;
+    const deltaMin = 24 * 60 - minutes + targetMin;
+    return new Date(fromMs + deltaMin * 60_000).toISOString();
   }
 
   start(): void {
@@ -133,10 +328,15 @@ export class AttentionService {
     this.sweepTimer = setInterval(() => void this.tick(), SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
     void this.tick();
-    const vip = this.config.resolvedVipWhatsApp;
+    const vipWa = this.config.resolvedVipWhatsApp;
+    const vipTg = this.config.resolvedVipTelegram;
+    const digest = this.config.ATTENTION_DIGEST_HOURS || "(off)";
+    const quiet = this.config.ATTENTION_QUIET_HOURS || "(off)";
     this.logger.info(
-      `Attention monitor started: VIP on WhatsApp = ${vip.length > 0 ? vip.join(", ") : "(none)"}; ` +
-        `reminders after ${this.followupMinutes.map((m) => formatDuration(m * 60_000)).join(", ") || "(off)"} without an answer`
+      `Attention monitor started: VIP WhatsApp = ${vipWa.length > 0 ? vipWa.join(", ") : "(none)"}; ` +
+        `VIP Telegram = ${vipTg.length > 0 ? vipTg.join(", ") : "(none)"}; ` +
+        `urgent follow-ups = ${this.followupMinutes.map((m) => formatDuration(m * 60_000)).join(", ") || "(off)"}; ` +
+        `quiet = ${quiet}; digest = ${digest}`
     );
   }
 
@@ -147,6 +347,102 @@ export class AttentionService {
     }
   }
 
+  // ------------------------------------------------------------------ mutes (softer than blacklist)
+
+  isMuted(conversation: Pick<ConversationRow, "source" | "externalId">): boolean {
+    const row = this.database.db
+      .select()
+      .from(alertMutes)
+      .where(
+        and(eq(alertMutes.source, conversation.source), eq(alertMutes.externalId, conversation.externalId))
+      )
+      .get();
+    if (!row) return false;
+    if (row.mutedUntil && Date.parse(row.mutedUntil) <= this.now()) {
+      this.database.db.delete(alertMutes).where(eq(alertMutes.id, row.id)).run();
+      return false;
+    }
+    return true;
+  }
+
+  muteChat(conversationId: string, mutedUntil?: string | null): AlertMuteRow | null {
+    const conv = this.conversationService.getConversationById(conversationId);
+    if (!conv) return null;
+    const existing = this.database.db
+      .select()
+      .from(alertMutes)
+      .where(and(eq(alertMutes.source, conv.source), eq(alertMutes.externalId, conv.externalId)))
+      .get();
+    const ts = new Date(this.now()).toISOString();
+    let row: AlertMuteRow;
+    if (existing) {
+      this.database.db
+        .update(alertMutes)
+        .set({ title: conv.title, chatType: conv.chatType, mutedUntil: mutedUntil ?? null })
+        .where(eq(alertMutes.id, existing.id))
+        .run();
+      row = { ...existing, title: conv.title, chatType: conv.chatType, mutedUntil: mutedUntil ?? null };
+    } else {
+      row = {
+        id: newId("mut"),
+        source: conv.source,
+        externalId: conv.externalId,
+        title: conv.title,
+        chatType: conv.chatType,
+        mutedUntil: mutedUntil ?? null,
+        createdAt: ts,
+      };
+      this.database.db.insert(alertMutes).values(row).run();
+    }
+
+    // Clear any open/pending attention items for this chat and collect ping IDs to clean up
+    const active = this.database.db
+      .select()
+      .from(attentionItems)
+      .where(
+        and(
+          eq(attentionItems.conversationId, conv.id),
+          inArray(attentionItems.status, ["pending", "open"])
+        )
+      )
+      .all();
+    const pingIds = active
+      .map((a) => a.pingMessageId)
+      .filter((id): id is number => typeof id === "number" && id > 0);
+    if (active.length > 0) {
+      this.database.db
+        .update(attentionItems)
+        .set({ status: "dismissed", dueAt: null, snoozedUntil: null, pingMessageId: null, updatedAt: ts })
+        .where(
+          and(
+            eq(attentionItems.conversationId, conv.id),
+            inArray(attentionItems.status, ["pending", "open"])
+          )
+        )
+        .run();
+    }
+    this.logger.info(`[alerts] muted alerts for "${conv.title}" (messages & context stay tracked)`);
+    this.emit({ kind: "muted", conversationId: conv.id, pingMessageIds: pingIds });
+    return row;
+  }
+
+  unmuteChat(muteId: string): AlertMuteRow | null {
+    const row = this.database.db.select().from(alertMutes).where(eq(alertMutes.id, muteId)).get();
+    if (!row) return null;
+    this.database.db.delete(alertMutes).where(eq(alertMutes.id, muteId)).run();
+    this.logger.info(`[alerts] unmuted alerts for "${row.title}"`);
+    this.emit({ kind: "unmuted" });
+    return row;
+  }
+
+  listMuted(): AlertMuteRow[] {
+    const nowMs = this.now();
+    const rows = this.database.db.select().from(alertMutes).orderBy(desc(alertMutes.createdAt)).all();
+    return rows.filter((r) => !r.mutedUntil || Date.parse(r.mutedUntil) > nowMs);
+  }
+
+  // ------------------------------------------------------------------ incoming & tracking
+
   /** Every live chat message goes through here (Telegram personal account and WhatsApp). */
   onIncoming(input: IncomingChatMessage): void {
     const { conversation, message } = input;
@@ -155,64 +451,144 @@ export class AttentionService {
       return;
     }
     if (input.senderIsBot || conversation.chatType === "channel") return;
+    if (this.isMuted(conversation)) return;
 
     const isDm = conversation.chatType === "dm";
     let reason: AttentionReason | null = null;
-    if (input.platform === "whatsapp" && (isDm || input.mentionsMe) && this.isVip(conversation, message)) {
+    if ((isDm || input.mentionsMe) && this.isVip(input.platform, conversation, message)) {
       reason = "vip";
     } else if (input.monitored) {
       return; // Smart Triage reads the whole window of a monitored chat
     } else if (!isDm && input.mentionsMe) {
       reason = "mention";
-    } else if (isDm && ASK_PATTERN.test(message.content)) {
+    } else if (isDm && (ASK_PATTERN.test(message.content) || MEDIA_ATTENTION_PATTERN.test(message.content.trim()))) {
       reason = "question";
     }
     if (!reason) return;
     this.openWindow(conversation, message, reason);
   }
 
+  /** Marks a chat answered directly by platform + externalId (e.g. Telegram reaction or sent reply). */
+  markAnsweredByExternalId(
+    source: "telegram_user" | "whatsapp",
+    externalId: string,
+    sentAt: string = new Date(this.now()).toISOString()
+  ): boolean {
+    const conv = this.conversationService.getConversationByExternalId(source, externalId);
+    if (!conv) return false;
+    return this.markAnswered(conv, sentAt);
+  }
+
   /**
-   * Smart Triage or the chat context update told Edoardo about a message that needs his answer:
-   * only the follow-up reminders are left to do. Returns the item id (for "Stop reminders").
+   * Smart Triage or the chat context update found a message that needs Edoardo:
+   * tracks it in the unified attention ledger (1 row per chat) and emits a live board update.
    */
   trackNotified(input: {
     conversation: ConversationRow;
     message: MessageRow;
     summary: string;
     reason?: "monitored" | "context";
+    priority?: AttentionPriority;
   }): string | null {
+    if (this.isMuted(input.conversation)) return null;
+
+    const reason = input.reason ?? "monitored";
+    const priority: AttentionPriority = input.priority ?? (reason === "monitored" ? "urgent" : "normal");
     const first = this.followupMinutes[0];
+    const nowIso = new Date(this.now()).toISOString();
+
     const open = this.findItem(input.conversation.id, "open");
     if (open) {
-      this.update(open.id, { summary: input.summary, messageId: input.message.id });
+      const nextPriority = higherPriority(open.priority, priority);
+      const patch: Partial<Omit<AttentionItemRow, "id" | "createdAt">> = {
+        summary: input.summary || open.summary,
+        messageId: input.message.id,
+        priority: nextPriority,
+      };
+      // If upgraded to urgent without a scheduled follow-up, arm it
+      if (nextPriority === "urgent" && !open.dueAt && first !== undefined) {
+        patch.dueAt = new Date(Date.parse(input.message.sentAt) + first * 60_000).toISOString();
+      }
+      // A newer message arrived after snoozing: wake it back up
+      if (open.snoozedUntil && input.message.sentAt > open.updatedAt) {
+        patch.snoozedUntil = null;
+      }
+      this.update(open.id, patch);
+      this.emit({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
       return open.id;
     }
-    if (first === undefined) return null;
 
     const id = newId("att");
-    const dueMs = Date.parse(input.message.sentAt) + first * 60_000;
+    const dueMs =
+      priority === "urgent" && first !== undefined
+        ? Date.parse(input.message.sentAt) + first * 60_000
+        : null;
     this.insert({
       id,
       conversationId: input.conversation.id,
       messageId: input.message.id,
       status: "open",
-      reason: input.reason ?? "monitored",
+      reason,
+      priority,
       summary: input.summary,
       firstMessageAt: input.message.sentAt,
-      dueAt: new Date(dueMs).toISOString(),
+      dueAt: dueMs === null ? null : new Date(dueMs).toISOString(),
+      snoozedUntil: null,
+      notifiedAt: nowIso,
+      pingMessageId: null,
       followupsSent: 0,
     });
-    this.logFollowupStarted(input.conversation, first, dueMs);
+    if (priority === "urgent" && first !== undefined && dueMs !== null) {
+      this.logFollowupStarted(input.conversation, first, dueMs);
+    }
+    this.emit({ kind: "created", itemId: id, conversationId: input.conversation.id });
     return id;
   }
 
-  /** "Stop reminders" button. */
+  /** Records the Telegram message_id of an instant ping sent for an item (so it can be auto-deleted). */
+  setPingMessageId(itemId: string, messageId: number | null): void {
+    const row = this.getItem(itemId);
+    if (!row) return;
+    this.update(itemId, { pingMessageId: messageId });
+  }
+
+  getItem(itemId: string): AttentionItemRow | null {
+    return this.database.db.select().from(attentionItems).where(eq(attentionItems.id, itemId)).get() ?? null;
+  }
+
+  /** "Done" / "Stop reminders" button. */
   dismiss(itemId: string): boolean {
-    const row = this.database.db.select().from(attentionItems).where(eq(attentionItems.id, itemId)).get();
+    const row = this.getItem(itemId);
     if (!row || (row.status !== "open" && row.status !== "pending")) return false;
-    this.update(itemId, { status: "dismissed", dueAt: null });
+    const pingIds = row.pingMessageId ? [row.pingMessageId] : [];
+    this.update(itemId, { status: "dismissed", dueAt: null, snoozedUntil: null, pingMessageId: null });
     this.logger.info(`[timer] stopped: you dismissed the reminders for "${this.chatTitle(row.conversationId)}"`);
+    this.emit({ kind: "dismissed", itemId, conversationId: row.conversationId, pingMessageIds: pingIds });
     return true;
+  }
+
+  /** Hides an open item from the main board until `untilIso`, then wakes it up automatically. */
+  snooze(itemId: string, untilIso: string): AttentionItemRow | null {
+    const row = this.getItem(itemId);
+    if (!row || row.status !== "open") return null;
+    const pingIds = row.pingMessageId ? [row.pingMessageId] : [];
+    this.update(itemId, {
+      snoozedUntil: untilIso,
+      dueAt: untilIso,
+      pingMessageId: null,
+    });
+    this.logger.info(`[alerts] snoozed "${this.chatTitle(row.conversationId)}" until ${untilIso}`);
+    this.emit({ kind: "snoozed", itemId, conversationId: row.conversationId, pingMessageIds: pingIds });
+    return this.getItem(itemId);
+  }
+
+  /** Brings a snoozed item back onto the active waiting board immediately. */
+  unsnooze(itemId: string): AttentionItemRow | null {
+    const row = this.getItem(itemId);
+    if (!row || row.status !== "open") return null;
+    this.update(itemId, { snoozedUntil: null, dueAt: null });
+    this.emit({ kind: "unsnoozed", itemId, conversationId: row.conversationId });
+    return this.getItem(itemId);
   }
 
   listActive(): AttentionItemRow[] {
@@ -224,18 +600,186 @@ export class AttentionService {
       .all();
   }
 
-  /** Closes due windows and sends due follow-ups. Called every 10s by start(); tests call it directly. */
+  /** Enriched open items for rendering the live Alerts board (excludes muted/excluded chats). */
+  listBoardEntries(options?: { includeSnoozed?: boolean }): {
+    waiting: AttentionBoardEntry[];
+    snoozed: AttentionBoardEntry[];
+  } {
+    const nowMs = this.now();
+    const rows = this.database.db
+      .select()
+      .from(attentionItems)
+      .where(eq(attentionItems.status, "open"))
+      .orderBy(asc(attentionItems.firstMessageAt))
+      .all();
+
+    const waiting: AttentionBoardEntry[] = [];
+    const snoozed: AttentionBoardEntry[] = [];
+    for (const row of rows) {
+      const entry = this.buildBoardEntry(row, nowMs);
+      if (!entry) continue;
+      if (row.snoozedUntil && Date.parse(row.snoozedUntil) > nowMs) {
+        if (options?.includeSnoozed !== false) snoozed.push(entry);
+      } else {
+        waiting.push(entry);
+      }
+    }
+
+    // Urgent first, then oldest waiting first
+    waiting.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority === "urgent" ? -1 : 1;
+      return b.waitingMs - a.waitingMs;
+    });
+    snoozed.sort((a, b) => (a.snoozedUntil ?? "").localeCompare(b.snoozedUntil ?? ""));
+    return { waiting, snoozed };
+  }
+
+  getBoardEntry(itemId: string): AttentionBoardEntry | null {
+    const row = this.getItem(itemId);
+    if (!row) return null;
+    return this.buildBoardEntry(row, this.now());
+  }
+
+  private buildBoardEntry(row: AttentionItemRow, nowMs: number): AttentionBoardEntry | null {
+    const conversation = this.conversationService.getConversationById(row.conversationId);
+    if (!conversation) return null;
+    if (this.conversationService.isExcluded(conversation.source, conversation.externalId)) return null;
+    if (this.isMuted(conversation)) return null;
+
+    const recent = this.conversationService.getMessages(conversation.id, MAX_WAITING_MESSAGES + 20);
+    const waiting = recent
+      .filter((m) => m.role !== "user" && m.sentAt >= row.firstMessageAt)
+      .slice(-MAX_WAITING_MESSAGES);
+    const request = row.messageId ? this.conversationService.getMessage(row.messageId) : null;
+    if (request && !waiting.some((m) => m.id === request.id)) waiting.unshift(request);
+    const primary = request ?? waiting[0] ?? null;
+
+    const directContact = this.conversationService.directContact(conversation);
+
+    return {
+      item: row,
+      conversation,
+      platform: this.platformName(conversation),
+      reason: row.reason as AttentionReason,
+      priority: (row.priority === "urgent" ? "urgent" : "normal") as AttentionPriority,
+      senderName: primary ? senderLabel(primary) : (directContact?.name ?? null),
+      summary: row.summary,
+      messages: waiting.map((m) => ({
+        id: m.id,
+        externalMsgId: m.externalMsgId,
+        senderName: senderLabel(m),
+        content: clip(m.content, MAX_CHARS),
+        sentAt: m.sentAt,
+      })),
+      waitingMs: Math.max(0, nowMs - Date.parse(row.firstMessageAt)),
+      snoozedUntil: row.snoozedUntil ?? null,
+      deepLink: buildChatDeepLink(conversation, primary),
+    };
+  }
+
+  /** Uses the AI to draft a short, natural first-person reply for an open attention item. */
+  async draftReply(itemId: string): Promise<{
+    reply: string;
+    conversation: ConversationRow;
+    targetMessageId: string | null;
+    requester: string | null;
+  } | null> {
+    const entry = this.getBoardEntry(itemId);
+    if (!entry) return null;
+    const { conversation } = entry;
+    const recent = this.conversationService.getMessages(conversation.id, 14);
+    const transcript = recent
+      .map((m) => {
+        const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "someone");
+        return `[${m.sentAt}] ${who}: ${clip(m.content, MAX_CHARS)}`;
+      })
+      .join("\n");
+
+    const systemPrompt = [
+      "Write a short, natural reply that Edoardo can send in this chat to answer the waiting message(s).",
+      "Use the language of the chat and Edoardo's informal first-person voice.",
+      "Keep it concise (1-3 sentences, plain text, no markdown headings). Never mention AI or Toro.",
+      "Do not invent facts, prices, or schedule commitments that are not in the conversation — if a decision or availability check is needed, keep it polite and briefly acknowledge or ask.",
+    ].join("\n");
+
+    const userPrompt = [
+      `Current time: ${formatLocalNow(this.config.TZ)}`,
+      `Chat: "${conversation.title}" (${entry.platform} ${conversation.chatType === "dm" ? "private chat" : "group"})`,
+      ...(conversation.summary ? [`Chat context: ${conversation.summary}`] : []),
+      ...(entry.summary ? [`What needs an answer: ${entry.summary}`] : []),
+      "",
+      "Recent messages:",
+      transcript || "(none)",
+    ].join("\n");
+
+    const out = await this.aiProvider.completeStructured<{ reply: string }>({
+      systemPrompt,
+      userPrompt,
+      jsonSchema: DRAFT_REPLY_SCHEMA,
+      schemaName: "attention_reply_draft",
+      timeoutMs: 90_000,
+    });
+
+    const rawReply = out.reply.trim();
+    const styled =
+      this.messageHumanizer && rawReply
+        ? await this.messageHumanizer.humanize({
+            text: rawReply,
+            platform: conversation.source === "whatsapp" ? "whatsapp" : "telegram",
+            conversationId: conversation.id,
+            chatTitle: conversation.title,
+            chatType: conversation.chatType,
+          })
+        : null;
+
+    const target = entry.messages[entry.messages.length - 1];
+    return {
+      reply: styled ? styled.text : rawReply,
+      ...(styled ? { originalReply: rawReply, humanized: styled.changed, register: styled.register } : {}),
+      conversation,
+      targetMessageId: entry.item.messageId ?? target?.id ?? null,
+      requester: entry.senderName,
+    };
+  }
+
+  /** Closes due windows, wakes snoozed items, fires urgent follow-ups, expires stale normal items, and runs digests. */
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      const nowMs = this.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      // 1. Expire ancient untouched normal board items (> 72h, not snoozed) so the board stays clean
+      const openNormal = this.database.db
+        .select()
+        .from(attentionItems)
+        .where(and(eq(attentionItems.status, "open"), eq(attentionItems.priority, "normal")))
+        .all();
+      for (const item of openNormal) {
+        if (item.snoozedUntil && Date.parse(item.snoozedUntil) > nowMs) continue;
+        if (this.hasAnswered(item.conversationId, item.firstMessageAt)) {
+          const pingIds = item.pingMessageId ? [item.pingMessageId] : [];
+          this.update(item.id, { status: "answered", dueAt: null, snoozedUntil: null, pingMessageId: null });
+          this.emit({ kind: "answered", itemId: item.id, conversationId: item.conversationId, pingMessageIds: pingIds });
+          continue;
+        }
+        const anchor = Date.parse(item.notifiedAt ?? item.firstMessageAt);
+        if (Number.isFinite(anchor) && nowMs - anchor >= NORMAL_EXPIRE_MS) {
+          const pingIds = item.pingMessageId ? [item.pingMessageId] : [];
+          this.update(item.id, { status: "done", dueAt: null, snoozedUntil: null, pingMessageId: null });
+          this.emit({ kind: "done", itemId: item.id, conversationId: item.conversationId, pingMessageIds: pingIds });
+        }
+      }
+
+      // 2. Process due pending windows, waking snoozes, and urgent follow-ups
       const due = this.database.db
         .select()
         .from(attentionItems)
         .where(
           and(
             inArray(attentionItems.status, ["pending", "open"]),
-            lte(attentionItems.dueAt, new Date(this.now()).toISOString())
+            lte(attentionItems.dueAt, nowIso)
           )
         )
         .orderBy(asc(attentionItems.dueAt))
@@ -243,11 +787,14 @@ export class AttentionService {
       for (const item of due) {
         try {
           if (item.status === "pending") await this.closeWindow(item);
-          else await this.followUp(item);
+          else await this.handleDueOpenItem(item);
         } catch (err) {
           this.logger.error({ err, itemId: item.id }, "Attention check failed");
         }
       }
+
+      // 3. Calm scheduled digests (never during quiet hours)
+      await this.maybeSendDigest(nowMs);
     } finally {
       this.ticking = false;
     }
@@ -256,10 +803,18 @@ export class AttentionService {
   // ---------------------------------------------------------------------------
 
   private openWindow(conversation: ConversationRow, message: MessageRow, reason: AttentionReason): void {
+    const priority = priorityForReason(reason);
     const pending = this.findItem(conversation.id, "pending");
     if (pending) {
       // The open window already collects every message of this chat until it closes.
-      if (RANK[reason] > RANK[pending.reason as AttentionReason]) this.update(pending.id, { reason, messageId: message.id });
+      const patch: Partial<Omit<AttentionItemRow, "id" | "createdAt">> = {};
+      if (RANK[reason] > RANK[pending.reason as AttentionReason]) {
+        patch.reason = reason;
+        patch.messageId = message.id;
+      }
+      const nextPriority = higherPriority(pending.priority, priority);
+      if (nextPriority !== pending.priority) patch.priority = nextPriority;
+      if (Object.keys(patch).length > 0) this.update(pending.id, patch);
       return;
     }
     const dueMs = this.now() + this.config.ATTENTION_BURST_MS;
@@ -269,9 +824,13 @@ export class AttentionService {
       messageId: message.id,
       status: "pending",
       reason,
+      priority,
       summary: "",
       firstMessageAt: message.sentAt,
       dueAt: new Date(dueMs).toISOString(),
+      snoozedUntil: null,
+      notifiedAt: null,
+      pingMessageId: null,
       followupsSent: 0,
     });
     const why =
@@ -291,7 +850,7 @@ export class AttentionService {
 
   private async closeWindow(item: AttentionItemRow): Promise<void> {
     const conversation = this.conversationService.getConversationById(item.conversationId);
-    if (!conversation) {
+    if (!conversation || this.isMuted(conversation)) {
       this.update(item.id, { status: "ignored", dueAt: null });
       return;
     }
@@ -315,48 +874,85 @@ export class AttentionService {
 
     let summary = "";
     if (item.reason !== "vip") {
-      const decision = await this.classify(conversation, item.reason as AttentionReason, earlier, waiting);
-      if (!decision.needs_reply) {
-        this.update(item.id, { status: "ignored", dueAt: null });
-        this.logger.info(
-          `[timer] closed: nothing in "${conversation.title}" needs your answer (${waiting.length} message(s) checked)`
-        );
-        return;
+      const allMedia = waiting.every((m) => MEDIA_ATTENTION_PATTERN.test(m.content.trim()));
+      if (allMedia) {
+        summary = mediaSummary(waiting[waiting.length - 1].content);
+      } else {
+        const decision = await this.classify(conversation, item.reason as AttentionReason, earlier, waiting);
+        if (!decision.needs_reply) {
+          this.update(item.id, { status: "ignored", dueAt: null });
+          this.logger.info(
+            `[timer] closed: nothing in "${conversation.title}" needs your answer (${waiting.length} message(s) checked)`
+          );
+          return;
+        }
+        summary = decision.summary;
       }
-      summary = decision.summary;
     }
 
-    // One reminder chain per chat: a chat already waiting for you keeps its original timers.
+    const reason = item.reason as AttentionReason;
+    const priority = higherPriority(item.priority, priorityForReason(reason));
+    const nowMs = this.now();
+    const quietNow = this.isQuietHours(nowMs);
+    const wakeMs = quietNow ? this.nextQuietEndMs(nowMs) : nowMs;
+    const notifiedAtIso = new Date(wakeMs).toISOString();
+
+    // One live entry per chat: if already open, merge into it cleanly.
     const open = this.findItem(conversation.id, "open");
     let itemId = item.id;
     let firstMessageAt = item.firstMessageAt;
     if (open) {
+      const mergedPriority = higherPriority(open.priority, priority);
+      const first = this.followupMinutes[0];
+      const anchorMs = quietNow ? wakeMs : Date.parse(item.firstMessageAt);
+      const nextDueAt =
+        open.dueAt ??
+        (mergedPriority === "urgent" && first !== undefined
+          ? new Date(anchorMs + first * 60_000).toISOString()
+          : null);
       this.update(open.id, {
-        summary,
+        summary: summary || open.summary,
         messageId: item.messageId,
-        reason: RANK[item.reason as AttentionReason] > RANK[open.reason as AttentionReason] ? item.reason : open.reason,
+        reason: RANK[reason] > RANK[open.reason as AttentionReason] ? reason : open.reason,
+        priority: mergedPriority,
+        dueAt: nextDueAt,
+        snoozedUntil: null,
+        notifiedAt: open.notifiedAt ?? notifiedAtIso,
       });
       this.database.db.delete(attentionItems).where(eq(attentionItems.id, item.id)).run();
       itemId = open.id;
       firstMessageAt = open.firstMessageAt;
       this.logger.info(
-        `[timer] "${conversation.title}" was already waiting for you: next reminder stays at ${open.dueAt ? formatClock(Date.parse(open.dueAt), this.config.TZ) : "—"}`
+        `[timer] "${conversation.title}" was already waiting for you: next reminder stays at ${nextDueAt ? formatClock(Date.parse(nextDueAt), this.config.TZ) : "—"}`
       );
+      this.emit({ kind: "updated", itemId, conversationId: conversation.id });
     } else {
       const first = this.followupMinutes[0];
-      const dueMs = first !== undefined ? Date.parse(item.firstMessageAt) + first * 60_000 : null;
+      const anchorMs = quietNow ? wakeMs : Date.parse(item.firstMessageAt);
+      const dueMs =
+        priority === "urgent" && first !== undefined
+          ? anchorMs + first * 60_000
+          : null;
       this.update(item.id, {
-        status: dueMs === null ? "done" : "open",
+        status: "open",
+        priority,
         summary,
         dueAt: dueMs === null ? null : new Date(dueMs).toISOString(),
+        notifiedAt: notifiedAtIso,
       });
-      if (first !== undefined && dueMs !== null) this.logFollowupStarted(conversation, first, dueMs);
+      if (priority === "urgent" && first !== undefined && dueMs !== null) {
+        this.logFollowupStarted(conversation, first, dueMs);
+      }
+      this.emit({ kind: "created", itemId, conversationId: conversation.id });
     }
 
+    const silent = priority !== "urgent" || quietNow;
     await this.notify({
       itemId,
       kind: "new",
-      reason: item.reason as AttentionReason,
+      reason,
+      priority,
+      silent,
       conversation,
       waiting,
       request,
@@ -365,23 +961,77 @@ export class AttentionService {
     });
   }
 
-  private async followUp(item: AttentionItemRow): Promise<void> {
+  private async handleDueOpenItem(item: AttentionItemRow): Promise<void> {
     const conversation = this.conversationService.getConversationById(item.conversationId);
-    if (!conversation) {
-      this.update(item.id, { status: "done", dueAt: null });
+    if (!conversation || this.isMuted(conversation)) {
+      const pingIds = item.pingMessageId ? [item.pingMessageId] : [];
+      this.update(item.id, { status: "done", dueAt: null, snoozedUntil: null, pingMessageId: null });
+      this.emit({ kind: "done", itemId: item.id, conversationId: item.conversationId, pingMessageIds: pingIds });
       return;
     }
     if (this.hasAnswered(conversation.id, item.firstMessageAt)) {
-      this.update(item.id, { status: "answered", dueAt: null });
+      const pingIds = item.pingMessageId ? [item.pingMessageId] : [];
+      this.update(item.id, { status: "answered", dueAt: null, snoozedUntil: null, pingMessageId: null });
       this.logger.info(`[timer] cancelled: you answered in "${conversation.title}"`);
+      this.emit({ kind: "answered", itemId: item.id, conversationId: conversation.id, pingMessageIds: pingIds });
+      return;
+    }
+
+    const nowMs = this.now();
+
+    // Waking up from a snooze
+    if (item.snoozedUntil) {
+      if (Date.parse(item.snoozedUntil) > nowMs) return;
+      const priority: AttentionPriority = item.priority === "urgent" ? "urgent" : "normal";
+      this.update(item.id, { snoozedUntil: null, dueAt: null });
+      this.emit({ kind: "unsnoozed", itemId: item.id, conversationId: conversation.id });
+      if (priority === "urgent" && !this.isQuietHours(nowMs)) {
+        const request = item.messageId ? this.conversationService.getMessage(item.messageId) : null;
+        const waiting = this.conversationService
+          .getMessages(conversation.id, MAX_WAITING_MESSAGES + 20)
+          .filter((m) => m.role !== "user" && m.sentAt >= item.firstMessageAt)
+          .slice(-MAX_WAITING_MESSAGES);
+        await this.notify({
+          itemId: item.id,
+          kind: "followup",
+          reason: item.reason as AttentionReason,
+          priority,
+          silent: false,
+          conversation,
+          waiting: request && conversation.chatType !== "dm" ? [request] : waiting,
+          request,
+          summary: item.summary,
+          waitingMs: nowMs - Date.parse(item.firstMessageAt),
+        });
+      }
+      return;
+    }
+
+    // Only urgent items (VIP / @mention) send follow-up pings; normal items rely on board + digest
+    const priority: AttentionPriority = item.priority === "urgent" ? "urgent" : "normal";
+    if (priority !== "urgent") {
+      this.update(item.id, { dueAt: null });
+      return;
+    }
+
+    // Never buzz during quiet hours: push follow-up cleanly to quiet hours end
+    if (this.isQuietHours(nowMs)) {
+      const wakeMs = this.nextQuietEndMs(nowMs);
+      this.update(item.id, { dueAt: new Date(wakeMs).toISOString() });
       return;
     }
 
     const steps = this.followupMinutes;
-    const waitingMs = this.now() - Date.parse(item.firstMessageAt);
+    const firstMsgMs = Date.parse(item.firstMessageAt);
+    const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : firstMsgMs;
+    // Overnight messages deferred to morning count follow-up steps from wake time, not sleep hours.
+    const stepAnchorMs =
+      notifiedMs - firstMsgMs > this.config.ATTENTION_BURST_MS * 2 ? notifiedMs : firstMsgMs;
+    const waitingMs = nowMs - firstMsgMs;
+    const elapsedForStepsMs = Math.max(0, nowMs - stepAnchorMs);
     // After downtime several reminders can be overdue at once: send only the latest one.
     let index = item.followupsSent;
-    while (index + 1 < steps.length && steps[index + 1] * 60_000 <= waitingMs) index++;
+    while (index + 1 < steps.length && steps[index + 1] * 60_000 <= elapsedForStepsMs) index++;
 
     const request = item.messageId ? this.conversationService.getMessage(item.messageId) : null;
     const waiting = this.conversationService
@@ -391,7 +1041,7 @@ export class AttentionService {
 
     const next = index + 1;
     if (next < steps.length) {
-      const dueMs = Date.parse(item.firstMessageAt) + steps[next] * 60_000;
+      const dueMs = stepAnchorMs + steps[next] * 60_000;
       this.update(item.id, { followupsSent: next, dueAt: new Date(dueMs).toISOString() });
       this.logger.info(
         `[timer] fired: ${formatDuration(waitingMs)} without your answer in "${conversation.title}", reminding you`
@@ -408,6 +1058,8 @@ export class AttentionService {
       itemId: item.id,
       kind: "followup",
       reason: item.reason as AttentionReason,
+      priority,
+      silent: false,
       conversation,
       // Other people may have spoken in the group since the request.
       waiting: request && conversation.chatType !== "dm" ? [request] : waiting,
@@ -415,6 +1067,45 @@ export class AttentionService {
       summary: item.summary,
       waitingMs,
     });
+    this.emit({ kind: "updated", itemId: item.id, conversationId: conversation.id });
+  }
+
+  private async maybeSendDigest(nowMs: number): Promise<void> {
+    if (!this.digestNotifier) return;
+    if (this.isQuietHours(nowMs)) return;
+
+    const { date, minutes } = localClockParts(nowMs, this.config.TZ);
+
+    // 1. Morning wakeup rollup right after quiet hours end (if anything is waiting)
+    const quiet = this.config.resolvedQuietHours;
+    if (quiet && minutes >= quiet.endMin && minutes < quiet.endMin + DIGEST_WINDOW_MIN) {
+      const wakeSlot = `${date}@wake`;
+      if (this.database.getSetting(SETTING_LAST_WAKE) !== wakeSlot) {
+        this.database.setSetting(SETTING_LAST_WAKE, wakeSlot);
+        const { waiting } = this.listBoardEntries({ includeSnoozed: false });
+        if (waiting.length > 0) {
+          await this.digestNotifier({ reason: "morning", entries: waiting });
+          return;
+        }
+      }
+    }
+
+    // 2. Configured daytime digest slots (e.g. 13:00, 19:00)
+    const slots = this.config.resolvedDigestMinutes;
+    if (slots.length === 0) return;
+    const lastSlot = this.database.getSetting(SETTING_LAST_DIGEST);
+    for (const slotMin of slots) {
+      if (minutes >= slotMin && minutes < slotMin + DIGEST_WINDOW_MIN) {
+        const slotKey = `${date}@${slotMin}`;
+        if (lastSlot === slotKey) return;
+        this.database.setSetting(SETTING_LAST_DIGEST, slotKey);
+        const { waiting } = this.listBoardEntries({ includeSnoozed: false });
+        if (waiting.length > 0) {
+          await this.digestNotifier({ reason: "scheduled", entries: waiting });
+        }
+        return;
+      }
+    }
   }
 
   private async classify(
@@ -471,6 +1162,8 @@ export class AttentionService {
     itemId: string;
     kind: "new" | "followup";
     reason: AttentionReason;
+    priority: AttentionPriority;
+    silent: boolean;
     conversation: ConversationRow;
     waiting: ChatMessage[];
     request: ChatMessage | null;
@@ -483,6 +1176,8 @@ export class AttentionService {
       itemId: input.itemId,
       kind: input.kind,
       reason: input.reason,
+      priority: input.priority,
+      silent: input.silent,
       platform: this.platformName(input.conversation),
       conversation: input.conversation,
       senderName: request ? senderLabel(request) : null,
@@ -496,10 +1191,27 @@ export class AttentionService {
     });
   }
 
-  private markAnswered(conversation: ConversationRow, sentAt: string): void {
-    const res = this.database.db
+  private markAnswered(conversation: ConversationRow, sentAt: string): boolean {
+    const active = this.database.db
+      .select()
+      .from(attentionItems)
+      .where(
+        and(
+          eq(attentionItems.conversationId, conversation.id),
+          inArray(attentionItems.status, ["pending", "open"]),
+          lte(attentionItems.firstMessageAt, sentAt)
+        )
+      )
+      .all();
+    if (active.length === 0) return false;
+
+    const pingIds = active
+      .map((a) => a.pingMessageId)
+      .filter((id): id is number => typeof id === "number" && id > 0);
+    const ts = new Date(this.now()).toISOString();
+    this.database.db
       .update(attentionItems)
-      .set({ status: "answered", dueAt: null, updatedAt: new Date(this.now()).toISOString() })
+      .set({ status: "answered", dueAt: null, snoozedUntil: null, pingMessageId: null, updatedAt: ts })
       .where(
         and(
           eq(attentionItems.conversationId, conversation.id),
@@ -508,23 +1220,28 @@ export class AttentionService {
         )
       )
       .run();
-    if (res.changes > 0) {
-      this.logger.info(`[timer] cancelled: you replied in "${conversation.title}"`);
-    }
+    this.logger.info(`[timer] cancelled: you replied in "${conversation.title}"`);
+    this.emit({
+      kind: "answered",
+      itemId: active[0]?.id,
+      conversationId: conversation.id,
+      pingMessageIds: pingIds,
+    });
+    return true;
   }
 
   private hasAnswered(conversationId: string, sinceIso: string): boolean {
     return Boolean(
       this.database.sqlite
         .prepare(
-          `SELECT 1 FROM messages WHERE conversation_id = ? AND role = 'user' AND sent_at > ? LIMIT 1`
+          `SELECT 1 FROM messages WHERE conversation_id = ? AND role = 'user' AND sent_at >= ? LIMIT 1`
         )
         .get(conversationId, sinceIso)
     );
   }
 
-  private isVip(conversation: ConversationRow, message: MessageRow): boolean {
-    const vip = this.config.resolvedVipWhatsApp;
+  private isVip(platform: "telegram" | "whatsapp", conversation: ConversationRow, message: MessageRow): boolean {
+    const vip = platform === "whatsapp" ? this.config.resolvedVipWhatsApp : this.config.resolvedVipTelegram;
     if (vip.length === 0) return false;
     const contact = this.conversationService.senderContacts?.resolve(conversation.source, message);
     const names = [contact?.name, message.senderName, conversation.chatType === "dm" ? conversation.title : null]
@@ -534,15 +1251,27 @@ export class AttentionService {
       .filter((n): n is string => Boolean(n))
       .map(idDigits)
       .filter(Boolean);
+    const usernames = [
+      conversation.chatType === "dm" ? conversation.username : null,
+      message.senderName?.startsWith("@") ? message.senderName : null,
+    ]
+      .filter((u): u is string => Boolean(u))
+      .map((u) => u.trim().replace(/^@/, "").toLowerCase());
 
     return vip.some((entry) => {
-      const compact = entry.replace(/[\s+()-]/g, "");
+      const trimmed = entry.trim();
+      if (platform === "telegram" && trimmed.startsWith("@")) {
+        const handle = trimmed.slice(1).toLowerCase();
+        return handle.length > 0 && usernames.includes(handle);
+      }
+      const compact = trimmed.replace(/[\s+()-]/g, "");
       if (/^\d{6,}(:\d+)?(@[a-z.]+)?$/i.test(compact)) {
         // A number or JID; "333 1234567" also matches "393331234567@s.whatsapp.net"
         const digits = idDigits(compact);
         return ids.some((id) => id.endsWith(digits));
       }
-      const wanted = words(entry);
+      if (platform === "telegram" && usernames.includes(trimmed.toLowerCase())) return true;
+      const wanted = words(trimmed);
       return wanted.length > 0 && names.some((have) => wanted.every((w) => have.includes(w)));
     });
   }
