@@ -21,7 +21,7 @@ mcp-servers.*.json
 *.pfx
 
 # Toro stores sessions, messages, attachments and exports here
-data/
+/data/
 whatsapp-auth/
 style-imports/
 style-dataset.jsonl
