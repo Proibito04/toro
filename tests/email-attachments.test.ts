@@ -147,10 +147,15 @@ describe("outgoing email attachments", () => {
     expect(proposal.preview).toContain(file.fileName);
     expect(proposal.preview).toContain("data.bin");
     expect(s.sendMail).not.toHaveBeenCalled();
-    const approved = await mcp("tools/call", {
-      name: "approve_pending_action", arguments: { action_id: proposal.actionId },
+    // The client that proposed the email cannot approve it: Edoardo does, in Telegram or the app
+    expect(tools.map((t: { name: string }) => t.name)).not.toContain("approve_pending_action");
+    const selfApproved = await s.app.inject({
+      method: "POST", url: "/api/tools/approve_pending_action", payload: { action_id: proposal.actionId },
     });
-    expect(JSON.parse(approved.content[0].text).executed).toBe(true);
+    expect(selfApproved.statusCode).toBe(400);
+    expect(s.sendMail).not.toHaveBeenCalled();
+    const approved = await s.app.inject({ method: "POST", url: `/api/actions/${proposal.actionId}/approve` });
+    expect(approved.json().executed).toBe(true);
     expect(s.messages[0].attachments).toMatchObject([
       { filename: file.fileName, content: Buffer.from("notes") },
       { filename: "data.bin", content: bytes, contentType: "application/pdf" },

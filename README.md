@@ -92,7 +92,7 @@ Enable only the integrations you want. Restart the server after changing `.env`.
 
 ## Privacy and permissions
 
-**Run Toro as a single-user service.** The default listener is `127.0.0.1:3456`. Keep it private. A client with access can read personal data, approve queued actions and start Codex jobs. The health endpoint and tool schema are public to anyone who can reach the server. Disabling OAuth with no API key configured leaves the API unauthenticated.
+**Run Toro as a single-user service.** The default listener is `127.0.0.1:3456`. Keep it private. A client with access can read personal data and start Codex jobs. A REST client can also approve queued actions through `/api/actions`, while MCP clients can only propose them. The health endpoint and tool schema are public to anyone who can reach the server. Disabling OAuth with no API key configured leaves the API unauthenticated.
 
 - **Storage.** Keep `.env`, `mcp-servers.json`, `data/` and backups private. The database can contain session credentials, email passwords, messages, drafts and writing samples. If you change storage paths, protect those locations too.
 - **Chat history.** Toro tracks incoming personal chats by default. The bot command `/ignore` removes a chat's stored messages and context and stops tracking it. Message retention defaults to 90 days. Notes, memories and saved writing examples can persist longer.

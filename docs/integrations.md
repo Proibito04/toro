@@ -97,7 +97,7 @@ Send the following JSON to `POST /api/email/send` to queue a draft. The attachme
 
 Review the recipient, body, filenames and sizes in the proposal. Use its `id` with `POST /api/actions/:id/approve` or `POST /api/actions/:id/reject`. **Setting `confirmed` to `true` in the initial REST request sends immediately.**
 
-The MCP tool `propose_send_email` and `POST /api/tools/propose_send_email` always queue a draft. They use `account_slug`, `content_base64` and `content_type`. Pass the returned `actionId` to `approve_pending_action` as `action_id` after reviewing the proposal.
+The MCP tool `propose_send_email` and `POST /api/tools/propose_send_email` always queue a draft. They use `account_slug`, `content_base64` and `content_type`. Approve the returned `actionId` yourself, from the Telegram buttons, the Android app or `POST /api/actions/:id/approve`. An MCP client cannot approve or reject proposals: `approve_pending_action` and `reject_pending_action` are not listed over MCP or in `/openapi.json`, and `/api/tools` refuses them. Only the Telegram bot's assistant may call them, when you say yes in its chat.
 
 Both interfaces accept up to 10 files totaling 15 MiB before Base64 encoding. Omit the data URL prefix. You can also pass an absolute path inside the attachments directory next to the database, or an object with `path` and `filename` to rename the attachment for the recipient. Toro snapshots the bytes in SQLite until the action reaches a final state.
 

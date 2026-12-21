@@ -74,7 +74,10 @@ describe("Toro MCP Server (Tools & Resources)", () => {
     expect(toolNames).toContain("propose_send_whatsapp_message");
     expect(toolNames).toContain("propose_send_telegram_message");
     expect(toolNames).toContain("propose_codex_session");
-    expect(toolNames).toContain("approve_pending_action");
+    // Decisions on the approval queue are Edoardo's: listing it is fine, deciding is not
+    expect(toolNames).toContain("list_pending_actions");
+    expect(toolNames).not.toContain("approve_pending_action");
+    expect(toolNames).not.toContain("reject_pending_action");
     expect(toolNames).toContain("search_conversations");
     expect(toolNames).toContain("save_memory");
     expect(toolNames).toContain("create_reminder");
@@ -285,5 +288,48 @@ describe("Toro MCP Server (Tools & Resources)", () => {
 
     await client.close();
     await mcpServer.close();
+  });
+
+  it("lets only the brain approve or reject Edoardo's proposals", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:" });
+    const logger = createLogger("silent");
+    const conversationService = new ConversationService(database);
+    const memoryService = new MemoryService(database);
+    const approvalService = new ApprovalService(database);
+    const emailService = new EmailService(database, approvalService, logger);
+    const codexService = new CodexService(database, conversationService, config, logger);
+    const toolRegistry = new ToolRegistry({ conversationService, memoryService, emailService, codexService, approvalService });
+    const sent: unknown[] = [];
+    approvalService.registerHandler("send_telegram_message", async (payload) => {
+      sent.push(payload);
+      return { ok: true };
+    });
+    const propose = (requestedBy: "mcp" | "brain") =>
+      approvalService.createPendingAction({
+        actionType: "send_telegram_message",
+        payload: { externalChatId: "-100777", text: "Arrivo alle 8" },
+        previewText: "Arrivo alle 8",
+        requestedBy,
+      });
+    const ctx = (source: "mcp" | "api" | "brain") => ({ source, createdPendingActions: [], spawnedCodexTasks: [] });
+
+    const own = propose("mcp");
+    for (const source of ["mcp", "api"] as const) {
+      for (const name of ["approve_pending_action", "reject_pending_action"]) {
+        const outcome = await toolRegistry.invoke(name, { action_id: own.id }, ctx(source));
+        expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining("reserved for Edoardo") });
+      }
+    }
+    expect(approvalService.getAction(own.id)?.status).toBe("pending");
+    expect(sent).toHaveLength(0);
+    const spec = toolRegistry.buildOpenApiSpec("http://127.0.0.1:3456") as { paths: Record<string, unknown> };
+    expect(spec.paths).not.toHaveProperty("/api/tools/approve_pending_action");
+    expect(spec.paths).toHaveProperty("/api/tools/list_pending_actions");
+
+    // Edoardo saying yes in the bot chat still works
+    const approved = await toolRegistry.invoke("approve_pending_action", { action_id: own.id }, ctx("brain"));
+    expect(approved).toMatchObject({ ok: true, data: { executed: true } });
+    expect(sent).toHaveLength(1);
   });
 });

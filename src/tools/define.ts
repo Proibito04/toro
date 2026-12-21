@@ -15,6 +15,12 @@ export interface ToolDefinition {
   schema: ZodObject<ZodRawShape>;
   /** Not listed in the Telegram brain's tool catalog and refused when the brain calls it (MCP/API only). */
   hideFromBrain?: boolean;
+  /**
+   * Decides for Edoardo (approves or rejects his queue): only the brain, where he says yes himself,
+   * may call it. Not listed over MCP or in the OpenAPI spec, and refused from MCP and /api/tools,
+   * so a client cannot approve its own proposal or obey a message that tells it to.
+   */
+  brainOnly?: boolean;
   /** MCP returns the result as single-line JSON instead of pretty-printed (fewer tokens for large payloads). */
   compactOutput?: boolean;
   /** MCP only: content to add to a successful result. The brain and the HTTP API get just the JSON. */
@@ -29,6 +35,7 @@ export interface ToolSpec<TShape extends ZodRawShape> {
   description: string;
   shape: TShape;
   hideFromBrain?: boolean;
+  brainOnly?: boolean;
   compactOutput?: boolean;
   mcpContent?: (data: unknown, args: z.infer<ZodObject<TShape>>) => McpExtraContent[];
   execute: (args: z.infer<ZodObject<TShape>>, ctx: ToolExecutionContext) => Promise<unknown>;
@@ -44,6 +51,7 @@ export function defineTool<TShape extends ZodRawShape>(spec: ToolSpec<TShape>): 
     shape: spec.shape,
     schema,
     ...(spec.hideFromBrain ? { hideFromBrain: true } : {}),
+    ...(spec.brainOnly ? { brainOnly: true } : {}),
     ...(spec.compactOutput ? { compactOutput: true } : {}),
     ...(spec.mcpContent
       ? { mcpContent: (data: unknown, args: Record<string, unknown>) => spec.mcpContent!(data, args as z.infer<ZodObject<TShape>>) }

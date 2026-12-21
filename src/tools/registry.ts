@@ -240,6 +240,12 @@ export class ToolRegistry {
     if (tool?.hideFromBrain && ctx.source === "brain") {
       return { ok: false, error: `"${name}" is only available over MCP and the API.` };
     }
+    if (tool?.brainOnly && ctx.source !== "brain") {
+      return {
+        ok: false,
+        error: `"${name}" is reserved for Edoardo: he approves or rejects proposals in Telegram or the Android app.`,
+      };
+    }
     if (tool) {
       const parsed = tool.schema.safeParse(rawArgs ?? {});
       if (!parsed.success) {
@@ -348,6 +354,7 @@ export class ToolRegistry {
     const paths: Record<string, unknown> = {};
 
     for (const tool of this.listTools()) {
+      if (tool.brainOnly) continue;
       paths[`/api/tools/${tool.name}`] = {
         post: {
           operationId: tool.name,
@@ -2293,6 +2300,7 @@ export class ToolRegistry {
         name: "approve_pending_action",
         category: "second_brain",
         kind: "safe_write",
+        brainOnly: true,
         description:
           "Approve and execute a pending action (by action_id) or an entire batch of proposed next steps (by group_id) when Edoardo explicitly says yes in chat.",
         shape: {
@@ -2314,6 +2322,7 @@ export class ToolRegistry {
         name: "reject_pending_action",
         category: "second_brain",
         kind: "safe_write",
+        brainOnly: true,
         description:
           "Cancel/dismiss a pending action (by action_id) or batch (by group_id) when Edoardo says no/skip/cancel in chat.",
         shape: {

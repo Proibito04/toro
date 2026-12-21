@@ -29,8 +29,9 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
     version: "0.1.0",
   });
 
-  // Register every native Toro tool from the Unified ToolRegistry
+  // Register every native Toro tool from the Unified ToolRegistry (decisions on Edoardo's queue stay his)
   for (const tool of deps.toolRegistry.listTools()) {
+    if (tool.brainOnly) continue;
     server.tool(tool.name, tool.description, tool.shape, async (args) => {
       const ctx: ToolExecutionContext = {
         source: "mcp",
