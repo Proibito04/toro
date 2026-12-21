@@ -1,7 +1,49 @@
+# Dependencies, builds and local tooling
 node_modules/
 dist/
-data/
-.env
-mcp-servers.json
+coverage/
 *.log
 .DS_Store
+.aws/
+.codex/
+.agents/
+
+# Personal settings, credentials and local MCP servers
+.env
+.env.*
+!.env.example
+mcp-servers.json
+mcp-servers.*.json
+!mcp-servers.example.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Toro stores sessions, messages, attachments and exports here
+data/
+whatsapp-auth/
+style-imports/
+style-dataset.jsonl
+garmin-token.json
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.session
+*.session-journal
+
+# Android builds, machine-local paths and signing keys
+android/.gradle/
+android/.idea/
+android/.kotlin/
+android/**/build/
+android/local.properties
+android/**/keystore.properties
+android/**/google-services.json
+*.jks
+*.keystore
+*.apk
+*.aab

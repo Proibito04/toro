@@ -1,0 +1,173 @@
+# Toro integration guide
+
+Start with the [local API](../README.md#quick-start). Run all commands from the repository root and restart Toro after changing [`.env`](../.env.example). The CLI, server and stdio process all resolve relative paths from their working directory.
+
+[Messaging](#messaging) · [Projects](#projects-and-codex) · [Email](#email) · [Writing style](#writing-style) · [CalDAV and CardDAV](#calendars-and-contacts) · [Garmin](#garmin-connect) · [MCP](#mcp-clients-and-servers)
+
+## Messaging
+
+Toro uses separate connections for the private bot and the personal inboxes. Connect only the accounts you want Toro to process.
+
+| Connection | Configuration | First login |
+| --- | --- | --- |
+| Telegram bot | Set both `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OWNER_CHAT_ID` before launch | Start Toro and send `/start` in the owner's private chat |
+| Telegram account | Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` from [Telegram](https://my.telegram.org/) | Stop Toro and run `npm run cli -- telegram login` |
+| WhatsApp account | Set `WHATSAPP_ENABLED=true` | Stop Toro, run `npm run cli -- whatsapp login` and scan the QR code as a linked device |
+
+If the bot has no configured or saved owner, the first private sender can claim it. The Telegram account login stores its session in SQLite. WhatsApp stores credentials in `data/whatsapp-auth/`. Restart Toro after login. The personal account connections can read chats and send approved replies as you.
+
+### What gets your attention
+
+Incoming chats are tracked by default. Monitoring a chat for a project adds a separate review of the messages against that project’s instructions. A fixed window begins with the first message and lasts five minutes by default (`TRIAGE_WINDOW_MS`). Toro saves the queue in SQLite and resumes it after a restart.
+
+- **VIPs.** Set `ATTENTION_VIP_WHATSAPP` or `ATTENTION_VIP_TELEGRAM` to a comma-separated list. Use `/rules` to see the importance rule, `/rules <text>` to replace it and `/rules reset` to restore the default.
+- **Timing.** `ATTENTION_BURST_MS` groups nearby messages. `ATTENTION_FOLLOWUP_MINUTES` schedules follow-ups. A reply in the conversation cancels them. Quiet hours and digests use `TZ`, which defaults to `Europe/Rome`.
+- **Context.** With `CONTEXT_ENABLED=true`, Toro periodically summarizes tracked chats. Ask for `list_chat_contexts` or use `get_chat_context` to read a specific summary.
+- **Exclusion.** Mute a chat to silence its alerts. Use `/ignore <name>` to stop tracking it and delete its local messages and summary. Use `/ignored` to resume tracking. Resuming cannot recover the deleted rows.
+
+When Telegram topics are available, `/topics` shows the general chat, reminders, alerts, jobs and project conversations. Use `/clear` to clear the current topic's assistant context. The messages in Telegram remain in place.
+
+## Projects and Codex
+
+Install the Codex CLI and authenticate it as the OS user that runs Toro. Chat, triage and coding jobs use Codex. The availability check at `/health` runs `codex --version`, so it cannot verify your login.
+
+Register the current checkout as a read-only project and inspect available chats.
+
+```sh
+npm run cli -- project add toro "$PWD" --sandbox read-only
+npm run cli -- project list
+npm run cli -- telegram chats
+npm run cli -- whatsapp chats
+```
+
+In Telegram, use `/link Dev Team | toro` to associate a chat with that project. You can also use the CLI with the chat ID or WhatsApp group JID from the list.
+
+```sh
+npm run cli -- link "<chat-id>" toro --instructions "Flag bug reports and release deadlines"
+```
+
+Open `/project toro` and ask about the checkout. Use `/codex <prompt>` in the project topic to start a job directly. A request discovered during triage instead gives you a proposed prompt to review. After the job, you can edit, send or skip the suggested reply. Use `/jobs` for progress, `/sessions` to inspect or continue work and `/exit` to leave single-chat project mode.
+
+Project discovery searches `~/projects` by default. Set `TORO_PROJECTS_DIRS` to a comma-separated list of directories. Files sent in a project topic go under `data/attachments/`. Send a caption to use a file immediately or refer to it in your next message.
+
+### Shared sessions
+
+Run Toro and the Codex host under the same OS user with the same `CODEX_HOME` and project paths. Toro checks `$CODEX_HOME/app-server-control/app-server-control.sock`, defaulting to `~/.codex` for the home directory. Override `CODEX_APP_SERVER_SOCKET` with an absolute socket path or set it to `off`.
+
+When the daemon is unavailable, new jobs can use `codex exec`. Shared sessions require the daemon to continue. With the daemon running, use `npm run cli -- codex share <session-id>` to create an interactive fork of a saved inactive worker. Omit the ID to process all eligible workers. Existing prompts are kept without rerunning them.
+
+## Email
+
+`npm run cli -- email add` accepts a slug, email address, IMAP and SMTP hosts, and an app password. The default TLS ports are 993 and 465. The CLI passes the password as a command argument and stores it in SQLite. Run it on a trusted host and keep passwords out of scripts, shared shell history and Git.
+
+For example, in Bash, read an app password without echoing it and replace the example account and hosts.
+
+```bash
+read -rs -p "App password: " mail_password
+printf '\n'
+npm run cli -- email add --slug personal --email me@example.com \
+  --imap-host imap.example.com --smtp-host smtp.example.com --pass "$mail_password"
+unset mail_password
+npm run cli -- email test personal
+```
+
+### Drafts with attachments
+
+Send the following JSON to `POST /api/email/send` to queue a draft. The attachment contains one line of text.
+
+```json
+{
+  "accountSlug": "personal",
+  "to": "alice@example.com",
+  "subject": "Notes",
+  "text": "Here are the notes.",
+  "attachments": [
+    { "filename": "notes.txt", "contentBase64": "SGVsbG8K", "contentType": "text/plain" }
+  ]
+}
+```
+
+Review the recipient, body, filenames and sizes in the proposal. Use its `id` with `POST /api/actions/:id/approve` or `POST /api/actions/:id/reject`. **Setting `confirmed` to `true` in the initial REST request sends immediately.**
+
+The MCP tool `propose_send_email` and `POST /api/tools/propose_send_email` always queue a draft. They use `account_slug`, `content_base64` and `content_type`. Pass the returned `actionId` to `approve_pending_action` as `action_id` after reviewing the proposal.
+
+Both interfaces accept up to 10 files totaling 15 MiB before Base64 encoding. Omit the data URL prefix. You can also pass an absolute path inside the attachments directory next to the database, or an object with `path` and `filename` to rename the attachment for the recipient. Toro snapshots the bytes in SQLite until the action reaches a final state.
+
+## Writing style
+
+Set `STYLE_SELF_NAMES` to your own display names in exported chats. Some assistant prompts and default sender names are personalized for Edoardo. Changing this setting only affects matching during import.
+
+The [example configuration](../.env.example) disables automatic collection. When `STYLE_AUTO_HARVEST_ENABLED` is omitted, the runtime enables it. Collection can copy outgoing chat messages and Sent email into durable examples, independently of `STYLE_HUMANIZER_ENABLED`. The chat retention window does not erase those examples.
+
+```sh
+npm run cli -- style init
+npm run cli -- style status
+```
+
+To import only the exports you put under `data/style-imports/`, run `npm run cli -- style import --no-db`. Without that flag the command also reads stored messages and can sync Sent email. Use `--no-email` to skip that sync. For local metrics, run `npm run cli -- style analyze --metrics-only`. AI-assisted rewriting can send examples and conversation context to Codex or the configured `STYLE_API_URL`.
+
+## Calendars and contacts
+
+Set `CALDAV_URL`, `CALDAV_USERNAME` and `CALDAV_PASSWORD`. Set `CALDAV_CALENDAR` to the slug or exact name of an **existing** collection supporting events (`VEVENT`), tasks (`VTODO`) and journals (`VJOURNAL`). Without a selector Toro requires exactly one compatible collection. Check the selection before enabling sync. The status command can create the configured address book if it is missing.
+
+```sh
+npm run cli -- caldav status
+npm run cli -- tasks sync
+npm run cli -- notes sync
+npm run cli -- contacts search rossi
+```
+
+The server syncs changes in both directions. It polls every 15 seconds by default. If Radicale runs on the same host, `CALDAV_WATCH_DIR` can point at its collection storage to pick up writes sooner. Select the same calendar on your phone. A client must support journal entries to display synced notes.
+
+| Item | REST example | MCP tools |
+| --- | --- | --- |
+| Open tasks | `GET /api/reminders?status=open&category=Work` | `list_reminders`, `create_reminder`, `complete_reminder`, `snooze_reminder` |
+| Notes | `GET /api/notes?tag=Work&q=release` | `list_notes`, `create_note`, `append_to_note`, `restore_note` |
+| Events | `POST /api/tools/list_calendar_events` | `list_calendars`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event` |
+| Contacts | `POST /api/tools/search_contacts` | `search_contacts`, `get_contact`, `get_contact_messages`, `set_sender_contact` |
+
+In the bot’s reminders topic, try `Comprare il dominio domani #work`. Each line becomes a task. Open `/reminders` to filter by category, complete, snooze or reopen it. Task categories and note tags map to iCalendar `CATEGORIES`. Project topics add the project category automatically.
+
+CardDAV matching requires a unique full phone number including country code. Shared numbers and names alone do not trigger a match. To override a match, call `set_sender_contact` with the internal message ID, mode `manual` and a contact ID. Modes `off` and `auto` disable or restore automatic matching. Message previews stay out of CalDAV.
+
+### Migrating separate calendars
+
+Stop Toro first. Replace the sample slugs with the old task and note collections. Run the first command to inspect the plan. Run the second only after reviewing it.
+
+```sh
+npm run calendar:migrate -- --from toro,notes,work
+npm run calendar:migrate -- --from toro,notes,work --apply
+```
+
+The migration backs up the database and calendars, copies resources, verifies them and updates local links. Originals remain unless you explicitly add `--cleanup` to `--apply`. Restart Toro and refresh your phone's calendar selection after the migration.
+
+### Calendar integration tests
+
+Use a disposable Radicale instance with authentication disabled and a loopback-only host port. The tests modify and delete collections. The following commands run a temporary instance with Docker and remove it when finished.
+
+```sh
+docker run --rm -d --name toro-test-dav -p 127.0.0.1:5299:5232 \
+  ghcr.io/kozea/radicale:stable --hosts 0.0.0.0:5232 \
+  --auth-type none --storage-filesystem-folder /tmp/collections
+curl -fsS --retry 8 --retry-all-errors --retry-delay 1 http://127.0.0.1:5299/ -o /dev/null
+TORO_TEST_CALDAV_URL=http://127.0.0.1:5299 npm test
+docker stop toro-test-dav
+```
+
+## Garmin Connect
+
+Create a [Garmin Personal API token](https://connect.garmin.com/app/settings/personalApiToken) and set `GARMIN_PERSONAL_API_KEY`. Restart Toro. Without a key, the Garmin tools stay hidden. The tools are available through MCP and `POST /api/tools/<name>`. The Telegram assistant cannot invoke them.
+
+Start with `garmin_status`. Use `garmin_get_day` for a summary, `garmin_get_sleep` for a night, `garmin_list_activities` for workouts and `garmin_compare_periods` for trends. See the [tool definitions](../src/tools/garmin.tools.ts) for the full list and parameters.
+
+Dates use the Garmin profile's time zone. Supported inputs include `YYYY-MM-DD`, `today`, `-7d` and `last_month`. Sleep and HRV belong to the day you wake up. Use `refresh: true` to bypass cached responses. Toro caches bearer tokens in `data/garmin-token.json` and stores requested activity exports in `data/garmin-exports/`. Keep both private.
+
+## MCP clients and servers
+
+**Local stdio.** Run `npm run build` and configure your client to launch `node dist/mcp-stdio.js` with the checkout as its working directory. During development, `npm run --silent mcp` runs the TypeScript entry point. Keep the main server running for live message listeners, scheduled reminders and calendar sync.
+
+**Streamable HTTP.** Connect to `http://127.0.0.1:3456/mcp` with an `Authorization: Bearer <key>` header. Try reading `toro://notes/recent` or `toro://reminders/upcoming`.
+
+**OAuth clients.** For a remote client, use a trusted HTTPS endpoint, set `TORO_PUBLIC_URL` to its origin including any nonstandard port, and restart Toro. Keep `TORO_OAUTH_ENABLED=true` and set a separate `TORO_OAUTH_PASSWORD`. The consent screen falls back to `TORO_API_KEY` when the password is blank. Point the client at the origin plus `/mcp`. Toro supports discovery, dynamic client registration and PKCE. Use `npm run cli -- oauth clients` to review access and `npm run cli -- oauth revoke <client-id>` to revoke it.
+
+**Upstream servers.** Copy [`mcp-servers.example.json`](../mcp-servers.example.json) to `mcp-servers.json` if you have no existing configuration. The examples start disabled. Review each command or remote URL and configure `allowTools`, `denyTools` and `requireApprovalTools` before enabling a server. Run `npm run cli -- mcp list` to inspect the configuration. Restart the server or call `POST /api/mcp/reload` to load changes.
