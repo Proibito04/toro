@@ -79,4 +79,44 @@ describe("EmailService (multi-account IMAP/SMTP + permission-gated send)", () =>
     expect(approved.executed).toBe(true);
     expect(sendSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("files a copy of each sent email in the IMAP Sent folder, except where the provider does it", async () => {
+    database = createDatabase(":memory:");
+    const approvalSvc = new ApprovalService(database);
+    const raw = Buffer.from("Message-ID: <sent-1@test>\r\nSubject: Hi\r\n\r\nHello\r\n");
+    const appendSpy = vi.fn(async () => true);
+    const adapter: EmailTransportAdapter = {
+      fetchMessages: async () => [],
+      listMailboxes: async () => [{ path: "INBOX" }, { path: "Archive" }, { path: "Sent", specialUse: "\\Sent" }],
+      sendMessage: async () => ({ messageId: "<sent-1@test>", accepted: ["bob@example.com"], raw }),
+      appendMessage: appendSpy,
+      testConnection: async () => ({ imapOk: true, smtpOk: true, details: "ok" }),
+    };
+    const emailSvc = new EmailService(database, approvalSvc, createLogger("silent"), adapter);
+    for (const [slug, host] of [["own", "mail.example.org"], ["gmail", "gmail.com"]]) {
+      emailSvc.addAccount({
+        slug, emailAddress: `me@${host}`, imapHost: `imap.${host}`, smtpHost: `smtp.${host}`,
+        username: `me@${host}`, password: "pw",
+      });
+    }
+
+    const sent = await emailSvc.sendEmailDirect({ accountSlug: "own", to: "bob@example.com", subject: "Hi", text: "Hello" });
+    expect(sent.savedToSent).toBe("Sent");
+    expect(sent).not.toHaveProperty("raw");
+    expect(appendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ slug: "own" }),
+      { mailbox: "Sent", raw, messageId: "<sent-1@test>" }
+    );
+
+    // Gmail already files SMTP submissions in Sent.
+    const viaGmail = await emailSvc.sendEmailDirect({ accountSlug: "gmail", to: "bob@example.com", subject: "Hi", text: "Hello" });
+    expect(viaGmail.savedToSent).toBeNull();
+    expect(appendSpy).toHaveBeenCalledTimes(1);
+
+    // The email is already delivered, so a failed IMAP save must not turn the send into an error.
+    appendSpy.mockRejectedValueOnce(new Error("IMAP down"));
+    const stillSent = await emailSvc.sendEmailDirect({ accountSlug: "own", to: "bob@example.com", subject: "Hi", text: "Hello" });
+    expect(stillSent.accepted).toEqual(["bob@example.com"]);
+    expect(stillSent.savedToSent).toBeNull();
+  });
 });

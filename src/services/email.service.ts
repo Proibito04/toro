@@ -1,6 +1,7 @@
 import { and, desc, eq } from "drizzle-orm";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
+import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import { simpleParser } from "mailparser";
 import type { ToroDatabase } from "../db/client.js";
 import {
@@ -72,6 +73,16 @@ export interface FetchedImapMessage {
   isFlagged: boolean;
 }
 
+export interface SentMessage {
+  messageId: string;
+  accepted: string[];
+  /** The exact bytes handed to SMTP, so the Sent copy matches what recipients got. */
+  raw?: Buffer;
+}
+
+// These providers file SMTP submissions in Sent themselves; another copy would be a duplicate.
+const SAVES_SENT_ITSELF = /(^|\.)(gmail|googlemail|office365|outlook)\.com$/i;
+
 export interface EmailTransportAdapter {
   fetchMessages(
     account: EmailAccountRow,
@@ -81,7 +92,12 @@ export interface EmailTransportAdapter {
   sendMessage(
     account: EmailAccountRow,
     input: SendEmailInput<EmailAttachment>
-  ): Promise<{ messageId: string; accepted: string[] }>;
+  ): Promise<SentMessage>;
+  /** Stores a sent message in a mailbox. Returns false when a copy with that Message-ID is already there. */
+  appendMessage?(
+    account: EmailAccountRow,
+    options: { mailbox: string; raw: Buffer; messageId: string }
+  ): Promise<boolean>;
   testConnection(account: EmailAccountRow): Promise<{ imapOk: boolean; smtpOk: boolean; details: string }>;
 }
 
@@ -211,14 +227,15 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
   async sendMessage(
     account: EmailAccountRow,
     input: SendEmailInput<EmailAttachment>
-  ): Promise<{ messageId: string; accepted: string[] }> {
+  ): Promise<SentMessage> {
     const transporter = this.smtpTransport(account);
 
     const fromHeader = account.displayName
       ? `"${account.displayName}" <${account.emailAddress}>`
       : account.emailAddress;
 
-    const info = await transporter.sendMail({
+    // Build the MIME message once: SMTP gets these bytes and the Sent copy gets the same ones.
+    const mail = new MailComposer({
       from: fromHeader,
       to: input.to,
       cc: input.cc,
@@ -230,15 +247,49 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       })),
       disableFileAccess: true,
       disableUrlAccess: true,
+    }).compile();
+    const messageId = mail.messageId();
+    const raw = await mail.build();
+
+    const info = await transporter.sendMail({
+      envelope: mail.getEnvelope(),
+      raw,
+      disableFileAccess: true,
+      disableUrlAccess: true,
     }).catch((err) => {
       if (account.password === EMAIL_SECRET_FILE) throw new Error("SMTP delivery failed");
       throw err;
     });
 
     return {
-      messageId: info.messageId,
+      messageId,
       accepted: (info.accepted ?? []).map(String),
+      raw,
     };
+  }
+
+  async appendMessage(
+    account: EmailAccountRow,
+    options: { mailbox: string; raw: Buffer; messageId: string }
+  ): Promise<boolean> {
+    const client = this.imapClient(account);
+    try {
+      await client.connect();
+      const lock = await client.getMailboxLock(options.mailbox);
+      try {
+        const existing = await client.search({ header: { "message-id": options.messageId } }, { uid: true });
+        if (existing && existing.length > 0) return false;
+      } finally {
+        lock.release();
+      }
+      await client.append(options.mailbox, options.raw, ["\\Seen"]);
+      return true;
+    } catch (err) {
+      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP append failed");
+      throw err;
+    } finally {
+      await client.logout().catch(() => undefined);
+    }
   }
 
   async testConnection(
@@ -871,13 +922,32 @@ export class EmailService {
   private async deliver(input: SendEmailInput<EmailAttachment>) {
     const acct = this.getAccountBySlug(input.accountSlug);
     if (!acct) throw new Error(`Email account not found: ${input.accountSlug}`);
-    const result = await this.transport.sendMessage(acct, input);
+    const { raw, ...result } = await this.transport.sendMessage(acct, input);
     this.logger.info({ slug: acct.slug, to: input.to, subject: input.subject }, "Sent SMTP email");
+    const savedToSent = raw ? await this.saveSentCopy(acct, raw, result.messageId) : null;
     return {
       accountSlug: acct.slug,
       to: input.to,
       subject: input.subject,
       ...result,
+      savedToSent,
     };
+  }
+
+  /**
+   * SMTP alone leaves no copy in Sent on most servers, so file one over IMAP the way mail
+   * clients do. The email is already delivered: a failure here is logged, never thrown.
+   */
+  private async saveSentCopy(acct: EmailAccountRow, raw: Buffer, messageId: string): Promise<string | null> {
+    if (!this.transport.appendMessage || SAVES_SENT_ITSELF.test(acct.smtpHost)) return null;
+    try {
+      const mailbox = await this.findSentMailbox(acct.slug) ?? "Sent";
+      const appended = await this.transport.appendMessage(acct, { mailbox, raw, messageId });
+      this.logger.info({ slug: acct.slug, mailbox, appended }, "Saved sent email to IMAP");
+      return mailbox;
+    } catch (err) {
+      this.logger.warn({ err, slug: acct.slug }, "Sent email could not be saved to the Sent folder");
+      return null;
+    }
   }
 }
