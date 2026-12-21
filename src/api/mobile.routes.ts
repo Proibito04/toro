@@ -7,7 +7,7 @@ import type { ToroDatabase } from "../db/client.js";
 import type { AttachmentService } from "../services/attachment.service.js";
 import type { AttentionService } from "../services/attention.service.js";
 import type { ImportanceRulesStore } from "../services/importance-rules.js";
-import type { LinkService } from "../services/link.service.js";
+import { platformLabel, platformOfSource, type LinkService } from "../services/link.service.js";
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import type { TriageService } from "../services/triage.service.js";
 import { describeMonitoredChats, TriageQueueStore } from "../services/triage-queue.js";
@@ -53,6 +53,130 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
   registerChatRoutes(app, deps, receipts);
   registerAlertRoutes(app, deps);
   registerMobileReminderRoutes(app, deps, receipts);
+
+  // ---- Real-time SSE event stream for native Android updates ----
+  app.get("/api/mobile/events", async (req, reply) => {
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      "Access-Control-Allow-Origin": "*",
+    });
+    const sendEvent = (topic: string, data: Record<string, unknown> = {}) => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`event: ${topic}\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...data })}\n\n`);
+      } catch {
+        // client disconnected
+      }
+    };
+    sendEvent("connected", {
+      activeJobs: deps.jobTracker?.listActive().length ?? 0,
+      pendingDecisions: deps.approvalService.listPendingActions(200).length,
+    });
+
+    const unsubs: Array<() => void> = [];
+    if (deps.jobTracker) {
+      unsubs.push(deps.jobTracker.onChange(() => sendEvent("jobs", { activeJobs: deps.jobTracker!.listActive().length })));
+    }
+    unsubs.push(deps.approvalService.onChange(() => sendEvent("decisions", { pending: deps.approvalService.listPendingActions(200).length })));
+    if (deps.attentionService) {
+      unsubs.push(deps.attentionService.onChange((ev) => sendEvent("alerts", { kind: ev.kind, itemId: ev.itemId ?? null })));
+    }
+    unsubs.push(deps.memoryService.reminders.onChange((ev) => sendEvent("reminders", { kind: ev.kind, reminderId: ev.reminderId })));
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`: ping ${Date.now()}\n\n`);
+      } catch {
+        // ignore
+      }
+    }, 25_000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      for (const u of unsubs.splice(0)) u();
+    };
+    req.raw.on("close", cleanup);
+    res.on("close", cleanup);
+  });
+
+  app.get("/api/mobile/jobs", async () => {
+    const active = deps.jobTracker?.listActive() ?? [];
+    const recent = deps.jobTracker?.listRecent(10) ?? [];
+    const pendingTriageWindows = deps.triageService
+      ? describeMonitoredChats(deps.conversationService, deps.triageService.queue, { monitoringOnly: true })
+          .filter((m) => m.pending_messages > 0)
+          .map((m) => ({
+            projectSlug: m.project,
+            chatTitle: m.chat?.title ?? m.link_id,
+            platform: m.chat?.platform ?? null,
+            messageCount: m.pending_messages,
+            nextCheckAt: m.next_check_at,
+          }))
+      : [];
+    return { active, recent, pendingTriageWindows };
+  });
+
+  app.get("/api/mobile/links", async () => {
+    return deps.conversationService.listProjectLinks().map(({ link, project, conversation }) => {
+      const plat = conversation ? platformOfSource(conversation.source) : null;
+      return {
+        id: link.id,
+        projectId: project.id,
+        projectSlug: project.slug,
+        projectName: project.name,
+        conversationId: link.conversationId,
+        chatTitle: conversation?.title ?? link.conversationId,
+        platform: plat ? platformLabel(plat) : conversation?.source ?? "unknown",
+        chatType: conversation?.chatType ?? "group",
+        autoTriage: link.autoTriage,
+        triageInstructions: link.triageInstructions,
+        createdAt: link.createdAt,
+      };
+    });
+  });
+
+  app.post("/api/mobile/links", async (req) => {
+    const body = z.object({
+      chatQuery: z.string().trim().min(1),
+      projectQuery: z.string().trim().min(1),
+      notes: z.string().trim().optional().nullable(),
+    }).parse(req.body ?? {});
+    return requireService(deps.linkService).requestLink({
+      chatQuery: body.chatQuery,
+      projectQuery: body.projectQuery,
+      notes: body.notes ?? null,
+    });
+  });
+
+  app.post("/api/mobile/email/sync", async (req) => {
+    const body = z.object({
+      accountSlug: z.string().trim().min(1).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }).parse(req.body ?? {});
+    const limit = body.limit ?? 20;
+    const job = deps.jobTracker?.startJob({
+      kind: "email",
+      title: body.accountSlug ? `Sync emails (${body.accountSlug})` : "Sync all email accounts",
+      phase: "Connecting to IMAP…",
+    });
+    try {
+      const result = body.accountSlug
+        ? [await deps.emailService.syncAccount(body.accountSlug, { limit })]
+        : await deps.emailService.syncAllAccounts(limit);
+      job?.complete();
+      return { ok: true, synced: result };
+    } catch (error) {
+      job?.fail(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+  });
 
   app.get("/api/mobile/briefing", async () => ({
     reminders: deps.memoryService.reminders.list({ status: "open", limit: 8 }),

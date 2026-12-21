@@ -298,6 +298,7 @@ async function main() {
 
   const apiServer = createApiServer({
     config,
+    database,
     logger,
     aiProvider,
     conversationService,
@@ -317,6 +318,12 @@ async function main() {
     noteService,
     notebooks,
     messageHumanizer,
+    projectModeService,
+    attachmentService,
+    attentionService,
+    triageService,
+    importanceRules,
+    linkService,
   });
 
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });

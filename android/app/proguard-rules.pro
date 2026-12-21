@@ -1,0 +1,8 @@
+-keepattributes Signature,InnerClasses,EnclosingMethod
+-keep class it.toro.app.ToroPinnedTrustManager { *; }
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+-dontwarn javax.annotation.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**

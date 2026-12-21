@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Toro</string>
+    <string name="widget_reminders_label">Promemoria Toro</string>
+    <string name="widget_reminders_description">I tuoi promemoria aperti con completamento rapido e inserimento veloce.</string>
+</resources>

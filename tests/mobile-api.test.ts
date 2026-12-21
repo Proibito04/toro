@@ -416,5 +416,11 @@ describe("Android reminders and overview", () => {
     deps.memoryService.reminders.create({ title: "Compilare" });
     const briefing = (await get("briefing")).json();
     expect(briefing).toMatchObject({ goals: [{ title: "Rilascio" }], reminders: [{ title: "Compilare" }], emails: [], sessions: [] });
+
+    const jobs = (await get("jobs")).json();
+    expect(jobs).toEqual({ active: [], recent: [], pendingTriageWindows: [] });
+
+    const links = (await get("links")).json();
+    expect(Array.isArray(links)).toBe(true);
   });
 });

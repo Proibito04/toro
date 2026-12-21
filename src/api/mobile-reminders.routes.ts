@@ -19,9 +19,22 @@ interface ReminderTransition {
   operation: "complete" | "reopen";
   updatedAt: string;
   nextId: string | null;
+  nextFingerprint: string | null;
   previousStatus: string;
   previousCompletedAt: string | null;
   previousNotifiedAt: string | null;
+}
+
+function reminderFingerprint(r: {
+  title: string;
+  notes: string;
+  dueAt: string | null;
+  recurrence: string;
+  categories: string[];
+  status: string;
+  updatedAt: string;
+}): string {
+  return JSON.stringify([r.title, r.notes, r.dueAt, r.recurrence, r.categories, r.status, r.updatedAt]);
 }
 
 function changeReminder(deps: ApiServerDeps, id: string, operation: ReminderTransition["operation"], version: string) {
@@ -34,14 +47,16 @@ function changeReminder(deps: ApiServerDeps, id: string, operation: ReminderTran
     }
     const result = operation === "complete" ? service.complete(id) : service.reopen(id);
     const updated = "completed" in result ? result.completed : result;
-    const nextId = "completed" in result ? result.nextReminder?.id ?? null : null;
-    // Keep the exact occurrence identity. Two identical reminders can be
-    // completed within the same millisecond, so timestamps alone are unsafe.
+    const nextReminder = "completed" in result ? result.nextReminder ?? null : null;
+    const nextId = nextReminder?.id ?? null;
+    const nextFingerprint = nextReminder ? reminderFingerprint(nextReminder) : null;
+    // Keep the exact occurrence identity and content fingerprint. Two writes can
+    // share the same millisecond, so timestamps alone are unsafe.
     sqlite.prepare(`
       INSERT OR REPLACE INTO mobile_reminder_transitions (
-        reminder_id, operation, updated_at, next_id, previous_status, previous_completed_at, previous_notified_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, operation, updated.updatedAt, nextId, before.status, before.completedAt, before.notifiedAt);
+        reminder_id, operation, updated_at, next_id, next_fingerprint, previous_status, previous_completed_at, previous_notified_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, operation, updated.updatedAt, nextId, nextFingerprint, before.status, before.completedAt, before.notifiedAt);
     return result;
   }).immediate();
 }
@@ -51,8 +66,9 @@ function undoReminder(deps: ApiServerDeps, id: string, operation: ReminderTransi
   const service = deps.memoryService.reminders;
   const restored = sqlite.transaction(() => {
     const event = sqlite.prepare(`
-      SELECT operation, updated_at AS updatedAt, next_id AS nextId, previous_status AS previousStatus,
-             previous_completed_at AS previousCompletedAt, previous_notified_at AS previousNotifiedAt
+      SELECT operation, updated_at AS updatedAt, next_id AS nextId, next_fingerprint AS nextFingerprint,
+             previous_status AS previousStatus, previous_completed_at AS previousCompletedAt,
+             previous_notified_at AS previousNotifiedAt
       FROM mobile_reminder_transitions WHERE reminder_id = ?
     `).get(id) as ReminderTransition | undefined;
     const current = service.require(id);
@@ -62,7 +78,10 @@ function undoReminder(deps: ApiServerDeps, id: string, operation: ReminderTransi
     }
     if (event.nextId) {
       const next = service.require(event.nextId);
-      if (next.status !== "pending" || next.updatedAt !== version || current.taskHref) {
+      const changed = event.nextFingerprint
+        ? reminderFingerprint(next) !== event.nextFingerprint
+        : next.updatedAt !== version;
+      if (next.status !== "pending" || changed || current.taskHref) {
         mobileError(409, "La prossima ricorrenza è cambiata.");
       }
       if (next.taskHref) {
@@ -124,10 +143,20 @@ export function registerMobileReminderRoutes(app: FastifyInstance, deps: ApiServ
     CREATE TABLE IF NOT EXISTS mobile_reminder_transitions (
       reminder_id TEXT PRIMARY KEY REFERENCES reminders(id) ON DELETE CASCADE,
       operation TEXT NOT NULL, updated_at TEXT NOT NULL,
-      next_id TEXT REFERENCES reminders(id) ON DELETE CASCADE, previous_status TEXT NOT NULL,
+      next_id TEXT REFERENCES reminders(id) ON DELETE CASCADE,
+      next_fingerprint TEXT,
+      previous_status TEXT NOT NULL,
       previous_completed_at TEXT, previous_notified_at TEXT
     );
   `);
+  if (deps.database) {
+    const cols = deps.database.sqlite
+      .prepare("PRAGMA table_info(mobile_reminder_transitions)")
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "next_fingerprint")) {
+      deps.database.sqlite.exec("ALTER TABLE mobile_reminder_transitions ADD COLUMN next_fingerprint TEXT;");
+    }
+  }
   for (const operation of ["complete", "reopen"] as const) {
     const version = z.object({ updatedAt: z.string().datetime() });
     app.post<{ Params: { id: string } }>("/api/mobile/reminders/:id/" + operation, async (req) =>

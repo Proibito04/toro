@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Home Screen Widget · Dark AMOLED Pine Palette -->
+    <color name="widget_bg">#09211B</color>
+    <color name="widget_bg_stroke">#1A3B31</color>
+    <color name="widget_card_bg">#102E26</color>
+    <color name="widget_card_stroke">#1E4337</color>
+    <color name="widget_card_overdue_bg">#241715</color>
+    <color name="widget_card_overdue_stroke">#69342D</color>
+    <color name="widget_text_primary">#ECEAE3</color>
+    <color name="widget_text_secondary">#9BB2A7</color>
+    <color name="widget_text_overdue">#F2B8B5</color>
+    <color name="widget_accent_bg">#B6D4BC</color>
+    <color name="widget_accent_fg">#062F24</color>
+    <color name="widget_badge_bg">#1C4035</color>
+    <color name="widget_badge_fg">#D5E9D9</color>
+    <color name="widget_overdue_badge_bg">#473617</color>
+    <color name="widget_overdue_badge_fg">#F3D69B</color>
+    <color name="widget_check_stroke">#8DB79B</color>
+    <color name="widget_check_overdue_stroke">#F2B8B5</color>
+    <color name="widget_icon_btn_bg">#16382E</color>
+</resources>

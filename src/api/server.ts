@@ -31,6 +31,8 @@ import type { JobTrackerService } from "../services/job-tracker.service.js";
 import { createToroMcpServer } from "../mcp/server.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
 import { registerNoteRoutes } from "./notes.routes.js";
+import { registerDecisionRoutes } from "./decisions.routes.js";
+import { registerMobileRoutes } from "./mobile.routes.js";
 import type { Logger } from "../utils/logger.js";
 
 export interface ApiServerDeps {
@@ -193,29 +195,31 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     return { ok: true, job: res.job };
   });
 
-  // ---- Chat with Brain ----
-  app.post<{ Body: { text: string; conversationKey?: string; senderName?: string } }>(
-    "/api/chat",
-    async (req) => {
-      const { text, conversationKey = "local-api", senderName = "Edoardo" } = req.body ?? {};
-      if (!text || !text.trim()) {
-        throw Object.assign(new Error("Missing 'text' in request body"), { statusCode: 400 });
+  // ---- Chat with Brain (fallback when mobile routes aren't registered) ----
+  if (!deps.database) {
+    app.post<{ Body: { text: string; conversationKey?: string; senderName?: string } }>(
+      "/api/chat",
+      async (req) => {
+        const { text, conversationKey = "local-api", senderName = "Edoardo" } = req.body ?? {};
+        if (!text || !text.trim()) {
+          throw Object.assign(new Error("Missing 'text' in request body"), { statusCode: 400 });
+        }
+        const result = await deps.brainService.handleMessage({
+          source: "api",
+          externalId: conversationKey,
+          text: text.trim(),
+          senderName,
+        });
+        return {
+          conversationId: result.conversationId,
+          reply: result.reply,
+          toolCallsExecuted: result.toolCallsExecuted,
+          pendingActions: result.pendingActions,
+          spawnedCodexTasks: result.spawnedCodexTasks.map((t) => t.label),
+        };
       }
-      const result = await deps.brainService.handleMessage({
-        source: "api",
-        externalId: conversationKey,
-        text: text.trim(),
-        senderName,
-      });
-      return {
-        conversationId: result.conversationId,
-        reply: result.reply,
-        toolCallsExecuted: result.toolCallsExecuted,
-        pendingActions: result.pendingActions,
-        spawnedCodexTasks: result.spawnedCodexTasks.map((t) => t.label),
-      };
-    }
-  );
+    );
+  }
 
   // ---- Memories ----
   app.get<{
@@ -948,6 +952,12 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   app.delete("/mcp", async (_req, reply) => {
     return reply.code(200).send({ ok: true });
   });
+
+  // ---- Mobile & Reviewed Decision APIs ----
+  registerDecisionRoutes(app, deps);
+  if (deps.database) {
+    registerMobileRoutes(app, deps);
+  }
 
   return app;
 }

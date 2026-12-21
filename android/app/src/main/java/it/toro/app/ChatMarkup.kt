@@ -6,11 +6,12 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.sp
 
 private val inlineMarkup = Regex("`[^`\\n]+`|\\*\\*[^*\\n]+\\*\\*")
 private val heading = Regex("^#{1,6} +")
-private val code = SpanStyle(fontFamily = FontFamily.Monospace)
-private val strong = SpanStyle(fontWeight = FontWeight.Bold)
+private val code = SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp)
+private val strong = SpanStyle(fontWeight = FontWeight.SemiBold)
 
 /**
  * Native, selectable rendering of common assistant Markdown. Never interpret

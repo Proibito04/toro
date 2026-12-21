@@ -1,0 +1,353 @@
+package it.toro.app.feature.app
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
+import it.toro.app.*
+import it.toro.app.core.network.LiveTopic
+import it.toro.app.core.network.ToroEventStream
+import it.toro.app.core.theme.ToroMotion
+import it.toro.app.core.ui.DockTab
+import it.toro.app.core.ui.FloatingDockNavBar
+import it.toro.app.feature.hub.HubHostScreen
+import it.toro.app.feature.hub.HubViewModel
+import it.toro.app.feature.onboarding.ConnectScreen
+import it.toro.app.feature.projects.ProjectsScreen
+import it.toro.app.feature.projects.ProjectsViewModel
+import it.toro.app.feature.today.TodayScreen
+import it.toro.app.feature.today.TodayViewModel
+import it.toro.app.widget.ToroRemindersWidget
+
+data class DeepLinkTarget(val kind: String, val id: String)
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+fun ToroRootApp(
+    api: ToroApi,
+    eventStream: ToroEventStream,
+    pendingShare: SharedInput?,
+    onClearShare: () -> Unit,
+    pendingDeepLink: DeepLinkTarget?,
+    onClearDeepLink: () -> Unit,
+) {
+    val configured by api.isConfigured.collectAsState()
+    val appContext = LocalContext.current.applicationContext
+
+    AnimatedContent(
+        targetState = configured,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
+        transitionSpec = { fadeIn(ToroMotion.fastTween(220)) togetherWith fadeOut(ToroMotion.fastTween(160)) },
+        label = "authShell",
+    ) { isReady ->
+        if (!isReady) {
+            ConnectScreen(
+                api = api,
+                onConnected = {
+                    eventStream.restart()
+                    ToroRemindersWidget.requestUpdate(appContext, fetchRemote = true)
+                },
+            )
+        } else {
+            ToroMainShell(
+                api = api,
+                eventStream = eventStream,
+                pendingShare = pendingShare,
+                onClearShare = onClearShare,
+                pendingDeepLink = pendingDeepLink,
+                onClearDeepLink = onClearDeepLink,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToroMainShell(
+    api: ToroApi,
+    eventStream: ToroEventStream,
+    pendingShare: SharedInput?,
+    onClearShare: () -> Unit,
+    pendingDeepLink: DeepLinkTarget?,
+    onClearDeepLink: () -> Unit,
+) {
+    val factory = remember(api) {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = when (modelClass) {
+                TodayViewModel::class.java -> TodayViewModel(api) as T
+                ChatViewModel::class.java -> ChatViewModel(api) as T
+                ProjectsViewModel::class.java -> ProjectsViewModel(api) as T
+                ReminderViewModel::class.java -> ReminderViewModel(api) as T
+                HubViewModel::class.java -> HubViewModel(api) as T
+                else -> error("Unknown ViewModel: $modelClass")
+            }
+        }
+    }
+
+    val todayVm: TodayViewModel = viewModel(factory = factory)
+    val chatVm: ChatViewModel = viewModel(factory = factory)
+    val projectsVm: ProjectsViewModel = viewModel(factory = factory)
+    val reminderVm: ReminderViewModel = viewModel(factory = factory)
+    val hubVm: HubViewModel = viewModel(factory = factory)
+
+    val todayState by todayVm.state.collectAsState()
+    val projectsState by projectsVm.state.collectAsState()
+    val reminderState by reminderVm.state.collectAsState()
+    val connectionState by eventStream.connectionState.collectAsState()
+    val appContext = LocalContext.current.applicationContext
+
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0=Oggi, 1=Chat, 2=Progetti, 3=Promemoria
+    var hubOpen by rememberSaveable { mutableStateOf(false) }
+    var hubInitialSection by rememberSaveable { mutableStateOf<String?>(null) }
+    var reminderComposerFocusNonce by rememberSaveable { mutableIntStateOf(0) }
+
+    // Subscribe to real-time SSE events from Toro backend
+    LaunchedEffect(eventStream) {
+        eventStream.start()
+        eventStream.events.collect { event ->
+            when (event.topic) {
+                LiveTopic.Connected -> {
+                    todayVm.refresh()
+                    projectsVm.refresh()
+                    reminderVm.refresh()
+                    ToroRemindersWidget.requestUpdate(appContext, fetchRemote = true)
+                }
+                LiveTopic.Jobs -> {
+                    todayVm.refresh()
+                    projectsVm.refresh()
+                }
+                LiveTopic.Decisions, LiveTopic.Alerts -> {
+                    todayVm.refresh()
+                }
+                LiveTopic.Reminders -> {
+                    reminderVm.refresh()
+                    todayVm.refresh()
+                    ToroRemindersWidget.requestUpdate(appContext, fetchRemote = true)
+                }
+            }
+        }
+    }
+
+    // Cross-screen refresh when decisions or alerts change reminders/projects
+    LaunchedEffect(todayVm) {
+        todayVm.changes.collect {
+            reminderVm.refresh()
+            projectsVm.refresh()
+            ToroRemindersWidget.requestUpdate(appContext, fetchRemote = true)
+        }
+    }
+
+    // Keep Home Screen Reminders Widget synchronized whenever open reminders finish loading
+    LaunchedEffect(reminderState.items, reminderState.filter.isDone, reminderState.filter.projectSlug, reminderState.filter.category) {
+        if (!reminderState.filter.isDone && reminderState.filter.projectSlug == null && reminderState.filter.category == null && reminderState.isReady) {
+            ToroRemindersWidget.requestUpdate(appContext, fetchRemote = false)
+        }
+    }
+
+    // Handle notification & widget deep links
+    LaunchedEffect(pendingDeepLink) {
+        val target = pendingDeepLink ?: return@LaunchedEffect
+        hubOpen = false
+        when (target.kind) {
+            "decision" -> {
+                selectedTab = 0
+                if (target.id.isNotBlank()) todayVm.openDecision(target.id)
+            }
+            "alert" -> {
+                selectedTab = 0
+                if (target.id.isNotBlank()) todayVm.openAlert(target.id)
+            }
+            "session" -> {
+                selectedTab = 2
+                if (target.id.isNotBlank()) projectsVm.openSession(target.id)
+            }
+            "reminder" -> {
+                selectedTab = 3
+                if (target.id.isNotBlank()) reminderVm.select(reminderId = target.id) else reminderVm.refresh()
+            }
+            "reminders" -> {
+                selectedTab = 3
+                reminderVm.closeDetail()
+                reminderVm.refresh()
+            }
+            "reminder_new" -> {
+                selectedTab = 3
+                reminderVm.closeDetail()
+                reminderVm.refresh()
+                reminderComposerFocusNonce++
+            }
+            "project" -> {
+                selectedTab = 2
+                if (target.id.isNotBlank()) projectsVm.openProject(target.id)
+            }
+        }
+        onClearDeepLink()
+    }
+
+    // Hide floating dock when keyboard is open or when inside nested full-screen subviews
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val inNestedView = hubOpen ||
+        (selectedTab == 2 && (projectsState.selectedSessionId != null || projectsState.selectedProjectSlug != null)) ||
+        (selectedTab == 3 && reminderState.detail != null)
+    val showDock = !imeVisible && !inNestedView
+    val dockBottomReserve = if (showDock) 82.dp else 0.dp
+
+    val openRemindersCount = remember(reminderState.items, reminderState.filter.isDone) {
+        if (reminderState.filter.isDone) 0 else reminderState.items.count { it.isOpen }
+    }
+
+    val tabs = remember(todayState.badgeCount, todayState.urgentCount, projectsState.sessions, openRemindersCount) {
+        val runningSessions = projectsState.sessions.count { it.isRunning }
+        listOf(
+            DockTab("today", "Oggi", Icons.Rounded.WbSunny, badgeCount = todayState.badgeCount, badgeUrgent = todayState.urgentCount > 0),
+            DockTab("chat", "Chat", Icons.AutoMirrored.Rounded.Chat),
+            DockTab("projects", "Progetti", Icons.Rounded.FolderCopy, badgeCount = runningSessions, badgeUrgent = runningSessions > 0),
+            DockTab("reminders", "TODO", Icons.Rounded.TaskAlt, badgeCount = openRemindersCount, badgeUrgent = false),
+        )
+    }
+
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        if (hubOpen) {
+            HubHostScreen(
+                api = api,
+                model = hubVm,
+                initialSection = hubInitialSection,
+                onBack = { hubOpen = false; hubInitialSection = null },
+                onOpenDecision = { id ->
+                    selectedTab = 0
+                    todayVm.openDecision(id)
+                },
+                onDisconnected = {
+                    hubOpen = false
+                    eventStream.stop()
+                    ToroRemindersWidget.requestUpdate(appContext, fetchRemote = false)
+                },
+            )
+        } else {
+            AnimatedContent(
+                targetState = selectedTab,
+                transitionSpec = { fadeIn(ToroMotion.fastTween(170)) togetherWith fadeOut(ToroMotion.fastTween(120)) },
+                label = "mainTab",
+            ) { tab ->
+                when (tab) {
+                    0 -> TodayScreen(
+                        model = todayVm,
+                        connectionState = connectionState,
+                        onOpenChat = { slug ->
+                            chatVm.select(slug)
+                            selectedTab = 1
+                        },
+                        onOpenProject = { slug ->
+                            projectsVm.openProject(slug)
+                            selectedTab = 2
+                        },
+                        onOpenSession = { sid ->
+                            projectsVm.openSession(sid)
+                            selectedTab = 2
+                        },
+                        onOpenReminders = { selectedTab = 3 },
+                        onOpenHub = { section ->
+                            hubInitialSection = section
+                            hubOpen = true
+                        },
+                    )
+                    1 -> ChatPage(
+                        model = chatVm,
+                        projects = projectsState.projectJsonList,
+                        onChanged = {
+                            todayVm.refresh()
+                            reminderVm.refresh()
+                            projectsVm.refresh()
+                        },
+                        onDecisions = {
+                            selectedTab = 0
+                            todayVm.refresh()
+                        },
+                        bottomInset = dockBottomReserve,
+                    )
+                    2 -> ProjectsScreen(
+                        model = projectsVm,
+                        onOpenProjectChat = { slug ->
+                            chatVm.select(slug)
+                            selectedTab = 1
+                        },
+                        onOpenProjectReminders = { slug ->
+                            reminderVm.select(projectSlug = slug)
+                            selectedTab = 3
+                        },
+                    )
+                    else -> ReminderPage(
+                        model = reminderVm,
+                        onChanged = {
+                            todayVm.refresh()
+                            ToroRemindersWidget.requestUpdate(appContext, fetchRemote = true)
+                        },
+                        onAsk = { slug, question ->
+                            chatVm.select(slug)
+                            chatVm.selected.value.edit(question)
+                            selectedTab = 1
+                        },
+                        bottomInset = dockBottomReserve,
+                        focusComposerNonce = reminderComposerFocusNonce,
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = showDock,
+                enter = slideInVertically(ToroMotion.snappySpring()) { it } + fadeIn(),
+                exit = slideOutVertically(ToroMotion.fastTween(140)) { it } + fadeOut(),
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                FloatingDockNavBar(
+                    tabs = tabs,
+                    selectedIndex = selectedTab,
+                    onSelect = { idx ->
+                        selectedTab = idx
+                        when (idx) {
+                            0 -> todayVm.refresh()
+                            1 -> chatVm.refresh()
+                            2 -> projectsVm.refresh()
+                            3 -> reminderVm.refresh()
+                        }
+                    },
+                )
+            }
+        }
+
+        pendingShare?.let { share ->
+            ShareDialog(
+                input = share,
+                projects = projectsState.projectJsonList,
+                model = chatVm,
+                onDismiss = onClearShare,
+                onOpenChat = {
+                    hubOpen = false
+                    selectedTab = 1
+                },
+            )
+        }
+    }
+}

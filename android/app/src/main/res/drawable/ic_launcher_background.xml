@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FF062F24"
+        android:pathData="M0,0 h108 v108 h-108 z" />
+    <!-- Subtle warm Ottone brass accent line at bottom corner -->
+    <path
+        android:fillColor="#1ABC985C"
+        android:pathData="M0,84 L108,56 L108,108 L0,108 Z" />
+</vector>
