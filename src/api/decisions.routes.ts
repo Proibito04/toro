@@ -89,6 +89,8 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
 
   return {
     id: row.id, version: actionVersion(row), actionType: row.actionType, status: row.status,
+    // Set when Toro withdrew the draft itself: "answered_in_chat" or "alert_dismissed"
+    dismissedReason: row.status === "rejected" ? readString(result.dismissed) : undefined,
     createdAt: row.createdAt, expiresAt: row.expiresAt, resolvedAt: row.resolvedAt,
     groupId: row.groupId, projectId: row.projectId, projectSlug: project?.slug ?? readString(payload.projectSlug),
     sourceConversationId: row.sourceConversationId, sourceMessageId: source?.id,

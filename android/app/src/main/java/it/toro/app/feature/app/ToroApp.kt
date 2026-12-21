@@ -39,7 +39,10 @@ import it.toro.app.feature.projects.ProjectsScreen
 import it.toro.app.feature.projects.ProjectsViewModel
 import it.toro.app.feature.today.TodayScreen
 import it.toro.app.feature.today.TodayViewModel
+import it.toro.app.core.notifications.ToroNotifications
 import it.toro.app.widget.ToroRemindersWidget
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 data class DeepLinkTarget(val kind: String, val id: String)
 
@@ -146,6 +149,17 @@ private fun ToroMainShell(
                     todayVm.refresh()
                     ToroRemindersWidget.requestUpdate(appContext, fetchRemote = true)
                 }
+            }
+        }
+    }
+
+    // An item handled elsewhere (reply from the phone, Telegram, Toro withdrew the draft) loses its notification
+    LaunchedEffect(todayState.syncedAt) {
+        if (todayState.syncedAt > 0L) {
+            val decisions = todayState.decisions
+            val waitingAlertIds = todayState.alerts.waiting.map { it.id }
+            withContext(Dispatchers.IO) {
+                ToroNotifications.clearHandled(appContext, api, decisions, waitingAlertIds)
             }
         }
     }

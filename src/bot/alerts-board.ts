@@ -758,7 +758,9 @@ export class AlertsBoardController {
         // Ensure the alert closes immediately even if handler didn't trigger onIncoming
         this.deps.attentionService.markAnsweredByExternalId(
           entry.conversation.source as "telegram_user" | "whatsapp",
-          entry.conversation.externalId
+          entry.conversation.externalId,
+          undefined,
+          "toro"
         );
         if (isPing) {
           this.states.delete(this.key(chatId, messageId));

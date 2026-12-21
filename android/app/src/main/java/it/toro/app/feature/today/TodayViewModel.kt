@@ -37,6 +37,8 @@ data class TodayUiState(
     val activeAlert: AlertItem? = null,
     val showJobsSheet: Boolean = false,
     val notice: String? = null,
+    /** When decisions and alerts were last both read from the server (0 = not yet) */
+    val syncedAt: Long = 0L,
 ) {
     val urgentCount: Int
         get() = decisions.count { it.isUrgent } + alerts.waiting.count { it.isUrgent }
@@ -52,6 +54,8 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     val changes = _changes.asSharedFlow()
 
     private var refreshJob: Job? = null
+    /** A change arrived while a refresh was already reading: read again once it ends */
+    private var refreshAgain = false
 
     init {
         restoreCache()
@@ -86,70 +90,109 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
 
     fun refresh() {
         if (!api.isConfigured.value) return
-        if (refreshJob?.isActive == true) return
-        refreshJob = viewModelScope.launch {
-            _state.value = _state.value.copy(isLoading = true)
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    coroutineScope {
-                        val decDeferred = async { runCatching { api.get("/api/mobile/decisions") }.getOrNull() }
-                        val altDeferred = async { runCatching { api.get("/api/mobile/alerts") }.getOrNull() }
-                        val jobDeferred = async { runCatching { api.get("/api/mobile/jobs") }.getOrNull() }
-                        val brfDeferred = async { runCatching { api.get("/api/mobile/briefing") }.getOrNull() }
-
-                        val rawDec = decDeferred.await()
-                        val rawAlt = altDeferred.await()
-                        val rawJob = jobDeferred.await()
-                        val rawBrf = brfDeferred.await()
-
-                        if (rawDec == null && rawAlt == null && rawJob == null && rawBrf == null) {
-                            throw IllegalStateException("offline")
-                        }
-
-                        rawDec?.let { runCatching { api.write("cache-today-decisions", it) } }
-                        rawAlt?.let { runCatching { api.write("cache-today-alerts", it) } }
-                        rawBrf?.let { runCatching { api.write("cache-today-briefing", it) } }
-
-                        val decisions = rawDec?.let { JSONArray(it).rows().map(DecisionItem::read) }
-                            ?: _state.value.decisions
-                        val alerts = rawAlt?.let { AlertsSnapshot.read(JSONObject(it)) }
-                            ?: _state.value.alerts
-                        val jobs = rawJob?.let { JobsSnapshot.read(JSONObject(it)) }
-                            ?: _state.value.jobs
-                        val briefing = rawBrf?.let { BriefingSnapshot.read(JSONObject(it)) }
-                            ?: _state.value.briefing
-
-                        listOf(decisions, alerts, jobs, briefing)
-                    }
-                }
-                @Suppress("UNCHECKED_CAST")
-                val decisions = result[0] as List<DecisionItem>
-                val alerts = result[1] as AlertsSnapshot
-                val jobs = result[2] as JobsSnapshot
-                val briefing = result[3] as BriefingSnapshot
-
-                // Keep currently open decision/alert refreshed if still open
-                val currentActiveDec = _state.value.activeDecision
-                val refreshedActiveDec = currentActiveDec?.let { open ->
-                    decisions.firstOrNull { it.id == open.id } ?: open
-                }
-
-                _state.value = _state.value.copy(
-                    isReady = true,
-                    isLoading = false,
-                    isOffline = false,
-                    decisions = decisions,
-                    alerts = alerts,
-                    jobs = jobs,
-                    briefing = briefing,
-                    activeDecision = refreshedActiveDec,
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                _state.value = _state.value.copy(isReady = true, isLoading = false, isOffline = true)
-            }
+        if (refreshJob?.isActive == true) {
+            refreshAgain = true
+            return
         }
+        refreshJob = viewModelScope.launch {
+            do {
+                refreshAgain = false
+                refreshOnce()
+            } while (refreshAgain)
+        }
+    }
+
+    private suspend fun refreshOnce() {
+        _state.value = _state.value.copy(isLoading = true)
+        try {
+            val result = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val decDeferred = async { runCatching { api.get("/api/mobile/decisions") }.getOrNull() }
+                    val altDeferred = async { runCatching { api.get("/api/mobile/alerts") }.getOrNull() }
+                    val jobDeferred = async { runCatching { api.get("/api/mobile/jobs") }.getOrNull() }
+                    val brfDeferred = async { runCatching { api.get("/api/mobile/briefing") }.getOrNull() }
+
+                    val rawDec = decDeferred.await()
+                    val rawAlt = altDeferred.await()
+                    val rawJob = jobDeferred.await()
+                    val rawBrf = brfDeferred.await()
+
+                    if (rawDec == null && rawAlt == null && rawJob == null && rawBrf == null) {
+                        throw IllegalStateException("offline")
+                    }
+
+                    rawDec?.let { runCatching { api.write("cache-today-decisions", it) } }
+                    rawAlt?.let { runCatching { api.write("cache-today-alerts", it) } }
+                    rawBrf?.let { runCatching { api.write("cache-today-briefing", it) } }
+
+                    val decisions = rawDec?.let { JSONArray(it).rows().map(DecisionItem::read) }
+                        ?: _state.value.decisions
+                    val alerts = rawAlt?.let { AlertsSnapshot.read(JSONObject(it)) }
+                        ?: _state.value.alerts
+                    val jobs = rawJob?.let { JobsSnapshot.read(JSONObject(it)) }
+                        ?: _state.value.jobs
+                    val briefing = rawBrf?.let { BriefingSnapshot.read(JSONObject(it)) }
+                        ?: _state.value.briefing
+
+                    listOf(decisions, alerts, jobs, briefing, rawDec != null && rawAlt != null)
+                }
+            }
+            @Suppress("UNCHECKED_CAST")
+            val decisions = result[0] as List<DecisionItem>
+            val alerts = result[1] as AlertsSnapshot
+            val jobs = result[2] as JobsSnapshot
+            val briefing = result[3] as BriefingSnapshot
+            val fresh = result[4] as Boolean
+
+            // Keep currently open decision/alert refreshed if still open
+            val currentActiveDec = _state.value.activeDecision
+            val refreshedActiveDec = currentActiveDec?.let { open ->
+                decisions.firstOrNull { it.id == open.id } ?: open
+            }
+
+            _state.value = _state.value.copy(
+                isReady = true,
+                isLoading = false,
+                isOffline = false,
+                decisions = decisions,
+                alerts = alerts,
+                jobs = jobs,
+                briefing = briefing,
+                activeDecision = refreshedActiveDec,
+                syncedAt = if (fresh) System.currentTimeMillis() else _state.value.syncedAt,
+            )
+            if (fresh) closeHandledSheets(decisions, alerts)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            _state.value = _state.value.copy(isReady = true, isLoading = false, isOffline = true)
+        }
+    }
+
+    /**
+     * An open proposal or alert that was handled somewhere else (Edoardo replied from his phone,
+     * decided on Telegram, or Toro withdrew the draft) closes instead of offering a stale action.
+     * Not while this screen is itself sending a decision: that flow updates the sheet.
+     */
+    private suspend fun closeHandledSheets(decisions: List<DecisionItem>, alerts: AlertsSnapshot) {
+        if (_state.value.isWorking) return
+        val openAlert = _state.value.activeAlert
+        if (openAlert != null && (alerts.waiting + alerts.snoozed).none { it.id == openAlert.id }) {
+            _state.value = _state.value.copy(activeAlert = null, notice = "Hai già gestito questo avviso.")
+        }
+        val open = _state.value.activeDecision ?: return
+        if (!open.isPending || decisions.any { it.id == open.id }) return
+        val raw = runCatching {
+            withContext(Dispatchers.IO) { JSONObject(api.get("/api/mobile/decisions/${Uri.encode(open.id)}")) }
+        }.getOrNull() ?: return
+        val current = DecisionItem.read(raw)
+        if (current.isPending || _state.value.activeDecision?.id != open.id || _state.value.isWorking) return
+        val notice = when (raw.optString("dismissedReason")) {
+            "answered_in_chat" -> "Hai già risposto in chat: bozza ritirata."
+            "alert_dismissed" -> "Avviso chiuso: bozza ritirata."
+            else -> "Proposta già gestita altrove."
+        }
+        _state.value = _state.value.copy(activeDecision = null, notice = notice)
     }
 
     fun dismissNotice() {

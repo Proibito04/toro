@@ -471,6 +471,49 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.stop();
   });
 
+  it("takes a reply card down once Edoardo answers the chat himself, but not a card its own buttons answered", async () => {
+    const s = setupBot();
+    await s.botService.start();
+    await flushAsync();
+    const jid = "393331112222@s.whatsapp.net";
+    const stale = s.approvalService.createPendingAction({
+      actionType: "send_whatsapp_message", payload: { jid, text: "Sì, ci sono" }, previewText: "Sì, ci sono",
+    });
+    const kept = s.approvalService.createPendingAction({
+      actionType: "save_memory", payload: { title: "Nota" }, previewText: "Nota",
+    });
+    const bot = s.botService as unknown as {
+      sendPendingActionPrompt(chatId: number, action: typeof stale): Promise<void>;
+    };
+    await bot.sendPendingActionPrompt(42, stale);
+    await bot.sendPendingActionPrompt(42, kept);
+    const cardOf = (id: string) =>
+      s.database.sqlite.prepare("SELECT message_id FROM action_cards WHERE action_id = ?").pluck().get(id) as number;
+    const staleCard = cardOf(stale.id);
+    const keptCard = cardOf(kept.id);
+    expect(staleCard).toBeGreaterThan(0);
+    expect(keptCard).toBeGreaterThan(0);
+
+    await s.bot.handleUpdate({
+      update_id: 484,
+      callback_query: {
+        id: "cb_own", chat_instance: "test", data: `act_no:${kept.id}`,
+        from: { id: 42, is_bot: false, first_name: "Test" },
+        message: { message_id: keptCard, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Nota" },
+      },
+    });
+    // He replied from his phone
+    s.approvalService.dismissChatDrafts(
+      { source: "whatsapp", externalId: jid },
+      { at: new Date(Date.now() + 1000).toISOString(), reason: "answered_in_chat" }
+    );
+
+    const deleted = () => s.calls.filter((c) => c.method === "deleteMessage").map((c) => Number(c.payload.message_id));
+    await vi.waitFor(() => expect(deleted()).toContain(staleCard), { timeout: 3000 });
+    expect(deleted()).not.toContain(keptCard);
+    await s.botService.stop();
+  });
+
   it("triages the opted-in mailbox locally and shows its alerts only in a requested briefing", async () => {
     let read = false;
     const sendMessage = vi.fn();

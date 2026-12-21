@@ -11,6 +11,7 @@ import { ensureStyleImportFolders } from "./services/style/style-importers.js";
 import { SenderContactService } from "./services/sender-contact.service.js";
 import { MemoryService } from "./services/memory.service.js";
 import { ApprovalService } from "./services/approval.service.js";
+import { dismissDraftsWhenHandled } from "./services/answered-drafts.js";
 import { EmailService } from "./services/email.service.js";
 import { CodexService } from "./services/codex.service.js";
 import { TriageService } from "./services/triage.service.js";
@@ -78,6 +79,8 @@ async function main() {
     logger
   );
   triageService.setAttentionTracker(attentionService);
+  // A chat Edoardo answered himself (phone, reaction, closed alert) drops its stale reply drafts
+  dismissDraftsWhenHandled(attentionService, approvalService, logger);
   // Edoardo's general rule of what is important: every AI check reads it
   const importanceRules = new ImportanceRulesStore(database);
   triageService.setImportanceRules(importanceRules);

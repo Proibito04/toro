@@ -34,6 +34,7 @@ Usa la conferma con modifica per applicare in un’unica transazione il testo mo
 | `executed` | Operazione eseguita. Per Codex indica l’avvio del lavoro |
 | `failed` | Esito negativo o incerto. Controlla la conversazione o il servizio prima di creare una nuova proposta |
 | `rejected`, `expired` | Disattiva le azioni sulla proposta |
+| `rejected` con `dismissedReason` | Toro ha ritirato la bozza da solo: `answered_in_chat` se Edoardo ha già risposto o reagito nella chat (dal telefono o da un altro dispositivo), `alert_dismissed` se ha chiuso l’avviso di quella chat. Togli la proposta e la sua notifica senza mostrare un errore |
 | HTTP 409 | Rileggi lo stato. Una bozza, un gruppo o il turno visualizzato sono cambiati |
 | HTTP 410 | Proposta scaduta |
 | Risposta HTTP persa | Rileggi ogni `id`, compresi quelli del gruppo. Evita il reinvio automatico |

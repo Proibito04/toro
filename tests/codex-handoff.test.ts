@@ -227,6 +227,30 @@ describe("Codex for requests in project chats", () => {
     expect(replyTextOf(done.replyAction!)).toContain("test_auth");
   });
 
+  it("offers the quick acknowledgment only while Edoardo has not answered the request himself", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const asked = t.say("@Edoardo puoi provare quelle verifiche?", "Barbara", "101");
+    t.triage.enqueueMessage({ conversation: t.lab, project: t.project, link: t.link, message: asked, mentionsMe: true });
+    await t.triage.flushAll();
+    const action = t.notifications[0].actions.find((a) => a.actionType === "start_codex_session")!;
+    const twin = t.approvalSvc.createPendingAction({
+      actionType: "start_codex_session", payload: JSON.parse(action.payloadJson), previewText: action.previewText,
+    });
+
+    const first = await t.approvalSvc.approveAction(action.id);
+    const ackId = (first.result as { ackActionId?: string | null }).ackActionId;
+    expect(t.approvalSvc.getAction(ackId!)?.status).toBe("pending");
+
+    // He wrote to Barbara from his phone before starting the second run
+    t.convSvc.appendMessage({
+      conversationId: t.lab.id, role: "user", senderName: "Me", content: "ci guardo stasera", externalMsgId: "102",
+      sentAt: new Date(Date.parse(asked.sentAt) + 1000).toISOString(),
+    });
+    const second = await t.approvalSvc.approveAction(twin.id);
+    expect(second).toMatchObject({ executed: true, result: { started: true, ackActionId: null } });
+  });
+
   it("a follow-up of that session also answers the original request", async () => {
     database = createDatabase(":memory:");
     const t = setup(database);

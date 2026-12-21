@@ -96,6 +96,16 @@ export interface AttentionChangeEvent {
   pingMessageIds?: number[];
 }
 
+/** Edoardo dealt with a chat himself, so anything still queued to answer it is stale. */
+export interface ChatHandledEvent {
+  conversation: ConversationRow;
+  /** When he did it */
+  at: string;
+  how: "replied" | "reacted" | "dismissed";
+  /** What he wrote, so a message Toro sent for him is told apart from his own */
+  text?: string;
+}
+
 export interface AttentionDigestNotification {
   reason: "scheduled" | "morning";
   entries: AttentionBoardEntry[];
@@ -136,6 +146,16 @@ const NORMAL_EXPIRE_MS = 72 * 3600_000;
 
 const SETTING_LAST_DIGEST = "attention_last_digest_slot";
 const SETTING_LAST_WAKE = "attention_last_wake_slot";
+
+/** Toro stored this message when it sent an approved draft (not Edoardo typing it himself). */
+function sentByToro(message: Pick<MessageRow, "metadataJson">): boolean {
+  if (!message.metadataJson) return false;
+  try {
+    return Boolean((JSON.parse(message.metadataJson) as { sentByToroApproved?: unknown }).sentByToroApproved);
+  } catch {
+    return false;
+  }
+}
 
 function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
@@ -244,6 +264,7 @@ export class AttentionService {
   private notifier: ((notification: AttentionNotification) => Promise<void>) | null = null;
   private digestNotifier: ((digest: AttentionDigestNotification) => Promise<void>) | null = null;
   private readonly listeners = new Set<(event: AttentionChangeEvent) => void>();
+  private readonly handledListeners = new Set<(event: ChatHandledEvent) => void>();
   private ticking = false;
   private readonly rules: ImportanceRulesStore;
   private messageHumanizer: MessageHumanizerService | null = null;
@@ -279,6 +300,24 @@ export class AttentionService {
     return () => {
       this.listeners.delete(fn);
     };
+  }
+
+  /** Fires when Edoardo replies or reacts in a chat outside Toro, or closes its alert. */
+  onChatHandled(fn: (event: ChatHandledEvent) => void): () => void {
+    this.handledListeners.add(fn);
+    return () => {
+      this.handledListeners.delete(fn);
+    };
+  }
+
+  private emitHandled(event: ChatHandledEvent): void {
+    for (const fn of this.handledListeners) {
+      try {
+        fn(event);
+      } catch (err) {
+        this.logger.warn({ err }, "Chat handled listener failed");
+      }
+    }
   }
 
   private emit(event: AttentionChangeEvent): void {
@@ -448,6 +487,9 @@ export class AttentionService {
     const { conversation, message } = input;
     if (input.fromMe) {
       this.markAnswered(conversation, message.sentAt);
+      if (!sentByToro(message)) {
+        this.emitHandled({ conversation, at: message.sentAt, how: "replied", text: message.content });
+      }
       return;
     }
     if (input.senderIsBot || conversation.chatType === "channel") return;
@@ -468,15 +510,21 @@ export class AttentionService {
     this.openWindow(conversation, message, reason);
   }
 
-  /** Marks a chat answered directly by platform + externalId (e.g. Telegram reaction or sent reply). */
+  /**
+   * Marks a chat answered directly by platform + externalId: Edoardo's own reaction, or
+   * (`by: "toro"`) a reply Toro just sent for him.
+   */
   markAnsweredByExternalId(
     source: "telegram_user" | "whatsapp",
     externalId: string,
-    sentAt: string = new Date(this.now()).toISOString()
+    sentAt: string = new Date(this.now()).toISOString(),
+    by: "reaction" | "toro" = "reaction"
   ): boolean {
     const conv = this.conversationService.getConversationByExternalId(source, externalId);
     if (!conv) return false;
-    return this.markAnswered(conv, sentAt);
+    const answered = this.markAnswered(conv, sentAt);
+    if (by === "reaction") this.emitHandled({ conversation: conv, at: sentAt, how: "reacted" });
+    return answered;
   }
 
   /**
@@ -564,6 +612,10 @@ export class AttentionService {
     this.update(itemId, { status: "dismissed", dueAt: null, snoozedUntil: null, pingMessageId: null });
     this.logger.info(`[timer] stopped: you dismissed the reminders for "${this.chatTitle(row.conversationId)}"`);
     this.emit({ kind: "dismissed", itemId, conversationId: row.conversationId, pingMessageIds: pingIds });
+    const conversation = this.conversationService.getConversationById(row.conversationId);
+    if (conversation) {
+      this.emitHandled({ conversation, at: new Date(this.now()).toISOString(), how: "dismissed" });
+    }
     return true;
   }
 

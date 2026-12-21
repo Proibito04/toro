@@ -6,7 +6,7 @@ import { Bot, InlineKeyboard, Keyboard } from "grammy";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { PendingActionRow, ReminderRow } from "../db/schema.js";
-import { actionVersion, type ApprovalService } from "../services/approval.service.js";
+import { actionVersion, type ActionCard, type ApprovalService } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
@@ -158,6 +158,15 @@ function clipText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
 }
 
+interface SendOptions {
+  throwOnStaleThread?: boolean;
+  /** Collects the id of every message sent (one per chunk) */
+  sentIds?: number[];
+}
+
+/** Buttons that decide the proposals on the card they sit on. */
+const CARD_DECISION_PREFIXES = new Set(["act_ok", "act_no", "grp_all", "grp_info", "grp_codex", "grp_no", "cx_go", "rp_send"]);
+
 function approvalButton(action: PendingActionRow) {
   return `${action.id}:${actionVersion(action).slice(0, 20)}`;
 }
@@ -240,6 +249,7 @@ export class TelegramBotService {
   private topicsEnabled = false;
   private running = false;
   private jobsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private cardRetireTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubJobsListeners: Array<() => void> = [];
   /** ⏰ Reminders: pinned live board, TODO cards and quick add (no AI in the loop) */
   private reminderBoard: ReminderBoardController | null = null;
@@ -863,7 +873,10 @@ export class TelegramBotService {
     this.unsubJobsListeners = [
       this.jobTracker.onChange(() => this.scheduleJobsDashboardSync()),
       this.deps.approvalService.onChange(() => this.scheduleJobsDashboardSync(500)),
+      // Approval cards leave the chat once their drafts are handled anywhere else
+      this.deps.approvalService.onChange(() => this.scheduleCardRetire()),
     ];
+    this.scheduleCardRetire();
     this.reminderBoard?.stop();
     this.reminderBoard = this.createReminderBoard();
     this.reminderBoard.start();
@@ -884,6 +897,10 @@ export class TelegramBotService {
     if (this.jobsSyncTimer) {
       clearTimeout(this.jobsSyncTimer);
       this.jobsSyncTimer = null;
+    }
+    if (this.cardRetireTimer) {
+      clearTimeout(this.cardRetireTimer);
+      this.cardRetireTimer = null;
     }
     for (const unsub of this.unsubJobsListeners) unsub();
     this.unsubJobsListeners = [];
@@ -908,7 +925,7 @@ export class TelegramBotService {
     markdownText: string,
     replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true },
     threadId?: number,
-    options?: { throwOnStaleThread?: boolean }
+    options?: SendOptions
   ): Promise<number | null> {
     if (!this.bot) return null;
     if (!this.richEnabled) {
@@ -927,6 +944,7 @@ export class TelegramBotService {
           { ...threadOpt, reply_markup: markup }
         );
         messageId = sent.message_id;
+        options?.sentIds?.push(messageId);
       } catch (err) {
         if (options?.throwOnStaleThread && (isStaleThreadError(err) || isTopicsUnsupportedError(err))) {
           throw err;
@@ -1020,7 +1038,7 @@ export class TelegramBotService {
     markdownText: string,
     replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true },
     threadId?: number,
-    options?: { throwOnStaleThread?: boolean }
+    options?: SendOptions
   ): Promise<number | null> {
     if (!this.bot) return null;
     const chunks = chunkTelegramMessage(markdownText);
@@ -1035,6 +1053,7 @@ export class TelegramBotService {
           ...threadOpt,
           reply_markup: isLast ? replyMarkup : undefined,
         });
+        options?.sentIds?.push(sent.message_id);
         if (firstMessageId === null) firstMessageId = sent.message_id;
       } catch (err) {
         if (options?.throwOnStaleThread && (isStaleThreadError(err) || isTopicsUnsupportedError(err))) {
@@ -1048,6 +1067,7 @@ export class TelegramBotService {
           ...threadOpt,
           reply_markup: isLast ? replyMarkup : undefined,
         });
+        options?.sentIds?.push(sent.message_id);
         if (firstMessageId === null) firstMessageId = sent.message_id;
       }
     }
@@ -1063,11 +1083,12 @@ export class TelegramBotService {
     chatId: number | string,
     target: { kind: "general" } | { kind: "reminders" } | { kind: "alerts" } | { kind: "project"; project: ProjectRow },
     markdownText: string,
-    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true }
+    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true },
+    sentIds?: number[]
   ): Promise<{ messageId: number | null; threadId?: number }> {
     if (!this.bot) return { messageId: null };
     if (!this.topicsEnabled || !this.deps.topicsService) {
-      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup);
+      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup, undefined, { sentIds });
       return { messageId };
     }
 
@@ -1092,7 +1113,7 @@ export class TelegramBotService {
           markdownText,
           replyMarkup,
           topic.threadId,
-          { throwOnStaleThread: true }
+          { throwOnStaleThread: true, sentIds }
         );
         return { messageId, threadId: topic.threadId };
       } catch (err) {
@@ -1106,7 +1127,8 @@ export class TelegramBotService {
             chatId,
             markdownText,
             replyMarkup,
-            fresh.topic.threadId
+            fresh.topic.threadId,
+            { sentIds }
           );
           return { messageId, threadId: fresh.topic.threadId };
         }
@@ -1125,7 +1147,7 @@ export class TelegramBotService {
           "Failed routing message to subtopic; falling back to General chat"
         );
       }
-      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup);
+      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup, undefined, { sentIds });
       return { messageId };
     }
   }
@@ -1150,7 +1172,8 @@ export class TelegramBotService {
   private async sendOwnerTopicMessage(
     target: { kind: "general" } | { kind: "reminders" } | { kind: "alerts" } | { kind: "project"; project: ProjectRow },
     text: string,
-    keyboard?: InlineKeyboard
+    keyboard?: InlineKeyboard,
+    sentIds?: number[]
   ): Promise<{ messageId: number | null; threadId?: number }> {
     if (!this.bot) return { messageId: null };
     const ownerChatId = this.getOwnerChatId();
@@ -1160,7 +1183,7 @@ export class TelegramBotService {
       );
       return { messageId: null };
     }
-    return this.sendToTopic(ownerChatId, target, text, keyboard);
+    return this.sendToTopic(ownerChatId, target, text, keyboard, sentIds);
   }
 
   async sendTriageNotification(notification: TriageNotification): Promise<void> {
@@ -1214,11 +1237,15 @@ export class TelegramBotService {
     }
     const hasButtons = notification.actions.length > 0 || notification.attentionItemId !== null;
 
+    const sentIds: number[] = [];
     await this.sendOwnerTopicMessage(
       { kind: "project", project: notification.project },
       lines.join("\n"),
-      hasButtons ? kb : undefined
+      hasButtons ? kb : undefined,
+      sentIds
     );
+    const ownerChatId = this.getOwnerChatId();
+    if (ownerChatId) this.trackCard(ownerChatId, sentIds, notification.actions.map((a) => a.id), "strip");
   }
 
   private buildReplySuggestionKeyboard(action: PendingActionRow): InlineKeyboard {
@@ -1255,7 +1282,56 @@ export class TelegramBotService {
     threadId?: number
   ): Promise<void> {
     const kb = this.buildReplySuggestionKeyboard(action);
-    await this.sendMarkdown(chatId, `${heading}\n\n${quoteLines(replyTextOf(action))}`, kb, threadId);
+    const sentIds: number[] = [];
+    await this.sendMarkdown(chatId, `${heading}\n\n${quoteLines(replyTextOf(action))}`, kb, threadId, { sentIds });
+    this.trackCard(chatId, sentIds, [action.id], "delete");
+  }
+
+  /** Remembers which Telegram messages show buttons for these proposals. */
+  private trackCard(chatId: number | string, messageIds: number[], actionIds: string[], mode: ActionCard["mode"]): void {
+    if (actionIds.length === 0) return;
+    try {
+      for (const messageId of messageIds) {
+        this.deps.approvalService.trackCard({ chatId: String(chatId), messageId, mode }, actionIds);
+      }
+    } catch (err) {
+      this.deps.logger.warn({ err }, "Could not track an approval card");
+    }
+  }
+
+  private scheduleCardRetire(delayMs = 800): void {
+    if (this.cardRetireTimer) return;
+    this.cardRetireTimer = setTimeout(() => {
+      this.cardRetireTimer = null;
+      void this.retireSettledCards();
+    }, delayMs);
+    this.cardRetireTimer.unref?.();
+  }
+
+  /**
+   * Takes down approval cards whose proposals were decided in the app, dismissed because
+   * Edoardo already answered the chat himself, or expired. A card that cannot be deleted
+   * any more (older than 48h) or that also carries other news loses its buttons instead.
+   */
+  private async retireSettledCards(): Promise<void> {
+    const bot = this.bot;
+    if (!bot) return;
+    let cards: ActionCard[];
+    try {
+      cards = this.deps.approvalService.takeSettledCards();
+    } catch (err) {
+      this.deps.logger.warn({ err }, "Could not read settled approval cards");
+      return;
+    }
+    for (const card of cards) {
+      if (card.mode === "delete") {
+        const deleted = await bot.api.deleteMessage(card.chatId, card.messageId).then(() => true, () => false);
+        if (deleted) continue;
+      }
+      await bot.api
+        .editMessageReplyMarkup(card.chatId, card.messageId, { reply_markup: { inline_keyboard: [] } })
+        .catch(() => undefined);
+    }
   }
 
   /** End of a Codex run Edoardo approved: result, buttons, and the suggested answer for the chat. */
@@ -1787,12 +1863,15 @@ export class TelegramBotService {
       }
     }
 
+    const sentIds: number[] = [];
     await this.sendMarkdown(
       chatId,
       `**⏳ ${label}**\n\n${action.previewText}\n\n_(Tap a button or reply naturally in chat.)_`,
       kb,
-      threadId
+      threadId,
+      { sentIds }
     );
+    this.trackCard(chatId, sentIds, [action.id], "delete");
   }
 
   private async sendGroupedPendingActionsPrompt(
@@ -1814,7 +1893,9 @@ export class TelegramBotService {
       kb.row().text(`✅ ${this.formatActionButtonLabel(actions[i], i)}`, `act_ok:${approvalButton(actions[i])}`);
     }
 
-    await this.sendMarkdown(chatId, lines.join("\n"), kb, threadId);
+    const sentIds: number[] = [];
+    await this.sendMarkdown(chatId, lines.join("\n"), kb, threadId, { sentIds });
+    this.trackCard(chatId, sentIds, actions.map((a) => a.id), "delete");
   }
 
   // ===================== CHAT <-> PROJECT LINKING =====================
@@ -2713,6 +2794,11 @@ export class TelegramBotService {
       const [prefix, arg1, arg2, arg3] = data.split(":");
       const chatId = ctx.chat?.id ?? ctx.from.id;
       const threadId = this.extractThreadId(ctx);
+      // A card answered by its own buttons rewrites itself: it is not taken down later
+      const cardMessageId = ctx.callbackQuery.message?.message_id;
+      if (cardMessageId !== undefined && CARD_DECISION_PREFIXES.has(prefix)) {
+        this.deps.approvalService.untrackCard(String(chatId), cardMessageId);
+      }
 
       if (this.reminderBoard && (prefix === "rb" || prefix === "ri" || prefix === "rp")) {
         await this.reminderBoard.handleCallback(ctx, threadId);

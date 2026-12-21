@@ -38,6 +38,9 @@ object ToroNotifications {
     const val EXTRA_DEEP_LINK_KIND = "toro_dl_kind"
     const val EXTRA_DEEP_LINK_ID = "toro_dl_id"
 
+    const val NOTIFICATION_ALERT = 1001
+    const val NOTIFICATION_DECISION = 1002
+
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannels(
@@ -67,6 +70,23 @@ object ToroNotifications {
             ExistingPeriodicWorkPolicy.KEEP,
             req,
         )
+    }
+
+    /**
+     * Takes down the alert or decision notification once that item no longer waits for Edoardo:
+     * he replied from the phone, decided on Telegram, or Toro withdrew the draft.
+     * [decisions] and [waitingAlertIds] must come from a fresh server read.
+     */
+    fun clearHandled(context: Context, api: ToroApi, decisions: List<DecisionItem>, waitingAlertIds: Collection<String>) {
+        val manager = NotificationManagerCompat.from(context)
+        val lastDecision = api.getLastNotifiedId("decision")
+        if (lastDecision.isNotEmpty() && decisions.none { it.id == lastDecision && it.isPending }) {
+            manager.cancel(NOTIFICATION_DECISION)
+        }
+        val lastAlert = api.getLastNotifiedId("alert")
+        if (lastAlert.isNotEmpty() && lastAlert !in waitingAlertIds) {
+            manager.cancel(NOTIFICATION_ALERT)
+        }
     }
 
     fun showDeepLinkNotification(
@@ -126,6 +146,8 @@ class ToroSyncWorker(
             if (!api.notificationsEnabled.value) return Result.success()
 
             val alerts = AlertsSnapshot.read(JSONObject(api.get("/api/mobile/alerts")))
+            val decisions = JSONArray(api.get("/api/mobile/decisions")).rows().map(DecisionItem::read)
+            ToroNotifications.clearHandled(applicationContext, api, decisions, alerts.waiting.map { it.id })
             if (alerts.quietNow) return Result.success()
 
             val urgentAlert = alerts.waiting.firstOrNull { it.isUrgent }
@@ -134,7 +156,7 @@ class ToroSyncWorker(
                 ToroNotifications.showDeepLinkNotification(
                     context = applicationContext,
                     channel = ToroNotifications.CHANNEL_URGENT,
-                    notificationId = 1001,
+                    notificationId = ToroNotifications.NOTIFICATION_ALERT,
                     title = "${urgentAlert.displayWho} · ${urgentAlert.platform}",
                     body = urgentAlert.summary.ifBlank { "Messaggio urgente in attesa di risposta" },
                     kind = "alert",
@@ -142,14 +164,13 @@ class ToroSyncWorker(
                 )
             }
 
-            val decisions = JSONArray(api.get("/api/mobile/decisions")).rows().map(DecisionItem::read)
             val topDecision = decisions.firstOrNull { it.isPending && it.isUrgent } ?: decisions.firstOrNull { it.isPending }
             if (topDecision != null && api.getLastNotifiedId("decision") != topDecision.id) {
                 api.setLastNotifiedId("decision", topDecision.id)
                 ToroNotifications.showDeepLinkNotification(
                     context = applicationContext,
                     channel = ToroNotifications.CHANNEL_DECISIONS,
-                    notificationId = 1002,
+                    notificationId = ToroNotifications.NOTIFICATION_DECISION,
                     title = topDecision.typeLabel,
                     body = topDecision.summary ?: topDecision.previewText.take(120),
                     kind = "decision",

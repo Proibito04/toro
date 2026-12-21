@@ -748,6 +748,14 @@ export class TriageService {
   /** One persistent draft for all clients, visible immediately while the worker runs. */
   private proposeAcknowledgement(action: PendingActionRow, sessionId: string, origin: CodexOrigin | null) {
     if (!origin?.ackReply) return null;
+    const request = this.conversationService.getMessage(origin.messageId);
+    if (request && this.conversationService.hasOwnMessageAfter(origin.conversationId, request.sentAt)) {
+      this.logger.info(
+        { sessionId },
+        `[codex] no acknowledgment proposed: you already answered ${origin.requester ?? "them"} in the chat`
+      );
+      return null;
+    }
     try {
       return proposeChatReply(
         { approvalService: this.approvalService, conversationService: this.conversationService },

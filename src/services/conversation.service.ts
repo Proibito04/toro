@@ -430,6 +430,15 @@ export class ConversationService {
     return row?.lastAt ?? null;
   }
 
+  /** True when Edoardo wrote in the conversation after `sinceIso` (from any device, or through Toro). */
+  hasOwnMessageAfter(conversationId: string, sinceIso: string): boolean {
+    return Boolean(
+      this.database.sqlite
+        .prepare(`SELECT 1 FROM messages WHERE conversation_id = ? AND role = 'user' AND sent_at > ? LIMIT 1`)
+        .get(conversationId, sinceIso)
+    );
+  }
+
   /** Directly updates (replaces or appends to) a conversation's stored running context. */
   setConversationContext(
     conversationId: string,

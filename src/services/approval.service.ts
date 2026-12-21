@@ -61,6 +61,29 @@ export function actionVersion(row: PendingActionRow): string {
   ])).digest("base64url");
 }
 
+/** Why a reply draft left the queue without a decision on the draft itself. */
+export type DraftDismissReason = "answered_in_chat" | "alert_dismissed";
+
+export interface ChatDraftTarget {
+  source: string;
+  externalId: string;
+}
+
+/** A Telegram message that shows proposals with buttons. */
+export interface ActionCard {
+  chatId: string;
+  messageId: number;
+  /** delete: an approval prompt only. strip: keep the text, drop the buttons. */
+  mode: "delete" | "strip";
+}
+
+const DRAFT_TARGETS: Record<string, { actionType: PendingActionType; field: string }> = {
+  telegram_user: { actionType: "send_telegram_message", field: "$.externalChatId" },
+  whatsapp: { actionType: "send_whatsapp_message", field: "$.jid" },
+};
+/** How long after approving a draft its own echo from the chat is still recognised. */
+const OWN_ECHO_MS = 10 * 60_000;
+
 export class ReviewConflict extends Error {
   constructor(readonly statusCode: 404 | 409 | 410 = 409) {
     super(statusCode === 404 ? "Proposta non trovata."
@@ -88,7 +111,90 @@ export class ApprovalService {
         message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
         action_id TEXT NOT NULL REFERENCES pending_actions(id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS action_cards (
+        chat_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        action_id TEXT NOT NULL REFERENCES pending_actions(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL CHECK(mode IN ('delete','strip')),
+        PRIMARY KEY(chat_id, message_id, action_id)
+      );
+      CREATE INDEX IF NOT EXISTS action_cards_action_idx ON action_cards(action_id);
     `);
+  }
+
+  /**
+   * Edoardo handled the chat himself: he wrote or reacted there outside Toro, or closed its alert.
+   * Every reply draft for that chat queued before then is stale: it leaves the queue as
+   * rejected, with the reason in its result. A message Toro just sent for an approved
+   * draft (`ownText` matches it) is not his own reply and dismisses nothing.
+   */
+  dismissChatDrafts(
+    target: ChatDraftTarget,
+    input: { at: string; reason: DraftDismissReason; ownText?: string }
+  ): PendingActionRow[] {
+    const kind = DRAFT_TARGETS[target.source];
+    if (!kind || !target.externalId) return [];
+    const ownText = input.ownText?.trim();
+    const dismissed = this.database.sqlite.transaction(() => {
+      if (ownText) {
+        const echo = this.database.sqlite.prepare(`
+          SELECT 1 FROM pending_actions
+          WHERE action_type = ? AND json_extract(payload_json, '${kind.field}') = ?
+            AND status IN ('approved', 'executed', 'failed') AND resolved_at >= ?
+            AND trim(json_extract(payload_json, '$.text')) = ?
+          LIMIT 1
+        `).get(kind.actionType, target.externalId, new Date(Date.now() - OWN_ECHO_MS).toISOString(), ownText);
+        if (echo) return [];
+      }
+      const ids = this.database.sqlite.prepare(`
+        SELECT id FROM pending_actions
+        WHERE status = 'pending' AND action_type = ? AND json_extract(payload_json, '${kind.field}') = ?
+          AND created_at <= ?
+      `).pluck().all(kind.actionType, target.externalId, input.at) as string[];
+      const ts = nowIso();
+      const stmt = this.database.sqlite.prepare(`
+        UPDATE pending_actions SET status = 'rejected', resolved_at = ?, result_json = ?
+        WHERE id = ? AND status = 'pending'
+      `);
+      const result = JSON.stringify({ dismissed: input.reason });
+      return ids.filter((id) => stmt.run(ts, result, id).changes === 1).map((id) => this.getAction(id)!);
+    }).immediate();
+    if (dismissed.length > 0) this.emitChange();
+    return dismissed;
+  }
+
+  /** Remembers a Telegram message whose buttons act on these proposals. */
+  trackCard(card: ActionCard, actionIds: string[]): void {
+    const stmt = this.database.sqlite.prepare(`
+      INSERT OR IGNORE INTO action_cards(chat_id, message_id, action_id, mode)
+      SELECT ?, ?, id, ? FROM pending_actions WHERE id = ?
+    `);
+    this.database.sqlite.transaction(() => {
+      for (const id of actionIds) stmt.run(card.chatId, card.messageId, card.mode, id);
+    })();
+  }
+
+  /** The card is being answered by its own buttons: it updates itself, so stop tracking it. */
+  untrackCard(chatId: string, messageId: number): void {
+    this.database.sqlite.prepare("DELETE FROM action_cards WHERE chat_id = ? AND message_id = ?").run(chatId, messageId);
+  }
+
+  /**
+   * Cards none of whose proposals is still pending (decided elsewhere, dismissed or expired).
+   * They are returned once: tracking stops here.
+   */
+  takeSettledCards(): ActionCard[] {
+    return this.database.sqlite.transaction(() => {
+      const cards = this.database.sqlite.prepare(`
+        SELECT c.chat_id AS chatId, c.message_id AS messageId, MAX(c.mode) AS mode
+        FROM action_cards c JOIN pending_actions a ON a.id = c.action_id
+        GROUP BY c.chat_id, c.message_id
+        HAVING SUM(a.status = 'pending' AND a.expires_at > ?) = 0
+      `).all(nowIso()) as ActionCard[];
+      const drop = this.database.sqlite.prepare("DELETE FROM action_cards WHERE chat_id = ? AND message_id = ?");
+      for (const card of cards) drop.run(card.chatId, card.messageId);
+      return cards;
+    }).immediate();
   }
 
   /** Subscribes to pending action changes (used to keep the live ⚙️ Jobs dashboard in sync). */
