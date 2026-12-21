@@ -1,5 +1,5 @@
 import { makeCalendar } from "./dav-fixture.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
@@ -261,7 +261,13 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     // Phone completes the daily one -> Toro completes it and the task moves to the next day
     const dailyTask = tasks.find((t) => t.title === "Vitamine")!;
     await calendarService.updateTask(dailyTask.id, { status: "completed" });
-    await sync.syncNow();
+    // Complete it on its due date. Late completions skip every missed occurrence.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-18T08:00:00Z"));
+    try {
+      await sync.syncNow();
+    } finally {
+      clock.mockRestore();
+    }
     expect(reminders.require(daily.id).status).toBe("done");
     const next = reminders.list({ status: "open" }).find((r) => r.title === "Vitamine")!;
     expect(next.dueAt).toBe("2026-12-19T07:00:00.000Z");
