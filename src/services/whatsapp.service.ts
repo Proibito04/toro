@@ -19,6 +19,12 @@ import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
 import type { SenderContact } from "./sender-contact.service.js";
+import {
+  extractWhatsAppMedia,
+  whatsAppAttachmentSummary,
+  type WhatsAppAttachmentSummary,
+} from "./whatsapp-media.js";
+import type { ReuploadRequest } from "./whatsapp-media.service.js";
 
 export interface WhatsAppChatSummary {
   externalId: string; // JID, e.g. 120363...@g.us or 39333...@s.whatsapp.net
@@ -39,6 +45,8 @@ export interface ReadWhatsAppChatResult {
     role: string;
     content: string;
     sentAt: string;
+    /** File of this message (download_whatsapp_attachment fetches it) */
+    attachment?: WhatsAppAttachmentSummary;
   }>;
   linkedProjects: Array<{
     slug: string;
@@ -67,6 +75,10 @@ function unwrapContent(msg: WAMessage): WAMessage["message"] {
   }
   if (content.viewOnceMessageV2?.message) {
     content = content.viewOnceMessageV2.message;
+  }
+  // Documents sent with a caption
+  if (content.documentWithCaptionMessage?.message) {
+    content = content.documentWithCaptionMessage.message;
   }
   return content;
 }
@@ -160,6 +172,11 @@ export class WhatsAppService {
 
   isConnected(): boolean {
     return this.connected && this.sock !== null;
+  }
+
+  /** Asks the phone to upload expired media again; null while disconnected. */
+  mediaReuploadRequest(): ReuploadRequest | null {
+    return this.sock && this.connected ? this.sock.updateMediaMessage : null;
   }
 
   hasSavedAuth(): boolean {
@@ -327,15 +344,19 @@ export class WhatsAppService {
       excluded: this.conversationService.isExcluded("whatsapp", best.externalId),
       context: this.conversationService.getConversationById(best.conversationId)?.summary ?? null,
       chat: best,
-      messages: msgs.map((m) => ({
-        id: m.id,
-        externalMsgId: m.externalMsgId,
-        senderName: m.senderName,
-        ...(m.contact ? { contact: m.contact } : {}),
-        role: m.role,
-        content: m.content,
-        sentAt: m.sentAt,
-      })),
+      messages: msgs.map((m) => {
+        const attachment = whatsAppAttachmentSummary(m.metadataJson);
+        return {
+          id: m.id,
+          externalMsgId: m.externalMsgId,
+          senderName: m.senderName,
+          ...(m.contact ? { contact: m.contact } : {}),
+          role: m.role,
+          content: m.content,
+          sentAt: m.sentAt,
+          ...(attachment ? { attachment } : {}),
+        };
+      }),
       linkedProjects: linked.map((l) => ({
         slug: l.project.slug,
         name: l.project.name,
@@ -456,6 +477,13 @@ export class WhatsAppService {
     const mentionsMe =
       !fromMe && isGroup && (mentions.mentionedJids.some(isSelf) || isSelf(mentions.quotedParticipant));
 
+    // Only what a later download needs; the file itself is fetched on request
+    const media = extractWhatsAppMedia(msg);
+    const metadata = {
+      ...(mentionsMe ? { mentionsMe: true } : {}),
+      ...(media ? { media } : {}),
+    };
+
     const { message, inserted } = this.conversationService.appendMessage({
       conversationId: conv.id,
       externalMsgId: msg.key.id ?? null,
@@ -464,7 +492,7 @@ export class WhatsAppService {
       senderName,
       content: text,
       sentAt,
-      ...(mentionsMe ? { metadata: { mentionsMe: true } } : {}),
+      ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
     });
 
     if (!fromMe && this.conversationService.senderContacts && senderJid.endsWith("@lid")) {

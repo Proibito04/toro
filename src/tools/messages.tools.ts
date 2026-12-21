@@ -2,7 +2,14 @@ import { z } from "zod";
 import type { ChatType, ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
 import { platformLabel, platformOfSource, scoreText, type LinkService } from "../services/link.service.js";
+import { whatsAppAttachmentSummary } from "../services/whatsapp-media.js";
 import { defineTool, type ToolDefinition } from "./define.js";
+
+/** `{ attachment }` for a WhatsApp message with a file, else nothing. */
+function attachmentOf(metadataJson: string | null): { attachment?: ReturnType<typeof whatsAppAttachmentSummary> } {
+  const attachment = whatsAppAttachmentSummary(metadataJson);
+  return attachment ? { attachment } : {};
+}
 
 export interface MessageToolServices {
   conversationService: ConversationService;
@@ -85,7 +92,7 @@ export function buildMessageTools(services: MessageToolServices): ToolDefinition
       kind: "read",
       compactOutput: true,
       description:
-        "Read multiple messages across one, several, or all Telegram and WhatsApp chats in a single call, with date range, role ('user' = Edoardo's own messages, 'member' = others), chat type, contact, cursor pagination, and optional per-chat grouping. Automatically skips blacklisted chats.",
+        "Read multiple messages across one, several, or all Telegram and WhatsApp chats in a single call, with date range, role ('user' = Edoardo's own messages, 'member' = others), chat type, contact, cursor pagination, and optional per-chat grouping. Automatically skips blacklisted chats. WhatsApp messages with a file carry `attachment`; download_whatsapp_attachment fetches it.",
       shape: {
         conversation_ids: z
           .array(z.string().min(1))
@@ -247,6 +254,7 @@ export function buildMessageTools(services: MessageToolServices): ToolDefinition
               ...(w.target.contact ? { contact: w.target.contact } : {}),
               content: w.target.content,
               sentAt: w.target.sentAt,
+              ...attachmentOf(w.target.metadataJson),
             },
             after: w.after.map((m) => ({
               id: m.id,

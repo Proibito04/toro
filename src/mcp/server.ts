@@ -9,6 +9,7 @@ import { noteDisplayTitle, type NoteService } from "../services/note.service.js"
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import { formatMetricsForPrompt } from "../services/style/metrics.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
+import type { McpExtraContent } from "../tools/define.js";
 import { jsonSchemaToZodShape } from "./json-schema-to-zod.js";
 
 export interface McpServerDeps {
@@ -43,8 +44,15 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
           content: [{ type: "text", text: outcome.error }],
         };
       }
+      const text = JSON.stringify(outcome.data, null, tool.compactOutput ? undefined : 2);
+      let extra: McpExtraContent[] = [];
+      try {
+        extra = tool.mcpContent?.(outcome.data, args) ?? [];
+      } catch {
+        // The JSON result is enough on its own
+      }
       return {
-        content: [{ type: "text", text: JSON.stringify(outcome.data, null, tool.compactOutput ? undefined : 2) }],
+        content: [{ type: "text" as const, text }, ...extra],
       };
     });
   }

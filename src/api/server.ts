@@ -29,6 +29,7 @@ import type { McpHubService } from "../mcp/hub.service.js";
 import type { OAuthService } from "../services/oauth.service.js";
 import type { JobTrackerService } from "../services/job-tracker.service.js";
 import { createToroMcpServer } from "../mcp/server.js";
+import { withoutMediaKeys } from "../services/whatsapp-media.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
 import { registerNoteRoutes } from "./notes.routes.js";
 import { registerDecisionRoutes } from "./decisions.routes.js";
@@ -570,10 +571,9 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
     "/api/conversations/:id/messages",
     async (req) =>
-      deps.conversationService.getMessages(
-        req.params.id,
-        req.query.limit ? Number(req.query.limit) : 40
-      )
+      deps.conversationService
+        .getMessages(req.params.id, req.query.limit ? Number(req.query.limit) : 40)
+        .map(withoutMediaKeys)
   );
 
   app.get<{

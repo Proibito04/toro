@@ -16,6 +16,7 @@ import {
 import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 import { pruneSenderPhones, trackedSenders, type ChatMessage, type SenderContact, type SenderContactService } from "./sender-contact.service.js";
+import { deleteWhatsAppDownloads, whatsAppAttachmentSummary, type WhatsAppAttachmentSummary } from "./whatsapp-media.js";
 
 export type ConversationSource =
   | "telegram_user"
@@ -64,6 +65,8 @@ export interface MultiMessageRecord extends ConversationSearchHit {
   chatType: string;
   externalMsgId: string | null;
   sentByToroApproved?: boolean;
+  /** WhatsApp file of this message (download_whatsapp_attachment fetches it) */
+  attachment?: WhatsAppAttachmentSummary;
 }
 
 export interface QueryMessagesOptions {
@@ -373,8 +376,26 @@ export class ConversationService {
       : rows;
   }
 
-  /** Deletes stored messages for one conversation (FTS synced by trigger) without touching the chat itself. */
+  /** Shallow-merges keys into a message's metadata (e.g. where its WhatsApp file was downloaded). */
+  mergeMessageMetadata(messageId: string, patch: Record<string, unknown>): void {
+    const row = this.database.db.select().from(messages).where(eq(messages.id, messageId)).get();
+    if (!row) return;
+    const current = safeJsonParse<Record<string, unknown>>(row.metadataJson ?? "{}", {});
+    this.database.db
+      .update(messages)
+      .set({ metadataJson: JSON.stringify({ ...current, ...patch }) })
+      .where(eq(messages.id, messageId))
+      .run();
+  }
+
+  /**
+   * Deletes stored messages for one conversation (FTS synced by trigger) without touching the chat itself.
+   * WhatsApp files downloaded from them are deleted too.
+   */
   clearConversationMessages(conversationId: string): number {
+    const downloads = this.database.sqlite
+      .prepare(`SELECT metadata_json AS metadataJson FROM messages WHERE conversation_id = ? AND metadata_json LIKE '%"savedPath"%'`)
+      .all(conversationId) as Array<{ metadataJson: string | null }>;
     const res = this.database.db
       .delete(messages)
       .where(eq(messages.conversationId, conversationId))
@@ -386,6 +407,9 @@ export class ConversationService {
         .set({ summary: null, summaryUntil: null, summaryUpdatedAt: null, updatedAt: nowIso() })
         .where(eq(conversations.id, conversationId))
         .run();
+    }
+    if (downloads.length > 0) {
+      deleteWhatsAppDownloads(this.database.sqlite.name, downloads.map((d) => d.metadataJson));
     }
     return res.changes;
   }
@@ -746,10 +770,12 @@ export class ConversationService {
     const records: MultiMessageRecord[] = pageRows.map(({ senderId, metadataJson, ...row }) => {
       const contact = this.senderContacts?.resolve(row.source, { senderId, role: row.role });
       const sentByToroApproved = isToroApprovedMetadata(metadataJson);
+      const attachment = row.source === "whatsapp" ? whatsAppAttachmentSummary(metadataJson) : undefined;
       return {
         ...row,
         ...(contact ? { contact } : {}),
         ...(sentByToroApproved ? { sentByToroApproved: true } : {}),
+        ...(attachment ? { attachment } : {}),
       };
     });
 

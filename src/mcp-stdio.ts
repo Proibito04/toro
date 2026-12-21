@@ -25,6 +25,8 @@ import { NoteService } from "./services/note.service.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
+import { attachmentDirectory, AttachmentService } from "./services/attachment.service.js";
+import { WhatsAppMediaService } from "./services/whatsapp-media.service.js";
 
 async function main() {
   const config = loadConfig();
@@ -83,6 +85,12 @@ async function main() {
     codexService,
     approvalService,
     linkService,
+    // Downloads from WhatsApp's servers directly; expired files need the daemon (it asks the phone)
+    whatsappMedia: new WhatsAppMediaService({
+      conversationService,
+      attachmentService: new AttachmentService(attachmentDirectory(config.resolvedDbPath)),
+      logger,
+    }),
     // Monitoring status/toggles only: windows are closed by the Toro daemon, which adopts this queue
     triageQueue: new TriageQueueStore(database, config.TRIAGE_WINDOW_MS),
     mcpHub,

@@ -3,6 +3,7 @@ import { z, type ZodRawShape, type ZodObject, type ZodTypeAny } from "zod";
 import type { PendingActionRow, ProjectRow } from "../db/schema.js";
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import { validateAttachmentPaths } from "../services/attachment.service.js";
+import { whatsAppAttachmentSummary, withoutMediaKeys } from "../services/whatsapp-media.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexExecutionResult, CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
@@ -12,6 +13,7 @@ import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "..
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
+import type { WhatsAppMediaService } from "../services/whatsapp-media.service.js";
 import {
   describeLinkRequestForAi,
   platformLabel,
@@ -36,6 +38,7 @@ import { buildNoteTools } from "./note.tools.js";
 import { buildGarminTools } from "./garmin.tools.js";
 import { buildMessageTools } from "./messages.tools.js";
 import { buildStyleTools } from "./style.tools.js";
+import { buildWhatsAppMediaTools } from "./whatsapp-media.tools.js";
 import type { CalendarService } from "../services/calendar.service.js";
 import type { ContactService } from "../services/contact.service.js";
 import type { NoteService } from "../services/note.service.js";
@@ -53,6 +56,8 @@ export interface ToolServices {
   approvalService: ApprovalService;
   telegramUserService?: TelegramUserService;
   whatsappService?: WhatsAppService;
+  /** Downloads WhatsApp attachments on request; absent = no download tool */
+  whatsappMedia?: WhatsAppMediaService;
   linkService?: LinkService;
   /** Daemon only: runs monitored-chat windows (also provides the queue) */
   triageService?: TriageService;
@@ -828,7 +833,7 @@ export class ToolRegistry {
         category: "conversations",
         kind: "read",
         description:
-          "Find a personal WhatsApp group or DM by fuzzy name, phone number, or JID (e.g. 'famiglia', 'work', 'Marco') and return its recent messages plus any linked coding project.",
+          "Find a personal WhatsApp group or DM by fuzzy name, phone number, or JID (e.g. 'famiglia', 'work', 'Marco') and return its recent messages plus any linked coding project. Messages with a file carry `attachment` (kind, name, type, size); fetch one with download_whatsapp_attachment only when you need it.",
         shape: {
           chat_query: z.string().min(1).describe("WhatsApp group name, contact name, phone, or JID"),
           limit: z.number().int().min(1).max(100).optional().describe("Max messages to return (default 20)"),
@@ -873,15 +878,19 @@ export class ToolRegistry {
               chatType: best.chatType,
               linkedProjects: linked.map((l) => l.project.slug),
             },
-            messages: msgs.map((m) => ({
-              id: m.id,
-              externalMsgId: m.externalMsgId,
-              senderName: m.senderName,
-              ...(m.contact ? { contact: m.contact } : {}),
-              role: m.role,
-              content: m.content,
-              sentAt: m.sentAt,
-            })),
+            messages: msgs.map((m) => {
+              const attachment = whatsAppAttachmentSummary(m.metadataJson);
+              return {
+                id: m.id,
+                externalMsgId: m.externalMsgId,
+                senderName: m.senderName,
+                ...(m.contact ? { contact: m.contact } : {}),
+                role: m.role,
+                content: m.content,
+                sentAt: m.sentAt,
+                ...(attachment ? { attachment } : {}),
+              };
+            }),
             linkedProjects: linked.map((l) => ({
               slug: l.project.slug,
               name: l.project.name,
@@ -960,6 +969,8 @@ export class ToolRegistry {
         },
       }),
 
+      ...(this.services.whatsappMedia ? buildWhatsAppMediaTools({ whatsappMedia: this.services.whatsappMedia }) : []),
+
       // ===================== MULTI-MESSAGE READING & STYLE TOOLS =====================
       ...buildMessageTools({ conversationService, emailService, linkService }),
       ...(messageHumanizer ? buildStyleTools({ messageHumanizer, conversationService }) : []),
@@ -995,9 +1006,11 @@ export class ToolRegistry {
           limit: z.number().int().min(1).max(100).optional(),
         },
         execute: async (args) => {
-          if (!args.message_id) return conversationService.getMessages(args.conversation_id, args.limit ?? 30);
+          if (!args.message_id) {
+            return conversationService.getMessages(args.conversation_id, args.limit ?? 30).map(withoutMediaKeys);
+          }
           const message = conversationService.getMessage(args.message_id);
-          return message?.conversationId === args.conversation_id ? [message] : [];
+          return message?.conversationId === args.conversation_id ? [withoutMediaKeys(message)] : [];
         },
       }),
 

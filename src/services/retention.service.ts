@@ -2,6 +2,7 @@ import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { Logger } from "../utils/logger.js";
 import { pruneSenderPhones } from "./sender-contact.service.js";
+import { deleteWhatsAppDownloads } from "./whatsapp-media.js";
 
 const RUN_EVERY_MS = 6 * 3600_000;
 
@@ -16,6 +17,8 @@ export interface RetentionResult {
   triageRuns: number;
   pendingActions: number;
   linkRequests: number;
+  /** WhatsApp files downloaded from the deleted messages */
+  downloads: number;
 }
 
 /**
@@ -51,7 +54,11 @@ export class RetentionService {
     const cutoff = new Date(this.now() - this.config.RETENTION_DAYS * 24 * 3600_000).toISOString();
     const sql = this.database.sqlite;
     try {
-      const result = sql.transaction((): RetentionResult => {
+      let downloadMetadata: Array<{ metadataJson: string | null }> = [];
+      const result = sql.transaction((): Omit<RetentionResult, "downloads"> => {
+        downloadMetadata = sql
+          .prepare(`SELECT metadata_json AS metadataJson FROM messages WHERE sent_at < ? AND metadata_json LIKE '%"savedPath"%'`)
+          .all(cutoff) as Array<{ metadataJson: string | null }>;
         const messages = sql.prepare(`DELETE FROM messages WHERE sent_at < ?`).run(cutoff).changes;
         pruneSenderPhones(this.database);
         const conversations = sql
@@ -82,18 +89,20 @@ export class RetentionService {
           .run(cutoff).changes;
         return { cutoff, messages, conversations, contexts, attentionItems, triageRuns, pendingActions, linkRequests };
       })();
+      // Files go only once their messages are gone for good
+      const downloads = deleteWhatsAppDownloads(sql.name, downloadMetadata.map((d) => d.metadataJson));
 
       const total = Object.entries(result)
         .filter(([k]) => k !== "cutoff")
-        .reduce((n, [, v]) => n + (v as number), 0);
+        .reduce((n, [, v]) => n + (v as number), downloads);
       if (total > 0) {
         this.logger.info(
-          `[retention] older than ${this.config.RETENTION_DAYS} days (before ${cutoff.slice(0, 10)}): deleted ${result.messages} message(s), ${result.conversations} empty chat(s), cleared ${result.contexts} context(s), plus ${result.attentionItems + result.triageRuns + result.pendingActions + result.linkRequests} old log rows`
+          `[retention] older than ${this.config.RETENTION_DAYS} days (before ${cutoff.slice(0, 10)}): deleted ${result.messages} message(s), ${result.conversations} empty chat(s), cleared ${result.contexts} context(s), ${downloads} downloaded WhatsApp file(s), plus ${result.attentionItems + result.triageRuns + result.pendingActions + result.linkRequests} old log rows`
         );
       } else {
         this.logger.debug(`[retention] nothing older than ${this.config.RETENTION_DAYS} days`);
       }
-      return result;
+      return { ...result, downloads };
     } catch (err) {
       this.logger.error({ err }, "[retention] cleanup failed");
       return {
@@ -105,6 +114,7 @@ export class RetentionService {
         triageRuns: 0,
         pendingActions: 0,
         linkRequests: 0,
+        downloads: 0,
       };
     }
   }

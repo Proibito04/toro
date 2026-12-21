@@ -1,6 +1,11 @@
 import { z, type ZodObject, type ZodRawShape } from "zod";
 import type { ToolExecutionContext } from "./registry.js";
 
+/** Extra MCP content blocks (e.g. an image), sent after the JSON result. */
+export type McpExtraContent =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
 export interface ToolDefinition {
   name: string;
   category: "conversations" | "second_brain" | "notes" | "email" | "codex" | "calendar" | "contacts" | "garmin";
@@ -12,6 +17,8 @@ export interface ToolDefinition {
   hideFromBrain?: boolean;
   /** MCP returns the result as single-line JSON instead of pretty-printed (fewer tokens for large payloads). */
   compactOutput?: boolean;
+  /** MCP only: content to add to a successful result. The brain and the HTTP API get just the JSON. */
+  mcpContent?: (data: unknown, args: Record<string, unknown>) => McpExtraContent[];
   execute: (args: Record<string, unknown>, ctx: ToolExecutionContext) => Promise<unknown>;
 }
 
@@ -23,6 +30,7 @@ export interface ToolSpec<TShape extends ZodRawShape> {
   shape: TShape;
   hideFromBrain?: boolean;
   compactOutput?: boolean;
+  mcpContent?: (data: unknown, args: z.infer<ZodObject<TShape>>) => McpExtraContent[];
   execute: (args: z.infer<ZodObject<TShape>>, ctx: ToolExecutionContext) => Promise<unknown>;
 }
 
@@ -37,6 +45,9 @@ export function defineTool<TShape extends ZodRawShape>(spec: ToolSpec<TShape>): 
     schema,
     ...(spec.hideFromBrain ? { hideFromBrain: true } : {}),
     ...(spec.compactOutput ? { compactOutput: true } : {}),
+    ...(spec.mcpContent
+      ? { mcpContent: (data: unknown, args: Record<string, unknown>) => spec.mcpContent!(data, args as z.infer<ZodObject<TShape>>) }
+      : {}),
     execute: (args, ctx) => spec.execute(args as z.infer<ZodObject<TShape>>, ctx),
   };
 }

@@ -25,6 +25,14 @@ Incoming chats are tracked by default. Monitoring a chat for a project adds a se
 - **Context.** With `CONTEXT_ENABLED=true`, Toro periodically summarizes tracked chats. Ask for `list_chat_contexts` or use `get_chat_context` to read a specific summary.
 - **Exclusion.** Mute a chat to silence its alerts. Use `/ignore <name>` to stop tracking it and delete its local messages and summary. Use `/ignored` to resume tracking. Resuming cannot recover the deleted rows.
 
+### WhatsApp attachments
+
+Toro does not download WhatsApp files when they arrive. For each photo, video, voice note, audio file, document or sticker, it stores the details needed to fetch the file later. `read_whatsapp_chat` and `read_messages` show these messages with an `attachment` field. `download_whatsapp_attachment` saves one file to `data/attachments/whatsapp-media/` and returns its path, which works as an email or Codex attachment. MCP clients also receive photos and stickers up to 3 MiB, and small text files, inline. The limit is 64 MiB per file.
+
+- WhatsApp removes files from its servers after a while. While connected, the Toro daemon can ask your phone to upload an expired file again. The stdio MCP has no WhatsApp connection, so it can fetch only files the servers still have.
+- Toro cannot download files from messages it stored before this feature, or view-once media.
+- A downloaded file is deleted along with its message: when you `/ignore` the chat or after `RETENTION_DAYS`.
+
 When Telegram topics are available, `/topics` shows the general chat, reminders, alerts, jobs and project conversations. Use `/clear` to clear the current topic's assistant context. The messages in Telegram remain in place.
 
 ## Projects and Codex

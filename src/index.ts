@@ -28,6 +28,7 @@ import { ToolRegistry } from "./tools/registry.js";
 import { BrainService } from "./services/brain.service.js";
 import { TelegramBotService } from "./bot/telegram.bot.js";
 import { attachmentDirectory, AttachmentService } from "./services/attachment.service.js";
+import { WhatsAppMediaService } from "./services/whatsapp-media.service.js";
 import { ProjectModeService } from "./services/project-mode.service.js";
 import { TelegramTopicsService } from "./services/telegram-topics.service.js";
 import { JobTrackerService } from "./services/job-tracker.service.js";
@@ -152,6 +153,13 @@ async function main() {
 
   // Telegram "/project <name>" mode + files sent to the bot (stored next to the DB)
   const attachmentService = new AttachmentService(attachmentDirectory(config.resolvedDbPath));
+  // WhatsApp files are fetched only when a tool asks; the live socket can get expired ones re-uploaded
+  const whatsappMedia = new WhatsAppMediaService({
+    conversationService,
+    attachmentService,
+    logger,
+    reuploadRequest: () => whatsappService.mediaReuploadRequest(),
+  });
   const projectModeService = new ProjectModeService({
     config,
     database,
@@ -194,6 +202,7 @@ async function main() {
     approvalService,
     telegramUserService,
     whatsappService,
+    whatsappMedia,
     linkService,
     triageService,
     mcpHub,
