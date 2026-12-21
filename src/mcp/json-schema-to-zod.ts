@@ -147,6 +147,12 @@ function unwrapZodToJsonProp(schema: ZodTypeAny): {
   } else if (typeName === "ZodArray") {
     const inner = unwrapZodToJsonProp(def!.type as ZodTypeAny);
     jsonProp = { type: "array", items: inner.jsonProp };
+    if (current instanceof z.ZodArray && current._def.maxLength) jsonProp.maxItems = current._def.maxLength.value;
+  } else if (current instanceof z.ZodObject) {
+    jsonProp = zodShapeToJsonSchema(current.shape);
+    if (current._def.unknownKeys === "strict") jsonProp.additionalProperties = false;
+  } else if (current instanceof z.ZodUnion) {
+    jsonProp = { anyOf: current.options.map((option: ZodTypeAny) => unwrapZodToJsonProp(option).jsonProp) };
   } else if (typeName === "ZodRecord") {
     jsonProp = { type: "object", additionalProperties: true };
   } else {

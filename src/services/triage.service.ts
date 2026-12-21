@@ -572,6 +572,13 @@ export class TriageService {
         const actionType = p.type as PendingActionType;
         const message = p.message_number === undefined ? replyMessage : shown[p.message_number - 1];
         const payload = this.buildProposalPayload(p, entry.project, entry.conversation, origin, message ?? undefined);
+        // A notification can be opened before the triage run is written. Keep the
+        // decision reason and the message reference with the proposal itself.
+        payload.triageSummary = decision.summary;
+        payload.triageReason = decision.reason;
+        if (p.type === "create_goal" || p.type === "save_memory") {
+          payload.sourceMessageId = message?.id ?? replyMessage?.id;
+        }
         const previewText = this.formatProposalPreview(p, entry.project) +
           (payload.contactId ? ` · ${payload.sourceLabel}` : "");
         return {
@@ -677,7 +684,8 @@ export class TriageService {
   private async reportCodexFinished(
     projectSlug: string,
     res: CodexExecutionResult,
-    origin: CodexOrigin | null
+    origin: CodexOrigin | null,
+    proposalId: string
   ): Promise<void> {
     let replyAction: CodexCompletion["replyAction"] = null;
     if (origin) {
@@ -705,6 +713,8 @@ export class TriageService {
           { approvalService: this.approvalService, conversationService: this.conversationService },
           {
             origin,
+            projectId: res.session.projectId,
+            replyLink: { proposalId, sessionId: res.session.id, phase: "reply" },
             text: styled ? styled.text : rawText,
             ...(styled
               ? {
@@ -733,6 +743,26 @@ export class TriageService {
       origin,
       replyAction,
     });
+  }
+
+  /** One persistent draft for all clients, visible immediately while the worker runs. */
+  private proposeAcknowledgement(action: PendingActionRow, sessionId: string, origin: CodexOrigin | null) {
+    if (!origin?.ackReply) return null;
+    try {
+      return proposeChatReply(
+        { approvalService: this.approvalService, conversationService: this.conversationService },
+        {
+          origin,
+          text: origin.ackReply,
+          projectId: action.projectId,
+          replyLink: { proposalId: action.id, sessionId, phase: "ack" },
+        }
+      )?.id ?? null;
+    } catch (err) {
+      // An unavailable chat must not turn a successfully launched session into a retry.
+      this.logger.warn({ err, sessionId }, "Could not propose a chat acknowledgment");
+      return null;
+    }
   }
 
   private async reportCodexFailed(
@@ -780,8 +810,11 @@ export class TriageService {
       });
     });
 
-    this.approvalService.registerHandler("start_codex_session", async (payload) => {
+    this.approvalService.registerHandler("start_codex_session", async (payload, action) => {
       const projectSlug = String(payload.projectSlug ?? "host");
+      if (action.projectId && this.codexService.getProjectBySlug(projectSlug)?.id !== action.projectId) {
+        throw new Error("Il progetto della proposta è cambiato.");
+      }
       const prompt = String(payload.prompt ?? "");
       const title = typeof payload.title === "string" ? payload.title : undefined;
       const useWorktree = Boolean(payload.useWorktree);
@@ -810,7 +843,7 @@ export class TriageService {
           .then(
             (res) => {
               resolve({ id: res.session.id, title: res.session.title });
-              return this.reportCodexFinished(projectSlug, res, origin);
+              return this.reportCodexFinished(projectSlug, res, origin, action.id);
             },
             (err) => {
               // Failing before the session exists is the approval's own error: no second message
@@ -825,10 +858,11 @@ export class TriageService {
         { sessionId: session.id, projectSlug },
         `[codex] started "${session.title}" on ${projectSlug}${origin ? ` for ${origin.requester ?? "a chat request"}` : ""}`
       );
-      return { started: true, projectSlug, title: session.title, sessionId: session.id };
+      const ackActionId = this.proposeAcknowledgement(action, session.id, origin);
+      return { started: true, projectSlug, title: session.title, sessionId: session.id, ackActionId };
     });
 
-    this.approvalService.registerHandler("continue_codex_session", async (payload) => {
+    this.approvalService.registerHandler("continue_codex_session", async (payload, action) => {
       const sessionId = String(payload.sessionId ?? "");
       const prompt = String(payload.prompt ?? "");
       const attachments = Array.isArray(payload.attachments)
@@ -836,21 +870,34 @@ export class TriageService {
         : undefined;
       const session = this.codexService.getSession(sessionId);
       if (!session) throw new Error(`Codex session not found: ${sessionId}`);
+      if (action.projectId && action.projectId !== session.projectId) {
+        throw new Error("La sessione non appartiene al progetto della proposta.");
+      }
       // A follow-up of work that answers a chat request answers it too
-      const origin = parseOrigin(payload.origin) ?? sessionOrigin(session);
+      const newRequest = parseOrigin(payload.origin);
+      const origin = newRequest ?? sessionOrigin(session);
       const projectSlug = session.projectId
         ? (this.codexService.getProjectById(session.projectId)?.slug ?? "project")
         : "host";
 
-      void this.codexService
-        .continueSession({ sessionId, prompt, attachments })
-        .then(
-          (res) => this.reportCodexFinished(projectSlug, res, origin),
-          (err) => this.reportCodexFailed(projectSlug, session.title, sessionId, err, origin)
-        )
-        .catch((err) => this.logger.error({ err }, "Codex completion notification failed"));
+      // Do not suggest "I'm working on it" when the thread is busy or unavailable.
+      await new Promise<void>((resolve, reject) => {
+        let started = false;
+        const onRunStarted = () => { started = true; resolve(); };
+        this.codexService
+          .continueSession({ sessionId, prompt, attachments, origin: newRequest ?? undefined, onRunStarted })
+          .then(
+            (res) => {
+              resolve();
+              return this.reportCodexFinished(projectSlug, res, origin, action.id);
+            },
+            (err) => started ? this.reportCodexFailed(projectSlug, session.title, sessionId, err, origin) : reject(err)
+          )
+          .catch((err) => this.logger.error({ err }, "Codex completion notification failed"));
+      });
 
-      return { continued: true, sessionId, projectSlug, title: session.title };
+      const ackActionId = this.proposeAcknowledgement(action, sessionId, newRequest);
+      return { continued: true, sessionId, projectSlug, title: session.title, ackActionId };
     });
   }
 }

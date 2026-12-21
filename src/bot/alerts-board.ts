@@ -1,5 +1,5 @@
 import { InlineKeyboard, type Context } from "grammy";
-import type { ApprovalService } from "../services/approval.service.js";
+import { actionVersion, type ApprovalService } from "../services/approval.service.js";
 import type {
   AttentionBoardEntry,
   AttentionChangeEvent,
@@ -50,12 +50,13 @@ export interface AlertsBoardPort {
 type BoardState =
   | { type: "board"; mode: "list" | "snoozed" | "muted" }
   | { type: "board"; mode: "item" | "drafting"; itemId: string }
-  | { type: "board"; mode: "reply"; itemId: string; draftText: string; draftSource: "ai" | "manual"; aiOriginalDraft?: string; error?: string }
+  | { type: "board"; mode: "reply"; itemId: string; sourceMessageId: string | null; draftText: string; draftSource: "ai" | "manual"; aiOriginalDraft?: string; error?: string }
   | { type: "ping"; mode: "compact" | "item" | "drafting"; itemId: string }
-  | { type: "ping"; mode: "reply"; itemId: string; draftText: string; draftSource: "ai" | "manual"; aiOriginalDraft?: string; error?: string };
+  | { type: "ping"; mode: "reply"; itemId: string; sourceMessageId: string | null; draftText: string; draftSource: "ai" | "manual"; aiOriginalDraft?: string; error?: string };
 
 interface PendingReplyInput {
   itemId: string;
+  sourceMessageId: string | null;
   draftSource: "ai" | "manual";
   aiOriginalDraft?: string;
   target: { chatId: number | string; messageId: number };
@@ -396,6 +397,7 @@ export class AlertsBoardController {
             type: "ping",
             mode: "reply",
             itemId: pending.itemId,
+            sourceMessageId: pending.sourceMessageId,
             draftText: text.trim(),
             draftSource: pending.draftSource,
             aiOriginalDraft: pending.aiOriginalDraft,
@@ -404,6 +406,7 @@ export class AlertsBoardController {
             type: "board",
             mode: "reply",
             itemId: pending.itemId,
+            sourceMessageId: pending.sourceMessageId,
             draftText: text.trim(),
             draftSource: pending.draftSource,
             aiOriginalDraft: pending.aiOriginalDraft,
@@ -617,6 +620,7 @@ export class AlertsBoardController {
             type: isPing ? "ping" : "board",
             mode: "reply",
             itemId: id,
+            sourceMessageId: drafted.targetMessageId,
             draftText: drafted.reply,
             draftSource: "ai",
             aiOriginalDraft: drafted.reply,
@@ -662,6 +666,7 @@ export class AlertsBoardController {
         );
         this.inputs.set(this.inputKey(chatId, threadId), {
           itemId: id,
+          sourceMessageId: entry.item.messageId ?? entry.messages.at(-1)?.id ?? null,
           draftSource: act === "ed" && current.mode === "reply" ? current.draftSource : "manual",
           aiOriginalDraft:
             act === "ed" && current.mode === "reply" && current.draftSource === "ai"
@@ -675,7 +680,7 @@ export class AlertsBoardController {
       }
 
       if (act === "sd") {
-        if (current.mode !== "reply" || !current.draftText.trim()) {
+        if (current.mode !== "reply" || current.itemId !== id || !current.draftText.trim()) {
           await toast("Draft expired — tap Draft or Reply again");
           await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
           return true;
@@ -692,11 +697,13 @@ export class AlertsBoardController {
           await toast("Cannot send to this chat");
           return true;
         }
-        await toast("📤 Sending…");
-
-        const targetMsg = entry.item.messageId
-          ? this.deps.conversationService.getMessage(entry.item.messageId)
-          : null;
+        const sourceMessageId = entry.item.messageId ?? entry.messages.at(-1)?.id;
+        const targetMsg = sourceMessageId && this.deps.conversationService.getMessage(sourceMessageId);
+        if (!targetMsg || targetMsg.id !== current.sourceMessageId || entry.item.status !== "open") {
+          await toast("Alert changed, review the latest message.");
+          await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+          return true;
+        }
         const replyText = current.draftText.trim();
         const payload =
           platform === "telegram"
@@ -707,19 +714,26 @@ export class AlertsBoardController {
               }
             : { jid: entry.conversation.externalId, text: replyText };
 
-        const action = this.deps.approvalService.createPendingAction({
+        const action = this.deps.approvalService.prepareAlertReply(targetMsg.id, {
           actionType: platform === "telegram" ? "send_telegram_message" : "send_whatsapp_message",
           sourceConversationId: entry.conversation.id,
-          payload,
+          payload: { ...payload, sourceMessageId: targetMsg.id },
           previewText: `Reply to ${entry.senderName ?? entry.conversation.title} in "${entry.conversation.title}" (${platformLabel(platform)}):\n${replyText}`,
           requestedBy: "brain",
           ttlMinutes: 10,
         });
-        const res = await this.deps.approvalService.approveAction(action.id);
-        if (!res.executed) {
+        if (!action) {
+          await toast("Already handled. Check the conversation.");
+          return true;
+        }
+        const result = this.deps.approvalService.resolveReviewedActions(
+          [{ id: action.id, version: actionVersion(action) }], "approve"
+        );
+        const [[res]] = await Promise.all([result, toast("📤 Sending…")]);
+        if (res.status !== "executed") {
           await this.redraw(chatId, messageId, {
             ...current,
-            error: res.error ?? "Failed to send message",
+            error: "Could not confirm delivery. Check the conversation.",
           });
           return true;
         }

@@ -1,6 +1,6 @@
 import type { CodexSessionRow, PendingActionRow } from "../db/schema.js";
 import type { AiProvider } from "../providers/ai-provider.js";
-import type { ApprovalService } from "./approval.service.js";
+import type { ApprovalService, CodexReplyLink } from "./approval.service.js";
 import type { CodexExecutionResult } from "./codex.service.js";
 import type { ConversationService } from "./conversation.service.js";
 import { platformLabel, platformOfSource } from "./link.service.js";
@@ -72,18 +72,20 @@ export function proposeChatReply(
     originalText?: string;
     humanized?: boolean;
     register?: string;
+    projectId?: string | null;
+    mobileAlert?: boolean;
+    replyLink?: Omit<CodexReplyLink, "messageId">;
   }
 ): PendingActionRow | null {
   const text = input.text.trim();
   if (!text) return null;
   const conversation = deps.conversationService.getConversationById(input.origin.conversationId);
-  if (!conversation) return null;
+  if (!conversation || deps.conversationService.isExcluded(conversation.source, conversation.externalId)) return null;
   const platform = platformOfSource(conversation.source);
   if (!platform) return null;
 
-  const request = deps.conversationService
-    .getMessages(conversation.id, 300)
-    .find((m) => m.id === input.origin.messageId);
+  const request = deps.conversationService.getMessage(input.origin.messageId);
+  if (request && request.conversationId !== conversation.id) return null;
   const styleMeta =
     input.originalText !== undefined
       ? {
@@ -105,7 +107,9 @@ export function proposeChatReply(
   return deps.approvalService.createPendingAction({
     actionType: platform === "telegram" ? "send_telegram_message" : "send_whatsapp_message",
     sourceConversationId: conversation.id,
-    payload,
+    projectId: input.projectId,
+    replyLink: input.replyLink && { ...input.replyLink, messageId: request?.id ?? null },
+    payload: input.mobileAlert ? { ...payload, sourceMessageId: request?.id } : payload,
     previewText: `Reply to ${input.origin.requester ?? "them"} in "${conversation.title}" (${platformLabel(platform)}):\n${text}`,
     requestedBy: "triage",
     ttlMinutes: 24 * 60,

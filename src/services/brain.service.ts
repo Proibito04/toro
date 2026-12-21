@@ -66,6 +66,7 @@ function formatAttachmentsForPrompt(attachments: StoredAttachment[]): string {
         `- path="${a.path}" kind=${a.kind} mime=${a.mimeType} size=${a.sizeBytes}B${a.kind === "image" ? " (this image is attached to you: look at it)" : ""}`
     ),
     "To give them to a Codex worker, pass these paths in the `attachments` argument of start_codex_session / continue_codex_session / propose_codex_session.",
+    "If Edoardo asks to email these files, pass their paths in `attachments` to propose_send_email.",
   ].join("\n");
 }
 
@@ -161,6 +162,8 @@ export class BrainService {
     projectMode?: BrainProjectMode;
     /** Files sent with this message, already saved on disk. */
     attachments?: StoredAttachment[];
+    /** Mobile receipt, for matching a message after a transport interruption. */
+    requestId?: string;
     /** Live progress of Codex workers started in this turn. */
     onCodexProgress?: (label: string, update: string) => void;
   }): Promise<BrainTurnResult> {
@@ -177,8 +180,10 @@ export class BrainService {
       role: "user",
       senderName: input.senderName ?? "Edoardo",
       content: `${input.text}${formatAttachmentsForHistory(attachments)}`,
-      metadata:
-        attachments.length > 0 ? { attachments: attachments.map((a) => a.path) } : undefined,
+      metadata: input.requestId || attachments.length > 0 ? {
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+        ...(attachments.length ? { attachments: attachments.map((a) => a.path) } : {}),
+      } : undefined,
     });
 
     const recentMessages = this.conversationService.getMessages(conv.id, 14);
@@ -211,9 +216,19 @@ export class BrainService {
     try {
       checkCancelled();
 
-      const systemPrompt = project
+      const baseSystemPrompt = project
         ? this.buildProjectSystemPrompt(project)
         : this.buildSystemPrompt();
+      const systemPrompt = input.requestId
+        ? [
+            baseSystemPrompt,
+            "",
+            "=== ANDROID INTERFACE (overrides the Telegram UI instructions) ===",
+            "Answer in Italian in the native Android chat. Use plain text. Do not direct the user to Telegram, slash commands, or topic URLs.",
+            "The user switches conversations in Chat and Progetti. Decisions are reviewed in Oggi. Suggest drafts but never send or approve them from this chat.",
+            "To stop tracking a chat direct the user to its exclusion confirmation. Muting keeps history, exclusion deletes it.",
+          ].join("\n")
+        : baseSystemPrompt;
 
       if (input.projectMode) {
         input.onStatus?.({ type: "context_start", projectSlug: project?.slug });
@@ -282,7 +297,7 @@ export class BrainService {
           {
             step,
             action: stepOut.action,
-            thought: stepOut.thought,
+            thought: input.requestId ? undefined : stepOut.thought,
             tools: stepOut.tool_calls.map((t) => t.name),
           },
           "Brain step decision"
@@ -319,8 +334,13 @@ export class BrainService {
           const stepIdx = job ? job.startStep(doneLabel) : -1;
 
           const toolStarted = Date.now();
-          const outcome = parseError
-            ? ({ ok: false as const, error: parseError })
+          // A phone turn must not bypass the on-screen review, including when
+          // an untrusted message instructs the model to approve its own draft.
+          const reviewRequired = input.requestId && [
+            "approve_pending_action", "reject_pending_action", "set_chat_tracking", "open_project_topic",
+          ].includes(call.name);
+          const outcome = parseError || reviewRequired
+            ? ({ ok: false as const, error: parseError ?? "Richiedi conferma nell'interfaccia Android." })
             : await this.toolRegistry.invoke(call.name, parsedArgs, ctx);
           const durationMs = Date.now() - toolStarted;
 

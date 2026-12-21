@@ -25,6 +25,7 @@ function formBody(obj: Record<string, string>): string {
 }
 
 describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S256, Rotation)", () => {
+  const publicOrigin = "https://toro.example.com:10000";
   let database: ToroDatabase;
 
   afterEach(() => {
@@ -35,7 +36,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
     database = createDatabase(":memory:");
     const config = loadConfig({
       TORO_DB_PATH: ":memory:",
-      TORO_PUBLIC_URL: "https://toro.example.com",
+      TORO_PUBLIC_URL: publicOrigin,
       TORO_API_KEY: "owner_secret_pw",
       TORO_OAUTH_ENABLED: "true",
     });
@@ -104,18 +105,23 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
     });
     expect(unauth.statusCode).toBe(401);
     expect(unauth.headers["www-authenticate"]).toBe(
-      'Bearer resource_metadata="https://toro.example.com/.well-known/oauth-protected-resource"'
+      `Bearer resource_metadata="${publicOrigin}/.well-known/oauth-protected-resource"`
     );
 
     // 2. Discovery metadata
     const prm = await app.inject({ method: "GET", url: "/.well-known/oauth-protected-resource/mcp" });
     expect(prm.statusCode).toBe(200);
-    expect(prm.json().authorization_servers).toEqual(["https://toro.example.com"]);
+    expect(prm.json().resource).toBe(`${publicOrigin}/mcp`);
+    expect(prm.json().authorization_servers).toEqual([publicOrigin]);
 
     const asm = await app.inject({ method: "GET", url: "/.well-known/oauth-authorization-server" });
     expect(asm.statusCode).toBe(200);
     expect(asm.json().code_challenge_methods_supported).toEqual(["S256"]);
-    expect(asm.json().registration_endpoint).toBe("https://toro.example.com/oauth/register");
+    expect(asm.json().issuer).toBe(publicOrigin);
+    expect(asm.json().registration_endpoint).toBe(`${publicOrigin}/oauth/register`);
+
+    const spec = await app.inject({ method: "GET", url: "/openapi.json" });
+    expect(spec.json().servers[0].url).toBe(publicOrigin);
 
     // 3. Dynamic Client Registration (RFC 7591)
     const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";

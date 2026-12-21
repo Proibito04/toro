@@ -679,12 +679,16 @@ async function main() {
       console.log("\n2) Local Streamable HTTP MCP endpoint (while Toro is running):");
       console.log(`   http://${config.TORO_HOST}:${config.TORO_PORT}/mcp`);
       console.log("\n3) Connect your Personal ChatGPT (MCP Connector OR Custom GPT):");
-      console.log(`   Start a free HTTPS tunnel:`);
-      console.log(`     cloudflared tunnel --url http://${config.TORO_HOST}:${config.TORO_PORT}`);
-      console.log(`   (or with Tailscale: tailscale funnel ${config.TORO_PORT})`);
-      console.log(`   Then use:`);
-      console.log(`     - ChatGPT MCP Connector URL: https://<your-tunnel-domain>/mcp`);
-      console.log(`     - Custom GPT OpenAPI Schema: https://<your-tunnel-domain>/openapi.json`);
+      const publicUrl = config.TORO_PUBLIC_URL?.replace(/\/+$/, "");
+      if (!publicUrl) {
+        console.log("   Choose an HTTPS tunnel");
+        console.log(`     tailscale funnel --bg --https=10000 ${config.TORO_PORT}`);
+        console.log(`     cloudflared tunnel --url http://${config.TORO_HOST}:${config.TORO_PORT}`);
+        console.log("   Set TORO_PUBLIC_URL in .env to the HTTPS origin including the port, then restart Toro.");
+      }
+      const origin = publicUrl || "https://<your-tunnel-domain>";
+      console.log(`     - ChatGPT MCP Connector URL: ${origin}/mcp`);
+      console.log(`     - Custom GPT OpenAPI Schema: ${origin}/openapi.json`);
       return;
     }
 

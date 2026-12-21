@@ -6,6 +6,7 @@ import type { ToroDatabase } from "../db/client.js";
 import {
   emailAccounts,
   emailCache,
+  pendingEmailAttachments,
   type EmailAccountRow,
   type EmailCacheRow,
   type PendingActionRow,
@@ -14,6 +15,8 @@ import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso } from "../utils/ids.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { Logger } from "../utils/logger.js";
+import { attachmentDirectory } from "./attachment.service.js";
+import { prepareEmailAttachments, type EmailAttachment, type EmailAttachmentInput } from "./email-attachments.js";
 import { EMAIL_SECRET_FILE, emailPassword } from "./email-secret.js";
 import { ASK_PATTERN } from "./attention-patterns.js";
 
@@ -36,18 +39,21 @@ export interface AddEmailAccountInput {
   smtpPassword?: string | null;
 }
 
-export interface SendEmailInput {
+export interface SendEmailInput<Attachment = EmailAttachmentInput> {
   accountSlug: string;
   to: string;
   cc?: string;
   subject: string;
   text: string;
   inReplyTo?: string;
+  attachments?: Attachment[];
   /** Raw pre-humanizer draft (optional, stored on PendingAction for Restyle/Original toggle) */
   originalText?: string;
   humanized?: boolean;
   register?: string;
 }
+
+type PendingAttachment = Omit<EmailAttachment, "content"> & { sizeBytes: number };
 
 export interface EmailMailboxInfo {
   path: string;
@@ -74,7 +80,7 @@ export interface EmailTransportAdapter {
   listMailboxes?(account: EmailAccountRow): Promise<EmailMailboxInfo[]>;
   sendMessage(
     account: EmailAccountRow,
-    input: SendEmailInput
+    input: SendEmailInput<EmailAttachment>
   ): Promise<{ messageId: string; accepted: string[] }>;
   testConnection(account: EmailAccountRow): Promise<{ imapOk: boolean; smtpOk: boolean; details: string }>;
 }
@@ -204,7 +210,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
 
   async sendMessage(
     account: EmailAccountRow,
-    input: SendEmailInput
+    input: SendEmailInput<EmailAttachment>
   ): Promise<{ messageId: string; accepted: string[] }> {
     const transporter = this.smtpTransport(account);
 
@@ -219,6 +225,11 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       subject: input.subject,
       text: input.text,
       inReplyTo: input.inReplyTo,
+      attachments: input.attachments?.map(({ filename, contentType, content }) => ({
+        filename, contentType, content, contentDisposition: "attachment" as const,
+      })),
+      disableFileAccess: true,
+      disableUrlAccess: true,
     }).catch((err) => {
       if (account.password === EMAIL_SECRET_FILE) throw new Error("SMTP delivery failed");
       throw err;
@@ -282,9 +293,10 @@ export class EmailService {
     private readonly logger: Logger,
     private readonly transport: EmailTransportAdapter = new RealEmailTransportAdapter()
   ) {
-    this.approvalService.registerHandler("send_email", async (payload) => {
-      const input = payload as unknown as SendEmailInput;
-      return this.sendEmailDirect(input);
+    this.approvalService.registerHandler("send_email", async (payload, action) => {
+      const input = payload as unknown as SendEmailInput<PendingAttachment>;
+      const attachments = this.loadPendingAttachments(action.id, input.attachments);
+      return this.deliver({ ...input, attachments });
     });
   }
 
@@ -807,24 +819,56 @@ export class EmailService {
     const acct = this.getAccountBySlug(input.accountSlug);
     if (!acct) throw new Error(`Email account not found: ${input.accountSlug}`);
 
+    const files = prepareEmailAttachments(input.attachments, attachmentDirectory(this.database.sqlite.name));
+    const attachments: PendingAttachment[] = files.map(({ filename, contentType, content }) => ({
+      filename, contentType, sizeBytes: content.length,
+    }));
+    // Keep the count visible even in the Jobs dashboard's short preview.
+    const count = attachments.length ? ` with ${attachments.length} attachment${attachments.length === 1 ? "" : "s"}` : "";
     const previewLines = [
-      `Send email via [${acct.slug}] (${acct.emailAddress})`,
+      `Send email${count} via [${acct.slug}] (${acct.emailAddress})`,
       `To: ${input.to}`,
       ...(input.cc ? [`Cc: ${input.cc}`] : []),
       `Subject: ${input.subject}`,
+      ...attachments.map((file) => `- ${file.filename} (${file.sizeBytes} bytes)`),
       `Body:\n${input.text.slice(0, 600)}${input.text.length > 600 ? "..." : ""}`,
     ];
 
-    return this.approvalService.createPendingAction({
-      actionType: "send_email",
-      payload: input as unknown as Record<string, unknown>,
-      previewText: previewLines.join("\n"),
-      requestedBy,
-      ttlMinutes: 60,
+    return this.database.sqlite.transaction(() => {
+      const action = this.approvalService.createPendingAction({
+        actionType: "send_email",
+        payload: { ...input, attachments: attachments.length ? attachments : undefined },
+        previewText: previewLines.join("\n"),
+        requestedBy,
+        ttlMinutes: 60,
+      });
+      if (files.length) {
+        this.database.db.insert(pendingEmailAttachments).values(
+          files.map(({ content }, position) => ({ actionId: action.id, position, content }))
+        ).run();
+      }
+      return action;
+    })();
+  }
+
+  private loadPendingAttachments(actionId: string, attachments: PendingAttachment[] = []): EmailAttachment[] {
+    const rows = this.database.db.select().from(pendingEmailAttachments)
+      .where(eq(pendingEmailAttachments.actionId, actionId))
+      .orderBy(pendingEmailAttachments.position).all();
+    if (rows.length !== attachments.length) throw new Error("Missing pending email attachments");
+    return attachments.map(({ filename, contentType, sizeBytes }, index) => {
+      const { position, content } = rows[index];
+      if (position !== index || content.length !== sizeBytes) throw new Error("Incomplete pending email attachment");
+      return { filename, contentType, content };
     });
   }
 
   async sendEmailDirect(input: SendEmailInput) {
+    const attachments = prepareEmailAttachments(input.attachments, attachmentDirectory(this.database.sqlite.name));
+    return this.deliver({ ...input, attachments });
+  }
+
+  private async deliver(input: SendEmailInput<EmailAttachment>) {
     const acct = this.getAccountBySlug(input.accountSlug);
     if (!acct) throw new Error(`Email account not found: ${input.accountSlug}`);
     const result = await this.transport.sendMessage(acct, input);

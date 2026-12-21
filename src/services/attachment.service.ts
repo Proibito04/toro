@@ -1,5 +1,12 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+
+export function attachmentDirectory(dbPath: string): string {
+  return dbPath === ":memory:"
+    ? path.join(os.tmpdir(), "toro-attachments")
+    : path.resolve(path.dirname(dbPath), "attachments");
+}
 
 export type AttachmentKind = "image" | "file";
 
@@ -116,7 +123,10 @@ export class AttachmentService {
 
   save(input: { scope: string; fileName: string; data: Buffer; mimeType?: string }): StoredAttachment {
     const dir = this.scopeDir(input.scope);
+    fs.mkdirSync(this.baseDir, { recursive: true });
+    if (!fs.lstatSync(this.baseDir).isDirectory()) throw new Error("Invalid attachment directory");
     fs.mkdirSync(dir, { recursive: true });
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid attachment directory");
 
     const now = new Date();
     const safeName = sanitizeFileName(input.fileName);
@@ -125,7 +135,8 @@ export class AttachmentService {
       const ext = path.extname(safeName);
       target = path.join(dir, `${timestampPrefix(now)}-${path.basename(safeName, ext)}-${i}${ext}`);
     }
-    fs.writeFileSync(target, input.data);
+    // Never follow a pre-existing link or overwrite a concurrent upload.
+    fs.writeFileSync(target, input.data, { flag: "wx", mode: 0o600 });
 
     return this.describe(target, input.mimeType, now);
   }
@@ -134,6 +145,7 @@ export class AttachmentService {
     const dir = this.scopeDir(scope);
     let names: string[] = [];
     try {
+      if (!fs.lstatSync(this.baseDir).isDirectory() || !fs.lstatSync(dir).isDirectory()) return [];
       names = fs.readdirSync(dir);
     } catch {
       return [];
@@ -142,7 +154,8 @@ export class AttachmentService {
       .map((n) => path.join(dir, n))
       .filter((p) => {
         try {
-          return fs.statSync(p).isFile();
+          const stat = fs.lstatSync(p);
+          return stat.isFile() && stat.nlink === 1;
         } catch {
           return false;
         }

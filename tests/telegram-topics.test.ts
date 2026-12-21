@@ -403,7 +403,7 @@ describe("TelegramBotService subtopics integration", () => {
     const list = vi.spyOn(s.codexService, "listSharedSessions").mockResolvedValue([session]);
     const turnId = "01a284b8-183f-7d23-8191-c1e63db7402e";
     vi.spyOn(s.codexService, "getSessionWithRuns").mockResolvedValue({
-      session, project, runs: [],
+      session, project, runs: [], turnId,
       turns: [{ id: turnId, prompt: "From Desktop", responseText: "Checking", status: "inProgress", durationMs: null }],
     });
     const send = (id: number, text: string) => s.bot.handleUpdate({
@@ -427,6 +427,47 @@ describe("TelegramBotService subtopics integration", () => {
     expect(Buffer.byteLength(stop)).toBeLessThanOrEqual(64);
     expect(JSON.stringify(message.payload.reply_markup)).toContain(stop);
     expect(JSON.stringify(message.payload.reply_markup)).not.toContain("cx_more");
+    const cancel = vi.spyOn(s.codexService, "cancelSession").mockResolvedValue(true);
+    const press = (data: string) => s.bot.handleUpdate({
+      update_id: 482,
+      callback_query: {
+        id: "cb_stop", chat_instance: "test", data,
+        from: { id: 42, is_bot: false, first_name: "Test" },
+        message: { message_id: 987, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Stop" },
+      },
+    });
+    await press(`cx_stop:${session.id}`);
+    expect(cancel).not.toHaveBeenCalled();
+    await press(stop);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(session.id, turnId);
+    await s.botService.stop();
+  });
+
+  it("does not approve a stale inline message after the phone changes the draft", async () => {
+    const s = setupBot();
+    await s.botService.start();
+    await flushAsync();
+    const send = vi.fn(async () => ({ ok: true }));
+    s.approvalService.registerHandler("send_whatsapp_message", send);
+    const action = s.approvalService.createPendingAction({
+      actionType: "send_whatsapp_message", payload: { jid: "123@g.us", text: "Ciao" }, previewText: "Ciao",
+    });
+    await s.botService.syncJobsTopicDashboard(42);
+    const callbacks = JSON.stringify(s.calls.at(-1)?.payload.reply_markup);
+    const callback = callbacks.match(new RegExp(`jobs:ok:${action.id}:[A-Za-z0-9_-]+`))?.[0];
+    expect(callback).toBeTruthy();
+    expect(Buffer.byteLength(callback!)).toBeLessThanOrEqual(64);
+    s.approvalService.updatePendingAction(action.id, { jid: "123@g.us", text: "Ci vediamo" }, "Ci vediamo");
+    await s.bot.handleUpdate({
+      update_id: 483,
+      callback_query: {
+        id: "cb_stale", chat_instance: "test", data: callback!,
+        from: { id: 42, is_bot: false, first_name: "Test" },
+        message: { message_id: 988, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Ciao" },
+      },
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(s.approvalService.getAction(action.id)?.status).toBe("pending");
     await s.botService.stop();
   });
 

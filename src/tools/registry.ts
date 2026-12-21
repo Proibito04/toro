@@ -7,6 +7,7 @@ import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexExecutionResult, CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
+import { emailToolAttachmentsSchema } from "../services/email-attachments.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
@@ -1918,7 +1919,7 @@ export class ToolRegistry {
         category: "email",
         kind: "permission_required",
         description:
-          "Draft an outgoing SMTP email, automatically humanize it into Edoardo's email writing style (unless humanize=false), and queue a confirmation request so Edoardo can tap Confirm Send in Telegram before it is actually transmitted.",
+          "Draft an SMTP email with optional attachments and queue it for approval before sending. The body is rewritten in Edoardo's email style unless humanize=false.",
         shape: {
           account_slug: z.string().min(1).describe("Slug of the email account to send from"),
           to: z.string().min(1).describe("Recipient email address(es)"),
@@ -1926,6 +1927,7 @@ export class ToolRegistry {
           subject: z.string().min(1),
           text: z.string().min(1).describe("Plain-text email body (humanized into Edoardo's style before preview)"),
           in_reply_to: z.string().optional(),
+          attachments: emailToolAttachmentsSchema,
           humanize: z
             .boolean()
             .optional()
@@ -1952,6 +1954,13 @@ export class ToolRegistry {
               subject: args.subject,
               text: finalText,
               inReplyTo: args.in_reply_to,
+              attachments: args.attachments?.map((file) => {
+                if (typeof file === "string") return file;
+                const contentType = file.content_type;
+                return "path" in file
+                  ? { path: file.path, filename: file.filename, contentType }
+                  : { filename: file.filename, contentBase64: file.content_base64, contentType };
+              }),
               ...(humanized
                 ? {
                     originalText: args.text,

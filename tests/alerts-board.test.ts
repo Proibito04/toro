@@ -272,6 +272,38 @@ describe("Alerts Board v2 & low-noise Attention", () => {
     database?.close();
   });
 
+  it.each(["phone", "telegram"])("shares the same WhatsApp alert decision across clients when %s sends first", async (first) => {
+    database = createDatabase(":memory:");
+    const h = createHarness(database);
+    await h.board.syncBoards();
+    const boardId = h.getPinnedId()!;
+    const chat = h.chat("whatsapp", "dm", "Ada", "123@s.whatsapp.net");
+    const message = h.receive(chat, "Ci sei?");
+    await h.advance(MIN);
+    await h.board.syncBoards();
+    const id = h.attention.listBoardEntries().waiting[0].item.id;
+    await h.tap(boardId, `ai:o:${id}`);
+    await h.tap(boardId, `ai:rp:${id}`);
+    expect(await h.board.consumeInput(42, 77, "Risposta da Telegram")).toBe(true);
+
+    const action = h.approvalSvc.createPendingAction({
+      actionType: "send_whatsapp_message", sourceConversationId: chat.id,
+      payload: { jid: chat.externalId, text: "Risposta da Android" }, previewText: "WhatsApp",
+    });
+    h.approvalSvc.linkAlertDraft(message.id, action.id);
+    const send = () => h.tap(boardId, `ai:sd:${id}`);
+    if (first === "phone") {
+      expect((await h.approvalSvc.approveAction(action.id)).executed).toBe(true);
+      await send();
+    } else {
+      await Promise.all([send(), send()]);
+      expect((await h.approvalSvc.approveAction(action.id)).executed).toBe(false);
+    }
+    expect(h.sentWhatsApp).toEqual([{
+      jid: chat.externalId, text: first === "phone" ? "Risposta da Android" : "Risposta da Telegram",
+    }]);
+  });
+
   it("instant-pings ONLY VIPs (Telegram & WhatsApp) and @mentions, while normal DMs & voice notes update the board silently", async () => {
     database = createDatabase(":memory:");
     const h = createHarness(database);

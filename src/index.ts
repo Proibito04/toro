@@ -27,9 +27,7 @@ import { McpHubService } from "./mcp/hub.service.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { BrainService } from "./services/brain.service.js";
 import { TelegramBotService } from "./bot/telegram.bot.js";
-import os from "node:os";
-import path from "node:path";
-import { AttachmentService } from "./services/attachment.service.js";
+import { attachmentDirectory, AttachmentService } from "./services/attachment.service.js";
 import { ProjectModeService } from "./services/project-mode.service.js";
 import { TelegramTopicsService } from "./services/telegram-topics.service.js";
 import { JobTrackerService } from "./services/job-tracker.service.js";
@@ -153,11 +151,7 @@ async function main() {
   await mcpHub.start();
 
   // Telegram "/project <name>" mode + files sent to the bot (stored next to the DB)
-  const attachmentService = new AttachmentService(
-    config.resolvedDbPath === ":memory:"
-      ? path.join(os.tmpdir(), "toro-attachments")
-      : path.join(path.dirname(config.resolvedDbPath), "attachments")
-  );
+  const attachmentService = new AttachmentService(attachmentDirectory(config.resolvedDbPath));
   const projectModeService = new ProjectModeService({
     config,
     database,

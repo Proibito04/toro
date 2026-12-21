@@ -380,7 +380,7 @@ export class ProjectModeService {
   /** Full project context injected into every brain turn while in project mode. */
   async buildContext(
     project: ProjectRow,
-    opts: { query: string; conversationId: string }
+    opts: { query: string; conversationId: string; attachmentScope?: string }
   ): Promise<string> {
     const sections: string[] = [];
 
@@ -462,7 +462,7 @@ export class ProjectModeService {
         : "- (none)"
     );
 
-    const recent = this.deps.attachmentService.listRecent(project.slug, 10);
+    const recent = this.deps.attachmentService.listRecent(opts.attachmentScope ?? project.slug, 10);
     sections.push("", "=== FILES EDOARDO SENT FOR THIS PROJECT (newest first) ===");
     sections.push(
       recent.length > 0

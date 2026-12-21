@@ -1,4 +1,4 @@
-import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { blob, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const appSettings = sqliteTable("app_settings", {
   key: text("key").primaryKey(),
@@ -375,6 +375,16 @@ export const pendingActions = sqliteTable("pending_actions", {
   resultJson: text("result_json"),
   createdAt: text("created_at").notNull(),
 });
+
+export const pendingEmailAttachments = sqliteTable(
+  "pending_email_attachments",
+  {
+    actionId: text("action_id").notNull().references(() => pendingActions.id, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    content: blob("content", { mode: "buffer" }).notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.actionId, table.position] })]
+);
 
 export const telegramTopics = sqliteTable(
   "telegram_topics",

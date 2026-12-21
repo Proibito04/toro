@@ -680,6 +680,9 @@ export class AttentionService {
   /** Uses the AI to draft a short, natural first-person reply for an open attention item. */
   async draftReply(itemId: string): Promise<{
     reply: string;
+    originalReply?: string;
+    humanized?: boolean;
+    register?: string;
     conversation: ConversationRow;
     targetMessageId: string | null;
     requester: string | null;

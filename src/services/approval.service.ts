@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, desc, eq, lte } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import { pendingActions, type PendingActionRow } from "../db/schema.js";
@@ -29,6 +30,14 @@ export interface CreatePendingActionInput {
   previewText: string;
   requestedBy?: "triage" | "brain" | "api" | "mcp";
   ttlMinutes?: number;
+  replyLink?: CodexReplyLink;
+}
+
+export interface CodexReplyLink {
+  proposalId: string;
+  sessionId: string;
+  messageId: string | null;
+  phase: "ack" | "reply";
 }
 
 export interface ActionResolutionResult {
@@ -38,11 +47,49 @@ export interface ActionResolutionResult {
   error?: string;
 }
 
+export interface ReviewedAction {
+  id: string;
+  version: string;
+  edit?: { payload: Record<string, unknown>; previewText: string };
+}
+
+/** Covers the destination, contents, attachments and scope, including edits made in Telegram. */
+export function actionVersion(row: PendingActionRow): string {
+  return createHash("sha256").update(JSON.stringify([
+    row.id, row.groupId, row.actionType, row.sourceConversationId, row.projectId,
+    row.payloadJson, row.previewText, row.expiresAt,
+  ])).digest("base64url");
+}
+
+export class ReviewConflict extends Error {
+  constructor(readonly statusCode: 404 | 409 | 410 = 409) {
+    super(statusCode === 404 ? "Proposta non trovata."
+      : statusCode === 410 ? "Proposta scaduta."
+      : "La proposta è cambiata o è già stata gestita. Aggiorna prima di procedere.");
+  }
+}
+
 export class ApprovalService {
   private readonly handlers = new Map<PendingActionType, ActionHandler>();
   private readonly listeners = new Set<() => void>();
 
-  constructor(private readonly database: ToroDatabase) {}
+  constructor(private readonly database: ToroDatabase) {
+    database.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS codex_reply_links (
+        action_id TEXT PRIMARY KEY REFERENCES pending_actions(id) ON DELETE CASCADE,
+        proposal_id TEXT NOT NULL REFERENCES pending_actions(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+        phase TEXT NOT NULL CHECK(phase IN ('ack','reply')),
+        UNIQUE(proposal_id, phase)
+      );
+      CREATE INDEX IF NOT EXISTS codex_reply_session_idx ON codex_reply_links(session_id);
+      CREATE TABLE IF NOT EXISTS alert_drafts (
+        message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        action_id TEXT NOT NULL REFERENCES pending_actions(id) ON DELETE CASCADE
+      );
+    `);
+  }
 
   /** Subscribes to pending action changes (used to keep the live ⚙️ Jobs dashboard in sync). */
   onChange(listener: () => void): () => void {
@@ -85,7 +132,18 @@ export class ApprovalService {
       createdAt: ts,
     };
 
-    this.database.db.insert(pendingActions).values(row).run();
+    const link = input.replyLink;
+    if (link) {
+      this.database.sqlite.transaction(() => {
+        this.database.db.insert(pendingActions).values(row).run();
+        this.database.sqlite.prepare(`
+          INSERT INTO codex_reply_links(action_id, proposal_id, session_id, message_id, phase)
+          VALUES(?, ?, ?, (SELECT id FROM messages WHERE id = ? AND conversation_id = ?), ?)
+        `).run(row.id, link.proposalId, link.sessionId, link.messageId, row.sourceConversationId, link.phase);
+      })();
+    } else {
+      this.database.db.insert(pendingActions).values(row).run();
+    }
     this.emitChange();
     return row;
   }
@@ -111,18 +169,69 @@ export class ApprovalService {
   }
 
   /** Change a proposal before it is approved (e.g. Edoardo edits the Codex prompt or the reply). */
-  updatePendingAction(id: string, payload: Record<string, unknown>, previewText: string): PendingActionRow | null {
-    const action = this.getAction(id);
-    if (!action || action.status !== "pending") return null;
-    this.database.sqlite
-      .prepare(`UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ? AND status = 'pending'`)
-      .run(JSON.stringify(payload), previewText, id);
-    this.emitChange();
-    return this.getAction(id);
+  updatePendingAction(id: string, payload: Record<string, unknown>, previewText: string, version?: string): PendingActionRow | null {
+    this.expireStaleActions();
+    const updated = this.database.sqlite.transaction(() => {
+      const current = this.getAction(id);
+      if (!current || current.status !== "pending" || current.expiresAt <= nowIso()) return null;
+      if (version && version !== actionVersion(current)) return null;
+      this.database.sqlite
+        .prepare(`UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ? AND status = 'pending'`)
+        .run(JSON.stringify(payload), previewText, id);
+      return this.getAction(id);
+    }).immediate();
+    if (updated) this.emitChange();
+    return updated;
   }
 
   getAction(id: string): PendingActionRow | null {
     return this.database.db.select().from(pendingActions).where(eq(pendingActions.id, id)).get() ?? null;
+  }
+
+  getAlertDraft(messageId: string): PendingActionRow | null {
+    const id = this.database.sqlite.prepare("SELECT action_id FROM alert_drafts WHERE message_id = ?")
+      .pluck().get(messageId) as string | undefined;
+    return id ? this.getAction(id) : null;
+  }
+
+  linkAlertDraft(messageId: string, actionId: string): void {
+    this.database.sqlite.prepare(`
+      INSERT INTO alert_drafts (message_id, action_id) VALUES (?, ?)
+      ON CONFLICT(message_id) DO UPDATE SET action_id = excluded.action_id
+    `).run(messageId, actionId);
+  }
+
+  /** Telegram confirms its inline draft. Claim the same message as Android,
+   * even when a different draft for the alert was already open on the phone. */
+  prepareAlertReply(messageId: string, input: CreatePendingActionInput): PendingActionRow | null {
+    this.expireStaleActions();
+    return this.database.sqlite.transaction(() => {
+      const current = this.getAlertDraft(messageId);
+      if (current && !["expired", "rejected"].includes(current.status)) {
+        if (current.actionType !== input.actionType || current.sourceConversationId !== input.sourceConversationId) return null;
+        return this.updatePendingAction(current.id, input.payload, input.previewText, actionVersion(current));
+      }
+      const action = this.createPendingAction(input);
+      this.linkAlertDraft(messageId, action.id);
+      return action;
+    }).immediate();
+  }
+
+  getReplyLink(id: string): CodexReplyLink | undefined {
+    return this.database.sqlite.prepare(`
+      SELECT proposal_id AS proposalId, session_id AS sessionId, message_id AS messageId, phase
+      FROM codex_reply_links WHERE action_id = ?
+    `).get(id) as CodexReplyLink | undefined;
+  }
+
+  getReplyIds(proposalId: string): { ackActionId?: string; replyActionId?: string } {
+    const rows = this.database.sqlite.prepare(`
+      SELECT action_id AS id, phase FROM codex_reply_links WHERE proposal_id = ?
+    `).all(proposalId) as { id: string; phase: string }[];
+    return {
+      ackActionId: rows.find((row) => row.phase === "ack")?.id,
+      replyActionId: rows.find((row) => row.phase === "reply")?.id,
+    };
   }
 
   listPendingActions(limit: number = 30): PendingActionRow[] {
@@ -154,29 +263,75 @@ export class ApprovalService {
     return res.changes;
   }
 
-  async approveAction(id: string): Promise<ActionResolutionResult> {
+  requirePendingAction({ id, version }: ReviewedAction): PendingActionRow {
+    const row = this.getAction(id);
+    if (!row) throw new ReviewConflict(404);
+    if (row.status === "expired" || (row.status === "pending" && row.expiresAt <= nowIso())) {
+      throw new ReviewConflict(410);
+    }
+    if (row.status !== "pending" || actionVersion(row) !== version) throw new ReviewConflict();
+    return row;
+  }
+
+  /**
+   * Claim exactly the items displayed and confirmed on the phone, or none.
+   * No writes (including an edited draft) are visible before the claim commits.
+   * External I/O happens only after commit and is never retried automatically.
+   */
+  async resolveReviewedActions(
+    items: ReviewedAction[],
+    decision: "approve" | "reject",
+    groupId?: string
+  ): Promise<PendingActionRow[]> {
     this.expireStaleActions();
-    const ts = nowIso();
+    const claimed = this.database.sqlite.transaction(() => {
+      if (!items.length || new Set(items.map((item) => item.id)).size !== items.length) throw new ReviewConflict();
+      const stmt = this.database.sqlite.prepare(`
+        UPDATE pending_actions SET status = ?, resolved_at = ?, payload_json = ?, preview_text = ?
+        WHERE id = ? AND status = 'pending' AND expires_at > ?
+      `);
+      return items.map((item) => {
+        const row = this.requirePendingAction(item);
+        if (groupId && row.groupId !== groupId) throw new ReviewConflict();
+        const ts = nowIso();
+        const status = decision === "approve" ? "approved" : "rejected";
+        const updated = stmt.run(status, ts,
+          item.edit ? JSON.stringify(item.edit.payload) : row.payloadJson,
+          item.edit?.previewText ?? row.previewText, item.id, ts);
+        if (updated.changes !== 1) throw new ReviewConflict();
+        return this.getAction(item.id)!;
+      });
+    }).immediate();
+    this.emitChange();
+    if (decision === "reject") return claimed;
+    const resolved: PendingActionRow[] = [];
+    for (const action of claimed) resolved.push((await this.executeClaimedAction(action)).action);
+    return resolved;
+  }
 
-    // Atomic transition from pending -> approved prevents duplicate execution on double click.
-    const claimed = this.database.sqlite
-      .prepare(
-        `UPDATE pending_actions SET status = 'approved', resolved_at = ? WHERE id = ? AND status = 'pending'`
-      )
-      .run(ts, id);
+  async approveAction(id: string, version?: string): Promise<ActionResolutionResult> {
+    this.expireStaleActions();
+    const { action, error } = this.database.sqlite.transaction(() => {
+      const current = this.getAction(id);
+      if (!current) throw new Error(`Pending action not found: ${id}`);
+      if (current.status !== "pending") return { action: current, error: `Action already ${current.status}` };
+      // Telegram callbacks have a 64-byte limit and carry a short version.
+      if (version && (version.length < 20 || !actionVersion(current).startsWith(version))) {
+        return { action: current, error: "Draft changed. Review it in /pending." };
+      }
+      const ts = nowIso();
+      const claimed = this.database.sqlite.prepare(`
+        UPDATE pending_actions SET status = 'approved', resolved_at = ?
+        WHERE id = ? AND status = 'pending' AND expires_at > ?
+      `).run(ts, id, ts);
+      return { action: this.getAction(id)!, error: claimed.changes ? undefined : "Action expired" };
+    }).immediate();
+    if (error) return { action, executed: false, error };
+    return this.executeClaimedAction(action);
+  }
 
-    const action = this.getAction(id);
-    if (!action) {
-      throw new Error(`Pending action not found: ${id}`);
-    }
-    if (claimed.changes === 0) {
-      return {
-        action,
-        executed: false,
-        error: `Action already ${action.status}`,
-      };
-    }
-
+  private async executeClaimedAction(action: PendingActionRow): Promise<ActionResolutionResult> {
+    const { id } = action;
     const handler = this.handlers.get(action.actionType as PendingActionType);
     if (!handler) {
       const errMsg = `No handler registered for action type: ${action.actionType}`;
@@ -212,6 +367,7 @@ export class ApprovalService {
   }
 
   rejectAction(id: string): PendingActionRow | null {
+    this.expireStaleActions();
     const ts = nowIso();
     const res = this.database.sqlite
       .prepare(
@@ -226,7 +382,7 @@ export class ApprovalService {
     const actions = this.listGroupActions(groupId).filter((a) => a.status === "pending");
     const results: ActionResolutionResult[] = [];
     for (const action of actions) {
-      results.push(await this.approveAction(action.id));
+      results.push(await this.approveAction(action.id, actionVersion(action)));
     }
     return results;
   }
@@ -242,7 +398,7 @@ export class ApprovalService {
 
     for (const action of actions) {
       if (allowSet.has(action.actionType)) {
-        results.push(await this.approveAction(action.id));
+        results.push(await this.approveAction(action.id, actionVersion(action)));
       } else if (rejectOthers) {
         this.rejectAction(action.id);
       }
@@ -251,6 +407,7 @@ export class ApprovalService {
   }
 
   rejectGroup(groupId: string): number {
+    this.expireStaleActions();
     const ts = nowIso();
     const res = this.database.sqlite
       .prepare(

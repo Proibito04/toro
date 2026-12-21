@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { Bot, InlineKeyboard, Keyboard } from "grammy";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { PendingActionRow, ReminderRow } from "../db/schema.js";
-import type { ApprovalService } from "../services/approval.service.js";
+import { actionVersion, type ApprovalService } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
@@ -34,10 +35,9 @@ import {
 } from "../services/chat-context.service.js";
 import type { ImportanceRulesStore } from "../services/importance-rules.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
-import type { StylePlatform, StyleRegister } from "../services/style/types.js";
+import { outgoingChannel, outgoingPreview, recordDraftEdit, restyleDraft } from "../services/outgoing-draft.js";
 import {
   parseOrigin,
-  proposeChatReply,
   replyTextOf,
   sessionOrigin,
   type CodexCompletion,
@@ -158,6 +158,14 @@ function clipText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
 }
 
+function approvalButton(action: PendingActionRow) {
+  return `${action.id}:${actionVersion(action).slice(0, 20)}`;
+}
+
+function groupVersion(actions: PendingActionRow[]) {
+  return createHash("sha256").update(actions.map(actionVersion).sort().join(".")).digest("base64url").slice(0, 20);
+}
+
 function quoteLines(text: string): string {
   return text
     .split("\n")
@@ -224,7 +232,7 @@ export class TelegramBotService {
   /** The next text Edoardo sends is a new Codex prompt, a reply text or a follow-up (by chat/topic) */
   private readonly pendingInputs = new Map<
     string,
-    { kind: "codex_prompt" | "reply" | "codex_followup"; id: string; threadId?: number; expiresAt: number }
+    { kind: "codex_prompt" | "reply" | "codex_followup"; id: string; version?: string; threadId?: number; expiresAt: number }
   >();
   private bot: Bot | null = null;
   private botUserId: string | null = null;
@@ -1193,7 +1201,7 @@ export class TelegramBotService {
     const kb = new InlineKeyboard();
     codex.forEach((a, idx) => {
       const n = codex.length > 1 ? ` ${idx + 1}` : "";
-      kb.text(`Start Codex${n}`, `cx_go:${a.id}`).text(`Edit prompt${n}`, `cx_edit:${a.id}`).row();
+      kb.text(`Start Codex${n}`, `cx_go:${approvalButton(a)}`).text(`Edit prompt${n}`, `cx_edit:${a.id}`).row();
     });
     if (notification.groupId && info.length > 0) {
       kb.text(codex.length > 0 ? "Save info" : "Approve", `grp_info:${notification.groupId}`);
@@ -1213,34 +1221,6 @@ export class TelegramBotService {
     );
   }
 
-  private isOutgoingMessageAction(actionType: string): boolean {
-    return (
-      actionType === "send_telegram_message" ||
-      actionType === "send_whatsapp_message" ||
-      actionType === "send_email"
-    );
-  }
-
-  private buildOutgoingMessagePreview(
-    action: PendingActionRow,
-    payload: Record<string, unknown>,
-    nextText: string
-  ): string {
-    if (action.actionType === "send_email") {
-      const headerLines = action.previewText.split("\n");
-      const bodyIdx = headerLines.findIndex((l) => l.startsWith("Body:"));
-      if (bodyIdx >= 0) {
-        return [
-          ...headerLines.slice(0, bodyIdx + 1),
-          `${nextText.slice(0, 600)}${nextText.length > 600 ? "..." : ""}`,
-        ].join("\n");
-      }
-      return `Send email to ${String(payload.to ?? "")}\nSubject: ${String(payload.subject ?? "")}\nBody:\n${nextText.slice(0, 600)}`;
-    }
-    const firstLine = action.previewText.split("\n")[0];
-    return `${firstLine}\n"${nextText}"`;
-  }
-
   private buildReplySuggestionKeyboard(action: PendingActionRow): InlineKeyboard {
     const payload = JSON.parse(action.payloadJson) as {
       text?: string;
@@ -1248,7 +1228,7 @@ export class TelegramBotService {
       showingOriginal?: boolean;
     };
     const kb = new InlineKeyboard()
-      .text("Send", `rp_send:${action.id}`)
+      .text("Send", `rp_send:${approvalButton(action)}`)
       .text("Edit", `rp_edit:${action.id}`)
       .text("Skip", `act_no:${action.id}`);
     const hasOriginalDiff =
@@ -1324,7 +1304,8 @@ export class TelegramBotService {
     chatId: number | string,
     actionId: string,
     threadId?: number,
-    sourceCtx?: Context
+    sourceCtx?: Context,
+    version?: string
   ): Promise<void> {
     const action = this.deps.approvalService.getAction(actionId);
     if (!action || action.status !== "pending") {
@@ -1338,7 +1319,7 @@ export class TelegramBotService {
       }
       return;
     }
-    const res = await this.deps.approvalService.approveAction(actionId);
+    const res = await this.deps.approvalService.approveAction(actionId, version);
     if (!res.executed) {
       const failText = `⚠️ **Could not start Codex:** ${res.error}`;
       if (sourceCtx) {
@@ -1348,7 +1329,7 @@ export class TelegramBotService {
       }
       return;
     }
-    const out = (res.result ?? {}) as { sessionId?: string; projectSlug?: string; title?: string };
+    const out = (res.result ?? {}) as { sessionId?: string; projectSlug?: string; title?: string; ackActionId?: string };
     const kb = new InlineKeyboard().text("📊 Progress", "cx_jobs");
     if (out.sessionId) kb.text("👁 Show session", `cx_show:${out.sessionId}`);
     if (sourceCtx) {
@@ -1373,41 +1354,25 @@ export class TelegramBotService {
     }
 
     const origin = parseOrigin((JSON.parse(action.payloadJson) as { origin?: unknown }).origin);
-    if (origin?.ackReply) {
-      const chat = this.deps.conversationService.getConversationById(origin.conversationId);
-      const plat = chat ? platformOfSource(chat.source) : null;
-      const styledAck =
-        this.deps.messageHumanizer && chat
-          ? await this.deps.messageHumanizer.humanize({
-              text: origin.ackReply,
-              platform: plat ?? "telegram",
-              conversationId: chat.id,
-              chatTitle: chat.title,
-              chatType: chat.chatType,
-            })
-          : null;
-      const replyAction = proposeChatReply(
-        { approvalService: this.deps.approvalService, conversationService: this.deps.conversationService },
-        {
-          origin,
-          text: styledAck ? styledAck.text : origin.ackReply,
-          ...(styledAck
-            ? {
-                originalText: origin.ackReply,
-                humanized: styledAck.changed,
-                register: styledAck.register,
-              }
-            : {}),
-        }
+    if (!origin || !out.ackActionId) return;
+    let replyAction = this.deps.approvalService.getAction(out.ackActionId);
+    if (!replyAction || replyAction.status !== "pending") return;
+    const chat = this.deps.conversationService.getConversationById(origin.conversationId);
+    if (this.deps.messageHumanizer && replyTextOf(replyAction) === origin.ackReply) {
+      // The phone may have already edited or handled the same draft while styling.
+      const payload = await restyleDraft(this.deps, replyAction, JSON.parse(replyAction.payloadJson), false);
+      const styled = this.deps.approvalService.updatePendingAction(
+        replyAction.id, payload, outgoingPreview(replyAction, payload, payload.text), actionVersion(replyAction)
       );
-      if (replyAction) {
-        await this.sendReplySuggestion(
-          chatId,
-          `**Reply now** to ${origin.requester ?? "them"} in "${chat?.title ?? "the chat"}"?`,
-          replyAction,
-          threadId
-        );
-      }
+      replyAction = styled ?? this.deps.approvalService.getAction(replyAction.id);
+    }
+    if (replyAction?.status === "pending") {
+      await this.sendReplySuggestion(
+        chatId,
+        `**Reply now** to ${origin.requester ?? "them"} in "${chat?.title ?? "the chat"}"?`,
+        replyAction,
+        threadId
+      );
     }
   }
 
@@ -1419,12 +1384,14 @@ export class TelegramBotService {
     intro: string,
     prefill: string | null,
     placeholder: string,
-    threadId?: number
+    threadId?: number,
+    version?: string
   ): Promise<void> {
     if (!this.bot) return;
     this.pendingInputs.set(this.threadScopeKey(chatId, threadId), {
       kind,
       id,
+      version,
       threadId,
       expiresAt: Date.now() + 15 * 60_000,
     });
@@ -1455,12 +1422,14 @@ export class TelegramBotService {
         return true;
       }
       const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
-      this.deps.approvalService.updatePendingAction(
+      const updated = this.deps.approvalService.updatePendingAction(
         action.id,
         { ...payload, prompt: text },
-        `Run Codex: ${String(payload.title ?? "")}\nPrompt: ${text}`
+        `Run Codex: ${String(payload.title ?? "")}\nPrompt: ${text}`,
+        pending.version
       );
-      await this.startCodexProposal(chatId, action.id, threadId);
+      if (updated) await this.startCodexProposal(chatId, action.id, threadId, undefined, actionVersion(updated));
+      else await this.sendMarkdown(chatId, "Draft changed or already handled.", undefined, threadId);
       return true;
     }
 
@@ -1476,35 +1445,15 @@ export class TelegramBotService {
         return true;
       }
       const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
-      const previousText = typeof payload.text === "string" ? payload.text : "";
-      const originalDraft = typeof payload.originalText === "string" ? payload.originalText : previousText;
-      const nextPreview = this.buildOutgoingMessagePreview(action, payload, text);
-      this.deps.approvalService.updatePendingAction(action.id, { ...payload, text }, nextPreview);
-
-      // Record PRELUDE/CIPHER style edit feedback before sending
-      if (this.deps.messageHumanizer && previousText.trim() && previousText.trim() !== text.trim()) {
-        const stylePlatform: StylePlatform =
-          action.actionType === "send_email"
-            ? "email"
-            : action.actionType === "send_whatsapp_message"
-              ? "whatsapp"
-              : "telegram";
-        const conv = action.sourceConversationId
-          ? this.deps.conversationService.getConversationById(action.sourceConversationId)
-          : null;
-        this.deps.messageHumanizer.recordEdit({
-          platform: stylePlatform,
-          register: typeof payload.register === "string" ? (payload.register as StyleRegister) : undefined,
-          conversationId: conv?.id ?? action.sourceConversationId ?? null,
-          chatTitle: conv?.title ?? (typeof payload.to === "string" ? payload.to : ""),
-          contextSummary: typeof payload.subject === "string" ? `Subject: ${payload.subject}` : "",
-          rawDraft: originalDraft,
-          humanizedDraft: previousText,
-          finalText: text,
-        });
+      const updated = this.deps.approvalService.updatePendingAction(
+        action.id, { ...payload, text }, outgoingPreview(action, payload, text), pending.version
+      );
+      if (!updated) {
+        await this.sendMarkdown(chatId, "Draft changed or already handled.", undefined, threadId);
+        return true;
       }
-
-      await this.sendChatReply(chatId, action.id, threadId);
+      recordDraftEdit(this.deps, action, payload, text);
+      await this.sendChatReply(chatId, action.id, threadId, undefined, actionVersion(updated));
       return true;
     }
 
@@ -1535,9 +1484,10 @@ export class TelegramBotService {
     chatId: number | string,
     actionId: string,
     threadId?: number,
-    sourceCtx?: Context
+    sourceCtx?: Context,
+    version?: string
   ): Promise<void> {
-    const res = await this.deps.approvalService.approveAction(actionId);
+    const res = await this.deps.approvalService.approveAction(actionId, version);
     const where = res.action?.previewText.split("\n")[0].replace(/^Reply to /, "").replace(/:$/, "") ?? "";
     const statusText = res.executed
       ? `📤 **Sent**${where ? ` (${where})` : ""}`
@@ -1613,9 +1563,8 @@ export class TelegramBotService {
     }
     const kb = new InlineKeyboard();
     if (session.status === "running") {
-      const activeTurn = turns.find((t) => t.status === "inProgress");
-      if (activeTurn) kb.text("Stop", `cx_stop:${session.id}:${activeTurn.id}`);
-      else if (session.backend === "exec") kb.text("Stop", `cx_stop:${session.id}`);
+      const turnId = data.turnId ?? turns.find((t) => t.status === "inProgress")?.id;
+      if (turnId) kb.text("Stop", `cx_stop:${session.id}:${turnId}`);
     } else {
       kb.text("Continue", `cx_more:${session.id}`);
     }
@@ -1816,10 +1765,10 @@ export class TelegramBotService {
     }
     const label = formatActionTypeLabel(action.actionType);
     const kb = new InlineKeyboard()
-      .text("✅ Approve", `act_ok:${action.id}`)
+      .text("✅ Approve", `act_ok:${approvalButton(action)}`)
       .text("❌ Reject", `act_no:${action.id}`);
 
-    if (this.isOutgoingMessageAction(action.actionType)) {
+    if (outgoingChannel(action.actionType)) {
       const payload = JSON.parse(action.payloadJson) as {
         text?: string;
         originalText?: string;
@@ -1860,9 +1809,9 @@ export class TelegramBotService {
     lines.push("", "_(Tap a button below, or just reply naturally like 'yes do both' or 'only #1'.)_");
 
     const kb = new InlineKeyboard();
-    kb.text("✅ Approve All", `grp_all:${groupId}`).text("❌ Dismiss All", `grp_no:${groupId}`);
+    kb.text("✅ Approve All", `grp_all:${groupId}:${groupVersion(actions)}`).text("❌ Dismiss All", `grp_no:${groupId}`);
     for (let i = 0; i < actions.length; i++) {
-      kb.row().text(`✅ ${this.formatActionButtonLabel(actions[i], i)}`, `act_ok:${actions[i].id}`);
+      kb.row().text(`✅ ${this.formatActionButtonLabel(actions[i], i)}`, `act_ok:${approvalButton(actions[i])}`);
     }
 
     await this.sendMarkdown(chatId, lines.join("\n"), kb, threadId);
@@ -2761,7 +2710,7 @@ export class TelegramBotService {
   private registerCallbacks(bot: Bot): void {
     bot.on("callback_query:data", async (ctx) => {
       const data = ctx.callbackQuery.data;
-      const [prefix, arg1, arg2] = data.split(":");
+      const [prefix, arg1, arg2, arg3] = data.split(":");
       const chatId = ctx.chat?.id ?? ctx.from.id;
       const threadId = this.extractThreadId(ctx);
 
@@ -2776,7 +2725,7 @@ export class TelegramBotService {
       }
 
       if (prefix === "jobs") {
-        await this.handleJobsCallback(ctx, arg1, arg2);
+        await this.handleJobsCallback(ctx, arg1, arg2, arg3);
         return;
       }
 
@@ -2827,7 +2776,7 @@ export class TelegramBotService {
 
       try {
         if (prefix === "act_ok" && arg1) {
-          const res = await this.deps.approvalService.approveAction(arg1);
+          const res = await this.deps.approvalService.approveAction(arg1, arg2);
           const label = formatActionTypeLabel(res.action.actionType);
           const isCodex =
             res.action.actionType === "start_codex_session" ||
@@ -2869,16 +2818,30 @@ export class TelegramBotService {
         }
 
         if (prefix === "grp_all" && arg1) {
-          const results = await this.deps.approvalService.approveGroup(arg1);
+          const actions = this.deps.approvalService.listGroupActions(arg1);
+          // In threaded mode reminders have their own cards and were not part
+          // of the preview above the Approve All button.
+          const shown = arg2 && this.reminderBoard
+            ? actions.filter((row) => row.actionType !== "create_reminder")
+            : actions;
+          if (arg2 && groupVersion(shown) !== arg2) {
+            await ctx.answerCallbackQuery({ text: "Draft changed. Review it in /pending." });
+            return;
+          }
+          const reviewed = shown.filter((row) => row.status === "pending")
+            .map((row) => ({ id: row.id, version: actionVersion(row) }));
+          const results = reviewed.length
+            ? await this.deps.approvalService.resolveReviewedActions(reviewed, "approve", arg1)
+            : [];
           if (results.length === 0) {
             await ctx.answerCallbackQuery({ text: "Already handled" });
             await this.updateCallbackMessageStatus(ctx, "ℹ️ **Already handled**");
             return;
           }
-          const okCount = results.filter((r) => r.executed).length;
+          const okCount = results.filter((r) => r.status === "executed").length;
           await ctx.answerCallbackQuery({ text: `✅ Approved ${okCount}/${results.length}` });
           const summary = results
-            .map((r) => `- ${formatActionTypeLabel(r.action.actionType)}: ${r.executed ? "✅" : `⚠️ ${r.error}`}`)
+            .map((r) => `- ${formatActionTypeLabel(r.actionType)}: ${r.status === "executed" ? "✅" : "⚠️"}`)
             .join("\n");
           await this.updateCallbackMessageStatus(ctx, `✅ **Approved (${okCount}/${results.length}):**\n${summary}`);
           return;
@@ -2931,7 +2894,7 @@ export class TelegramBotService {
 
         if (prefix === "cx_go" && arg1) {
           await ctx.answerCallbackQuery({ text: "🚀 Starting Codex…" });
-          await this.startCodexProposal(chatId, arg1, threadId, ctx);
+          await this.startCodexProposal(chatId, arg1, threadId, ctx, arg2);
           return;
         }
 
@@ -2953,14 +2916,15 @@ export class TelegramBotService {
             "Send me the prompt for Codex: copy the one below, change it and send it. Codex starts with it right away.",
             prompt,
             "Prompt for Codex",
-            threadId
+            threadId,
+            actionVersion(action)
           );
           return;
         }
 
         if (prefix === "rp_send" && arg1) {
           await ctx.answerCallbackQuery({ text: "📤 Sending…" });
-          await this.sendChatReply(chatId, arg1, threadId, ctx);
+          await this.sendChatReply(chatId, arg1, threadId, ctx, arg2);
           return;
         }
 
@@ -2981,7 +2945,8 @@ export class TelegramBotService {
             "Send me the reply as it should go out (copy the draft below and change it). It is sent right away.",
             replyTextOf(action),
             "Your reply",
-            threadId
+            threadId,
+            actionVersion(action)
           );
           return;
         }
@@ -3025,49 +2990,17 @@ export class TelegramBotService {
               return;
             }
             await ctx.answerCallbackQuery({ text: "🔄 Restyling in your voice…" });
-            const stylePlatform: StylePlatform =
-              action.actionType === "send_email"
-                ? "email"
-                : action.actionType === "send_whatsapp_message"
-                  ? "whatsapp"
-                  : "telegram";
-            const conv = action.sourceConversationId
-              ? this.deps.conversationService.getConversationById(action.sourceConversationId)
-              : null;
-            const res = await this.deps.messageHumanizer.humanize({
-              text: originalText,
-              platform: stylePlatform,
-              conversationId: conv?.id ?? action.sourceConversationId ?? null,
-              externalChatId:
-                typeof payload.externalChatId === "string"
-                  ? payload.externalChatId
-                  : typeof payload.jid === "string"
-                    ? payload.jid
-                    : null,
-              chatTitle: conv?.title ?? null,
-              chatType: conv?.chatType ?? null,
-              recipient: typeof payload.to === "string" ? payload.to : null,
-              subject: typeof payload.subject === "string" ? payload.subject : null,
-              variationHint: `Provide a fresh natural variation in Edoardo's voice, phrased differently from: "${currentText.slice(0, 200)}"`,
-            });
-            nextText = res.text;
-            nextPayload = {
-              ...payload,
-              text: nextText,
-              originalText,
-              styledText: nextText,
-              humanized: res.changed,
-              register: res.register,
-              showingOriginal: false,
-            };
+            const styled = await restyleDraft(this.deps, action, payload);
+            nextPayload = styled;
+            nextText = styled.text;
           }
 
-          const nextPreview = this.buildOutgoingMessagePreview(action, nextPayload, nextText);
-          const updated = this.deps.approvalService.updatePendingAction(action.id, nextPayload, nextPreview);
+          const nextPreview = outgoingPreview(action, nextPayload, nextText);
+          const updated = this.deps.approvalService.updatePendingAction(action.id, nextPayload, nextPreview, actionVersion(action));
           if (updated) {
             const label = formatActionTypeLabel(updated.actionType);
             const kb = new InlineKeyboard()
-              .text("✅ Approve", `act_ok:${updated.id}`)
+              .text("✅ Approve", `act_ok:${approvalButton(updated)}`)
               .text("❌ Reject", `act_no:${updated.id}`)
               .row()
               .text("✏️ Edit", `rp_edit:${updated.id}`);
@@ -3118,8 +3051,9 @@ export class TelegramBotService {
         }
 
         if (prefix === "cx_stop" && arg1) {
-          const stopped = await this.deps.codexService.cancelSession(arg1, arg2);
-          await ctx.answerCallbackQuery({ text: stopped ? "Stopping Codex" : "Not running" });
+          // Legacy buttons with no turn ID must not stop a newer run.
+          const stopped = arg2 && await this.deps.codexService.cancelSession(arg1, arg2);
+          await ctx.answerCallbackQuery({ text: stopped ? "Stopping Codex" : "Turn ended or changed, refresh the session." });
           return;
         }
 
@@ -3878,7 +3812,7 @@ export class TelegramBotService {
     shownPending.forEach((act, idx) => {
       const label = formatActionTypeLabel(act.actionType);
       const btn = `✅ ${idx + 1}. ${label}`.slice(0, 32);
-      kb.row().text(btn, `jobs:ok:${act.id}`).text("❌ Reject", `jobs:no:${act.id}`);
+      kb.row().text(btn, `jobs:ok:${approvalButton(act)}`).text("❌ Reject", `jobs:no:${act.id}`);
     });
     return { html, keyboard: kb };
   }
@@ -3886,7 +3820,8 @@ export class TelegramBotService {
   private async handleJobsCallback(
     ctx: Context,
     action: string | undefined,
-    targetId: string | undefined
+    targetId: string | undefined,
+    version?: string
   ): Promise<void> {
     const chatId = ctx.chat?.id ?? ctx.from?.id;
     const threadId = this.extractThreadId(ctx);
@@ -3898,7 +3833,7 @@ export class TelegramBotService {
         .answerCallbackQuery({ text: res.ok ? "⏹ Cancelled" : (res.reason ?? "Could not cancel").slice(0, 180) })
         .catch(() => undefined);
     } else if (action === "ok" && targetId) {
-      const res = await this.deps.approvalService.approveAction(targetId);
+      const res = await this.deps.approvalService.approveAction(targetId, version);
       const label = formatActionTypeLabel(res.action.actionType);
       await ctx
         .answerCallbackQuery({

@@ -334,6 +334,19 @@ CREATE TABLE IF NOT EXISTS pending_actions (
 CREATE INDEX IF NOT EXISTS pending_actions_status_idx
   ON pending_actions (status, group_id);
 
+-- Keep file bytes out of pending action responses and retain them only until resolution.
+CREATE TABLE IF NOT EXISTS pending_email_attachments (
+  action_id TEXT NOT NULL REFERENCES pending_actions(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  content BLOB NOT NULL,
+  PRIMARY KEY (action_id, position)
+);
+CREATE TRIGGER IF NOT EXISTS clear_pending_email_attachments AFTER UPDATE OF status ON pending_actions
+WHEN NEW.action_type = 'send_email' AND NEW.status IN ('executed', 'failed', 'rejected', 'expired')
+BEGIN
+  DELETE FROM pending_email_attachments WHERE action_id = NEW.id;
+END;
+
 -- Private-chat forum topics (subtopics): one fixed for reminders and one per followed project
 CREATE TABLE IF NOT EXISTS telegram_topics (
   id TEXT PRIMARY KEY,

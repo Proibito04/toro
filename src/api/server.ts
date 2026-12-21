@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { AppConfig } from "../config/env.js";
 import type { AiProvider } from "../providers/ai-provider.js";
@@ -14,6 +15,7 @@ import {
 import type { CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
+import { EMAIL_BODY_LIMIT, emailAttachmentsSchema } from "../services/email-attachments.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
 import { reminderSourceOfMessage, type ReminderRecurrence, type ReminderStatusFilter } from "../services/reminder.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
@@ -788,21 +790,20 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     return mail;
   });
 
-  app.post<{
-    Body: {
-      accountSlug: string;
-      to: string;
-      cc?: string;
-      subject: string;
-      text: string;
-      inReplyTo?: string;
-      confirmed?: boolean;
-    };
-  }>("/api/email/send", async (req) => {
-    if (req.body.confirmed) {
-      return deps.emailService.sendEmailDirect(req.body);
-    }
-    return deps.emailService.proposeSendEmail(req.body, "api");
+  const sendEmailBody = z.object({
+    accountSlug: z.string().min(1),
+    to: z.string().min(1),
+    cc: z.string().optional(),
+    subject: z.string(),
+    text: z.string(),
+    inReplyTo: z.string().optional(),
+    attachments: emailAttachmentsSchema.optional(),
+    confirmed: z.boolean().optional(),
+  });
+  app.post("/api/email/send", { bodyLimit: EMAIL_BODY_LIMIT }, async (req) => {
+    const { confirmed, ...input } = sendEmailBody.parse(req.body);
+    if (confirmed) return deps.emailService.sendEmailDirect(input);
+    return deps.emailService.proposeSendEmail(input, "api");
   });
 
   // ---- Codex Sessions ----
@@ -889,24 +890,27 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     return deps.toolRegistry.buildOpenApiSpec(baseUrl);
   });
 
-  app.post<{ Params: { toolName: string }; Body: Record<string, unknown> }>(
-    "/api/tools/:toolName",
-    async (req, reply) => {
-      const ctx: ToolExecutionContext = {
-        source: "api",
-        createdPendingActions: [],
-        spawnedCodexTasks: [],
-      };
-      const outcome = await deps.toolRegistry.invoke(req.params.toolName, req.body ?? {}, ctx);
-      if (!outcome.ok) {
-        return reply.code(400).send({ error: outcome.error });
-      }
-      return { ok: true, data: outcome.data, pendingActions: ctx.createdPendingActions };
+  const invokeTool = async (name: string, body: unknown, reply: FastifyReply) => {
+    const ctx: ToolExecutionContext = {
+      source: "api",
+      createdPendingActions: [],
+      spawnedCodexTasks: [],
+    };
+    const outcome = await deps.toolRegistry.invoke(name, body ?? {}, ctx);
+    if (!outcome.ok) {
+      return reply.code(400).send({ error: outcome.error });
     }
+    return { ok: true, data: outcome.data, pendingActions: ctx.createdPendingActions };
+  };
+  app.post("/api/tools/propose_send_email", { bodyLimit: EMAIL_BODY_LIMIT }, (req, reply) =>
+    invokeTool("propose_send_email", req.body, reply)
+  );
+  app.post<{ Params: { toolName: string } }>("/api/tools/:toolName", (req, reply) =>
+    invokeTool(req.params.toolName, req.body, reply)
   );
 
   // ---- Streamable HTTP MCP Endpoint (/mcp) — ChatGPT MCP Connectors & Codex/IDE ----
-  app.post("/mcp", async (req, reply) => {
+  app.post("/mcp", { bodyLimit: EMAIL_BODY_LIMIT }, async (req, reply) => {
     const mcpServer = createToroMcpServer({
       toolRegistry: deps.toolRegistry,
       conversationService: deps.conversationService,

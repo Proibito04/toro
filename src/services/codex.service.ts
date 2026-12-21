@@ -64,6 +64,10 @@ export interface ContinueCodexSessionInput {
   model?: string;
   attachments?: string[];
   onProgress?: (update: string) => void;
+  /** Called after checking the project and reserving this specific turn. */
+  onRunStarted?: () => void;
+  /** An incoming project request can supersede an earlier turn's source. */
+  origin?: unknown;
 }
 
 export interface CodexExecutionResult {
@@ -135,7 +139,7 @@ function summarizeEvent(event: Record<string, unknown>): string | null {
 }
 
 export class CodexService {
-  private readonly activeRuns = new Map<string, AbortController>();
+  private readonly activeRuns = new Map<string, { controller: AbortController; localTurnId?: string }>();
   private onProjectWorked: ((projectId: string) => void) | null = null;
 
   constructor(
@@ -386,6 +390,7 @@ export class CodexService {
     project: ProjectRow | null;
     runs: CodexRunRow[];
     turns: TurnSummary[];
+    turnId: string | null;
   } | null> {
     let session = this.getSession(sessionId);
     if (!session) return null;
@@ -410,13 +415,21 @@ export class CodexService {
         server?.close();
       }
     }
-    return { session, project, runs, turns };
+    // Only offer Stop for the exact turn in this snapshot. An unfinished DB row
+    // after a process restart does not prove that the local worker is still alive.
+    const active = this.activeRuns.get(sessionId);
+    const turnId = turns[0]?.status === "inProgress" ? turns[0].id
+      : active?.localTurnId && runs[0]?.id === active.localTurnId && !runs[0].finishedAt
+        ? active.localTurnId : null;
+    return { session, project, runs, turns, turnId };
   }
 
   async cancelSession(sessionId: string, expectedTurnId?: string): Promise<boolean> {
-    const controller = this.activeRuns.get(sessionId);
-    if (controller && !expectedTurnId) {
-      controller.abort(new Error("Codex cancelled"));
+    if (expectedTurnId !== undefined && !expectedTurnId.trim()) return false;
+    const active = this.activeRuns.get(sessionId);
+    if (active && (expectedTurnId === undefined || active.localTurnId === expectedTurnId)) {
+      if (active.controller.signal.aborted) return false;
+      active.controller.abort(new Error("Codex cancelled"));
       return true;
     }
     const session = this.getSession(sessionId);
@@ -518,7 +531,7 @@ export class CodexService {
     const busy = () => new Error(`Codex session ${session.id} is already running`);
     if (this.activeRuns.has(session.id)) throw busy();
     const controller = new AbortController();
-    this.activeRuns.set(session.id, controller);
+    this.activeRuns.set(session.id, { controller });
     const cwd = session.worktreePath ?? session.cwd;
     const model = input.model ?? (session.backend === "external" ? undefined : this.config.CODEX_WORK_MODEL);
     let server: CodexAppServer | null = null;
@@ -536,13 +549,15 @@ export class CodexService {
           if (live.status.type === "active") throw busy();
         }
         this.database.db.update(codexSessions)
-          .set({ status: "running", lastPrompt: prompt, updatedAt: nowIso() })
+          .set({ status: "running", lastPrompt: prompt, updatedAt: nowIso(),
+            ...(input.origin ? { originJson: JSON.stringify(input.origin) } : {}) })
           .where(eq(codexSessions.id, session.id)).run();
       }
 
       const result = await this.executeCodexRun({
         session, server, controller, attachments, model, prompt, cwd, isGitRepo,
         onProgress: input.onProgress,
+        onRunStarted: "onRunStarted" in input ? input.onRunStarted : undefined,
       });
       // Only the CLI can provision a managed worktree. Once its writer exits,
       // make the completed history available for follow-ups from both clients.
@@ -569,6 +584,7 @@ export class CodexService {
     cwd: string;
     isGitRepo: boolean;
     onProgress?: (update: string) => void;
+    onRunStarted?: () => void;
   }): Promise<CodexExecutionResult> {
     const startedMs = Date.now();
     const runId = newId("run");
@@ -599,6 +615,8 @@ export class CodexService {
       })
       .run();
 
+    if (!params.server) this.activeRuns.get(params.session.id)!.localTurnId = runId;
+    params.onRunStarted?.();
     this.logger.info(
       { sessionId: params.session.id, backend: params.server ? "app-server" : "exec" },
       "Starting Codex run"
