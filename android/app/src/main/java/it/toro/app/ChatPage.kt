@@ -3,11 +3,9 @@ package it.toro.app
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -26,18 +24,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -63,44 +63,37 @@ fun ChatPage(
 
     key(thread) {
         val state by thread.state.collectAsState()
-        Column(
-            Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(bottom = bottomInset)
-                .imePadding()
-        ) {
+        // The live channel does not carry chat events: look again while an answer is on its way
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(state.isThinking) {
+            if (state.isThinking) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    delay(4_000)
+                    thread.refresh()
+                }
+            }
+        }
+        Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(bottomInset)) {
             Column(Modifier.weight(1f).fillMaxWidth()) {
                 ChatHeader(thread, projects, state, model::select, model::clear, onDecisions)
 
-                if (state.isOffline) {
-                    val notice = if (state.window.messages.isEmpty()) "Cronologia non disponibile"
-                    else "Copia locale · dati da aggiornare"
-                    OfflineNoticePill(notice, thread::refresh)
-                }
-
-                if (!state.isReady || state.isLoading && state.window.messages.isEmpty()) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
-
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (state.window.messages.isNotEmpty()) {
-                        ChatHistory(thread, state.window, state.isLoading, state.isOffline, state.isBusy)
-                    } else if (state.isReady && !state.isLoading && state.pending == null) {
+                    if (state.window.messages.isNotEmpty() || state.outgoing != null || state.isBusy) {
+                        ChatHistory(thread, state)
+                    } else if (state.hasLoaded || state.isOffline) {
                         Column(
                             Modifier
                                 .align(Alignment.BottomStart)
                                 .verticalScroll(rememberScrollState())
                                 .padding(horizontal = 24.dp, vertical = 28.dp),
                         ) {
-                            PorticoMark(size = 32.dp, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.height(14.dp))
+                            EbMark(height = 28.dp)
+                            Spacer(Modifier.height(18.dp))
                             Text(
                                 if (thread.projectSlug == null) "Come posso aiutarti?" else "Parliamo di ${thread.projectSlug}.",
                                 style = MaterialTheme.typography.headlineLarge,
                             )
-                            Spacer(Modifier.height(8.dp))
+                            Filetto(Modifier.padding(vertical = 14.dp))
                             Text(
                                 if (thread.projectSlug == null) {
                                     "Chiedimi un riepilogo, cerca una mail, collega una chat o allega un documento."
@@ -133,12 +126,14 @@ fun ChatPage(
                     }
                 }
 
+                Column(Modifier.fillMaxWidth().animateContentSize(ToroMotion.fastTween(180))) {
                 state.choice?.let { choice -> LinkChoicePanel(choice, thread, state.isWorking) }
                 if (state.hasDecisions) {
                     ChatBanner("Toro aspetta una conferma", "Rivedi", highlight = true, onClick = onDecisions)
                 }
                 state.notice?.let { ChatBanner(it, "Chiudi", onClick = thread::dismissNotice) }
-                if (state.pending != null || state.isBusy) DeliveryPanel(thread, state)
+                DeliveryPanel(thread, state)
+                }
             }
 
             ChatComposer(thread, state) {
@@ -170,52 +165,37 @@ private fun ChatHeader(
     ) {
         Column {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 4.dp).height(48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = if (thread.projectSlug != null) MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, ext.subtleBorder),
-                    modifier = Modifier
+                EbMark()
+                Row(
+                    Modifier
                         .weight(1f)
-                        .heightIn(min = 50.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .padding(start = 8.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable(onClickLabel = "Cambia conversazione") {
                             haptics.tick()
                             choosing = true
-                        },
-                ) {
-                    Row(
-                        Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        PorticoMark(
-                            size = 20.dp,
-                            tint = MaterialTheme.colorScheme.primary,
-                            alive = state.isBusy,
-                        )
-                        Column(Modifier.weight(1f)) {
-                            if (thread.projectSlug != null) {
-                                Text(
-                                    "PROGETTO",
-                                    style = ToroMonoLabel,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                            Text(
-                                thread.projectSlug ?: "Toro · Generale",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium,
-                            )
                         }
-                        Icon(Icons.Rounded.UnfoldMore, contentDescription = null, modifier = Modifier.size(20.dp))
-                    }
+                        .fillMaxHeight()
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        thread.projectSlug ?: "Toro · Generale",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Icon(
+                        Icons.Rounded.UnfoldMore, null, Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-
+                SyncCaption("", state.isOffline, thread::refresh)
                 Spacer(Modifier.width(4.dp))
                 Box {
                     IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {
@@ -238,7 +218,8 @@ private fun ChatHeader(
                     }
                 }
             }
-            HorizontalDivider(color = ext.subtleBorder.copy(alpha = 0.6f))
+            ToroProgressLine(active = !state.hasLoaded && !state.isOffline)
+            HorizontalDivider(color = ext.subtleBorder)
         }
     }
 
@@ -270,23 +251,48 @@ private fun ChatHeader(
     }
 }
 
+private const val TYPING = "typing-indicator"
+
+/** A sent message keeps the same key before and after the server returns it, so it does not blink */
+private fun chatRows(state: ChatState): List<Pair<String, ChatMessage>> {
+    val sent = state.outgoing?.let {
+        ChatMessage("local", true, it.text, it.files.map(ChatFile::filename), "", it.requestId)
+    }
+    val keys = mutableSetOf<String>()
+    return (listOfNotNull(sent) + state.window.messages).map { message ->
+        val own = "request-${message.requestId}".takeIf { message.isMine && message.requestId.isNotEmpty() && keys.add(it) }
+        (own ?: message.id) to message
+    }
+}
+
 @Composable
-private fun ChatHistory(
-    thread: ChatThread,
-    window: ChatWindow,
-    loading: Boolean,
-    offline: Boolean,
-    isBusy: Boolean,
-) {
+private fun ChatHistory(thread: ChatThread, state: ChatState) {
+    val window = state.window
+    val loading = state.isLoading
+    val offline = state.isOffline
+    val thinking = state.isThinking
+    val rows = remember(window, state.outgoing) { chatRows(state) }
     val list = remember(thread) {
         val anchor = thread.anchor
-        val index = window.messages.indexOfFirst { it.id == anchor.id }
+        val index = rows.indexOfFirst { it.first == anchor.id || it.second.id == anchor.id }
         LazyListState(index.coerceAtLeast(0), if (index >= 0) anchor.offsetPx else 0)
     }
     val scope = rememberCoroutineScope()
     val haptics = rememberToroHaptics()
     var following by remember { mutableStateOf(thread.anchor.id.isEmpty()) }
     val atEnd by remember { derivedStateOf { !list.canScrollBackward } }
+
+    // Keep the newest row in view in the same frame in which it is added
+    val newest = if (thinking) TYPING else rows.firstOrNull()?.first
+    val sending = state.pending?.requestId?.takeIf { state.delivery == Delivery.Sending }
+    val previous = remember { arrayOf(newest, sending) }
+    SideEffect {
+        val justSent = sending != null && sending != previous[1]
+        if (justSent) following = true
+        if ((newest != previous[0] || justSent) && following && !list.isScrollInProgress) list.requestScrollToItem(0)
+        previous[0] = newest
+        previous[1] = sending
+    }
 
     LaunchedEffect(list) {
         snapshotFlow {
@@ -303,10 +309,6 @@ private fun ChatHistory(
                 thread.saveAnchor(position)
             }
         }
-    }
-
-    LaunchedEffect(window.messages.firstOrNull()?.id) {
-        if (following && !list.isScrollInProgress) list.scrollToItem(0)
     }
 
     val nearStart by remember {
@@ -328,36 +330,25 @@ private fun ChatHistory(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
         ) {
-            if (isBusy) {
-                item(key = "typing-indicator") {
+            if (thinking) {
+                item(key = TYPING, contentType = TYPING) {
                     Row(
+                        Modifier.animateItem().height(36.dp).padding(horizontal = 4.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(vertical = 4.dp),
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp),
-                            color = ToroThemeTokens.colors.bubbleToro,
-                            border = BorderStroke(1.dp, ToroThemeTokens.colors.subtleBorder),
-                        ) {
-                            Row(
-                                Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                CuteThinkingDots()
-                                Text(
-                                    "Toro sta pensando…",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
+                        CuteThinkingDots()
+                        Text(
+                            "Toro sta pensando…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
 
-            items(window.messages, key = { it.id }, contentType = { it.isMine }) { message ->
+            items(rows, key = { it.first }, contentType = { it.second.isMine }) { (_, message) ->
                 ChatMessageItem(message, Modifier.animateItem())
             }
 
@@ -376,8 +367,8 @@ private fun ChatHistory(
 
         AnimatedVisibility(
             visible = !atEnd,
-            enter = scaleIn(ToroMotion.microBounce()) + fadeIn(),
-            exit = scaleOut() + fadeOut(),
+            enter = fadeIn(ToroMotion.fastTween(120)),
+            exit = fadeOut(ToroMotion.fastTween(120)),
             modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp),
         ) {
             FilledTonalIconButton(
@@ -411,15 +402,15 @@ internal fun ChatMessageItem(message: ChatMessage, modifier: Modifier = Modifier
                 .filter(String::isNotEmpty)
                 .joinToString(" · "),
             color = if (mine) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
-            style = ToroMonoLabel,
+            style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.padding(horizontal = 4.dp),
         )
         Spacer(Modifier.height(4.dp))
         Surface(
             shape = if (mine) {
-                RoundedCornerShape(20.dp, 6.dp, 20.dp, 20.dp)
+                RoundedCornerShape(18.dp, 6.dp, 18.dp, 18.dp)
             } else {
-                RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp)
+                RoundedCornerShape(6.dp, 18.dp, 18.dp, 18.dp)
             },
             color = if (mine) ext.bubbleMine else ext.bubbleToro,
             contentColor = if (mine) ext.onBubbleMine else ext.onBubbleToro,
@@ -465,8 +456,8 @@ private fun ChatBanner(
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
         shape = RoundedCornerShape(16.dp),
-        color = if (highlight) ext.brassContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, if (highlight) ext.brass.copy(alpha = 0.5f) else ext.subtleBorder),
+        color = if (highlight) ext.accentContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, if (highlight) ext.filetto else ext.subtleBorder),
     ) {
         Row(
             Modifier
@@ -478,7 +469,7 @@ private fun ChatBanner(
                 message,
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (highlight) ext.onBrassContainer else MaterialTheme.colorScheme.onSurface,
+                color = if (highlight) ext.onAccentContainer else MaterialTheme.colorScheme.onSurface,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -489,43 +480,22 @@ private fun ChatBanner(
 
 @Composable
 private fun DeliveryPanel(thread: ChatThread, state: ChatState) {
-    val pending = state.pending
-    val phase = if (pending == null || state.isBusy && state.delivery == Delivery.Sending) Delivery.Running
-    else state.delivery
-    val label = when (phase) {
-        Delivery.Sending -> "Invio…"
-        Delivery.Verifying -> "Verifica dell’invio…"
-        Delivery.Running -> "Toro sta rispondendo…"
-        Delivery.Uncertain -> "Esito incerto. Reinvia solo se il server non ha ricevuto il messaggio."
-        Delivery.Failed -> "Richiesta non riuscita. Controlla lo storico prima di riprovare."
+    // Sending and waiting are shown in the conversation itself; this is only for what needs a decision
+    val pending = state.pending ?: return
+    val phase = state.delivery.takeIf { it == Delivery.Uncertain || it == Delivery.Failed } ?: return
+    val label = if (phase == Delivery.Uncertain) {
+        "Esito incerto. Reinvia solo se il server non ha ricevuto il messaggio."
+    } else {
+        "Richiesta non riuscita. Controlla lo storico prima di riprovare."
     }
-    val preview = pending?.let { it.text.ifBlank { it.files.firstOrNull()?.filename.orEmpty() } }
-        ?.takeIf(String::isNotBlank)?.take(100)
-    var review by rememberSaveable(pending?.requestId) { mutableStateOf(false) }
+    val preview = pending.text.ifBlank { pending.files.firstOrNull()?.filename.orEmpty() }.take(100)
+    var review by rememberSaveable(pending.requestId) { mutableStateOf(false) }
 
-    when (phase) {
-        Delivery.Uncertain -> ChatBanner("Invio non confermato", "Controlla") { review = true }
-        Delivery.Failed -> ChatBanner("Invio non riuscito", "Controlla") { review = true }
-        Delivery.Running -> ChatBanner(label, "Verifica", onClick = thread::refresh)
-        else -> Row(
-            Modifier
-                .padding(horizontal = 18.dp, vertical = 4.dp)
-                .semantics { liveRegion = LiveRegionMode.Polite },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            CuteThinkingDots(dotSize = 5.dp)
-            Text(
-                listOfNotNull(label, preview).joinToString(" "),
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
+    ChatBanner(if (phase == Delivery.Uncertain) "Invio non confermato" else "Invio non riuscito", "Controlla") {
+        review = true
     }
 
-    if (review && phase in setOf(Delivery.Uncertain, Delivery.Failed)) AlertDialog(
+    if (review) AlertDialog(
         onDismissRequest = { review = false },
         title = { Text("Messaggio in sospeso") },
         text = {
@@ -533,7 +503,7 @@ private fun DeliveryPanel(thread: ChatThread, state: ChatState) {
                 item { Text(label) }
                 item {
                     Text(
-                        preview.orEmpty(),
+                        preview,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
@@ -585,14 +555,13 @@ private fun LinkChoicePanel(choice: LinkChoice, thread: ChatThread, busy: Boolea
 private fun ChatComposer(thread: ChatThread, state: ChatState, onPick: () -> Unit) {
     val draft = state.draft
     val haptics = rememberToroHaptics()
-    val sendScaleState = animateFloatAsState(
-        targetValue = if (state.canSend) 1f else 0.9f,
-        animationSpec = ToroMotion.microBounce(),
-        label = "sendScale",
-    )
 
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        if (state.isImporting) LinearProgressIndicator(Modifier.fillMaxWidth())
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .animateContentSize(ToroMotion.fastTween(160))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
         if (draft.files.isNotEmpty()) LazyRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.padding(bottom = 6.dp),
@@ -614,44 +583,29 @@ private fun ChatComposer(thread: ChatThread, state: ChatState, onPick: () -> Uni
                 )
             }
         }
-        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = draft.text,
-                onValueChange = thread::edit,
-                modifier = Modifier.weight(1f).testTag("chatComposer"),
-                enabled = state.isReady,
-                maxLines = 5,
-                shape = RoundedCornerShape(24.dp),
-                leadingIcon = {
-                    IconButton(onClick = { haptics.tap(); onPick() }, enabled = !state.isImporting && state.isReady) {
-                        Icon(Icons.Rounded.AttachFile, "Allega immagini o documenti")
-                    }
-                },
-                placeholder = {
-                    Text(
-                        thread.projectSlug?.let { "Scrivi in $it" } ?: "Scrivi a Toro",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-            )
-            FilledIconButton(
-                onClick = {
-                    haptics.confirm()
-                    thread.send()
-                },
-                modifier = Modifier
-                    .padding(bottom = 3.dp)
-                    .size(50.dp)
-                    .graphicsLayer {
-                        val s = sendScaleState.value
-                        scaleX = s
-                        scaleY = s
-                    },
-                enabled = state.canSend,
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.Send, "Invia a Toro")
-            }
-        }
+        ToroComposer(
+            value = draft.text,
+            onValueChange = thread::edit,
+            placeholder = thread.projectSlug?.let { "Scrivi in $it" } ?: "Scrivi a Toro",
+            actionIcon = Icons.AutoMirrored.Rounded.Send,
+            actionLabel = "Invia a Toro",
+            actionEnabled = state.canSend,
+            onAction = {
+                haptics.confirm()
+                thread.send()
+            },
+            fieldModifier = Modifier.testTag("chatComposer"),
+            enabled = state.isReady,
+            leading = {
+                IconButton(
+                    onClick = { haptics.tap(); onPick() },
+                    enabled = !state.isImporting && state.isReady,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    if (state.isImporting) CuteThinkingDots(dotSize = 4.dp)
+                    else Icon(Icons.Rounded.AttachFile, "Allega immagini o documenti")
+                }
+            },
+        )
     }
 }

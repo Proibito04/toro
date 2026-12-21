@@ -9,7 +9,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import org.json.JSONArray
 import org.json.JSONObject
 
 private val shortTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ITALY)
@@ -822,6 +821,9 @@ data class BriefingSnapshot(
     val emails: List<EmailItem> = emptyList(),
     val sessions: List<CodexSessionSummary> = emptyList(),
 ) {
+    val hasContent: Boolean
+        get() = topReminders.isNotEmpty() || goals.isNotEmpty() || emails.isNotEmpty() || sessions.isNotEmpty()
+
     companion object {
         fun read(o: JSONObject): BriefingSnapshot {
             val rems = o.optJSONArray("reminders")?.rows().orEmpty()

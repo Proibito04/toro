@@ -1,106 +1,95 @@
 package it.toro.app.core.ui
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import it.toro.app.R
+import it.toro.app.core.theme.Bosco
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.theme.rememberReducedMotion
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlinx.coroutines.delay
 
 /**
- * Edoardo Balzano geometric Portico brand emblem, optionally with a subtle alive breathing glow.
+ * The eb monogram from the brand kit. It is always one piece, in its own proportions (1.51 x H),
+ * and it never moves: progress is shown next to it, not on it.
  */
 @Composable
-fun PorticoMark(
+fun EbMark(
     modifier: Modifier = Modifier,
-    size: Dp = 24.dp,
-    tint: Color = MaterialTheme.colorScheme.primary,
-    alive: Boolean = false,
+    height: Dp = 22.dp,
+    tint: Color = ToroThemeTokens.colors.mark,
 ) {
-    val reduced = rememberReducedMotion()
-    val scaleState: State<Float>? = if (alive && !reduced) {
-        val transition = rememberInfiniteTransition(label = "porticoPulse")
-        transition.animateFloat(
-            initialValue = 0.96f,
-            targetValue = 1.05f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(1400, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "porticoScale",
-        )
-    } else null
-
     Icon(
-        painter = painterResource(R.drawable.ic_toro_portico),
+        painter = painterResource(R.drawable.ic_eb_mark),
         contentDescription = null,
         tint = tint,
-        modifier = modifier
-            .size(size)
-            .graphicsLayer {
-                val s = scaleState?.value ?: 1f
-                scaleX = s
-                scaleY = s
-            },
+        modifier = modifier.size(width = height * MARK_RATIO, height = height),
     )
 }
 
-/**
- * Cute Telegram-style 3-dot wave indicator when Toro is thinking or Codex is running.
- */
+private const val MARK_RATIO = 1.507f
+
+/** The short Ottone rule the brand kit places under a title */
+@Composable
+fun Filetto(modifier: Modifier = Modifier) {
+    Box(modifier.size(width = 28.dp, height = 1.5.dp).background(ToroThemeTokens.colors.filetto))
+}
+
+/** Three dots that fade in turn while Toro or Codex works. They stay in place. */
 @Composable
 fun CuteThinkingDots(
     modifier: Modifier = Modifier,
@@ -132,7 +121,6 @@ fun CuteThinkingDots(
                     .size(dotSize)
                     .graphicsLayer {
                         val offset = if (phaseState == null) 0f else sin(phaseState.value - idx * 0.9f).coerceAtLeast(-0.3f)
-                        translationY = (-offset * 3.5f).dp.toPx()
                         alpha = 0.45f + 0.55f * ((offset + 0.3f) / 1.3f).coerceIn(0f, 1f)
                     }
                     .clip(CircleShape)
@@ -195,9 +183,6 @@ fun LivePulseDot(
     }
 }
 
-/**
- * Cute spring-animated check circle with subtle celebratory ring pop (Telegram-feel).
- */
 @Composable
 fun AnimatedCheckCircle(
     checked: Boolean,
@@ -208,21 +193,15 @@ fun AnimatedCheckCircle(
     modifier: Modifier = Modifier,
 ) {
     val haptics = rememberToroHaptics()
-    val reduced = rememberReducedMotion()
-    val scaleState = animateFloatAsState(
-        targetValue = if (checked) 1.06f else 1f,
-        animationSpec = if (reduced) ToroMotion.fastTween(1) else ToroMotion.microBounce(),
-        label = "checkScale",
-    )
     val fillColor by animateColorAsState(
         targetValue = if (checked) accentColor else Color.Transparent,
-        animationSpec = ToroMotion.fastTween(180),
+        animationSpec = ToroMotion.fastTween(80),
         label = "checkFill",
     )
-    val borderColor by animateColorAsState(
-        targetValue = if (checked) accentColor else MaterialTheme.colorScheme.outline,
-        animationSpec = ToroMotion.fastTween(180),
-        label = "checkBorder",
+    val checkAlpha = animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
+        animationSpec = ToroMotion.fastTween(80),
+        label = "checkMark",
     )
 
     Box(
@@ -242,74 +221,41 @@ fun AnimatedCheckCircle(
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier
-                .size(24.dp)
-                .graphicsLayer {
-                    val s = scaleState.value
-                    scaleX = s
-                    scaleY = s
-                },
+            modifier = Modifier.size(24.dp),
             shape = CircleShape,
             color = fillColor,
-            border = BorderStroke(1.8.dp, borderColor),
+            border = BorderStroke(1.6.dp, if (checked) accentColor else MaterialTheme.colorScheme.outline),
         ) {
             Box(contentAlignment = Alignment.Center) {
-                AnimatedVisibility(
-                    visible = checked,
-                    enter = scaleIn(ToroMotion.microBounce()) + fadeIn(ToroMotion.fastTween(120)),
-                    exit = scaleOut(ToroMotion.fastTween(100)) + fadeOut(ToroMotion.fastTween(100)),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(15.dp).graphicsLayer { alpha = checkAlpha.value },
+                )
             }
         }
     }
 }
 
-/**
- * Editorial tactile card using Bosco/Carta surfaces with delicate press-scale spring.
- */
+/** Flat card on Bosco or Carta with a hairline border. Pressing it ripples; it never changes size. */
 @Composable
 fun ToroCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     containerColor: Color = ToroThemeTokens.colors.cardSurface,
     borderColor: Color = ToroThemeTokens.colors.subtleBorder,
-    shape: RoundedCornerShape = RoundedCornerShape(22.dp),
+    shape: RoundedCornerShape = RoundedCornerShape(16.dp),
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val reduced = rememberReducedMotion()
-    val scaleState = animateFloatAsState(
-        targetValue = if (pressed && onClick != null && !reduced) 0.985f else 1f,
-        animationSpec = ToroMotion.snappySpring(),
-        label = "cardScale",
-    )
-    val cardModifier = modifier
-        .graphicsLayer {
-            val s = scaleState.value
-            scaleX = s
-            scaleY = s
-        }
-        .then(
-            if (onClick != null) {
-                Modifier.clip(shape).clickable(interactionSource = interaction, indication = ripple(), onClick = onClick)
-            } else Modifier
-        )
-
     Surface(
-        modifier = cardModifier,
+        modifier = modifier.then(
+            if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick) else Modifier
+        ),
         shape = shape,
         color = containerColor,
         border = BorderStroke(1.dp, borderColor),
-        tonalElevation = 0.dp,
     ) {
         Column(Modifier.padding(contentPadding), content = content)
     }
@@ -320,25 +266,33 @@ fun ChannelBadge(
     channel: String,
     modifier: Modifier = Modifier,
 ) {
-    val ext = ToroThemeTokens.colors
     val norm = channel.lowercase()
-    val (label, tint) = when {
-        "whatsapp" in norm -> "WhatsApp" to ext.whatsapp
-        "telegram" in norm -> "Telegram" to ext.telegram
-        "email" in norm || "mail" in norm -> "Email" to ext.email
-        "codex" in norm -> "Codex" to ext.codex
-        else -> channel.replaceFirstChar { it.uppercase() } to MaterialTheme.colorScheme.primary
+    val label = when {
+        "whatsapp" in norm -> "WhatsApp"
+        "telegram" in norm -> "Telegram"
+        "email" in norm || "mail" in norm -> "Email"
+        "codex" in norm -> "Codex"
+        else -> channel.replaceFirstChar { it.uppercase() }
     }
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(8.dp),
-        color = tint.copy(alpha = 0.13f),
-    ) {
+    ToroTag(label, modifier)
+}
+
+/** Small label on a quiet fill. Pass [mono] for slugs and ids. */
+@Composable
+fun ToroTag(
+    label: String,
+    modifier: Modifier = Modifier,
+    mono: Boolean = false,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    Surface(modifier = modifier, shape = RoundedCornerShape(6.dp), color = containerColor) {
         Text(
             text = label,
-            style = ToroMonoLabel,
-            color = tint,
+            style = if (mono) ToroMonoLabel else MaterialTheme.typography.labelMedium,
+            color = contentColor,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
@@ -350,25 +304,13 @@ fun PriorityPill(
     urgent: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val ext = ToroThemeTokens.colors
-    val bg = if (urgent) ext.brassContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-    val fg = if (urgent) ext.onBrassContainer else MaterialTheme.colorScheme.onSurfaceVariant
-    Surface(
+    val scheme = MaterialTheme.colorScheme
+    ToroTag(
+        label = label,
         modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = bg,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            if (urgent) {
-                Box(Modifier.size(6.dp).clip(CircleShape).background(ext.brass))
-            }
-            Text(label, style = ToroMonoLabel, color = fg, maxLines = 1)
-        }
-    }
+        containerColor = if (urgent) scheme.primary else scheme.surfaceContainerHigh,
+        contentColor = if (urgent) scheme.onPrimary else scheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -390,62 +332,321 @@ fun ToroSectionHeader(
         )
         if (count != null && count > 0) {
             Spacer(Modifier.width(8.dp))
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-            ) {
-                Text(
-                    text = count.toString(),
-                    style = ToroMonoLabel,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                )
-            }
+            Text(count.toString(), style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.weight(1f))
         trailing?.invoke()
     }
 }
 
+/**
+ * Header shared by the main screens. Every line has a fixed height, so the title sits at the same
+ * point in each tab, and the offline notice replaces the caption instead of pushing the page down.
+ */
 @Composable
-fun OfflineNoticePill(
-    message: String,
+fun ToroScreenHeader(
+    title: String,
+    caption: String,
+    offline: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    titleTrailing: (@Composable RowScope.() -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    Column(
+        modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 10.dp)
+    ) {
+        Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+            EbMark()
+            SyncCaption(caption, offline, onRetry, Modifier.weight(1f).padding(start = 12.dp, end = 8.dp))
+            actions()
+        }
+        Row(
+            Modifier.padding(top = 4.dp).heightIn(min = 44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                title,
+                style = MaterialTheme.typography.displaySmall,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.semantics { heading() },
+            )
+            titleTrailing?.invoke(this)
+        }
+    }
+}
+
+/** One line that reads [caption], or "Offline" with a retry while the last sync failed */
+@Composable
+fun SyncCaption(
+    caption: String,
+    offline: Boolean,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, ToroThemeTokens.colors.subtleBorder),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                Icons.Rounded.CloudOff,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                message,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            TextButton(onClick = onRetry) {
-                Icon(Icons.Rounded.Refresh, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Riprova")
+    Crossfade(offline, modifier, animationSpec = ToroMotion.fastTween(200), label = "syncCaption") { isOffline ->
+        if (isOffline) {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClickLabel = "Riprova", role = Role.Button, onClick = onRetry)
+                    .heightIn(min = 40.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Rounded.CloudOff, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    "Offline",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                Text(
+                    "Riprova",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    textDecoration = TextDecoration.Underline,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            Box(Modifier.heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {
+                Text(
+                    caption,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
 }
+
+/** Top row of a page opened from another one, with a progress line that never pushes the content */
+@Composable
+fun ToroBackHeader(
+    title: String,
+    onBack: () -> Unit,
+    working: Boolean,
+    modifier: Modifier = Modifier,
+    subtitle: (@Composable () -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    Column(modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).heightIn(min = 52.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro")
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+                subtitle?.invoke()
+            }
+            actions()
+        }
+        ToroProgressLine(working)
+    }
+}
+
+/** Heading inside a page or card */
+@Composable
+fun ToroCaption(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    Text(text, modifier, style = MaterialTheme.typography.labelMedium, color = color)
+}
+
+/** Reveals [content] only when waiting takes long enough to notice, so quick loads never flash */
+@Composable
+fun AfterDelay(delayMs: Long = 250, content: @Composable () -> Unit) {
+    var due by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(delayMs)
+        due = true
+    }
+    if (due) content()
+}
+
+/** Activity line that always keeps its 2dp, so the content below stays where it is */
+@Composable
+fun ToroProgressLine(active: Boolean, modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth().height(2.dp)) {
+        if (active) AfterDelay {
+            LinearProgressIndicator(
+                Modifier.fillMaxSize(),
+                color = ToroThemeTokens.colors.accent,
+                trackColor = Color.Transparent,
+                gapSize = 0.dp,
+            )
+        }
+    }
+}
+
+/** Still placeholders for the very first load, when there is no local copy yet */
+@Composable
+fun ToroSkeleton(rows: Int = 4, rowHeight: Dp = 104.dp, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        AfterDelay {
+            repeat(rows) { index ->
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(rowHeight)
+                        .graphicsLayer { alpha = 1f - index * (0.7f / rows) }
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ToroThemeTokens.colors.cardSurface)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Pull to refresh that spins only when the user pulled. Live updates and tab changes also set
+ * [isLoading], and they refresh in silence.
+ */
+@Composable
+fun ToroPullToRefresh(
+    isLoading: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val haptics = rememberToroHaptics()
+    var pulled by remember { mutableStateOf(false) }
+    LaunchedEffect(pulled, isLoading) {
+        if (pulled && !isLoading) {
+            delay(350)
+            pulled = false
+        }
+    }
+    val state = rememberPullToRefreshState()
+    PullToRefreshBox(
+        isRefreshing = pulled,
+        onRefresh = {
+            haptics.tick()
+            pulled = true
+            onRefresh()
+        },
+        modifier = modifier,
+        state = state,
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = state,
+                isRefreshing = pulled,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding(),
+            )
+        },
+        content = content,
+    )
+}
+
+/**
+ * Text field and round button used wherever Edoardo writes to Toro. It looks the same while a
+ * message is on its way, so the keyboard stays open and nothing around it shifts.
+ */
+@Composable
+fun ToroComposer(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    actionIcon: ImageVector,
+    actionLabel: String,
+    actionEnabled: Boolean,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+    fieldModifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    working: Boolean = false,
+    maxLines: Int = 5,
+    leading: (@Composable () -> Unit)? = null,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(modifier, verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = ToroThemeTokens.colors.cardSurface,
+            border = BorderStroke(1.dp, scheme.outline.copy(alpha = 0.7f)),
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(
+                Modifier.heightIn(min = 52.dp).padding(start = if (leading == null) 18.dp else 4.dp, end = 16.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                if (leading != null) Box(Modifier.padding(bottom = 2.dp)) { leading() }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    enabled = enabled,
+                    maxLines = maxLines,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
+                    cursorBrush = SolidColor(scheme.primary),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    modifier = fieldModifier.weight(1f).semantics { contentDescription = placeholder },
+                    decorationBox = { field ->
+                        Box(Modifier.padding(vertical = 13.dp), contentAlignment = Alignment.CenterStart) {
+                            if (value.isEmpty()) {
+                                Text(
+                                    placeholder,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            field()
+                        }
+                    },
+                )
+            }
+        }
+        val active = actionEnabled || working
+        FilledIconButton(
+            onClick = onAction,
+            enabled = active,
+            modifier = Modifier.size(52.dp),
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = scheme.primary,
+                contentColor = scheme.onPrimary,
+                disabledContainerColor = scheme.surfaceContainerHigh,
+                disabledContentColor = scheme.onSurfaceVariant.copy(alpha = 0.6f),
+            ),
+        ) {
+            if (working) CuteThinkingDots(color = scheme.onPrimary, dotSize = 5.dp)
+            else Icon(actionIcon, actionLabel)
+        }
+    }
+}
+
+/**
+ * Room for the bottom bar or the keyboard, whichever is taller. A page keeps its bottom edge until
+ * the keyboard rises above the bar, so opening it moves things once and in one direction.
+ */
+@Composable
+fun Modifier.dockOrKeyboardPadding(bottomInset: Dp): Modifier = windowInsetsPadding(
+    WindowInsets(bottom = bottomInset)
+        .union(WindowInsets.navigationBars)
+        .union(WindowInsets.ime)
+        .only(WindowInsetsSides.Bottom)
+)
 
 @Composable
 fun ToroEmptyState(
@@ -461,24 +662,13 @@ fun ToroEmptyState(
         horizontalAlignment = Alignment.Start,
     ) {
         if (icon != null) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-            ) {
-                Icon(
-                    icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(12.dp).size(24.dp),
-                )
-            }
-            Spacer(Modifier.height(14.dp))
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
         } else {
-            PorticoMark(size = 28.dp, tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.height(14.dp))
+            EbMark(height = 26.dp)
         }
+        Spacer(Modifier.height(16.dp))
         Text(title, style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
-        Spacer(Modifier.height(6.dp))
+        Filetto(Modifier.padding(vertical = 12.dp))
         Text(
             subtitle,
             style = MaterialTheme.typography.bodyMedium,
@@ -501,130 +691,77 @@ data class DockTab(
     val badgeUrgent: Boolean = false,
 )
 
+/** Height of [ToroDock] without the system navigation bar */
+val DockHeight = 66.dp
+
 /**
- * Floating Telegram-alive bottom pill navigation bar designed for Galaxy S24 Ultra one-handed reach.
- * Animated spring highlight pill + playful icon bounce + crisp haptic ticks + 48dp+ touch targets.
+ * Bottom navigation. It stays put, also behind the keyboard: only the highlight fades between tabs.
  */
 @Composable
-fun FloatingDockNavBar(
+fun ToroDock(
     tabs: List<DockTab>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val ext = ToroThemeTokens.colors
-    val bgCanvas = MaterialTheme.colorScheme.background
+    val scheme = MaterialTheme.colorScheme
     val haptics = rememberToroHaptics()
-    val reduced = rememberReducedMotion()
 
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    0.0f to Color.Transparent,
-                    0.28f to bgCanvas.copy(alpha = 0.96f),
-                    0.65f to bgCanvas,
-                    1.0f to bgCanvas,
+    Column(modifier.fillMaxWidth().background(scheme.background)) {
+        HorizontalDivider(color = ToroThemeTokens.colors.subtleBorder)
+        Row(Modifier.fillMaxWidth().navigationBarsPadding().height(DockHeight - 1.dp)) {
+            tabs.forEachIndexed { index, tab ->
+                val selected = index == selectedIndex
+                val highlight by animateColorAsState(
+                    targetValue = if (selected) scheme.primaryContainer else scheme.primaryContainer.copy(alpha = 0f),
+                    animationSpec = ToroMotion.fastTween(140),
+                    label = "dockHighlight",
                 )
-            )
-            .navigationBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 6.dp),
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
-            color = ext.dockSurface,
-            border = BorderStroke(
-                1.dp,
-                if (ext.isDark) ext.subtleBorder else Color.White.copy(alpha = 0.08f)
-            ),
-            shadowElevation = 10.dp,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                tabs.forEachIndexed { index, tab ->
-                    val selected = index == selectedIndex
-                    val bg by animateColorAsState(
-                        targetValue = if (selected) ext.dockIndicator else Color.Transparent,
-                        animationSpec = if (reduced) ToroMotion.fastTween(1) else ToroMotion.snappySpring(),
-                        label = "dockBg",
-                    )
-                    val iconScaleState = animateFloatAsState(
-                        targetValue = if (selected) 1.12f else 1f,
-                        animationSpec = if (reduced) ToroMotion.fastTween(1) else ToroMotion.microBounce(),
-                        label = "dockIcon",
-                    )
-                    val contentColor by animateColorAsState(
-                        targetValue = if (selected) Color(0xFFF3F0E8) else Color(0xFFA7BFB2),
-                        animationSpec = ToroMotion.fastTween(160),
-                        label = "dockFg",
-                    )
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 52.dp)
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(bg)
-                            .clickable(role = Role.Tab) {
+                val content by animateColorAsState(
+                    targetValue = if (selected) scheme.onBackground else scheme.onSurfaceVariant,
+                    animationSpec = ToroMotion.fastTween(140),
+                    label = "dockContent",
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .selectable(
+                            selected = selected,
+                            interactionSource = null,
+                            indication = null,
+                            role = Role.Tab,
+                            onClick = {
                                 if (!selected) haptics.tick()
                                 onSelect(index)
-                            }
-                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                            },
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Box(
+                        Modifier.size(width = 60.dp, height = 32.dp).background(highlight, CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.TopEnd) {
-                                Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = tab.label,
-                                    tint = contentColor,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .graphicsLayer {
-                                            val s = iconScaleState.value
-                                            scaleX = s
-                                            scaleY = s
-                                        },
-                                )
-                                if (tab.badgeCount > 0) {
-                                    val badgeColor = if (tab.badgeUrgent) ext.brass else Color(0xFFB6D4BC)
-                                    val badgeFg = Color(0xFF062F24)
-                                    Box(
-                                        modifier = Modifier
-                                            .offset(x = 9.dp, y = (-5).dp)
-                                            .defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
-                                            .clip(CircleShape)
-                                            .background(badgeColor)
-                                            .padding(horizontal = 4.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                                            style = ToroMonoLabel.copy(fontWeight = FontWeight.Bold),
-                                            color = badgeFg,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
+                        Icon(tab.icon, contentDescription = null, tint = content, modifier = Modifier.size(23.dp))
+                        if (tab.badgeCount > 0) {
                             Text(
-                                text = tab.label,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                                ),
-                                color = contentColor,
+                                text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                                style = ToroMonoLabel.copy(fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
+                                color = if (tab.badgeUrgent) scheme.onPrimary else Bosco,
+                                textAlign = TextAlign.Center,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .clip(CircleShape)
+                                    .background(if (tab.badgeUrgent) scheme.primary else scheme.outline)
+                                    .widthIn(min = 18.dp)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
                             )
                         }
                     }
+                    Spacer(Modifier.height(3.dp))
+                    Text(tab.label, style = MaterialTheme.typography.labelSmall, color = content, maxLines = 1)
                 }
             }
         }
@@ -639,15 +776,15 @@ fun StatusBarScrim(modifier: Modifier = Modifier) {
             modifier = Modifier
                 .fillMaxWidth()
                 .windowInsetsTopHeight(WindowInsets.statusBars)
-                .background(bg.copy(alpha = 0.98f))
+                .background(bg)
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(10.dp)
+                .height(6.dp)
                 .background(
                     Brush.verticalGradient(
-                        0.0f to bg.copy(alpha = 0.95f),
+                        0.0f to bg,
                         1.0f to Color.Transparent,
                     )
                 )

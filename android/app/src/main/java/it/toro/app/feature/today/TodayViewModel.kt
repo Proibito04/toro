@@ -25,7 +25,10 @@ import org.json.JSONObject
 
 @Immutable
 data class TodayUiState(
+    /** The local copy has been read: there is something definitive to draw, even if it is empty */
     val isReady: Boolean = false,
+    /** Decisions and alerts are known, from the local copy or the server */
+    val hasLoaded: Boolean = false,
     val isLoading: Boolean = false,
     val isOffline: Boolean = false,
     val isWorking: Boolean = false,
@@ -64,8 +67,9 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     private fun restoreCache() {
         viewModelScope.launch {
             val cached = withContext(Dispatchers.IO) {
+                val rawDec = runCatching { api.read("cache-today-decisions") }.getOrNull().orEmpty()
                 val dec = runCatching {
-                    JSONArray(api.read("cache-today-decisions").orEmpty()).rows().map(DecisionItem::read)
+                    JSONArray(rawDec).rows().map(DecisionItem::read)
                 }.getOrDefault(emptyList())
                 val alt = runCatching {
                     AlertsSnapshot.read(JSONObject(api.read("cache-today-alerts").orEmpty()))
@@ -73,16 +77,17 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
                 val brf = runCatching {
                     BriefingSnapshot.read(JSONObject(api.read("cache-today-briefing").orEmpty()))
                 }.getOrDefault(BriefingSnapshot())
-                Triple(dec, alt, brf)
+                TodayUiState(
+                    isReady = true, hasLoaded = rawDec.isNotEmpty(), decisions = dec, alerts = alt, briefing = brf,
+                )
             }
-            val hasCached = cached.first.isNotEmpty() || cached.second.waiting.isNotEmpty() ||
-                cached.third.goals.isNotEmpty() || cached.third.emails.isNotEmpty()
+            // "Offline" is only shown once a request really fails, not while the first one is on its way
             _state.value = _state.value.copy(
                 isReady = true,
-                decisions = cached.first,
-                alerts = cached.second,
-                briefing = cached.third,
-                isOffline = hasCached,
+                hasLoaded = cached.hasLoaded,
+                decisions = cached.decisions,
+                alerts = cached.alerts,
+                briefing = cached.briefing,
             )
             refresh()
         }
@@ -152,6 +157,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
 
             _state.value = _state.value.copy(
                 isReady = true,
+                hasLoaded = _state.value.hasLoaded || fresh,
                 isLoading = false,
                 isOffline = false,
                 decisions = decisions,

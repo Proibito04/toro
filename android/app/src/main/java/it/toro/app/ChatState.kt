@@ -123,9 +123,13 @@ internal enum class Delivery { Sending, Verifying, Running, Uncertain, Failed }
 
 internal data class ChatState(
     val isReady: Boolean = false,
+    /** The history is known, from the local copy or the server, even when it is empty */
+    val hasLoaded: Boolean = false,
     val window: ChatWindow = ChatWindow(),
     val draft: ChatDraft = ChatDraft(),
     val pending: ChatDraft? = null,
+    /** Delivered, but not in [window] yet: stays on screen until the history that contains it arrives */
+    val delivered: ChatDraft? = null,
     val delivery: Delivery = Delivery.Verifying,
     val isOffline: Boolean = false,
     val isLoading: Boolean = false,
@@ -138,4 +142,10 @@ internal data class ChatState(
 ) {
     val canSend get() = isReady && !isImporting && !isWorking && !isBusy &&
         draft.hasContent && pending == null
+
+    /** Toro is working on an answer, as far as the phone knows */
+    val isThinking get() = isBusy || pending != null && delivery != Delivery.Uncertain && delivery != Delivery.Failed
+
+    /** Own message to draw below the history while the server has not returned it */
+    val outgoing get() = (pending ?: delivered)?.takeIf { sent -> window.messages.none { it.requestId == sent.requestId } }
 }

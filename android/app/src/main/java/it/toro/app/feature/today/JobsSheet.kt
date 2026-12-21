@@ -40,7 +40,7 @@ fun JobsSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.background,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
     ) {
         ToroSheetStatusBarSync()
         Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
@@ -48,7 +48,7 @@ fun JobsSheet(
                 Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Attività e Job", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+                Text("Attività", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
                 IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, "Aggiorna") }
                 IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "Chiudi") }
             }
@@ -61,7 +61,7 @@ fun JobsSheet(
                 if (jobs.active.isEmpty() && jobs.pendingTriageWindows.isEmpty()) {
                     item {
                         ToroEmptyState(
-                            title = "Nessun job attivo",
+                            title = "Nessuna attività in corso",
                             subtitle = "Quando Toro elabora una richiesta, esegue Codex o sincronizza le email lo vedrai qui in tempo reale.",
                             icon = Icons.Rounded.CheckCircleOutline,
                         )
@@ -69,11 +69,11 @@ fun JobsSheet(
                 }
 
                 if (jobs.active.isNotEmpty()) {
-                    item { Text("IN ESECUZIONE (${jobs.active.size})", style = ToroMonoLabel, color = ext.brass) }
+                    item { ToroCaption("In corso (${jobs.active.size})") }
                     items(jobs.active, key = { it.id }) { job ->
-                        ToroCard(borderColor = ext.brass.copy(alpha = 0.55f)) {
+                        ToroCard(borderColor = ext.filetto) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                CuteThinkingDots(color = ext.brass)
+                                CuteThinkingDots(color = ext.accent)
                                 Column(Modifier.weight(1f)) {
                                     Text(job.title, style = MaterialTheme.typography.titleSmall)
                                     Text(
@@ -108,7 +108,7 @@ fun JobsSheet(
                                             tint = when (step.status) {
                                                 "done" -> ext.success
                                                 "failed" -> MaterialTheme.colorScheme.error
-                                                else -> ext.brass
+                                                else -> ext.accent
                                             },
                                             modifier = Modifier.size(15.dp),
                                         )
@@ -130,7 +130,7 @@ fun JobsSheet(
                 }
 
                 if (jobs.pendingTriageWindows.isNotEmpty()) {
-                    item { Text("FINESTRE TRIAGE IN ATTESA", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary) }
+                    item { ToroCaption("Triage in attesa") }
                     items(jobs.pendingTriageWindows) { win ->
                         ToroCard(contentPadding = PaddingValues(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -149,7 +149,7 @@ fun JobsSheet(
                 }
 
                 if (jobs.recent.isNotEmpty()) {
-                    item { Text("RECENTI", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    item { ToroCaption("Recenti") }
                     items(jobs.recent, key = { "rec-${it.id}" }) { job ->
                         ToroCard(contentPadding = PaddingValues(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

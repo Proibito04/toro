@@ -1,6 +1,8 @@
 package it.toro.app.feature.onboarding
 
+import android.app.Activity
 import android.os.Build
+import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -17,29 +19,28 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import it.toro.app.BuildConfig
 import it.toro.app.ToroApi
 import it.toro.app.UntrustedCertInfo
 import it.toro.app.UntrustedCertificateException
+import it.toro.app.core.theme.Bianco
 import it.toro.app.core.theme.Bosco
-import it.toro.app.core.theme.BoscoDeep
 import it.toro.app.core.theme.Carta
-import it.toro.app.core.theme.OttoneBright
 import it.toro.app.core.theme.Salvia
 import it.toro.app.core.theme.ToroMonoBody
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.CuteThinkingDots
-import it.toro.app.core.ui.PorticoMark
+import it.toro.app.core.ui.EbMark
+import it.toro.app.core.ui.Filetto
 import it.toro.app.core.ui.rememberToroHaptics
 import kotlinx.coroutines.launch
 
@@ -61,6 +62,12 @@ fun ConnectScreen(
     var testing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var untrustedCert by remember { mutableStateOf<UntrustedCertInfo?>(null) }
+
+    // White status bar icons over the Bosco header, whatever the theme
+    val view = LocalView.current
+    val dark = ToroThemeTokens.colors.isDark
+    LaunchedEffect(dark) { statusBarIcons(view, light = true) }
+    DisposableEffect(dark) { onDispose { statusBarIcons(view, light = dark) } }
 
     fun connect() {
         if (testing || url.isBlank()) return
@@ -91,62 +98,23 @@ fun ConnectScreen(
             .imePadding()
             .verticalScroll(rememberScrollState()),
     ) {
-        // Architectural Bosco hero band (top context area for tall S24 Ultra display)
-        Box(
+        // The same Bosco as the splash, so the first launch reads as one screen
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(bottomStart = 32.dp, bottomEnd = 32.dp))
-                .background(
-                    Brush.verticalGradient(
-                        listOf(BoscoDeep, Bosco)
-                    )
-                )
+                .background(Bosco)
                 .statusBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 32.dp),
+                .padding(start = 24.dp, end = 24.dp, top = 36.dp, bottom = 32.dp),
         ) {
-            Column {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color.White.copy(alpha = 0.08f),
-                        border = BorderStroke(1.dp, Salvia.copy(alpha = 0.25f)),
-                    ) {
-                        PorticoMark(
-                            size = 30.dp,
-                            tint = Carta,
-                            alive = testing,
-                            modifier = Modifier.padding(11.dp),
-                        )
-                    }
-                    Column {
-                        Text(
-                            "TORO",
-                            style = ToroMonoLabel,
-                            color = OttoneBright,
-                        )
-                        Text(
-                            "Assistente personale",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Salvia,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(28.dp))
-                Text(
-                    "Decisioni, chat, progetti e promemoria in un solo posto.",
-                    style = MaterialTheme.typography.displaySmall,
-                    color = Carta,
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    "Collega la tua istanza privata di Toro. Le credenziali restano protette nel Keystore del dispositivo.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Salvia.copy(alpha = 0.85f),
-                )
-            }
+            EbMark(height = 34.dp, tint = Bianco)
+            Spacer(Modifier.height(36.dp))
+            Text("Collega Toro", style = MaterialTheme.typography.displaySmall, color = Carta)
+            Filetto(Modifier.padding(vertical = 16.dp))
+            Text(
+                "Decisioni, chat, progetti e promemoria della tua istanza privata. Le credenziali restano protette nel Keystore del telefono.",
+                style = MaterialTheme.typography.bodyLarge,
+                color = Salvia,
+            )
         }
 
         // Thumb-friendly form area
@@ -164,7 +132,7 @@ fun ConnectScreen(
                 placeholder = { Text("https://toro.tailnet.ts.net o http://192.168.1.10:3456") },
                 singleLine = true,
                 enabled = !testing,
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(14.dp),
                 leadingIcon = { Icon(Icons.Rounded.Dns, null) },
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Uri,
@@ -180,7 +148,7 @@ fun ConnectScreen(
                 placeholder = { Text("Token Bearer dal file .env") },
                 singleLine = true,
                 enabled = !testing,
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(14.dp),
                 leadingIcon = { Icon(Icons.Rounded.Key, null) },
                 trailingIcon = {
                     IconButton(onClick = { showToken = !showToken }) {
@@ -222,7 +190,7 @@ fun ConnectScreen(
 
             AnimatedVisibility(visible = error != null) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -246,7 +214,7 @@ fun ConnectScreen(
             }
 
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 border = BorderStroke(1.dp, ToroThemeTokens.colors.subtleBorder),
                 modifier = Modifier.fillMaxWidth(),
@@ -275,7 +243,7 @@ fun ConnectScreen(
             Button(
                 onClick = ::connect,
                 enabled = !testing && url.isNotBlank(),
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 56.dp)
@@ -286,9 +254,7 @@ fun ConnectScreen(
                     Spacer(Modifier.width(10.dp))
                     Text("Verifica connessione…")
                 } else {
-                    Icon(Icons.Rounded.Bolt, null, Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Collega Toro", style = MaterialTheme.typography.labelLarge)
+                    Text("Collega", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
@@ -348,6 +314,11 @@ fun ConnectScreen(
             },
         )
     }
+}
+
+private fun statusBarIcons(view: View, light: Boolean) {
+    val window = (view.context as? Activity)?.window ?: return
+    WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !light
 }
 
 private fun isProbablyEmulator(): Boolean =

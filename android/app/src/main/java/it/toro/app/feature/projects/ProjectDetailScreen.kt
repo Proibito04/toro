@@ -7,7 +7,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
@@ -53,29 +52,25 @@ fun ProjectDetailScreen(
     var showLinkDialog by rememberSaveable { mutableStateOf(false) }
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
 
-    Column(modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    Column(modifier.fillMaxSize().statusBarsPadding()) {
+        ToroBackHeader(
+            title = detail?.name ?: slug,
+            onBack = onBack,
+            working = detail == null || isWorking,
+            subtitle = { Text(slug, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant) },
         ) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Column(Modifier.weight(1f)) {
-                Text(detail?.name ?: slug, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(slug, style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
-            }
-            IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, "Aggiorna") }
-            IconButton(onClick = { confirmRemove = true }) {
+            IconButton(onClick = onRefresh, modifier = Modifier.size(48.dp)) { Icon(Icons.Rounded.Refresh, "Aggiorna") }
+            IconButton(onClick = { confirmRemove = true }, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Rounded.DeleteOutline, "Rimuovi progetto")
             }
         }
 
-        if (detail == null || isWorking) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        }
-
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
+            contentPadding = PaddingValues(
+                start = 16.dp, end = 16.dp, top = 8.dp,
+                bottom = 24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+            ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // Quick actions row (Chat, Reminders, Start Codex)
@@ -85,7 +80,7 @@ fun ProjectDetailScreen(
                         onClick = { haptics.tap(); onOpenChat() },
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Chat, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
@@ -95,17 +90,17 @@ fun ProjectDetailScreen(
                         onClick = { haptics.tap(); onOpenReminders() },
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Rounded.TaskAlt, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("TODO", maxLines = 1, softWrap = false)
+                        Text("Attività", maxLines = 1, softWrap = false)
                     }
                     FilledTonalButton(
                         onClick = { haptics.tap(); showCodexDialog = true },
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Rounded.Terminal, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
@@ -113,6 +108,8 @@ fun ProjectDetailScreen(
                     }
                 }
             }
+
+            if (detail == null) item(key = "firstLoad") { ToroSkeleton(rowHeight = 132.dp) }
 
             // Git & Repository Card
             detail?.let { d ->
@@ -154,7 +151,7 @@ fun ProjectDetailScreen(
                         }
                         if (!d.git?.log.isNullOrBlank()) {
                             Spacer(Modifier.height(8.dp))
-                            Text("Ultimi commit", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            ToroCaption("Ultimi commit")
                             Spacer(Modifier.height(4.dp))
                             Text(d.git!!.log, style = ToroMonoBody, maxLines = 4, overflow = TextOverflow.Ellipsis)
                         }
@@ -204,7 +201,7 @@ fun ProjectDetailScreen(
                                     Spacer(Modifier.height(4.dp))
                                     Text(
                                         if (link.autoTriage) "Auto-triage attivo" else "Solo contesto",
-                                        style = ToroMonoLabel,
+                                        style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
@@ -323,7 +320,7 @@ private fun LinkChatPickerDialog(
                                     Text(chat.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
                                         if (chat.source == "whatsapp") "WhatsApp" else "Telegram",
-                                        style = ToroMonoLabel,
+                                        style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }

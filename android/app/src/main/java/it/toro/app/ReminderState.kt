@@ -132,7 +132,12 @@ internal data class ReminderState(
     val isLoading: Boolean = false,
     val isOffline: Boolean = false,
     val isReady: Boolean = false,
+    /** The list for [filter] is known, from the local copy or the server, even when it is empty */
+    val hasLoaded: Boolean = false,
     val isWorking: Boolean = false,
+    val isAdding: Boolean = false,
+    /** Ticked by the user and on their way to the server */
+    val toggling: Set<String> = emptySet(),
     val notice: ReminderNotice? = null,
     val draft: ReminderDraft = ReminderDraft(),
     val detail: Reminder? = null,

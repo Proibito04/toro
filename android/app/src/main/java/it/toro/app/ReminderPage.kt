@@ -1,5 +1,11 @@
 package it.toro.app
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -24,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import it.toro.app.core.theme.ToroMonoLabel
+import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.widget.ToroRemindersWidget
@@ -48,7 +55,13 @@ fun ReminderPage(
         model.refresh()
         model.changes.collect { onUpdate() }
     }
-    LaunchedEffect(filter.category, filter.projectSlug, filter.isDone) { list.scrollToItem(0) }
+    // Back to the top only when the filter really changes, not every time the tab is opened
+    val filterKey = "${filter.category}|${filter.projectSlug}|${filter.isDone}"
+    var shownFilter by rememberSaveable { mutableStateOf(filterKey) }
+    LaunchedEffect(filterKey) {
+        if (filterKey != shownFilter) list.scrollToItem(0)
+        shownFilter = filterKey
+    }
     LaunchedEffect(state.notice) {
         val notice = state.notice ?: return@LaunchedEffect
         val response = snackbars.showSnackbar(
@@ -60,23 +73,37 @@ fun ReminderPage(
         model.dismiss(notice, response == SnackbarResult.ActionPerformed)
     }
 
-    Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = bottomInset).imePadding()) {
-        val detail = state.detail
-        if (detail != null) {
-            Box(Modifier.fillMaxSize().statusBarsPadding()) {
-                key(detail.id) { ReminderEditor(detail, state, model) }
-            }
-            SnackbarHost(snackbars, modifier = Modifier.align(Alignment.BottomCenter))
-        } else {
-            Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    ReminderList(model, state, list, Modifier.fillMaxSize())
-                    StatusBarScrim(Modifier.align(Alignment.TopCenter))
-                    SnackbarHost(snackbars, modifier = Modifier.align(Alignment.BottomCenter))
+    Box(Modifier.fillMaxSize()) {
+        AnimatedContent(
+            targetState = state.detail,
+            contentKey = { it?.id },
+            transitionSpec = { ToroMotion.push(forward = targetState != null) },
+            label = "reminderDetail",
+        ) { detail ->
+            if (detail != null) {
+                Box(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+                    ReminderEditor(detail, state, model)
                 }
-                ReminderComposer(state, model, onAsk, focusComposerNonce)
+            } else {
+                Column(Modifier.fillMaxSize().dockOrKeyboardPadding(bottomInset)) {
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        ToroPullToRefresh(state.isLoading, model::refresh, Modifier.fillMaxSize()) {
+                            ReminderList(model, state, list, Modifier.fillMaxSize())
+                        }
+                        StatusBarScrim(Modifier.align(Alignment.TopCenter))
+                    }
+                    ReminderComposer(state, model, onAsk, focusComposerNonce)
+                }
             }
         }
+        // Above the text field or the save button, never over them
+        SnackbarHost(
+            snackbars,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .dockOrKeyboardPadding(if (state.detail == null) bottomInset else 0.dp)
+                .padding(bottom = 70.dp),
+        )
     }
 }
 
@@ -103,60 +130,46 @@ private fun ReminderList(
     LazyColumn(
         modifier = modifier.testTag("reminderList"),
         state = list,
-        contentPadding = PaddingValues(bottom = 16.dp, top = 8.dp),
+        contentPadding = PaddingValues(bottom = 16.dp),
     ) {
         item(key = "title") {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 6.dp),
+            ToroScreenHeader(
+                title = "Promemoria",
+                caption = filter.projectSlug?.let { "Progetto $it" } ?: "Agenda e cose da fare",
+                offline = state.isOffline,
+                onRetry = model::refresh,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "AGENDA & TODO",
-                            style = ToroMonoLabel,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "Promemoria",
-                            style = MaterialTheme.typography.displaySmall,
-                            modifier = Modifier.semantics { heading() },
-                        )
-                    }
-                    if (canPinWidget) {
-                        IconButton(
-                            onClick = {
-                                haptics.tap()
-                                ToroRemindersWidget.requestPin(context)
-                            },
-                            modifier = Modifier.testTag("pinRemindersWidgetButton"),
-                        ) {
-                            Icon(Icons.Rounded.Widgets, "Aggiungi widget Promemoria alla schermata Home")
-                        }
-                    }
-                    IconButton(onClick = model::refresh, enabled = !state.isLoading) {
-                        Icon(Icons.Rounded.Refresh, "Aggiorna promemoria")
+                if (canPinWidget) {
+                    IconButton(
+                        onClick = {
+                            haptics.tap()
+                            ToroRemindersWidget.requestPin(context)
+                        },
+                        modifier = Modifier.size(48.dp).testTag("pinRemindersWidgetButton"),
+                    ) {
+                        Icon(Icons.Rounded.Widgets, "Aggiungi widget Promemoria alla schermata Home")
                     }
                 }
             }
         }
         item(key = "filters") { ReminderFilters(state, model) }
 
-        if (state.isLoading && state.items.isEmpty()) {
-            item(key = "loading") { LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp)) }
-        }
-        if (state.isOffline) {
-            item(key = "offline") {
-                OfflineNoticePill(
-                    if (state.items.isEmpty()) "Elenco non disponibile" else "Copia locale · dati da aggiornare",
-                    model::refresh,
+        if (!state.hasLoaded && state.items.isEmpty()) {
+            item(key = "loading") {
+                if (state.isOffline) ToroEmptyState(
+                    title = "Elenco non disponibile",
+                    subtitle = "Toro non risponde e sul telefono non c’è ancora una copia di questo elenco.",
+                    icon = Icons.Rounded.CloudOff,
+                    actionLabel = "Riprova",
+                    onAction = model::refresh,
+                ) else ToroSkeleton(
+                    rows = 6,
+                    rowHeight = 68.dp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                 )
             }
         }
-        if (state.items.isEmpty() && !state.isLoading && !state.isOffline && state.isReady) {
+        if (state.items.isEmpty() && state.hasLoaded) {
             item(key = "empty") {
                 ToroEmptyState(
                     title = when {
@@ -191,7 +204,7 @@ private fun ReminderList(
                         modifier = Modifier.semantics { heading() },
                         style = MaterialTheme.typography.titleMedium,
                         color = if (group == ReminderGroup.Overdue) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.primary,
+                        else MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
                         "${reminders.size}",
@@ -205,11 +218,12 @@ private fun ReminderList(
                     reminder,
                     now,
                     group,
-                    state.isWorking,
+                    busy = reminder.id in state.toggling,
                     open = { model.open(reminder) },
                     toggle = { model.toggle(reminder) },
                     snooze = { model.snooze(reminder) },
                     modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 4.dp),
+                    checked = reminder.isDone != (reminder.id in state.toggling),
                 )
             }
         }
@@ -312,6 +326,7 @@ internal fun ReminderItem(
     toggle: () -> Unit,
     snooze: () -> Unit,
     modifier: Modifier = Modifier,
+    checked: Boolean = reminder.isDone,
 ) {
     val ext = ToroThemeTokens.colors
     val haptics = rememberToroHaptics()
@@ -326,7 +341,7 @@ internal fun ReminderItem(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = ext.cardSurface,
         border = BorderStroke(
             1.dp,
@@ -339,7 +354,7 @@ internal fun ReminderItem(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             AnimatedCheckCircle(
-                checked = reminder.isDone,
+                checked = checked,
                 onToggle = toggle,
                 enabled = !busy,
                 contentDesc = if (reminder.isDone) "Riapri ${reminder.title}" else "Completa ${reminder.title}",
@@ -360,15 +375,15 @@ internal fun ReminderItem(
                     reminder.title,
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Medium,
-                    textDecoration = if (reminder.isDone) TextDecoration.LineThrough else null,
-                    color = if (reminder.isDone) MaterialTheme.colorScheme.onSurfaceVariant
+                    textDecoration = if (checked) TextDecoration.LineThrough else null,
+                    color = if (checked) MaterialTheme.colorScheme.onSurfaceVariant
                     else MaterialTheme.colorScheme.onSurface,
                 )
                 if (detail.isNotEmpty()) {
                     Spacer(Modifier.height(3.dp))
                     Text(
                         detail,
-                        style = ToroMonoLabel,
+                        style = MaterialTheme.typography.bodySmall,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         color = if (group == ReminderGroup.Overdue) MaterialTheme.colorScheme.error
@@ -419,39 +434,41 @@ private fun ReminderComposer(
     }
     val text = state.draft.text
     val isQuestion = onAsk != null && text.trimEnd().endsWith('?') && '\n' !in text.trim()
-    val isPending = state.draft.requestId.isNotBlank()
+    val isPending = state.draft.requestId.isNotBlank() && !state.isAdding
+    val hint = when {
+        isPending -> "Verifica l’inserimento prima di modificare la bozza."
+        isQuestion -> "Apri come bozza in Chat"
+        else -> null
+    }
+    val lastHint = remember { arrayOf("") }
+    if (hint != null) lastHint[0] = hint
 
     Column(Modifier.fillMaxWidth()) {
-        HorizontalDivider(color = ext.subtleBorder.copy(alpha = 0.65f))
+        HorizontalDivider(color = ext.subtleBorder)
         Column(Modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 12.dp)) {
-        if (state.isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (!state.isWorking && isPending) {
-            Text(
-                "Verifica l’inserimento prima di modificare la bozza.",
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(bottom = 4.dp, start = 4.dp),
-            )
-        } else if (isQuestion) {
-            Text(
-                "Apri come bozza in Chat",
-                style = ToroMonoLabel,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(bottom = 4.dp, start = 4.dp),
-            )
-        }
-        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
+            AnimatedVisibility(
+                visible = hint != null,
+                enter = expandVertically(ToroMotion.fastTween()) + fadeIn(ToroMotion.fastTween()),
+                exit = shrinkVertically(ToroMotion.fastTween()) + fadeOut(ToroMotion.fastTween()),
+            ) {
+                ToroCaption(lastHint[0], Modifier.padding(start = 18.dp, bottom = 6.dp))
+            }
+            ToroComposer(
                 value = text,
                 onValueChange = model::edit,
-                enabled = state.isReady && !state.isWorking,
-                label = { Text("Nuovo promemoria", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                placeholder = { Text("Spesa domani alle 18 #casa", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                maxLines = 4,
-                shape = RoundedCornerShape(22.dp),
-                modifier = Modifier.weight(1f).focusRequester(focusRequester).testTag("reminderComposer"),
-            )
-            FilledIconButton(
-                onClick = {
+                placeholder = "Spesa domani alle 18 #casa",
+                actionIcon = when {
+                    isQuestion -> Icons.Rounded.Edit
+                    isPending -> Icons.Rounded.Refresh
+                    else -> Icons.Rounded.Add
+                },
+                actionLabel = when {
+                    isQuestion -> "Apri come bozza in Chat"
+                    isPending -> "Verifica e aggiungi se assente"
+                    else -> "Aggiungi promemoria"
+                },
+                actionEnabled = text.isNotBlank() && state.isReady,
+                onAction = {
                     haptics.confirm()
                     if (isQuestion) {
                         onAsk?.invoke(state.filter.projectSlug, text)
@@ -460,16 +477,11 @@ private fun ReminderComposer(
                         model.add()
                     }
                 },
-                modifier = Modifier.padding(bottom = 4.dp).size(50.dp),
-                enabled = text.isNotBlank() && state.isReady && !state.isWorking,
-            ) {
-                when {
-                    isQuestion -> Icon(Icons.Rounded.Edit, "Apri come bozza in Chat")
-                    isPending -> Icon(Icons.Rounded.Refresh, "Verifica e aggiungi se assente")
-                    else -> Icon(Icons.Rounded.Add, "Aggiungi promemoria")
-                }
-            }
-        }
+                fieldModifier = Modifier.focusRequester(focusRequester).testTag("reminderComposer"),
+                enabled = state.isReady,
+                working = state.isAdding,
+                maxLines = 4,
+            )
         }
     }
 }

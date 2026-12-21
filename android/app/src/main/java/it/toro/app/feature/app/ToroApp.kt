@@ -1,11 +1,10 @@
 package it.toro.app.feature.app
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -15,14 +14,13 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -31,7 +29,8 @@ import it.toro.app.core.network.LiveTopic
 import it.toro.app.core.network.ToroEventStream
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.ui.DockTab
-import it.toro.app.core.ui.FloatingDockNavBar
+import it.toro.app.core.ui.DockHeight
+import it.toro.app.core.ui.ToroDock
 import it.toro.app.feature.hub.HubHostScreen
 import it.toro.app.feature.hub.HubViewModel
 import it.toro.app.feature.onboarding.ConnectScreen
@@ -55,6 +54,7 @@ fun ToroRootApp(
     onClearShare: () -> Unit,
     pendingDeepLink: DeepLinkTarget?,
     onClearDeepLink: () -> Unit,
+    onReady: () -> Unit = {},
 ) {
     val configured by api.isConfigured.collectAsState()
     val appContext = LocalContext.current.applicationContext
@@ -66,6 +66,7 @@ fun ToroRootApp(
         label = "authShell",
     ) { isReady ->
         if (!isReady) {
+            LaunchedEffect(Unit) { onReady() }
             ConnectScreen(
                 api = api,
                 onConnected = {
@@ -81,6 +82,7 @@ fun ToroRootApp(
                 onClearShare = onClearShare,
                 pendingDeepLink = pendingDeepLink,
                 onClearDeepLink = onClearDeepLink,
+                onReady = onReady,
             )
         }
     }
@@ -94,6 +96,7 @@ private fun ToroMainShell(
     onClearShare: () -> Unit,
     pendingDeepLink: DeepLinkTarget?,
     onClearDeepLink: () -> Unit,
+    onReady: () -> Unit,
 ) {
     val factory = remember(api) {
         object : ViewModelProvider.Factory {
@@ -125,6 +128,18 @@ private fun ToroMainShell(
     var hubOpen by rememberSaveable { mutableStateOf(false) }
     var hubInitialSection by rememberSaveable { mutableStateOf<String?>(null) }
     var reminderComposerFocusNonce by rememberSaveable { mutableIntStateOf(0) }
+
+    // Nothing is drawn until the local copy has been read (a few ms, behind the splash), so title,
+    // cards and badges appear together instead of one after the other
+    var firstScreenReady by remember { mutableStateOf(false) }
+    if (todayState.isReady && projectsState.isReady && reminderState.isReady) firstScreenReady = true
+    LaunchedEffect(firstScreenReady) {
+        if (!firstScreenReady) return@LaunchedEffect
+        // Let the restored content be composed and measured before the splash leaves
+        repeat(2) { withFrameNanos { } }
+        onReady()
+    }
+    LaunchedEffect(reminderVm) { reminderVm.refresh() }
 
     // Subscribe to real-time SSE events from Toro backend
     LaunchedEffect(eventStream) {
@@ -220,13 +235,13 @@ private fun ToroMainShell(
         onClearDeepLink()
     }
 
-    // Hide floating dock when keyboard is open or when inside nested full-screen subviews
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    // The bar stays in place on the main tabs, also behind the keyboard, and leaves only full-screen details
     val inNestedView = hubOpen ||
         (selectedTab == 2 && (projectsState.selectedSessionId != null || projectsState.selectedProjectSlug != null)) ||
         (selectedTab == 3 && reminderState.detail != null)
-    val showDock = !imeVisible && !inNestedView
-    val dockBottomReserve = if (showDock) 82.dp else 0.dp
+    val dockInset = DockHeight + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val tabStates = rememberSaveableStateHolder()
+    BackHandler(enabled = selectedTab != 0 && !inNestedView) { selectedTab = 0 }
 
     val openRemindersCount = remember(reminderState.items, reminderState.filter.isDone) {
         if (reminderState.filter.isDone) 0 else reminderState.items.count { it.isOpen }
@@ -238,13 +253,18 @@ private fun ToroMainShell(
             DockTab("today", "Oggi", Icons.Rounded.WbSunny, badgeCount = todayState.badgeCount, badgeUrgent = todayState.urgentCount > 0),
             DockTab("chat", "Chat", Icons.AutoMirrored.Rounded.Chat),
             DockTab("projects", "Progetti", Icons.Rounded.FolderCopy, badgeCount = runningSessions, badgeUrgent = runningSessions > 0),
-            DockTab("reminders", "TODO", Icons.Rounded.TaskAlt, badgeCount = openRemindersCount, badgeUrgent = false),
+            DockTab("reminders", "Promemoria", Icons.Rounded.TaskAlt, badgeCount = openRemindersCount, badgeUrgent = false),
         )
     }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        if (hubOpen) {
-            HubHostScreen(
+        if (!firstScreenReady) return@Box
+        AnimatedContent(
+            targetState = hubOpen,
+            transitionSpec = { ToroMotion.push(forward = targetState) },
+            label = "hub",
+        ) { showHub ->
+            if (showHub) HubHostScreen(
                 api = api,
                 model = hubVm,
                 initialSection = hubInitialSection,
@@ -259,13 +279,12 @@ private fun ToroMainShell(
                     ToroRemindersWidget.requestUpdate(appContext, fetchRemote = false)
                 },
             )
-        } else {
-            AnimatedContent(
+            else AnimatedContent(
                 targetState = selectedTab,
-                transitionSpec = { fadeIn(ToroMotion.fastTween(170)) togetherWith fadeOut(ToroMotion.fastTween(120)) },
+                transitionSpec = { ToroMotion.switch() },
                 label = "mainTab",
             ) { tab ->
-                when (tab) {
+                tabStates.SaveableStateProvider(tab) { when (tab) {
                     0 -> TodayScreen(
                         model = todayVm,
                         connectionState = connectionState,
@@ -286,6 +305,7 @@ private fun ToroMainShell(
                             hubInitialSection = section
                             hubOpen = true
                         },
+                        bottomInset = dockInset,
                     )
                     1 -> ChatPage(
                         model = chatVm,
@@ -299,7 +319,7 @@ private fun ToroMainShell(
                             selectedTab = 0
                             todayVm.refresh()
                         },
-                        bottomInset = dockBottomReserve,
+                        bottomInset = dockInset,
                     )
                     2 -> ProjectsScreen(
                         model = projectsVm,
@@ -311,6 +331,7 @@ private fun ToroMainShell(
                             reminderVm.select(projectSlug = slug)
                             selectedTab = 3
                         },
+                        bottomInset = dockInset,
                     )
                     else -> ReminderPage(
                         model = reminderVm,
@@ -323,32 +344,32 @@ private fun ToroMainShell(
                             chatVm.selected.value.edit(question)
                             selectedTab = 1
                         },
-                        bottomInset = dockBottomReserve,
+                        bottomInset = dockInset,
                         focusComposerNonce = reminderComposerFocusNonce,
                     )
-                }
+                } }
             }
+        }
 
-            AnimatedVisibility(
-                visible = showDock,
-                enter = slideInVertically(ToroMotion.snappySpring()) { it } + fadeIn(),
-                exit = slideOutVertically(ToroMotion.fastTween(140)) { it } + fadeOut(),
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) {
-                FloatingDockNavBar(
-                    tabs = tabs,
-                    selectedIndex = selectedTab,
-                    onSelect = { idx ->
-                        selectedTab = idx
-                        when (idx) {
-                            0 -> todayVm.refresh()
-                            1 -> chatVm.refresh()
-                            2 -> projectsVm.refresh()
-                            3 -> reminderVm.refresh()
-                        }
-                    },
-                )
-            }
+        AnimatedVisibility(
+            visible = !inNestedView,
+            enter = fadeIn(ToroMotion.fastTween(140)),
+            exit = fadeOut(ToroMotion.fastTween(90)),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            ToroDock(
+                tabs = tabs,
+                selectedIndex = selectedTab,
+                onSelect = { idx ->
+                    selectedTab = idx
+                    when (idx) {
+                        0 -> todayVm.refresh()
+                        1 -> chatVm.refresh()
+                        2 -> projectsVm.refresh()
+                        3 -> reminderVm.refresh()
+                    }
+                },
+            )
         }
 
         pendingShare?.let { share ->

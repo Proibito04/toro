@@ -3,10 +3,10 @@ package it.toro.app.feature.hub
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import it.toro.app.ToroApi
 import it.toro.app.core.theme.ThemeMode
@@ -23,6 +24,20 @@ import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.*
+
+/** Until a section has answered once: quiet placeholders, or a way to try again */
+private fun LazyListScope.firstLoad(state: HubUiState, id: String, rowHeight: Dp = 104.dp, retry: () -> Unit) {
+    if (id in state.loaded) return
+    item(key = "first-$id") {
+        if (id in state.failed) ToroEmptyState(
+            title = "Non disponibile",
+            subtitle = "Toro non risponde. Controlla la connessione e riprova.",
+            icon = Icons.Rounded.CloudOff,
+            actionLabel = "Riprova",
+            onAction = retry,
+        ) else ToroSkeleton(rowHeight = rowHeight)
+    }
+}
 
 // ============================================================================
 // Emails Screen
@@ -35,10 +50,8 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
     var showCompose by rememberSaveable { mutableStateOf(false) }
     val ext = ToroThemeTokens.colors
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Text("Email", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+        ToroBackHeader("Email", onBack, working = state.isLoading || state.isWorking) {
             IconButton(onClick = { model.syncEmails() }, enabled = !state.isWorking) {
                 Icon(Icons.Rounded.Sync, "Sincronizza email")
             }
@@ -46,7 +59,6 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
                 Icon(Icons.Rounded.Edit, "Nuova bozza email")
             }
         }
-        if (state.isLoading || state.isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
 
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -58,7 +70,7 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
                 onValueChange = { query = it; model.loadEmails(query = it) },
                 placeholder = { Text("Cerca nelle email…") },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f),
             )
             FilterChip(
@@ -73,7 +85,8 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f),
         ) {
-            if (state.emails.isEmpty() && !state.isLoading) {
+            firstLoad(state, "emails") { model.loadEmails(query) }
+            if (state.emails.isEmpty() && "emails" in state.loaded) {
                 item {
                     ToroEmptyState(
                         title = "Nessuna email trovata",
@@ -119,8 +132,8 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
             text = {
                 LazyColumn(Modifier.heightIn(max = 380.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     item {
-                        Text("Da: ${mail.fromAddr}", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
-                        if (mail.toAddrs.isNotBlank()) Text("A: ${mail.toAddrs}", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Da: ${mail.fromAddr}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        if (mail.toAddrs.isNotBlank()) Text("A: ${mail.toAddrs}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         HorizontalDivider(Modifier.padding(vertical = 8.dp))
                         Text(mail.textBody.ifBlank { mail.snippet }, style = MaterialTheme.typography.bodyMedium)
                     }
@@ -175,20 +188,17 @@ internal fun NotesScreen(model: HubViewModel, state: HubUiState, onBack: () -> U
     var editing by remember { mutableStateOf<NoteItem?>(null) }
     var creating by rememberSaveable { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Text("Note", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+        ToroBackHeader("Note", onBack, working = state.isLoading || state.isWorking) {
             IconButton(onClick = { creating = true }) { Icon(Icons.Rounded.Add, "Nuova nota") }
         }
-        if (state.isLoading || state.isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
 
         OutlinedTextField(
             value = query,
             onValueChange = { query = it; model.loadNotes(it) },
             placeholder = { Text("Cerca nelle note…") },
             singleLine = true,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
         )
 
@@ -197,7 +207,8 @@ internal fun NotesScreen(model: HubViewModel, state: HubUiState, onBack: () -> U
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f),
         ) {
-            if (state.notes.isEmpty() && !state.isLoading) {
+            firstLoad(state, "notes") { model.loadNotes(query) }
+            if (state.notes.isEmpty() && "notes" in state.loaded) {
                 item {
                     ToroEmptyState(
                         title = "Nessuna nota",
@@ -211,7 +222,7 @@ internal fun NotesScreen(model: HubViewModel, state: HubUiState, onBack: () -> U
             items(state.notes, key = { it.id }) { note ->
                 ToroCard(onClick = { editing = note }, contentPadding = PaddingValues(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(note.notebookName, style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+                        ToroCaption(note.notebookName, Modifier.weight(1f))
                         Text(formatTimestampCompact(note.updatedAt), style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (note.title.isNotBlank()) {
@@ -224,7 +235,7 @@ internal fun NotesScreen(model: HubViewModel, state: HubUiState, onBack: () -> U
                     }
                     if (note.tags.isNotEmpty()) {
                         Spacer(Modifier.height(6.dp))
-                        Text(note.tags.joinToString("  ") { "#$it" }, style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                        Text(note.tags.joinToString("  ") { "#$it" }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
@@ -283,20 +294,17 @@ internal fun MemoriesScreen(model: HubViewModel, state: HubUiState, onBack: () -
     var query by rememberSaveable { mutableStateOf("") }
     var showAdd by rememberSaveable { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Text("Memorie", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+        ToroBackHeader("Memorie", onBack, working = state.isLoading || state.isWorking) {
             IconButton(onClick = { showAdd = true }) { Icon(Icons.Rounded.Add, "Salva memoria") }
         }
-        if (state.isLoading || state.isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
 
         OutlinedTextField(
             value = query,
             onValueChange = { query = it; model.loadMemories(it) },
             placeholder = { Text("Cerca nelle memorie…") },
             singleLine = true,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
         )
 
@@ -305,16 +313,26 @@ internal fun MemoriesScreen(model: HubViewModel, state: HubUiState, onBack: () -
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f),
         ) {
+            firstLoad(state, "memories") { model.loadMemories(query) }
+            if (state.memories.isEmpty() && "memories" in state.loaded) {
+                item {
+                    ToroEmptyState(
+                        title = if (query.isBlank()) "Nessuna memoria" else "Nessun risultato",
+                        subtitle = "Qui trovi fatti, preferenze e decisioni che Toro ricorda per te.",
+                        icon = Icons.Rounded.Psychology,
+                    )
+                }
+            }
             items(state.memories, key = { it.id }) { mem ->
                 ToroCard(contentPadding = PaddingValues(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(mem.category.uppercase(), style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                        ToroCaption(mem.category.replaceFirstChar { it.uppercase() })
                         if (mem.pinned) {
                             Spacer(Modifier.width(8.dp))
                             PriorityPill("In evidenza", urgent = true)
                         }
                         Spacer(Modifier.weight(1f))
-                        IconButton(onClick = { model.deleteMemory(mem.id) }, modifier = Modifier.size(36.dp)) {
+                        IconButton(onClick = { model.deleteMemory(mem.id) }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Rounded.DeleteOutline, "Elimina memoria", Modifier.size(18.dp))
                         }
                     }
@@ -370,24 +388,33 @@ internal fun GoalsScreen(model: HubViewModel, state: HubUiState, onBack: () -> U
     LaunchedEffect(Unit) { model.loadGoals() }
     var showAdd by rememberSaveable { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Text("Obiettivi", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+        ToroBackHeader("Obiettivi", onBack, working = state.isLoading || state.isWorking) {
             IconButton(onClick = { showAdd = true }) { Icon(Icons.Rounded.Add, "Nuovo obiettivo") }
         }
-        if (state.isLoading || state.isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
 
         LazyColumn(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f),
         ) {
+            firstLoad(state, "goals") { model.loadGoals() }
+            if (state.goals.isEmpty() && "goals" in state.loaded) {
+                item {
+                    ToroEmptyState(
+                        title = "Nessun obiettivo",
+                        subtitle = "Aggiungi un traguardo: Toro ne terrà conto nel briefing del giorno.",
+                        icon = Icons.Rounded.Flag,
+                        actionLabel = "Nuovo obiettivo",
+                        onAction = { showAdd = true },
+                    )
+                }
+            }
             items(state.goals, key = { it.id }) { goal ->
                 ToroCard(contentPadding = PaddingValues(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PriorityPill(goal.priority.uppercase(), urgent = goal.priority == "high")
-                        Text(goal.status, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        PriorityPill(goal.priority.replaceFirstChar { it.uppercase() }, urgent = goal.priority == "high")
+                        ToroCaption(goal.status)
                         Spacer(Modifier.weight(1f))
                         goal.targetDate?.let { Text(it, style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary) }
                     }
@@ -402,12 +429,12 @@ internal fun GoalsScreen(model: HubViewModel, state: HubUiState, onBack: () -> U
                         if (goal.status != "completed") {
                             FilledTonalButton(
                                 onClick = { model.updateGoalStatus(goal.id, "completed") },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                             ) { Text("Completa") }
                         } else {
                             OutlinedButton(
                                 onClick = { model.updateGoalStatus(goal.id, "active") },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                             ) { Text("Riapri") }
                         }
                     }
@@ -457,20 +484,18 @@ internal fun ContextsScreen(model: HubViewModel, state: HubUiState, onBack: () -
     var editingContext by remember { mutableStateOf<ChatContextItem?>(null) }
     var confirmExclude by remember { mutableStateOf<ChatContextItem?>(null) }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Text("Chat e contesti", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+        ToroBackHeader("Chat e contesti", onBack, working = state.isLoading || state.isWorking) {
             IconButton(onClick = model::loadContexts) { Icon(Icons.Rounded.Refresh, "Aggiorna") }
         }
-        if (state.isLoading || state.isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
 
         LazyColumn(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.weight(1f),
         ) {
-            item { Text("CHAT MONITORATE (${state.contexts.size})", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary) }
+            firstLoad(state, "contexts") { model.loadContexts() }
+            if ("contexts" in state.loaded) item { ToroCaption("Chat monitorate (${state.contexts.size})") }
             items(state.contexts, key = { it.conversationId }) { ctx ->
                 ToroCard(contentPadding = PaddingValues(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -500,7 +525,7 @@ internal fun ContextsScreen(model: HubViewModel, state: HubUiState, onBack: () -
             if (state.alertsSnapshot.muted.isNotEmpty()) {
                 item {
                     Spacer(Modifier.height(8.dp))
-                    Text("CHAT SILENZIATE (SOLO AVVISI SPENTI)", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                    Text("Silenziate, solo avvisi spenti", style = MaterialTheme.typography.titleMedium)
                 }
                 items(state.alertsSnapshot.muted, key = { "m-${it.id}" }) { muted ->
                     ToroCard(contentPadding = PaddingValues(14.dp)) {
@@ -518,7 +543,7 @@ internal fun ContextsScreen(model: HubViewModel, state: HubUiState, onBack: () -
             if (state.alertsSnapshot.excluded.isNotEmpty()) {
                 item {
                     Spacer(Modifier.height(8.dp))
-                    Text("CHAT ESCLUSE (BLACKLIST)", style = ToroMonoLabel, color = MaterialTheme.colorScheme.error)
+                    Text("Escluse dal monitoraggio", style = MaterialTheme.typography.titleMedium)
                 }
                 items(state.alertsSnapshot.excluded, key = { "x-${it.id}" }) { ex ->
                     ToroCard(contentPadding = PaddingValues(14.dp)) {
@@ -594,94 +619,20 @@ internal fun RulesSystemScreen(
     var confirmDisconnect by rememberSaveable { mutableStateOf(false) }
     val ext = ToroThemeTokens.colors
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Text("Regole, Modelli e Server", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+        ToroBackHeader("Regole, modelli e server", onBack, working = state.isLoading || state.isWorking) {
             IconButton(onClick = model::loadRulesAndSystem) { Icon(Icons.Rounded.Refresh, "Aggiorna") }
         }
-        if (state.isLoading || state.isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
 
         LazyColumn(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.weight(1f),
         ) {
-            // Importance Rules (/rules)
-            item(key = "rules") {
-                ToroCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("REGOLA DI IMPORTANZA (/rules)", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
-                        if (state.importanceRulesCustom) PriorityPill("Personalizzata", urgent = false)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = rulesDraft,
-                        onValueChange = { rulesDraft = it },
-                        minLines = 3,
-                        maxLines = 8,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { model.saveImportanceRules(rulesDraft) },
-                            enabled = !state.isWorking && rulesDraft.isNotBlank() && rulesDraft != state.importanceRules,
-                            shape = RoundedCornerShape(12.dp),
-                        ) { Text("Salva regola") }
-                        if (state.importanceRulesCustom) {
-                            OutlinedButton(
-                                onClick = { model.saveImportanceRules(null) },
-                                enabled = !state.isWorking,
-                                shape = RoundedCornerShape(12.dp),
-                            ) { Text("Predefinita") }
-                        }
-                    }
-                }
-            }
-
-            // Models & Tools (/model)
-            item(key = "models") {
-                ToroCard {
-                    Text("MODELLI AI E STRUMENTI (/model)", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(8.dp))
-                    Text("Brain: ${state.models.brainModel} (${state.models.brainEffort})", style = ToroMonoBody)
-                    Text("Codex: ${state.models.workModel} (${state.models.workEffort})", style = ToroMonoBody)
-                    Text("Sandbox: ${state.models.sandbox}", style = ToroMonoBody)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "${state.models.tools.size} strumenti attivi · Telegram ${if (state.telegramConnected) "connesso" else "non connesso"} · WhatsApp ${if (state.whatsappConnected) "connesso" else "non connesso"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            // MCP Servers (/mcps)
-            item(key = "mcps") {
-                ToroCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("SERVER MCP (${state.mcpServers.size})", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
-                        TextButton(onClick = model::reloadMcpServers, enabled = !state.isWorking) { Text("Ricarica") }
-                    }
-                    if (state.mcpServers.isEmpty()) {
-                        Text("Nessun server MCP esterno configurato.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        state.mcpServers.forEach { srv ->
-                            Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(srv.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                                Text("${srv.status} · ${srv.toolCount} tool", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
-                }
-            }
-
             // Notifications & Theme & Connection
             item(key = "appSettings") {
                 ToroCard {
-                    Text("APP E NOTIFICHE", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                    Text("App e notifiche", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -713,6 +664,80 @@ internal fun RulesSystemScreen(
                         shape = RoundedCornerShape(14.dp),
                     ) {
                         Text("Disconnetti server e cancella cache")
+                    }
+                }
+            }
+
+            firstLoad(state, "rules", rowHeight = 168.dp) { model.loadRulesAndSystem() }
+            if ("rules" !in state.loaded) return@LazyColumn
+
+            // Importance Rules (/rules)
+            item(key = "rules") {
+                ToroCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Regola di importanza", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        if (state.importanceRulesCustom) PriorityPill("Personalizzata", urgent = false)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = rulesDraft,
+                        onValueChange = { rulesDraft = it },
+                        minLines = 3,
+                        maxLines = 8,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { model.saveImportanceRules(rulesDraft) },
+                            enabled = !state.isWorking && rulesDraft.isNotBlank() && rulesDraft != state.importanceRules,
+                            shape = RoundedCornerShape(14.dp),
+                        ) { Text("Salva regola") }
+                        if (state.importanceRulesCustom) {
+                            OutlinedButton(
+                                onClick = { model.saveImportanceRules(null) },
+                                enabled = !state.isWorking,
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text("Predefinita") }
+                        }
+                    }
+                }
+            }
+
+            // Models & Tools (/model)
+            item(key = "models") {
+                ToroCard {
+                    Text("Modelli AI e strumenti", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Brain: ${state.models.brainModel} (${state.models.brainEffort})", style = ToroMonoBody)
+                    Text("Codex: ${state.models.workModel} (${state.models.workEffort})", style = ToroMonoBody)
+                    Text("Sandbox: ${state.models.sandbox}", style = ToroMonoBody)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "${state.models.tools.size} strumenti attivi · Telegram ${if (state.telegramConnected) "connesso" else "non connesso"} · WhatsApp ${if (state.whatsappConnected) "connesso" else "non connesso"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // MCP Servers (/mcps)
+            item(key = "mcps") {
+                ToroCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Server MCP (${state.mcpServers.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        TextButton(onClick = model::reloadMcpServers, enabled = !state.isWorking) { Text("Ricarica") }
+                    }
+                    if (state.mcpServers.isEmpty()) {
+                        Text("Nessun server MCP esterno configurato.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        state.mcpServers.forEach { srv ->
+                            Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(srv.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                Text("${srv.status} · ${srv.toolCount} tool", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
             }

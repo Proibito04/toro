@@ -98,7 +98,7 @@ class ToroMacrobenchmark {
             chatList.fling(Direction.DOWN)
             device.waitForIdle()
         }
-        for (tabLabel in listOf("Progetti", "TODO", "Oggi", "Chat")) {
+        for (tabLabel in listOf("Progetti", "Promemoria", "Oggi", "Chat")) {
             device.findObject(By.text(tabLabel))?.click()
             device.waitForIdle()
         }

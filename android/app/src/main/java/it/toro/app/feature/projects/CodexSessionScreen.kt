@@ -1,14 +1,12 @@
 package it.toro.app.feature.projects
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -46,30 +44,24 @@ fun CodexSessionScreen(
     var followUp by rememberSaveable(sessionId) { mutableStateOf("") }
     var copiedResume by remember { mutableStateOf(false) }
 
-    Column(modifier.fillMaxSize().imePadding()) {
-        Row(
-            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Column(Modifier.weight(1f)) {
+    Column(modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
+        ToroBackHeader(
+            title = detail?.session?.title ?: "Sessione Codex",
+            onBack = onBack,
+            working = detail == null || isWorking || detail.session.isRunning,
+            subtitle = {
                 Text(
-                    detail?.session?.title ?: "Sessione Codex",
-                    style = MaterialTheme.typography.titleLarge,
+                    listOfNotNull(detail?.projectSlug, sessionId).joinToString(" · "),
+                    style = ToroMonoLabel,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(detail?.projectSlug ?: "host", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
-                    Text("·", style = ToroMonoLabel)
-                    Text(sessionId, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+            },
+        ) {
+            IconButton(onClick = onRefresh, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Rounded.Refresh, "Aggiorna sessione")
             }
-            IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, "Aggiorna sessione") }
-        }
-
-        if (detail == null || isWorking || detail.session.isRunning) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
         }
 
         LazyColumn(
@@ -77,12 +69,13 @@ fun CodexSessionScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (detail == null) item(key = "firstLoad") { ToroSkeleton(rows = 3) }
             detail?.let { d ->
                 item(key = "meta") {
                     ToroCard(contentPadding = PaddingValues(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             LivePulseDot(
-                                color = if (d.session.isRunning) ext.brass else ext.success,
+                                color = if (d.session.isRunning) ext.accent else ext.success,
                                 pulsing = d.session.isRunning,
                             )
                             Text(
@@ -141,7 +134,7 @@ fun CodexSessionScreen(
                         ) {
                             SelectionContainer {
                                 Column(Modifier.padding(14.dp)) {
-                                    Text("TU", style = ToroMonoLabel, color = ext.onBubbleMine.copy(alpha = 0.72f))
+                                    ToroCaption("Tu", color = ext.onBubbleMine.copy(alpha = 0.8f))
                                     Spacer(Modifier.height(4.dp))
                                     Text(turn.prompt, style = MaterialTheme.typography.bodyLarge)
                                 }
@@ -151,8 +144,8 @@ fun CodexSessionScreen(
                         // Codex response card
                         ToroCard(contentPadding = PaddingValues(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("CODEX", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
-                                Text(turn.status, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                ToroCaption("Codex", color = MaterialTheme.colorScheme.onSurface)
+                                ToroCaption(turn.status)
                                 turn.durationMs?.let { dur ->
                                     Text("· ${formatElapsed(dur)}", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
@@ -184,41 +177,23 @@ fun CodexSessionScreen(
             }
         }
 
-        // Thumb-zone Follow-up Composer
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, ext.subtleBorder),
-            modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
-        ) {
-            Row(
-                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = followUp,
-                    onValueChange = { followUp = it },
-                    placeholder = { Text("Continua questa sessione Codex…") },
-                    enabled = !isWorking && detail?.session?.isRunning != true,
-                    maxLines = 4,
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier.weight(1f),
-                )
-                FilledIconButton(
-                    onClick = {
-                        val text = followUp.trim()
-                        if (text.isNotEmpty()) {
-                            haptics.confirm()
-                            followUp = ""
-                            onContinue(text)
-                        }
-                    },
-                    enabled = !isWorking && followUp.isNotBlank() && detail?.session?.isRunning != true,
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.Send, "Invia follow-up a Codex")
-                }
-            }
-        }
+        val running = detail?.session?.isRunning == true
+        HorizontalDivider(color = ext.subtleBorder)
+        ToroComposer(
+            value = followUp,
+            onValueChange = { followUp = it },
+            placeholder = if (running) "Codex sta lavorando…" else "Continua questa sessione…",
+            actionIcon = Icons.AutoMirrored.Rounded.Send,
+            actionLabel = "Invia follow-up a Codex",
+            actionEnabled = !isWorking && !running && followUp.isNotBlank(),
+            onAction = {
+                haptics.confirm()
+                val text = followUp.trim()
+                followUp = ""
+                onContinue(text)
+            },
+            maxLines = 4,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
     }
 }

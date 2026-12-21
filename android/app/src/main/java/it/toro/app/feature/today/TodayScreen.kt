@@ -1,10 +1,6 @@
 package it.toro.app.feature.today
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,34 +8,34 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import it.toro.app.core.network.ConnectionState
 import it.toro.app.core.theme.ToroMonoLabel
+import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.*
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 @Composable
 fun TodayScreen(
@@ -51,7 +47,9 @@ fun TodayScreen(
     onOpenReminders: () -> Unit,
     onOpenHub: (String?) -> Unit,
     modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
 ) {
+    val listState = rememberLazyListState()
     val state by model.state.collectAsState()
     val haptics = rememberToroHaptics()
     val snackbar = remember { SnackbarHostState() }
@@ -82,25 +80,25 @@ fun TodayScreen(
     }
 
     Box(modifier.fillMaxSize()) {
-        PullToRefreshBox(
-            isRefreshing = state.isLoading && state.isReady,
-            onRefresh = {
-                haptics.tick()
-                model.refresh()
-            },
+        ToroPullToRefresh(
+            isLoading = state.isLoading,
+            onRefresh = model::refresh,
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize().testTag("todayList"),
-                contentPadding = PaddingValues(bottom = 120.dp),
+                contentPadding = PaddingValues(bottom = bottomInset + 24.dp),
+                state = listState,
             ) {
                 // Editorial top header
                 item(key = "header") {
                     TodayTopHeader(
                         dateLine = dateLine,
                         connectionState = connectionState,
+                        offline = state.isOffline,
                         activeJobsCount = state.jobs.active.size,
                         quietNow = state.alerts.quietNow,
+                        onRetry = model::refresh,
                         onOpenJobs = {
                             haptics.tap()
                             model.setShowJobs(true)
@@ -112,26 +110,20 @@ fun TodayScreen(
                     )
                 }
 
-                if (state.isOffline) {
-                    item(key = "offline") {
-                        OfflineNoticePill(
-                            message = if (state.decisions.isEmpty() && state.alerts.waiting.isEmpty()) {
-                                "Server non raggiungibile"
-                            } else {
-                                "Copia locale · dati da aggiornare"
-                            },
-                            onRetry = model::refresh,
-                        )
-                    }
-                }
-
-                // Live running jobs strip when active
-                if (state.jobs.active.isNotEmpty()) {
-                    item(key = "liveJobs") {
-                        LiveJobsBanner(
-                            jobs = state.jobs.active,
-                            onClick = { model.setShowJobs(true) },
-                        )
+                // Very first run: nothing stored on the phone yet
+                if (state.isReady && !state.hasLoaded) {
+                    item(key = "firstLoad") {
+                        if (state.isOffline) {
+                            ToroEmptyState(
+                                title = "Toro non risponde",
+                                subtitle = "Controlla che il server sia acceso e che il telefono sia sulla stessa rete privata.",
+                                icon = Icons.Rounded.CloudOff,
+                                actionLabel = "Riprova",
+                                onAction = model::refresh,
+                            )
+                        } else {
+                            ToroSkeleton(modifier = Modifier.padding(horizontal = 16.dp))
+                        }
                     }
                 }
 
@@ -141,7 +133,7 @@ fun TodayScreen(
                         ToroSectionHeader(
                             title = "Richiede una decisione",
                             count = state.decisions.size,
-                            modifier = Modifier.padding(top = 8.dp),
+                            modifier = Modifier.animateItem(),
                         )
                     }
                     items(singleDecisions, key = { "dec-${it.id}" }, contentType = { "decision" }) { decision ->
@@ -181,7 +173,7 @@ fun TodayScreen(
                 // SECTION 2: Waiting on you (Alerts)
                 if (state.alerts.waiting.isNotEmpty() || state.alerts.snoozed.isNotEmpty() || state.alerts.muted.isNotEmpty()) {
                     item(key = "alertsHeader") {
-                        Column(Modifier.padding(top = 14.dp)) {
+                        Column(Modifier.animateItem().padding(top = 14.dp)) {
                             ToroSectionHeader(
                                 title = "In attesa di risposta",
                                 count = state.alerts.waiting.size,
@@ -196,7 +188,7 @@ fun TodayScreen(
                                             FilterChip(
                                                 selected = showSnoozed,
                                                 onClick = { haptics.tick(); showSnoozed = !showSnoozed },
-                                                label = { Text("Rinviati (${state.alerts.snoozed.size})", style = ToroMonoLabel, maxLines = 1, softWrap = false) },
+                                                label = { Text("Rinviati (${state.alerts.snoozed.size})", maxLines = 1, softWrap = false) },
                                                 shape = RoundedCornerShape(12.dp),
                                             )
                                         }
@@ -206,7 +198,7 @@ fun TodayScreen(
                                             FilterChip(
                                                 selected = showMuted,
                                                 onClick = { haptics.tick(); showMuted = !showMuted },
-                                                label = { Text("Silenziati (${state.alerts.muted.size})", style = ToroMonoLabel, maxLines = 1, softWrap = false) },
+                                                label = { Text("Silenziati (${state.alerts.muted.size})", maxLines = 1, softWrap = false) },
                                                 shape = RoundedCornerShape(12.dp),
                                             )
                                         }
@@ -246,7 +238,7 @@ fun TodayScreen(
                         ToroSectionHeader(
                             title = "Avvisi rinviati",
                             count = state.alerts.snoozed.size,
-                            modifier = Modifier.padding(top = 12.dp),
+                            modifier = Modifier.animateItem().padding(top = 12.dp),
                         )
                     }
                     items(state.alerts.snoozed, key = { "snz-${it.id}" }) { alert ->
@@ -278,7 +270,7 @@ fun TodayScreen(
                         ToroSectionHeader(
                             title = "Chat silenziate",
                             count = state.alerts.muted.size,
-                            modifier = Modifier.padding(top = 12.dp),
+                            modifier = Modifier.animateItem().padding(top = 12.dp),
                         )
                     }
                     items(state.alerts.muted, key = { "mut-${it.id}" }) { muted ->
@@ -304,9 +296,10 @@ fun TodayScreen(
                 }
 
                 // Calm All-Clear Hero when both Decisions & Alerts are empty
-                if (state.isReady && !state.isLoading && state.decisions.isEmpty() && state.alerts.waiting.isEmpty()) {
+                if (state.hasLoaded && state.decisions.isEmpty() && state.alerts.waiting.isEmpty()) {
                     item(key = "allClear") {
                         AllClearCard(
+                            modifier = Modifier.animateItem(),
                             nextReminder = state.briefing.topReminders.firstOrNull(),
                             onAskToro = { onOpenChat(null) },
                             onOpenReminders = onOpenReminders,
@@ -315,27 +308,31 @@ fun TodayScreen(
                 }
 
                 // SECTION 3: Daily Briefing (Compact, purposeful, actionable)
-                item(key = "briefingHeader") {
-                    ToroSectionHeader(
-                        title = "Briefing del giorno",
-                        modifier = Modifier.padding(top = 18.dp),
-                    )
-                }
+                if (state.briefing.hasContent) {
+                    item(key = "briefingHeader") {
+                        ToroSectionHeader(
+                            title = "Briefing del giorno",
+                            modifier = Modifier.animateItem().padding(top = 18.dp),
+                        )
+                    }
 
-                item(key = "briefingStrip") {
-                    BriefingSection(
-                        briefing = state.briefing,
-                        onOpenReminders = onOpenReminders,
-                        onOpenEmails = { onOpenHub("emails") },
-                        onOpenGoals = { onOpenHub("goals") },
-                        onOpenSession = onOpenSession,
-                        onOpenChat = { onOpenChat(null) },
-                    )
+                    item(key = "briefingStrip") {
+                        BriefingSection(
+                            briefing = state.briefing,
+                            onOpenReminders = onOpenReminders,
+                            onOpenEmails = { onOpenHub("emails") },
+                            onOpenGoals = { onOpenHub("goals") },
+                            onOpenSession = onOpenSession,
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
                 }
 
                 // Quick shortcuts to Hub modules (1-tap access)
-                item(key = "quickTools") {
-                    QuickToolsRow(onOpenHub = onOpenHub)
+                if (state.hasLoaded || state.isOffline) {
+                    item(key = "quickTools") {
+                        QuickToolsRow(onOpenHub = onOpenHub, modifier = Modifier.animateItem())
+                    }
                 }
             }
         }
@@ -344,7 +341,7 @@ fun TodayScreen(
 
         SnackbarHost(
             snackbar,
-            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 90.dp),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = bottomInset + 4.dp),
         )
     }
 
@@ -406,147 +403,83 @@ fun TodayScreen(
 private fun TodayTopHeader(
     dateLine: String,
     connectionState: ConnectionState,
+    offline: Boolean,
     activeJobsCount: Int,
     quietNow: Boolean,
+    onRetry: () -> Unit,
     onOpenJobs: () -> Unit,
     onOpenHub: () -> Unit,
 ) {
     val ext = ToroThemeTokens.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 10.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            PorticoMark(
-                size = 24.dp,
-                tint = MaterialTheme.colorScheme.primary,
-                alive = activeJobsCount > 0,
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                dateLine.uppercase(),
-                style = ToroMonoLabel,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            // Live activity / Jobs pill
-            Surface(
-                onClick = onOpenJobs,
-                shape = RoundedCornerShape(999.dp),
-                color = if (activeJobsCount > 0) ext.brassContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, if (activeJobsCount > 0) ext.brass.copy(alpha = 0.45f) else ext.subtleBorder),
-                modifier = Modifier.heightIn(min = 38.dp).testTag("jobsPill"),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (activeJobsCount > 0) {
-                        CuteThinkingDots(color = ext.onBrassContainer, dotSize = 5.dp)
-                        Text(
-                            "$activeJobsCount in corso",
-                            style = ToroMonoLabel,
-                            color = ext.onBrassContainer,
-                        )
-                    } else {
-                        LivePulseDot(
-                            color = when (connectionState) {
-                                ConnectionState.Live -> ext.success
-                                ConnectionState.Connecting -> ext.brass
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            size = 6.dp,
-                            pulsing = connectionState == ConnectionState.Connecting,
-                        )
-                        Text(
-                            if (connectionState == ConnectionState.Live) "Live" else "Attività",
-                            style = ToroMonoLabel,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+    val scheme = MaterialTheme.colorScheme
+    ToroScreenHeader(
+        title = "Oggi",
+        caption = dateLine,
+        offline = offline,
+        onRetry = onRetry,
+        titleTrailing = if (!quietNow) null else {
+            {
+                Icon(Icons.Rounded.Bedtime, null, Modifier.size(15.dp), tint = scheme.onSurfaceVariant)
+                Text(
+                    "Fascia di silenzio",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.offset(x = (-6).dp),
+                )
             }
-
-            Spacer(Modifier.width(4.dp))
-            IconButton(
-                onClick = onOpenHub,
-                modifier = Modifier.size(48.dp).testTag("openHubButton"),
+        },
+    ) {
+        // Same width whether or not Toro is connected, so it does not twitch at every start
+        Surface(
+            onClick = onOpenJobs,
+            shape = CircleShape,
+            color = if (activeJobsCount > 0) ext.accentContainer else scheme.background,
+            border = BorderStroke(1.dp, ext.subtleBorder),
+            modifier = Modifier.height(40.dp).testTag("jobsPill"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Rounded.GridView, contentDescription = "Strumenti e impostazioni")
+                if (activeJobsCount > 0) {
+                    CuteThinkingDots(color = ext.onAccentContainer, dotSize = 5.dp)
+                    Text("$activeJobsCount in corso", style = MaterialTheme.typography.labelMedium, color = ext.onAccentContainer)
+                } else {
+                    Box(
+                        Modifier.size(7.dp).clip(CircleShape).background(
+                            if (connectionState == ConnectionState.Live) ext.success else scheme.outline
+                        )
+                    )
+                    Text("Attività", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+                }
             }
         }
-
-        Spacer(Modifier.height(6.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        IconButton(
+            onClick = onOpenHub,
+            modifier = Modifier.size(48.dp).testTag("openHubButton"),
         ) {
-            Text(
-                "Oggi",
-                style = MaterialTheme.typography.displaySmall,
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.semantics { heading() },
-            )
-            if (quietNow) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                ) {
-                    Row(
-                        Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(Icons.Rounded.Bedtime, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("Fascia silenzio", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
+            Icon(Icons.Rounded.GridView, contentDescription = "Strumenti e impostazioni")
         }
     }
 }
 
+/** Fades one card while its own action is on its way; the rest of the page keeps its colors */
 @Composable
-private fun LiveJobsBanner(
-    jobs: List<TrackedJobItem>,
-    onClick: () -> Unit,
-) {
-    val ext = ToroThemeTokens.colors
-    val lead = jobs.first()
-    ToroCard(
-        onClick = onClick,
-        containerColor = ext.brassContainer.copy(alpha = 0.65f),
-        borderColor = ext.brass.copy(alpha = 0.5f),
-        contentPadding = PaddingValues(14.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            CuteThinkingDots(color = ext.onBrassContainer)
-            Column(Modifier.weight(1f)) {
-                Text(
-                    lead.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = ext.onBrassContainer,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    lead.phase + if (jobs.size > 1) " · +${jobs.size - 1} altro" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ext.onBrassContainer.copy(alpha = 0.85f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = ext.onBrassContainer, modifier = Modifier.size(18.dp))
+private fun rememberActing(busy: Boolean): MutableState<Boolean> {
+    val acting = remember { mutableStateOf(false) }
+    LaunchedEffect(acting.value, busy) {
+        if (acting.value && !busy) {
+            delay(400)
+            acting.value = false
         }
     }
+    return acting
+}
+
+private fun Modifier.dimWhile(active: Boolean): Modifier = composed {
+    val alpha by animateFloatAsState(if (active) 0.5f else 1f, ToroMotion.fastTween(160), label = "acting")
+    graphicsLayer { this.alpha = alpha }
 }
 
 @Composable
@@ -559,10 +492,11 @@ private fun DecisionPreviewCard(
     modifier: Modifier = Modifier,
 ) {
     val ext = ToroThemeTokens.colors
+    var acting by rememberActing(busy)
     ToroCard(
         onClick = onOpen,
-        borderColor = if (decision.isUrgent) ext.brass.copy(alpha = 0.65f) else ext.subtleBorder,
-        modifier = modifier.fillMaxWidth().testTag("decisionCard-${decision.id}"),
+        borderColor = if (decision.isUrgent) ext.filetto else ext.subtleBorder,
+        modifier = modifier.dimWhile(acting).fillMaxWidth().testTag("decisionCard-${decision.id}"),
     ) {
         // Top metadata row: Urgency, channel, project, wait time
         Row(
@@ -574,20 +508,7 @@ private fun DecisionPreviewCard(
                 PriorityPill("Urgente", urgent = true)
             }
             ChannelBadge(decision.channel ?: if (decision.isCodex) "Codex" else decision.typeLabel)
-            decision.projectSlug?.let { slug ->
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                ) {
-                    Text(
-                        slug,
-                        style = ToroMonoLabel,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.weight(1f))
+            Box(Modifier.weight(1f)) { decision.projectSlug?.let { ToroTag(it, mono = true) } }
             val wait = formatRelativeWait(decision.sentAt ?: decision.createdAt)
             if (wait.isNotEmpty()) {
                 Text(wait, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -639,8 +560,8 @@ private fun DecisionPreviewCard(
         if (snippet.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.background,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
@@ -684,10 +605,9 @@ private fun DecisionPreviewCard(
         ) {
             Button(
                 onClick = onOpen,
-                enabled = !busy,
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
             ) {
                 Text(
                     when {
@@ -700,18 +620,18 @@ private fun DecisionPreviewCard(
             }
             if (!decision.isOutgoing) {
                 FilledTonalIconButton(
-                    onClick = onQuickApprove,
-                    enabled = !busy,
-                    modifier = Modifier.size(44.dp),
+                    onClick = { if (!busy) { acting = true; onQuickApprove() } },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(Icons.Rounded.Check, contentDescription = "Approva ${decision.typeLabel}")
                 }
             }
             OutlinedIconButton(
-                onClick = onQuickReject,
-                enabled = !busy,
+                onClick = { if (!busy) { acting = true; onQuickReject() } },
+                shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, ext.subtleBorder),
-                modifier = Modifier.size(44.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(Icons.Rounded.Close, contentDescription = "Scarta ${decision.typeLabel}")
             }
@@ -733,23 +653,15 @@ private fun GroupedDecisionCard(
     }
     val chosen = items.filter { selectedIds[it.id] == true }
 
-    ToroCard(modifier = modifier.fillMaxWidth()) {
+    var acting by rememberActing(busy)
+    ToroCard(modifier = modifier.dimWhile(acting).fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "Proposte collegate (${items.size})",
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f),
             )
-            items.firstOrNull()?.projectSlug?.let { slug ->
-                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                    Text(
-                        slug,
-                        style = ToroMonoLabel,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
-                }
-            }
+            items.firstOrNull()?.projectSlug?.let { ToroTag(it, mono = true) }
         }
         Spacer(Modifier.height(8.dp))
         items.forEach { item ->
@@ -764,10 +676,9 @@ private fun GroupedDecisionCard(
                 Checkbox(
                     checked = selectedIds[item.id] == true,
                     onCheckedChange = { selectedIds[item.id] = it },
-                    enabled = !busy,
                 )
                 Column(Modifier.weight(1f).padding(end = 6.dp)) {
-                    Text(item.typeLabel, style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                    ToroCaption(item.typeLabel)
                     Text(
                         item.previewText,
                         style = MaterialTheme.typography.bodyMedium,
@@ -781,18 +692,17 @@ private fun GroupedDecisionCard(
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
-                onClick = { onResolveGroup(chosen, true) },
-                enabled = !busy && chosen.isNotEmpty(),
+                onClick = { if (!busy) { acting = true; onResolveGroup(chosen, true) } },
+                enabled = chosen.isNotEmpty(),
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
             ) {
                 Text("Approva (${chosen.size})")
             }
             OutlinedButton(
-                onClick = { onResolveGroup(items, false) },
-                enabled = !busy,
+                onClick = { if (!busy) { acting = true; onResolveGroup(items, false) } },
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.heightIn(min = 44.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text("Scarta")
             }
@@ -811,10 +721,11 @@ private fun AlertPreviewCard(
     modifier: Modifier = Modifier,
 ) {
     val ext = ToroThemeTokens.colors
+    var acting by rememberActing(busy)
     ToroCard(
         onClick = onOpen,
-        borderColor = if (alert.isUrgent) ext.brass.copy(alpha = 0.55f) else ext.subtleBorder,
-        modifier = modifier.fillMaxWidth().testTag("alertCard-${alert.id}"),
+        borderColor = if (alert.isUrgent) ext.filetto else ext.subtleBorder,
+        modifier = modifier.dimWhile(acting).fillMaxWidth().testTag("alertCard-${alert.id}"),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -823,21 +734,11 @@ private fun AlertPreviewCard(
         ) {
             if (alert.isUrgent) PriorityPill(if (alert.reason == "mention") "@Menzione" else "VIP", urgent = true)
             ChannelBadge(alert.platform)
-            alert.projectSlugs.firstOrNull()?.let { slug ->
-                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Text(
-                        slug,
-                        style = ToroMonoLabel,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.weight(1f))
+            Box(Modifier.weight(1f)) { alert.projectSlugs.firstOrNull()?.let { ToroTag(it, mono = true) } }
             Text(
                 formatDurationCompact(alert.waitingMs),
                 style = ToroMonoLabel,
-                color = if (alert.isUrgent) ext.brass else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
@@ -880,27 +781,31 @@ private fun AlertPreviewCard(
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             FilledTonalButton(
-                onClick = onDraft,
-                enabled = !busy,
-                shape = RoundedCornerShape(13.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                modifier = Modifier.heightIn(min = 42.dp),
+                onClick = { if (!busy) { acting = true; onDraft() } },
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Bozza AI")
             }
             OutlinedButton(
-                onClick = onSnooze,
-                enabled = !busy,
-                shape = RoundedCornerShape(13.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                modifier = Modifier.heightIn(min = 42.dp),
+                onClick = { if (!busy) { acting = true; onSnooze() } },
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, ext.subtleBorder),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text("+2 h")
             }
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = onDone, enabled = !busy) {
+            OutlinedIconButton(
+                onClick = { if (!busy) { acting = true; onDone() } },
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, ext.subtleBorder),
+                modifier = Modifier.size(48.dp),
+            ) {
                 Icon(Icons.Rounded.Done, contentDescription = "Segna gestito ${alert.displayWho}")
             }
         }
@@ -912,15 +817,14 @@ private fun AllClearCard(
     nextReminder: Pair<String, String?>?,
     onAskToro: () -> Unit,
     onOpenReminders: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     ToroCard(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(20.dp),
     ) {
-        PorticoMark(size = 28.dp, tint = MaterialTheme.colorScheme.primary)
-        Spacer(Modifier.height(12.dp))
         Text("Tutto risolto.", style = MaterialTheme.typography.headlineMedium)
-        Spacer(Modifier.height(4.dp))
+        Filetto(Modifier.padding(vertical = 12.dp))
         Text(
             if (nextReminder != null) {
                 "Prossimo impegno: ${nextReminder.first}" +
@@ -950,21 +854,21 @@ private fun BriefingSection(
     onOpenEmails: () -> Unit,
     onOpenGoals: () -> Unit,
     onOpenSession: (String) -> Unit,
-    onOpenChat: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val ext = ToroThemeTokens.colors
     Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Priority / Unread emails preview
         if (briefing.emails.isNotEmpty()) {
             ToroCard(onClick = onOpenEmails, contentPadding = PaddingValues(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.MailOutline, null, tint = ext.email, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.MailOutline, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Email da leggere", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                    Text("${briefing.emails.size}", style = ToroMonoLabel, color = ext.email)
+                    Text("${briefing.emails.size}", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.height(8.dp))
                 briefing.emails.take(2).forEach { mail ->
@@ -973,7 +877,7 @@ private fun BriefingSection(
                         modifier = Modifier.padding(vertical = 3.dp),
                     ) {
                         if (mail.priority || mail.isFlagged) {
-                            Box(Modifier.size(7.dp).clip(CircleShape).background(ext.brass))
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(ext.accent))
                             Spacer(Modifier.width(7.dp))
                         }
                         Column(Modifier.weight(1f)) {
@@ -1004,7 +908,7 @@ private fun BriefingSection(
                             .padding(vertical = 6.dp, horizontal = 4.dp),
                     ) {
                         LivePulseDot(
-                            color = if (session.isRunning) ext.brass else ext.success,
+                            color = if (session.isRunning) ext.accent else ext.success,
                             size = 6.dp,
                             pulsing = session.isRunning,
                         )
@@ -1013,7 +917,7 @@ private fun BriefingSection(
                             Text(session.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
                                 "${session.projectSlug} · ${if (session.isRunning) "in esecuzione" else session.status}",
-                                style = ToroMonoLabel,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -1025,10 +929,10 @@ private fun BriefingSection(
 
         // Goals + Reminders compact duo row (only when meaningful items exist)
         if (briefing.topReminders.isNotEmpty() || briefing.goals.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
                 if (briefing.topReminders.isNotEmpty()) {
-                    ToroCard(onClick = onOpenReminders, modifier = Modifier.weight(1f), contentPadding = PaddingValues(14.dp)) {
-                        Text("PROMEMORIA", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                    ToroCard(onClick = onOpenReminders, modifier = Modifier.weight(1f).fillMaxHeight(), contentPadding = PaddingValues(14.dp)) {
+                        ToroCaption("Promemoria")
                         Spacer(Modifier.height(6.dp))
                         Text(
                             briefing.topReminders.first().first,
@@ -1045,8 +949,8 @@ private fun BriefingSection(
                     }
                 }
                 if (briefing.goals.isNotEmpty()) {
-                    ToroCard(onClick = onOpenGoals, modifier = Modifier.weight(1f), contentPadding = PaddingValues(14.dp)) {
-                        Text("OBIETTIVI", style = ToroMonoLabel, color = ext.brass)
+                    ToroCard(onClick = onOpenGoals, modifier = Modifier.weight(1f).fillMaxHeight(), contentPadding = PaddingValues(14.dp)) {
+                        ToroCaption("Obiettivi")
                         Spacer(Modifier.height(6.dp))
                         Text(
                             briefing.goals.first().title,
@@ -1068,7 +972,7 @@ private fun BriefingSection(
 }
 
 @Composable
-private fun QuickToolsRow(onOpenHub: (String?) -> Unit) {
+private fun QuickToolsRow(onOpenHub: (String?) -> Unit, modifier: Modifier = Modifier) {
     val chips = listOf(
         Triple("emails", "Email", Icons.Rounded.MailOutline),
         Triple("notes", "Note", Icons.Rounded.EditNote),
@@ -1078,6 +982,7 @@ private fun QuickToolsRow(onOpenHub: (String?) -> Unit) {
         Triple("rules", "Regole", Icons.Rounded.Tune),
     )
     LazyRow(
+        modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {

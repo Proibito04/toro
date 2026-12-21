@@ -15,7 +15,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.ui.ToroCard
 import it.toro.app.core.ui.rememberToroHaptics
 import java.time.Instant
@@ -80,7 +79,7 @@ internal fun ReminderEditor(reminder: Reminder, state: ReminderState, model: Rem
                     { title = it },
                     label = { Text("Titolo") },
                     readOnly = !reminder.isOpen || !enabled,
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                     isError = title.isBlank(),
                 )
@@ -92,7 +91,7 @@ internal fun ReminderEditor(reminder: Reminder, state: ReminderState, model: Rem
                             Text(
                                 reminder.sourceLabel,
                                 color = MaterialTheme.colorScheme.primary,
-                                style = ToroMonoLabel,
+                                style = MaterialTheme.typography.labelMedium,
                             )
                         }
                         if (reminder.sourceMessageId.isNotEmpty() && state.original == null) {
@@ -169,7 +168,7 @@ internal fun ReminderEditor(reminder: Reminder, state: ReminderState, model: Rem
                     label = { Text("Categorie") },
                     supportingText = { Text("Separale con una virgola. Togliendo la categoria del progetto rimuovi il collegamento.") },
                     readOnly = !reminder.isOpen || !enabled,
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (reminder.isOpen && state.categories.isNotEmpty()) {
@@ -201,7 +200,7 @@ internal fun ReminderEditor(reminder: Reminder, state: ReminderState, model: Rem
                     minLines = 3,
                     maxLines = 8,
                     readOnly = !reminder.isOpen || !enabled,
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -209,7 +208,7 @@ internal fun ReminderEditor(reminder: Reminder, state: ReminderState, model: Rem
 
         Button(
             enabled = enabled && edited.title.isNotBlank(),
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp, vertical = 10.dp)

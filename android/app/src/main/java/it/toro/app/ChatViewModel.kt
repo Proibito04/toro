@@ -95,7 +95,7 @@ internal class ChatThread(
                 val restored = ChatState(
                     isReady = true, window = cached,
                     draft = stored?.optJSONObject("draft")?.let { ChatDraft.read(it) } ?: ChatDraft(),
-                    pending = pending, delivery = Delivery.Uncertain, isOffline = cached.messages.isNotEmpty()
+                    pending = pending, delivery = Delivery.Uncertain, hasLoaded = history != null
                 )
                 Triple(restored, ChatAnchor(saved?.str("id").orEmpty(), saved?.optInt("offset") ?: 0), version)
             }
@@ -234,6 +234,7 @@ internal class ChatThread(
             }
             if (token != revision) return@withLock
             current = current.copy(window = window, isBusy = root.optBoolean("busy"), isOffline = false,
+                hasLoaded = true, delivered = null,
                 choice = root.optJSONArray("linkRequests")?.rows()?.firstNotNullOfOrNull { LinkChoice.read(it) })
             if (window != previous) saveHistory()
         } catch (e: CancellationException) {
@@ -298,7 +299,7 @@ internal class ChatThread(
     }
 
     private suspend fun completeDelivery(outgoing: ChatDraft) {
-        current = current.copy(pending = null)
+        current = current.copy(pending = null, delivered = outgoing)
         localWrite {
             persistDraft()
             outgoing.files.forEach { api.write(it.key, "") }
@@ -373,7 +374,7 @@ internal class ChatThread(
     fun resetHistory(version: String) {
         epoch = version
         revision++
-        current = current.copy(window = ChatWindow(), choice = null)
+        current = current.copy(window = ChatWindow(), choice = null, delivered = null, hasLoaded = true)
         saveAnchor(ChatAnchor())
         scope.launch { saveHistory() }
     }

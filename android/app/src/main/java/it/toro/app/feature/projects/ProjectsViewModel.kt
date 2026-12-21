@@ -36,6 +36,8 @@ data class LinkableChat(
 @Immutable
 data class ProjectsUiState(
     val isReady: Boolean = false,
+    /** Projects are known, from the local copy or the server, even when there are none */
+    val hasLoaded: Boolean = false,
     val isLoading: Boolean = false,
     val isOffline: Boolean = false,
     val isWorking: Boolean = false,
@@ -70,19 +72,26 @@ class ProjectsViewModel(private val api: ToroApi) : ViewModel() {
     private fun restoreCache() {
         viewModelScope.launch {
             val cached = withContext(Dispatchers.IO) {
+                val rawProjects = runCatching { api.read("cache-projects") }.getOrNull().orEmpty()
                 val projects = runCatching {
-                    JSONArray(api.read("cache-projects").orEmpty()).rows().map(ProjectOptionItem::read)
+                    JSONArray(rawProjects).rows().map(ProjectOptionItem::read)
                 }.getOrDefault(emptyList())
                 val sessions = runCatching {
                     JSONArray(api.read("cache-sessions").orEmpty()).rows().map(CodexSessionSummary::read)
                 }.getOrDefault(emptyList())
-                projects to sessions
+                val links = runCatching {
+                    JSONArray(api.read("cache-links").orEmpty()).rows().map(ChatProjectLink::read)
+                }.getOrDefault(emptyList())
+                ProjectsUiState(
+                    hasLoaded = rawProjects.isNotEmpty(), projects = projects, sessions = sessions, links = links,
+                )
             }
             _state.value = _state.value.copy(
                 isReady = true,
-                projects = cached.first,
-                sessions = cached.second,
-                isOffline = cached.first.isNotEmpty(),
+                hasLoaded = cached.hasLoaded,
+                projects = cached.projects,
+                sessions = cached.sessions,
+                links = cached.links,
             )
             refresh()
         }
@@ -105,6 +114,7 @@ class ProjectsViewModel(private val api: ToroApi) : ViewModel() {
                         if (rawP == null && rawS == null) throw IllegalStateException("offline")
                         rawP?.let { runCatching { api.write("cache-projects", it) } }
                         rawS?.let { runCatching { api.write("cache-sessions", it) } }
+                        rawL?.let { runCatching { api.write("cache-links", it) } }
                         Triple(
                             rawP?.let { JSONArray(it).rows().map(ProjectOptionItem::read) } ?: _state.value.projects,
                             rawS?.let { JSONArray(it).rows().map(CodexSessionSummary::read) } ?: _state.value.sessions,
@@ -114,6 +124,7 @@ class ProjectsViewModel(private val api: ToroApi) : ViewModel() {
                 }
                 _state.value = _state.value.copy(
                     isReady = true,
+                    hasLoaded = true,
                     isLoading = false,
                     isOffline = false,
                     projects = triple.first,

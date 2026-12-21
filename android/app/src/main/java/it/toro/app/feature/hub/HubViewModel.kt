@@ -4,14 +4,18 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import it.toro.app.ApiException
 import it.toro.app.ToroApi
 import it.toro.app.data.*
 import it.toro.app.rows
 import it.toro.app.str
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -22,6 +26,9 @@ import org.json.JSONObject
 @Immutable
 data class HubUiState(
     val isLoading: Boolean = false,
+    /** Sections that have answered at least once, and those whose last request failed */
+    val loaded: Set<String> = emptySet(),
+    val failed: Set<String> = emptySet(),
     val isWorking: Boolean = false,
     val emails: List<EmailItem> = emptyList(),
     val emailAccounts: List<EmailAccountItem> = emptyList(),
@@ -46,6 +53,29 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
     private val _state = MutableStateFlow(HubUiState())
     val state = _state.asStateFlow()
 
+    private val requests = mutableMapOf<String, Job>()
+
+    /** Latest request for a section wins; while the user types a search, only the last text is sent */
+    private fun load(id: String, search: Boolean, fallback: String, fetch: suspend () -> (HubUiState.() -> HubUiState)) {
+        requests[id]?.cancel()
+        _state.value = _state.value.copy(isLoading = true, failed = _state.value.failed - id)
+        requests[id] = viewModelScope.launch {
+            try {
+                if (search) delay(250)
+                val update = withContext(Dispatchers.IO) { fetch() }
+                _state.value = _state.value.update().copy(isLoading = false, loaded = _state.value.loaded + id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A section that never loaded already says so in place of its list
+                val notice = if (id in _state.value.loaded) (e as? ApiException)?.message ?: fallback else null
+                _state.value = _state.value.copy(
+                    isLoading = false, failed = _state.value.failed + id, notice = notice ?: _state.value.notice,
+                )
+            }
+        }
+    }
+
     fun dismissNotice() {
         _state.value = _state.value.copy(notice = null)
     }
@@ -59,26 +89,18 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
     // ---- Emails ----
 
     fun loadEmails(query: String = "", unreadOnly: Boolean = _state.value.unreadOnlyEmails) {
-        _state.value = _state.value.copy(isLoading = true, unreadOnlyEmails = unreadOnly)
-        viewModelScope.launch {
-            try {
-                val pair = withContext(Dispatchers.IO) {
-                    coroutineScope {
-                        val accDef = async { runCatching { JSONArray(api.get("/api/email/accounts")).rows().map(EmailAccountItem::read) }.getOrDefault(emptyList()) }
-                        val path = buildString {
-                            append("/api/email/messages?limit=40")
-                            if (unreadOnly) append("&unreadOnly=true")
-                            if (query.isNotBlank()) append("&q=${Uri.encode(query.trim())}")
-                        }
-                        val mailDef = async { JSONArray(api.get(path)).rows().map(EmailItem::read) }
-                        accDef.await() to mailDef.await()
-                    }
+        _state.value = _state.value.copy(unreadOnlyEmails = unreadOnly)
+        load("emails", query.isNotBlank(), "Errore caricamento email.") {
+            coroutineScope {
+                val accounts = async { runCatching { JSONArray(api.get("/api/email/accounts")).rows().map(EmailAccountItem::read) }.getOrNull() }
+                val path = buildString {
+                    append("/api/email/messages?limit=40")
+                    if (unreadOnly) append("&unreadOnly=true")
+                    if (query.isNotBlank()) append("&q=${Uri.encode(query.trim())}")
                 }
-                _state.value = _state.value.copy(isLoading = false, emailAccounts = pair.first, emails = pair.second)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isLoading = false, notice = e.message ?: "Errore caricamento email.")
+                val messages = JSONArray(api.get(path)).rows().map(EmailItem::read)
+                val known = accounts.await();
+                { copy(emails = messages, emailAccounts = known ?: emailAccounts) }
             }
         }
     }
@@ -148,19 +170,10 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
 
     // ---- Notes ----
 
-    fun loadNotes(query: String = "") {
-        _state.value = _state.value.copy(isLoading = true)
-        viewModelScope.launch {
-            try {
-                val path = if (query.isBlank()) "/api/notes?limit=100" else "/api/notes?q=${Uri.encode(query.trim())}&limit=100"
-                val list = withContext(Dispatchers.IO) { JSONArray(api.get(path)).rows().map(NoteItem::read) }
-                _state.value = _state.value.copy(isLoading = false, notes = list)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isLoading = false, notice = e.message ?: "Errore caricamento note.")
-            }
-        }
+    fun loadNotes(query: String = "") = load("notes", query.isNotBlank(), "Errore caricamento note.") {
+        val path = if (query.isBlank()) "/api/notes?limit=100" else "/api/notes?q=${Uri.encode(query.trim())}&limit=100"
+        val list = JSONArray(api.get(path)).rows().map(NoteItem::read);
+        { copy(notes = list) }
     }
 
     fun saveNote(id: String?, title: String, bodyText: String, tagsCsv: String, notebook: String) {
@@ -205,20 +218,11 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
 
     // ---- Memories ----
 
-    fun loadMemories(query: String = "") {
-        _state.value = _state.value.copy(isLoading = true)
-        viewModelScope.launch {
-            try {
-                val path = if (query.isBlank()) "/api/memories?limit=60"
-                else "/api/memories/search?q=${Uri.encode(query.trim())}&limit=40"
-                val list = withContext(Dispatchers.IO) { JSONArray(api.get(path)).rows().map(MemoryItem::read) }
-                _state.value = _state.value.copy(isLoading = false, memories = list)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isLoading = false, notice = e.message ?: "Errore caricamento memorie.")
-            }
-        }
+    fun loadMemories(query: String = "") = load("memories", query.isNotBlank(), "Errore caricamento memorie.") {
+        val path = if (query.isBlank()) "/api/memories?limit=60"
+        else "/api/memories/search?q=${Uri.encode(query.trim())}&limit=40"
+        val list = JSONArray(api.get(path)).rows().map(MemoryItem::read);
+        { copy(memories = list) }
     }
 
     fun addMemory(title: String, content: String, category: String, pinned: Boolean) {
@@ -260,20 +264,9 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
 
     // ---- Goals ----
 
-    fun loadGoals() {
-        _state.value = _state.value.copy(isLoading = true)
-        viewModelScope.launch {
-            try {
-                val list = withContext(Dispatchers.IO) {
-                    JSONArray(api.get("/api/goals?limit=60")).rows().map(GoalItem::read)
-                }
-                _state.value = _state.value.copy(isLoading = false, goals = list)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isLoading = false, notice = e.message ?: "Errore caricamento obiettivi.")
-            }
-        }
+    fun loadGoals() = load("goals", false, "Errore caricamento obiettivi.") {
+        val list = JSONArray(api.get("/api/goals?limit=60")).rows().map(GoalItem::read);
+        { copy(goals = list) }
     }
 
     fun addGoal(title: String, description: String, priority: String, targetDate: String) {
@@ -317,29 +310,13 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
 
     // ---- Tracked Chats, Contexts, Mute & Exclude ----
 
-    fun loadContexts() {
-        _state.value = _state.value.copy(isLoading = true)
-        viewModelScope.launch {
-            try {
-                val pair = withContext(Dispatchers.IO) {
-                    coroutineScope {
-                        val ctxDef = async {
-                            JSONArray(api.get("/api/conversations/contexts?includeEmpty=true&limit=60"))
-                                .rows().map(ChatContextItem::read)
-                        }
-                        val altDef = async {
-                            runCatching { AlertsSnapshot.read(JSONObject(api.get("/api/mobile/alerts"))) }
-                                .getOrDefault(AlertsSnapshot())
-                        }
-                        ctxDef.await() to altDef.await()
-                    }
-                }
-                _state.value = _state.value.copy(isLoading = false, contexts = pair.first, alertsSnapshot = pair.second)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isLoading = false, notice = e.message ?: "Errore contesti.")
-            }
+    fun loadContexts() = load("contexts", false, "Errore contesti.") {
+        coroutineScope {
+            val alerts = async { runCatching { AlertsSnapshot.read(JSONObject(api.get("/api/mobile/alerts"))) }.getOrNull() }
+            val list = JSONArray(api.get("/api/conversations/contexts?includeEmpty=true&limit=60"))
+                .rows().map(ChatContextItem::read)
+            val snapshot = alerts.await();
+            { copy(contexts = list, alertsSnapshot = snapshot ?: alertsSnapshot) }
         }
     }
 
@@ -446,37 +423,26 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
 
     // ---- Rules, Models, MCP & Health ----
 
-    fun loadRulesAndSystem() {
-        _state.value = _state.value.copy(isLoading = true)
-        viewModelScope.launch {
-            try {
-                val res = withContext(Dispatchers.IO) {
-                    coroutineScope {
-                        val rulesDef = async { runCatching { JSONObject(api.get("/api/mobile/rules")) }.getOrNull() }
-                        val modelsDef = async { runCatching { ModelsInfo.read(JSONObject(api.get("/api/mobile/models"))) }.getOrDefault(ModelsInfo()) }
-                        val mcpDef = async { runCatching { JSONArray(api.get("/api/mcp/servers")).rows().map(McpServerItem::read) }.getOrDefault(emptyList()) }
-                        val healthDef = async { runCatching { JSONObject(api.get("/health")) }.getOrNull() }
-                        listOf(rulesDef.await(), modelsDef.await(), mcpDef.await(), healthDef.await())
-                    }
-                }
-                val rulesObj = res[0] as? JSONObject
-                val models = res[1] as ModelsInfo
-                @Suppress("UNCHECKED_CAST")
-                val mcps = res[2] as List<McpServerItem>
-                val health = res[3] as? JSONObject
-                _state.value = _state.value.copy(
-                    isLoading = false,
-                    importanceRules = rulesObj?.str("rules").orEmpty(),
-                    importanceRulesCustom = rulesObj?.optBoolean("isCustom", false) ?: false,
-                    models = models,
-                    mcpServers = mcps,
-                    telegramConnected = health?.optBoolean("telegramUserConnected", false) ?: false,
-                    whatsappConnected = health?.optBoolean("whatsappConnected", false) ?: false,
+    fun loadRulesAndSystem() = load("rules", false, "Errore caricamento.") {
+        coroutineScope {
+            val rulesDef = async { runCatching { JSONObject(api.get("/api/mobile/rules")) }.getOrNull() }
+            val modelsDef = async { runCatching { ModelsInfo.read(JSONObject(api.get("/api/mobile/models"))) }.getOrNull() }
+            val mcpDef = async { runCatching { JSONArray(api.get("/api/mcp/servers")).rows().map(McpServerItem::read) }.getOrNull() }
+            val healthDef = async { runCatching { JSONObject(api.get("/health")) }.getOrNull() }
+            val rules = rulesDef.await()
+            val modelsInfo = modelsDef.await()
+            val servers = mcpDef.await()
+            val health = healthDef.await()
+            if (rules == null && modelsInfo == null) throw IOException("Toro non risponde. Riprova tra poco.");
+            {
+                copy(
+                    importanceRules = rules?.str("rules") ?: importanceRules,
+                    importanceRulesCustom = rules?.optBoolean("isCustom", false) ?: importanceRulesCustom,
+                    models = modelsInfo ?: models,
+                    mcpServers = servers ?: mcpServers,
+                    telegramConnected = health?.optBoolean("telegramUserConnected", false) ?: telegramConnected,
+                    whatsappConnected = health?.optBoolean("whatsappConnected", false) ?: whatsappConnected,
                 )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isLoading = false, notice = e.message ?: "Errore caricamento.")
             }
         }
     }

@@ -115,7 +115,8 @@ object ToroNotifications {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(context, channel)
-            .setSmallIcon(R.drawable.ic_toro_portico)
+            .setSmallIcon(R.drawable.ic_eb_mark_small)
+            .setColor(context.getColor(R.color.toro_edera))
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)

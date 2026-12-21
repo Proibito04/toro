@@ -7,6 +7,7 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import it.toro.app.R
 
@@ -63,112 +64,53 @@ val DmMonoFamily = FontFamily(
     Font(resId = R.font.dm_mono_medium, weight = FontWeight.Medium),
 )
 
-val ToroTypography = Typography(
-    displaySmall = TextStyle(
-        fontFamily = ManropeFamily,
-        fontWeight = FontWeight.Bold,
-        fontSize = 32.sp,
-        lineHeight = 36.sp,
-        letterSpacing = (-1.0).sp,
-    ),
-    headlineLarge = TextStyle(
-        fontFamily = ManropeFamily,
-        fontWeight = FontWeight.Bold,
-        fontSize = 28.sp,
-        lineHeight = 32.sp,
-        letterSpacing = (-0.9).sp,
-    ),
-    headlineMedium = TextStyle(
-        fontFamily = ManropeFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 23.sp,
-        lineHeight = 28.sp,
-        letterSpacing = (-0.6).sp,
-    ),
-    headlineSmall = TextStyle(
-        fontFamily = ManropeFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 19.sp,
-        lineHeight = 24.sp,
-        letterSpacing = (-0.4).sp,
-    ),
-    titleLarge = TextStyle(
-        fontFamily = ManropeFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 18.sp,
-        lineHeight = 23.sp,
-        letterSpacing = (-0.35).sp,
-    ),
-    titleMedium = TextStyle(
-        fontFamily = InstrumentSansFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
-        letterSpacing = (-0.15).sp,
-    ),
-    titleSmall = TextStyle(
-        fontFamily = InstrumentSansFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 19.sp,
-        letterSpacing = (-0.1).sp,
-    ),
-    bodyLarge = TextStyle(
-        fontFamily = InstrumentSansFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 15.5.sp,
-        lineHeight = 22.5.sp,
-        letterSpacing = (-0.12).sp,
-    ),
-    bodyMedium = TextStyle(
-        fontFamily = InstrumentSansFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = (-0.1).sp,
-    ),
-    bodySmall = TextStyle(
-        fontFamily = InstrumentSansFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 12.5.sp,
-        lineHeight = 17.5.sp,
-        letterSpacing = 0.sp,
-    ),
-    labelLarge = TextStyle(
-        fontFamily = InstrumentSansFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 18.sp,
-        letterSpacing = (-0.05).sp,
-    ),
-    labelMedium = TextStyle(
-        fontFamily = DmMonoFamily,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.5.sp,
-        lineHeight = 15.sp,
-        letterSpacing = 0.1.sp,
-    ),
-    labelSmall = TextStyle(
-        fontFamily = DmMonoFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 10.5.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.15.sp,
-    ),
+// Brand kit: titles at 36 px, line height 1.1 and -0.035 em; text at 1.5 and -0.01 em.
+private fun title(size: Int, lineHeight: Int) = TextStyle(
+    fontFamily = ManropeFamily,
+    fontWeight = FontWeight.SemiBold,
+    fontSize = size.sp,
+    lineHeight = lineHeight.sp,
+    letterSpacing = (-0.035).em,
 )
 
+private fun text(size: Double, lineHeight: Double, weight: FontWeight = FontWeight.Normal) = TextStyle(
+    fontFamily = InstrumentSansFamily,
+    fontWeight = weight,
+    fontSize = size.sp,
+    lineHeight = lineHeight.sp,
+    letterSpacing = (-0.01).em,
+)
+
+val ToroTypography = Typography(
+    displaySmall = title(36, 40),
+    headlineLarge = title(30, 34),
+    headlineMedium = title(25, 29),
+    headlineSmall = title(22, 27),
+    titleLarge = title(20, 25),
+    titleMedium = text(17.0, 23.0, FontWeight.Medium),
+    titleSmall = text(15.5, 21.0, FontWeight.Medium),
+    bodyLarge = text(17.0, 25.0),
+    bodyMedium = text(15.5, 22.5),
+    bodySmall = text(13.5, 19.0),
+    labelLarge = text(15.5, 20.0, FontWeight.Medium),
+    labelMedium = text(13.0, 17.0, FontWeight.Medium),
+    labelSmall = text(12.0, 16.0, FontWeight.Medium),
+)
+
+/** Code, commands and git output. DM Mono keeps its original spacing. */
 val ToroMonoBody = TextStyle(
     fontFamily = DmMonoFamily,
     fontWeight = FontWeight.Normal,
-    fontSize = 13.sp,
-    lineHeight = 19.sp,
+    fontSize = 13.5.sp,
+    lineHeight = 20.sp,
     letterSpacing = 0.sp,
 )
 
+/** Times, counts, ids, paths and slugs. Words use the Instrument Sans labels instead. */
 val ToroMonoLabel = TextStyle(
     fontFamily = DmMonoFamily,
-    fontWeight = FontWeight.Medium,
-    fontSize = 12.sp,
-    lineHeight = 16.sp,
-    letterSpacing = 0.1.sp,
+    fontWeight = FontWeight.Normal,
+    fontSize = 12.5.sp,
+    lineHeight = 17.sp,
+    letterSpacing = 0.sp,
 )

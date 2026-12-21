@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -24,12 +25,17 @@ class MainActivity : ComponentActivity() {
     private val pendingShare = mutableStateOf<SharedInput?>(null)
     private val pendingDeepLink = mutableStateOf<DeepLinkTarget?>(null)
     private var notificationRequested = false
+    private var firstScreenReady = false
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* user choice respected */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        // The splash hands over to a finished first screen instead of an empty one that fills up
+        val holdUntil = SystemClock.uptimeMillis() + SPLASH_LIMIT_MS
+        installSplashScreen().setKeepOnScreenCondition {
+            !firstScreenReady && SystemClock.uptimeMillis() < holdUntil
+        }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         preferHighRefreshRate()
@@ -45,7 +51,7 @@ class MainActivity : ComponentActivity() {
                     maybeRequestNotifications()
                 }
             }
-            ToroTheme(mode = themeMode, darkStatusBarOverride = !configured) {
+            ToroTheme(mode = themeMode) {
                 ToroRootApp(
                     api = app.api,
                     eventStream = app.eventStream,
@@ -53,6 +59,7 @@ class MainActivity : ComponentActivity() {
                     onClearShare = { pendingShare.value = null },
                     pendingDeepLink = pendingDeepLink.value,
                     onClearDeepLink = { pendingDeepLink.value = null },
+                    onReady = { firstScreenReady = true },
                 )
             }
         }
@@ -108,5 +115,10 @@ class MainActivity : ComponentActivity() {
                 requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+
+    private companion object {
+        /** Reading the local copy takes far less; never keep the user waiting longer than this */
+        const val SPLASH_LIMIT_MS = 900L
     }
 }

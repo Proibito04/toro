@@ -1,28 +1,40 @@
 package it.toro.app.feature.projects
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import it.toro.app.core.theme.ToroMonoLabel
+import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.CodexSessionSummary
 import it.toro.app.data.ProjectOptionItem
 import it.toro.app.data.formatTimestampCompact
+
+private data class ProjectsDestination(val depth: Int, val id: String)
+
+/** The page sliding away keeps showing what it had, although the model has already dropped it */
+@Composable
+private fun <T : Any> keepLast(value: T?): T? {
+    val last = remember { arrayOfNulls<Any>(1) }
+    if (value != null) last[0] = value
+    @Suppress("UNCHECKED_CAST")
+    return last[0] as T?
+}
 
 @Composable
 fun ProjectsScreen(
@@ -30,6 +42,7 @@ fun ProjectsScreen(
     onOpenProjectChat: (String) -> Unit,
     onOpenProjectReminders: (String) -> Unit,
     modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
 ) {
     val state by model.state.collectAsState()
     val haptics = rememberToroHaptics()
@@ -44,199 +57,192 @@ fun ProjectsScreen(
         model.dismissNotice()
     }
 
-    // Priority navigation: Codex Session Detail -> Project Detail -> Projects List
-    if (state.selectedSessionId != null) {
-        CodexSessionScreen(
-            sessionId = state.selectedSessionId!!,
-            detail = state.sessionDetail,
-            isWorking = state.isWorking,
-            onBack = model::closeSession,
-            onRefresh = model::refreshActiveSession,
-            onContinue = { prompt -> model.continueCodexSession(state.selectedSessionId!!, prompt) },
-            onStopTurn = { turnId -> model.cancelActiveTurn(state.selectedSessionId!!, turnId) },
-            modifier = modifier,
-        )
-        return
+    val list = rememberLazyListState()
+    val destination = when {
+        state.selectedSessionId != null -> ProjectsDestination(2, state.selectedSessionId.orEmpty())
+        state.selectedProjectSlug != null -> ProjectsDestination(1, state.selectedProjectSlug.orEmpty())
+        else -> ProjectsDestination(0, "")
     }
-
-    if (state.selectedProjectSlug != null) {
-        ProjectDetailScreen(
-            slug = state.selectedProjectSlug!!,
-            detail = state.projectDetail,
-            links = state.links.filter { it.projectSlug == state.selectedProjectSlug },
-            linkableChats = state.linkableChats,
-            isWorking = state.isWorking,
-            onBack = model::closeProject,
-            onRefresh = model::refresh,
-            onOpenChat = { onOpenProjectChat(state.selectedProjectSlug!!) },
-            onOpenReminders = { onOpenProjectReminders(state.selectedProjectSlug!!) },
-            onOpenSession = model::openSession,
-            onStartCodex = { prompt, worktree ->
-                model.startCodexSession(state.selectedProjectSlug, prompt, worktree)
-            },
-            onLoadLinkableChats = model::loadLinkableChats,
-            onLinkChat = { convId, autoTriage, notes ->
-                model.linkChat(state.selectedProjectSlug!!, convId, autoTriage, notes)
-            },
-            onUnlinkChat = model::unlinkChat,
-            onRemoveProject = { model.removeProject(state.selectedProjectSlug!!) },
-            onOpenFile = { ctx, file -> model.openProjectFile(ctx, state.selectedProjectSlug!!, file) },
-            modifier = modifier,
-        )
-        return
-    }
-
-    Box(modifier.fillMaxSize()) {
-        PullToRefreshBox(
-            isRefreshing = state.isLoading && state.isReady,
-            onRefresh = { haptics.tick(); model.refresh() },
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().testTag("projectsList"),
-                contentPadding = PaddingValues(bottom = 112.dp),
-            ) {
-                item(key = "header") {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 8.dp)
+    AnimatedContent(
+        targetState = destination,
+        transitionSpec = { ToroMotion.push(forward = targetState.depth >= initialState.depth) },
+        modifier = modifier,
+        label = "projectsDestination",
+    ) { (depth, id) ->
+        when (depth) {
+            2 -> CodexSessionScreen(
+                sessionId = id,
+                detail = keepLast(state.sessionDetail?.takeIf { it.session.id == id }),
+                isWorking = state.isWorking,
+                onBack = model::closeSession,
+                onRefresh = model::refreshActiveSession,
+                onContinue = { prompt -> model.continueCodexSession(id, prompt) },
+                onStopTurn = { turnId -> model.cancelActiveTurn(id, turnId) },
+            )
+            1 -> ProjectDetailScreen(
+                slug = id,
+                detail = keepLast(state.projectDetail?.takeIf { it.slug == id }),
+                links = state.links.filter { it.projectSlug == id },
+                linkableChats = state.linkableChats,
+                isWorking = state.isWorking,
+                onBack = model::closeProject,
+                onRefresh = model::refresh,
+                onOpenChat = { onOpenProjectChat(id) },
+                onOpenReminders = { onOpenProjectReminders(id) },
+                onOpenSession = model::openSession,
+                onStartCodex = { prompt, worktree -> model.startCodexSession(id, prompt, worktree) },
+                onLoadLinkableChats = model::loadLinkableChats,
+                onLinkChat = { convId, autoTriage, notes -> model.linkChat(id, convId, autoTriage, notes) },
+                onUnlinkChat = model::unlinkChat,
+                onRemoveProject = { model.removeProject(id) },
+                onOpenFile = { ctx, file -> model.openProjectFile(ctx, id, file) },
+            )
+            else -> Box(Modifier.fillMaxSize()) {
+                ToroPullToRefresh(state.isLoading, model::refresh, Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().testTag("projectsList"),
+                        contentPadding = PaddingValues(bottom = bottomInset + 24.dp),
+                        state = list,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "WORKSPACE & CODEX",
-                                    style = ToroMonoLabel,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    "Progetti",
-                                    style = MaterialTheme.typography.displaySmall,
-                                    modifier = Modifier.semantics { heading() },
-                                )
-                            }
-                            IconButton(onClick = { showRegisterDialog = true }) {
-                                Icon(Icons.Rounded.CreateNewFolder, "Registra progetto")
-                            }
-                            IconButton(onClick = { showHostCodexDialog = true }) {
-                                Icon(Icons.Rounded.Terminal, "Avvia Codex su host")
-                            }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(end = 8.dp)) {
-                            SegmentedButton(
-                                selected = tab == 0,
-                                onClick = { haptics.tick(); tab = 0 },
-                                shape = SegmentedButtonDefaults.itemShape(0, 2),
-                                label = { Text("Progetti (${state.registeredProjects.size})") },
-                            )
-                            SegmentedButton(
-                                selected = tab == 1,
-                                onClick = { haptics.tick(); tab = 1 },
-                                shape = SegmentedButtonDefaults.itemShape(1, 2),
-                                label = { Text("Codex (${state.sessions.size})") },
-                            )
-                        }
-                    }
-                }
-
-                if (state.isOffline) {
-                    item(key = "offline") {
-                        OfflineNoticePill("Copia locale · dati da aggiornare", model::refresh)
-                    }
-                }
-
-                if (tab == 0) {
-                    if (state.registeredProjects.isEmpty() && state.discoveredFolders.isEmpty() && state.isReady) {
-                        item(key = "emptyProjects") {
-                            ToroEmptyState(
-                                title = "Nessun progetto registrato",
-                                subtitle = "Registra una cartella locale del server Toro per collegare chat, file e sessioni Codex.",
-                                icon = Icons.Rounded.FolderOpen,
-                                actionLabel = "Registra progetto",
-                                onAction = { showRegisterDialog = true },
-                            )
-                        }
-                    }
-
-                    items(state.registeredProjects, key = { "reg-${it.slug}" }) { project ->
-                        val linkedCount = state.links.count { it.projectSlug == project.slug }
-                        val runningCount = state.sessions.count { it.projectSlug == project.slug && it.isRunning }
-                        RegisteredProjectCard(
-                            project = project,
-                            linkedCount = linkedCount,
-                            runningWorkers = runningCount,
-                            onOpen = { haptics.tap(); model.openProject(project.slug) },
-                            onOpenChat = { haptics.tap(); onOpenProjectChat(project.slug) },
-                            modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
-                        )
-                    }
-
-                    if (state.discoveredFolders.isNotEmpty()) {
-                        item(key = "discoveredHeader") {
-                            ToroSectionHeader(
-                                title = "Cartelle rilevate sul server",
-                                count = state.discoveredFolders.size,
-                                modifier = Modifier.padding(top = 14.dp),
-                            )
-                        }
-                        items(state.discoveredFolders, key = { "disc-${it.slug}" }) { folder ->
-                            ToroCard(
-                                modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 4.dp),
-                                contentPadding = PaddingValues(14.dp),
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(folder.slug, style = MaterialTheme.typography.titleSmall)
-                                        Text(
-                                            folder.rootPath,
-                                            style = ToroMonoLabel,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                        item(key = "header") {
+                                ToroScreenHeader(
+                                    title = "Progetti",
+                                    caption = "Cartelle, chat collegate e Codex",
+                                    offline = state.isOffline,
+                                    onRetry = model::refresh,
+                                ) {
+                                    IconButton({ showRegisterDialog = true }, Modifier.size(48.dp)) {
+                                        Icon(Icons.Rounded.CreateNewFolder, "Registra progetto")
                                     }
-                                    FilledTonalButton(
-                                        onClick = { haptics.confirm(); model.resolveOrRegisterProject(folder.slug) },
-                                        enabled = !state.isWorking,
-                                        shape = RoundedCornerShape(12.dp),
+                                    IconButton({ showHostCodexDialog = true }, Modifier.size(48.dp)) {
+                                        Icon(Icons.Rounded.Terminal, "Avvia Codex su host")
+                                    }
+                                }
+                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
+                                    SegmentedButton(
+                                        selected = tab == 0,
+                                        onClick = { haptics.tick(); tab = 0 },
+                                        shape = SegmentedButtonDefaults.itemShape(0, 2),
+                                        label = { Text("Progetti (${state.registeredProjects.size})") },
+                                    )
+                                    SegmentedButton(
+                                        selected = tab == 1,
+                                        onClick = { haptics.tick(); tab = 1 },
+                                        shape = SegmentedButtonDefaults.itemShape(1, 2),
+                                        label = { Text("Codex (${state.sessions.size})") },
+                                    )
+                                }
+                            }
+
+                        if (!state.hasLoaded) {
+                            item(key = "firstLoad") {
+                                if (state.isOffline) ToroEmptyState(
+                                    title = "Progetti non disponibili",
+                                    subtitle = "Toro non risponde e sul telefono non c’è ancora una copia dei progetti.",
+                                    icon = Icons.Rounded.CloudOff,
+                                    actionLabel = "Riprova",
+                                    onAction = model::refresh,
+                                ) else ToroSkeleton(rowHeight = 124.dp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp))
+                            }
+                        } else if (tab == 0) {
+                            if (state.registeredProjects.isEmpty() && state.discoveredFolders.isEmpty()) {
+                                item(key = "emptyProjects") {
+                                    ToroEmptyState(
+                                        title = "Nessun progetto registrato",
+                                        subtitle = "Registra una cartella locale del server Toro per collegare chat, file e sessioni Codex.",
+                                        icon = Icons.Rounded.FolderOpen,
+                                        actionLabel = "Registra progetto",
+                                        onAction = { showRegisterDialog = true },
+                                    )
+                                }
+                            }
+
+                            items(state.registeredProjects, key = { "reg-${it.slug}" }) { project ->
+                                val linkedCount = state.links.count { it.projectSlug == project.slug }
+                                val runningCount = state.sessions.count { it.projectSlug == project.slug && it.isRunning }
+                                RegisteredProjectCard(
+                                    project = project,
+                                    linkedCount = linkedCount,
+                                    runningWorkers = runningCount,
+                                    onOpen = { haptics.tap(); model.openProject(project.slug) },
+                                    onOpenChat = { haptics.tap(); onOpenProjectChat(project.slug) },
+                                    modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
+                                )
+                            }
+
+                            if (state.discoveredFolders.isNotEmpty()) {
+                                item(key = "discoveredHeader") {
+                                    ToroSectionHeader(
+                                        title = "Cartelle rilevate sul server",
+                                        count = state.discoveredFolders.size,
+                                        modifier = Modifier.animateItem().padding(top = 14.dp),
+                                    )
+                                }
+                                items(state.discoveredFolders, key = { "disc-${it.slug}" }) { folder ->
+                                    ToroCard(
+                                        modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 4.dp),
+                                        contentPadding = PaddingValues(14.dp),
                                     ) {
-                                        Icon(Icons.Rounded.Add, null, Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Registra")
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(folder.slug, style = MaterialTheme.typography.titleSmall)
+                                                Text(
+                                                    folder.rootPath,
+                                                    style = ToroMonoLabel,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Spacer(Modifier.width(12.dp))
+                                            FilledTonalButton(
+                                                onClick = { haptics.confirm(); model.resolveOrRegisterProject(folder.slug) },
+                                                enabled = !state.isWorking,
+                                                shape = RoundedCornerShape(14.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Add, null, Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Registra")
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        } else {
+                            if (state.sessions.isEmpty()) {
+                                item(key = "emptySessions") {
+                                    ToroEmptyState(
+                                        title = "Nessuna sessione Codex",
+                                        subtitle = "Avvia una sessione da un progetto, dall'host o approvando una proposta in Oggi.",
+                                        icon = Icons.Rounded.Terminal,
+                                        actionLabel = "Nuova sessione",
+                                        onAction = { showHostCodexDialog = true },
+                                    )
+                                }
+                            }
+                            items(state.sessions, key = { "ses-${it.id}" }) { session ->
+                                SessionListCard(
+                                    session = session,
+                                    onClick = { haptics.tap(); model.openSession(session.id) },
+                                    modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
+                                )
+                            }
                         }
-                    }
-                } else {
-                    if (state.sessions.isEmpty() && state.isReady) {
-                        item(key = "emptySessions") {
-                            ToroEmptyState(
-                                title = "Nessuna sessione Codex",
-                                subtitle = "Avvia una sessione da un progetto, dall'host o approvando una proposta in Oggi.",
-                                icon = Icons.Rounded.Terminal,
-                                actionLabel = "Nuova sessione",
-                                onAction = { showHostCodexDialog = true },
-                            )
-                        }
-                    }
-                    items(state.sessions, key = { "ses-${it.id}" }) { session ->
-                        SessionListCard(
-                            session = session,
-                            onClick = { haptics.tap(); model.openSession(session.id) },
-                            modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
-                        )
                     }
                 }
+                StatusBarScrim(Modifier.align(Alignment.TopCenter))
             }
         }
+    }
 
-        StatusBarScrim(Modifier.align(Alignment.TopCenter))
-
-        SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 90.dp))
+    // Shared by the three levels: a message must not disappear when a session opens
+    Box(Modifier.fillMaxSize()) {
+        SnackbarHost(
+            snackbar,
+            Modifier.align(Alignment.BottomCenter)
+                .dockOrKeyboardPadding(if (destination.depth == 0) bottomInset else 0.dp)
+                .padding(bottom = if (destination.depth == 2) 72.dp else 4.dp),
+        )
     }
 
     if (showRegisterDialog) {
@@ -275,22 +281,10 @@ private fun RegisteredProjectCard(
     val ext = ToroThemeTokens.colors
     ToroCard(
         onClick = onOpen,
-        borderColor = if (runningWorkers > 0) ext.brass.copy(alpha = 0.6f) else ext.subtleBorder,
+        borderColor = if (runningWorkers > 0) ext.filetto else ext.subtleBorder,
         modifier = modifier.fillMaxWidth().testTag("projectCard-${project.slug}"),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-            ) {
-                Icon(
-                    Icons.Rounded.FolderCopy,
-                    null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(10.dp).size(20.dp),
-                )
-            }
-            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(project.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -301,10 +295,10 @@ private fun RegisteredProjectCard(
                 Text(
                     project.slug,
                     style = ToroMonoLabel,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            FilledTonalIconButton(onClick = onOpenChat, modifier = Modifier.size(44.dp)) {
+            FilledTonalIconButton(onClick = onOpenChat, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = "Apri chat di ${project.slug}", modifier = Modifier.size(19.dp))
             }
         }
@@ -329,7 +323,7 @@ private fun RegisteredProjectCard(
                 modifier = Modifier.weight(1f),
             )
             if (linkedCount > 0) {
-                Text("$linkedCount chat", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                ToroCaption(if (linkedCount == 1) "1 chat collegata" else "$linkedCount chat collegate")
             }
         }
     }
@@ -344,12 +338,12 @@ internal fun SessionListCard(
     val ext = ToroThemeTokens.colors
     ToroCard(
         onClick = onClick,
-        borderColor = if (session.isRunning) ext.brass.copy(alpha = 0.65f) else ext.subtleBorder,
+        borderColor = if (session.isRunning) ext.filetto else ext.subtleBorder,
         modifier = modifier.fillMaxWidth(),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             LivePulseDot(
-                color = if (session.isRunning) ext.brass else if (session.status == "failed") MaterialTheme.colorScheme.error else ext.success,
+                color = if (session.isRunning) ext.accent else if (session.status == "failed") MaterialTheme.colorScheme.error else ext.success,
                 size = 7.dp,
                 pulsing = session.isRunning,
             )

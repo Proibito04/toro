@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Toro" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@color/toro_carta</item>
+        <item name="android:windowBackground">@color/toro_canvas</item>
     </style>
 
     <style name="Theme.Toro.Splash" parent="Theme.SplashScreen">
-        <item name="windowSplashScreenBackground">@color/toro_bosco</item>
-        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_toro_portico_splash</item>
+        <item name="windowSplashScreenBackground">@color/toro_canvas</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_eb_splash</item>
         <item name="postSplashScreenTheme">@style/Theme.Toro</item>
     </style>
 </resources>

@@ -1,6 +1,7 @@
 package it.toro.app
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
@@ -26,6 +27,8 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
     private val drafts = mutableMapOf<String?, ReminderDraft>()
     private val saving = mutableMapOf<String?, Job>()
     private val storage = Mutex()
+    private val turn = Mutex()
+    private var queued = 0
 
     fun select(projectSlug: String? = null, reminderId: String? = null) {
         closeDetail()
@@ -57,7 +60,7 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
         val preserve = filter == current.filter.copy(limit = filter.limit)
         current = current.copy(
             filter = filter, items = if (preserve) current.items else emptyList(),
-            hasMore = false, isReady = draft != null, draft = draft ?: ReminderDraft()
+            hasMore = false, hasLoaded = preserve && current.hasLoaded, isReady = draft != null, draft = draft ?: ReminderDraft()
         )
         reload()
     }
@@ -79,22 +82,28 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
         val cacheKey = localKey("reminders-$status", slug)
         listing = viewModelScope.launch {
             current = current.copy(isLoading = true)
-            if (!current.isReady) {
-                val restored = withContext(Dispatchers.IO) {
-                    runCatching {
+            if (!current.isReady || current.items.isEmpty()) {
+                // Draft and list appear together
+                val needsDraft = !current.isReady
+                val (stored, cached) = withContext(Dispatchers.IO) {
+                    val draft = if (!needsDraft) null else runCatching {
                         val row = JSONObject(api.read(localKey("reminders-draft", slug)).orEmpty())
                         ReminderDraft(row.str("text"), row.str("requestId"))
                     }.getOrNull()
-                } ?: ReminderDraft()
-                drafts[slug] = restored
-                current = current.copy(draft = restored, isReady = true)
-            }
-            if (current.items.isEmpty() && filter.category == null) {
-                val cached = withContext(Dispatchers.IO) {
-                    runCatching { JSONArray(api.read(cacheKey).orEmpty()).rows().map { Reminder.read(it) } }.getOrNull()
+                    draft to runCatching {
+                        JSONArray(api.read(cacheKey).orEmpty()).rows().map { Reminder.read(it) }
+                            .filter { it.matches(filter.category) }
+                    }.getOrNull()
                 }
-                if (!cached.isNullOrEmpty()) current = current.copy(
-                    items = cached.take(filter.limit), isOffline = true, hasMore = cached.size > filter.limit
+                val restored = if (needsDraft) stored ?: ReminderDraft() else current.draft
+                if (needsDraft) drafts[slug] = restored
+                current = current.copy(
+                    draft = restored,
+                    isReady = true,
+                    items = cached?.take(filter.limit) ?: current.items,
+                    hasMore = cached != null && cached.size > filter.limit,
+                    // A category may have more items than the local copy, so an empty match proves nothing
+                    hasLoaded = current.hasLoaded || cached != null && (filter.category == null || cached.isNotEmpty()),
                 )
             }
             try {
@@ -108,12 +117,14 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
                     rows to (labels + rows.flatMap { it.categories }).filter(String::isNotBlank)
                         .distinctBy { it.lowercase() }.sortedWith(String.CASE_INSENSITIVE_ORDER)
                 }
-                current = current.copy(items = response.take(filter.limit), categories = categories,
+                current = current.copy(items = response.take(filter.limit), categories = categories, hasLoaded = true,
+                    toggling = if (queued == 0) emptySet() else current.toggling,
                     hasMore = response.size > filter.limit, isOffline = false, isLoading = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                current = current.copy(isOffline = true, isLoading = false)
+                current = current.copy(isOffline = true, isLoading = false,
+                    toggling = if (queued == 0) emptySet() else current.toggling)
             }
         }
     }
@@ -124,6 +135,7 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
     }
 
     internal fun edit(text: String) {
+        if (current.isAdding) return // the text on its way must stay the one that was sent
         val slug = current.filter.projectSlug
         val draft = ReminderDraft(text)
         drafts[slug] = draft
@@ -144,12 +156,12 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
     internal fun add() {
         val slug = current.filter.projectSlug
         val draft = current.draft
-        if (!current.isReady || draft.text.isBlank() || current.isWorking) return
+        if (!current.isReady || draft.text.isBlank() || current.isAdding) return
         val outgoing = draft.copy(requestId = draft.requestId.ifEmpty { UUID.randomUUID().toString() })
         saving.remove(slug)?.cancel()
         drafts[slug] = outgoing
-        current = current.copy(draft = outgoing)
-        mutate {
+        current = current.copy(draft = outgoing, isAdding = true)
+        mutate(done = { current = current.copy(isAdding = false) }) {
             storeDraft(slug, outgoing)
             val alreadyCreated = draft.requestId.isNotBlank() && when (
                 JSONObject(api.get("/api/mobile/reminders/requests/${outgoing.requestId}")).str("status")
@@ -228,23 +240,38 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
         if (latest.updatedAt != reminder.updatedAt || latest.status != reminder.status) throw ChangedReminder()
     }
 
-    internal fun toggle(reminder: Reminder) = mutate {
+    internal fun toggle(reminder: Reminder) {
+        if (reminder.id in current.toggling) return
+        current = current.copy(toggling = current.toggling + reminder.id)
+        val tapped = SystemClock.uptimeMillis()
+        complete(reminder) {
+            // A quick server would take the row away before the tick is seen
+            delay(TICK_VISIBLE_MS - (SystemClock.uptimeMillis() - tapped))
+        }
+    }
+
+    private fun complete(reminder: Reminder, settle: suspend () -> Unit) = mutate(
+        failed = { current = current.copy(toggling = current.toggling - reminder.id) },
+    ) {
         val path = "/api/mobile/reminders/${Uri.encode(reminder.id)}"
         val version = JSONObject().put("updatedAt", reminder.updatedAt)
         if (reminder.status == "cancelled") {
             verify(reminder)
             val reopened = Reminder.read(JSONObject(api.post("${reminder.path}/reopen")))
+            settle()
             ReminderNotice("Promemoria ripristinato") {
                 verify(reopened)
                 api.delete(reminder.path)
             }
         } else if (reminder.isDone) {
             val reopened = Reminder.read(JSONObject(api.post("$path/reopen", version)))
+            settle()
             ReminderNotice("Promemoria riaperto") {
                 api.post("$path/undo-reopen", JSONObject().put("updatedAt", reopened.updatedAt))
             }
         } else {
             val result = JSONObject(api.post("$path/complete", version))
+            settle()
             val completed = Reminder.read(result.getJSONObject("completed"))
             val next = result.optJSONObject("nextReminder")?.let { Reminder.read(it) }
             val label = if (next == null) "Promemoria completato" else "Prossima scadenza · ${formatReminderDue(next.dueAt)}"
@@ -289,13 +316,26 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
         if (undo && notice.undo != null) mutate { notice.undo.invoke(); ReminderNotice("Azione annullata") }
     }
 
-    private fun mutate(action: suspend () -> ReminderNotice) {
-        if (current.isWorking) return
+    private fun Reminder.matches(category: String?) = when (category) {
+        null -> true
+        "" -> categories.isEmpty()
+        else -> categories.any { it.equals(category, ignoreCase = true) }
+    }
+
+    /** Changes run one after the other: ticking three reminders in a row works without waiting */
+    private fun mutate(
+        failed: () -> Unit = {},
+        done: () -> Unit = {},
+        action: suspend () -> ReminderNotice,
+    ) {
+        queued++
         val open = current.detail
         current = current.copy(isWorking = true, notice = null)
-        viewModelScope.launch {
+        viewModelScope.launch { turn.withLock {
+            var succeeded = false
             val result = try {
                 val notice = action()
+                succeeded = true
                 if (current.detail === open) closeDetail()
                 _changes.tryEmit(Unit)
                 notice
@@ -312,9 +352,15 @@ class ReminderViewModel internal constructor(private val api: ToroApi) : ViewMod
             } catch (_: Exception) {
                 ReminderNotice("Operazione non confermata. Controlla l’elenco prima di riprovare.")
             }
-            current = current.copy(isWorking = false, notice = result)
+            if (!succeeded) failed()
+            done()
+            queued--
+            current = current.copy(isWorking = queued > 0, notice = result)
             reload()
-        }
+        } }
     }
 
+    private companion object {
+        const val TICK_VISIBLE_MS = 320L
+    }
 }

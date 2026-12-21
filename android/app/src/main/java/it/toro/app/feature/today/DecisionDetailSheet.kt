@@ -63,7 +63,7 @@ fun DecisionDetailSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.background,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
     ) {
         ToroSheetStatusBarSync()
         Column(
@@ -103,9 +103,7 @@ fun DecisionDetailSheet(
                 }
             }
 
-            if (isWorking) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
-            }
+            ToroProgressLine(isWorking)
 
             // Scrollable body
             Column(
@@ -119,12 +117,12 @@ fun DecisionDetailSheet(
                 if (!decision.isPending) {
                     val (bg, fg, label) = when (decision.status) {
                         "executed" -> Triple(ext.successContainer, ext.success, if (decision.isCodex) "Codex avviato" else "Operazione eseguita")
-                        "approved" -> Triple(ext.brassContainer, ext.onBrassContainer, "Conferma registrata · verifica esito")
+                        "approved" -> Triple(ext.accentContainer, ext.onAccentContainer, "Conferma registrata · verifica esito")
                         "failed" -> Triple(MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "Esito negativo o incerto · controlla prima di riprovare")
                         "expired" -> Triple(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant, "Proposta scaduta")
                         else -> Triple(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant, "Proposta scartata")
                     }
-                    Surface(shape = RoundedCornerShape(16.dp), color = bg, modifier = Modifier.fillMaxWidth()) {
+                    Surface(shape = RoundedCornerShape(14.dp), color = bg, modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Icon(
                                 if (decision.status == "executed") Icons.Rounded.CheckCircle else Icons.Rounded.Info,
@@ -143,7 +141,7 @@ fun DecisionDetailSheet(
                         contentPadding = PaddingValues(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Avanzamento lavoro", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                        ToroCaption("Avanzamento lavoro")
                         Spacer(Modifier.height(8.dp))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             decision.sessionId?.let { sid ->
@@ -170,7 +168,6 @@ fun DecisionDetailSheet(
                                 Button(
                                     onClick = { onOpenRelatedDecision(replyId) },
                                     shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ext.brass, contentColor = MaterialTheme.colorScheme.onTertiary),
                                 ) {
                                     Icon(Icons.Rounded.MarkChatRead, null, Modifier.size(17.dp))
                                     Spacer(Modifier.width(6.dp))
@@ -206,7 +203,7 @@ fun DecisionDetailSheet(
                         decision.originalMessage?.let { orig ->
                             Spacer(Modifier.height(10.dp))
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -241,7 +238,7 @@ fun DecisionDetailSheet(
                 // Outgoing delivery envelope (Recipient, Account, Subject, Attachments)
                 if (decision.recipient != null || decision.subject != null || decision.attachments.isNotEmpty()) {
                     ToroCard(contentPadding = PaddingValues(14.dp)) {
-                        Text("DESTINAZIONE E ALLEGATI", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                        ToroCaption("Destinazione e allegati")
                         Spacer(Modifier.height(8.dp))
                         decision.accountSlug?.let {
                             EnvelopeRow("Account", it)
@@ -322,7 +319,7 @@ fun DecisionDetailSheet(
                                 minLines = 3,
                                 maxLines = 10,
                                 textStyle = if (decision.isCodex) ToroMonoBody else MaterialTheme.typography.bodyLarge,
-                                shape = RoundedCornerShape(18.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth().testTag("decisionTextInput"),
                             )
                         }
@@ -349,7 +346,7 @@ fun DecisionDetailSheet(
                                     onReject()
                                 },
                                 enabled = !isWorking,
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.heightIn(min = 50.dp),
                             ) {
                                 Text("Scarta")
@@ -361,7 +358,7 @@ fun DecisionDetailSheet(
                                         onSaveEdit(draftText.trim(), decision.dueAt, false)
                                     },
                                     enabled = !isWorking && draftText.isNotBlank(),
-                                    shape = RoundedCornerShape(16.dp),
+                                    shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.heightIn(min = 50.dp),
                                 ) {
                                     Text("Salva")
@@ -377,7 +374,7 @@ fun DecisionDetailSheet(
                                     )
                                 },
                                 enabled = !isWorking && (!decision.isEditableText || displayedText.isNotBlank()),
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.weight(1f).heightIn(min = 50.dp).testTag("decisionApproveButton"),
                             ) {
                                 Icon(

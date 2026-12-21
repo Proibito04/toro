@@ -1,12 +1,11 @@
 package it.toro.app.feature.hub
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,8 +17,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import it.toro.app.ToroApi
 import it.toro.app.core.theme.ThemeMode
-import it.toro.app.core.theme.ToroMonoLabel
-import it.toro.app.core.theme.ToroThemeTokens
+import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.ui.*
 
 @Composable
@@ -52,18 +50,21 @@ fun HubHostScreen(
     }
 
     Box(Modifier.fillMaxSize()) {
-        when (section) {
-            "emails" -> EmailsScreen(model, state, onBack = { if (initialSection == null) section = null else onBack() })
-            "notes" -> NotesScreen(model, state, onBack = { if (initialSection == null) section = null else onBack() })
-            "memories" -> MemoriesScreen(model, state, onBack = { if (initialSection == null) section = null else onBack() })
-            "goals" -> GoalsScreen(model, state, onBack = { if (initialSection == null) section = null else onBack() })
-            "contexts" -> ContextsScreen(model, state, onBack = { if (initialSection == null) section = null else onBack() })
-            "rules" -> RulesSystemScreen(api, model, state, onBack = { if (initialSection == null) section = null else onBack() }, onDisconnected = onDisconnected)
-            else -> HubDirectoryScreen(
-                api = api,
-                onBack = onBack,
-                onSelect = { section = it },
-            )
+        AnimatedContent(
+            targetState = section,
+            transitionSpec = { ToroMotion.push(forward = targetState != null) },
+            label = "hubSection",
+        ) { shown ->
+            val back = { if (initialSection == null) section = null else onBack() }
+            when (shown) {
+                "emails" -> EmailsScreen(model, state, back)
+                "notes" -> NotesScreen(model, state, back)
+                "memories" -> MemoriesScreen(model, state, back)
+                "goals" -> GoalsScreen(model, state, back)
+                "contexts" -> ContextsScreen(model, state, back)
+                "rules" -> RulesSystemScreen(api, model, state, back, onDisconnected)
+                else -> HubDirectoryScreen(api = api, onBack = onBack, onSelect = { section = it })
+            }
         }
         SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(12.dp))
     }
@@ -86,18 +87,12 @@ private fun HubDirectoryScreen(
             HubEntry("memories", "Memorie", "Fatti, preferenze e decisioni del secondo cervello", Icons.Rounded.Psychology),
             HubEntry("goals", "Obiettivi", "Traguardi attivi, priorità e progressi", Icons.Rounded.Flag),
             HubEntry("contexts", "Chat e contesti", "Telegram, WhatsApp, contesti AI, silenziate ed escluse", Icons.Rounded.Forum),
-            HubEntry("rules", "Regole, Modelli e Server", "Regola di importanza, modelli AI, MCP, tema e connessione", Icons.Rounded.Tune),
+            HubEntry("rules", "Regole, modelli e server", "Regola di importanza, modelli AI, MCP, tema e connessione", Icons.Rounded.Tune),
         )
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Indietro") }
-            Text("Strumenti Toro", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-        }
+        ToroBackHeader("Strumenti", onBack, working = false)
 
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 32.dp),
@@ -110,12 +105,7 @@ private fun HubDirectoryScreen(
                     contentPadding = PaddingValues(16.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                        ) {
-                            Icon(item.icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(10.dp).size(22.dp))
-                        }
+                        Icon(item.icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.title, style = MaterialTheme.typography.titleMedium)
                             Text(item.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -128,7 +118,7 @@ private fun HubDirectoryScreen(
             item(key = "themeQuick") {
                 Spacer(Modifier.height(6.dp))
                 ToroCard(contentPadding = PaddingValues(16.dp)) {
-                    Text("ASPETTO", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                    Text("Aspetto", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
                     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                         listOf(

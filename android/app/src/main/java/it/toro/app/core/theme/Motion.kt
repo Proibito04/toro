@@ -1,40 +1,37 @@
 package it.toro.app.core.theme
 
 import android.provider.Settings
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.SpringSpec
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 
 /**
- * Centralized Telegram-inspired motion tokens: snappy, playful, interruptible springs
- * that respect Android's system animator duration scale (reduced motion).
+ * Quiet motion: short, without overshoot, and only where something really changes place.
+ * Android's animator duration scale applies to all of it.
  */
 object ToroMotion {
-    fun <T> playfulSpring(): SpringSpec<T> = spring(
-        dampingRatio = 0.62f,
-        stiffness = Spring.StiffnessMediumLow,
-    )
+    fun <T> fastTween(durationMs: Int = 160): FiniteAnimationSpec<T> =
+        tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
 
-    fun <T> snappySpring(): SpringSpec<T> = spring(
-        dampingRatio = 0.82f,
-        stiffness = Spring.StiffnessMedium,
-    )
+    /** Siblings, such as the bottom tabs: nothing travels across the screen */
+    fun switch(): ContentTransform =
+        fadeIn(tween(130, delayMillis = 30)) togetherWith fadeOut(tween(60))
 
-    fun <T> gentleSpring(): SpringSpec<T> = spring(
-        dampingRatio = Spring.DampingRatioNoBouncy,
-        stiffness = Spring.StiffnessMediumLow,
-    )
-
-    fun <T> microBounce(): SpringSpec<T> = spring(
-        dampingRatio = Spring.DampingRatioMediumBouncy,
-        stiffness = Spring.StiffnessMedium,
-    )
-
-    fun <T> fastTween(durationMs: Int = 180) = tween<T>(durationMillis = durationMs)
+    /** One level deeper, or back out */
+    fun push(forward: Boolean): ContentTransform {
+        val direction = if (forward) 1 else -1
+        return (slideInHorizontally(fastTween(220)) { direction * it / 12 } + fadeIn(tween(150, delayMillis = 30))) togetherWith
+            (slideOutHorizontally(fastTween(220)) { -direction * it / 24 } + fadeOut(tween(80)))
+    }
 }
 
 @Composable

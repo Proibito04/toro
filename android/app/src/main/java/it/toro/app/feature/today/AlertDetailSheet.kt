@@ -48,7 +48,7 @@ fun AlertDetailSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.background,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
     ) {
         ToroSheetStatusBarSync()
         Column(
@@ -75,7 +75,7 @@ fun AlertDetailSheet(
                 }
             }
 
-            if (isWorking) LinearProgressIndicator(Modifier.fillMaxWidth())
+            ToroProgressLine(isWorking)
 
             Column(
                 modifier = Modifier
@@ -103,7 +103,7 @@ fun AlertDetailSheet(
 
                 // Original messages in conversation
                 ToroCard(contentPadding = PaddingValues(14.dp)) {
-                    Text("MESSAGGI IN ATTESA", style = ToroMonoLabel, color = MaterialTheme.colorScheme.primary)
+                    ToroCaption("Messaggi in attesa")
                     Spacer(Modifier.height(8.dp))
                     alert.messages.forEachIndexed { idx, msg ->
                         if (idx > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = ext.subtleBorder)
@@ -126,7 +126,7 @@ fun AlertDetailSheet(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                         contentPadding = PaddingValues(14.dp),
                     ) {
-                        Text("CONTESTO CONVERSAZIONE", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        ToroCaption("Contesto della conversazione")
                         Spacer(Modifier.height(6.dp))
                         Text(alert.context, style = MaterialTheme.typography.bodyMedium)
                     }
@@ -214,7 +214,7 @@ fun AlertDetailSheet(
                             placeholder = { Text("Scrivi una bozza di risposta…") },
                             maxLines = 4,
                             enabled = !isWorking,
-                            shape = RoundedCornerShape(20.dp),
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.weight(1f),
                         )
                         if (replyText.isNotBlank()) {
@@ -235,7 +235,7 @@ fun AlertDetailSheet(
                                     onDraft()
                                 },
                                 enabled = !isWorking,
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.heightIn(min = 48.dp),
                             ) {
                                 Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(17.dp))
