@@ -8,7 +8,6 @@ import type { ToroDatabase } from "../db/client.js";
 import {
   codexRuns,
   codexSessions,
-  projects,
   type CodexRunRow,
   type CodexSessionRow,
   type ProjectRow,
@@ -22,6 +21,7 @@ import {
 import type { ConversationService } from "./conversation.service.js";
 import { CodexAppServer, type CodexThread, type TurnSummary } from "./codex-app-server.js";
 import type { JobHandle, JobTrackerService } from "./job-tracker.service.js";
+import { ProjectService, type CodexSandboxMode, type RegisterProjectInput } from "./project.service.js";
 import type { Logger } from "../utils/logger.js";
 
 const execFileAsync = promisify(execFile);
@@ -30,16 +30,7 @@ function imageArgs(attachments: string[]): string[] {
   return splitAttachmentPaths(attachments).images.flatMap((p) => ["--image", p]);
 }
 
-export type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
-
-export interface RegisterProjectInput {
-  slug: string;
-  name?: string;
-  rootPath: string;
-  description?: string;
-  defaultSandbox?: CodexSandboxMode;
-  defaultWorktree?: boolean;
-}
+export type { CodexSandboxMode, RegisterProjectInput } from "./project.service.js";
 
 export interface StartCodexSessionInput {
   projectSlug?: string; // omit or "host" to run on general computer cwd
@@ -139,6 +130,7 @@ function summarizeEvent(event: Record<string, unknown>): string | null {
 }
 
 export class CodexService {
+  readonly projectService: ProjectService;
   private readonly activeRuns = new Map<string, { controller: AbortController; localTurnId?: string }>();
   private onProjectWorked: ((projectId: string) => void) | null = null;
 
@@ -148,80 +140,35 @@ export class CodexService {
     private readonly config: AppConfig,
     private readonly logger: Logger,
     private readonly jobTracker?: JobTrackerService
-  ) {}
+  ) {
+    this.projectService = new ProjectService(database, config.CODEX_DEFAULT_SANDBOX);
+  }
 
   /** Registers a hook invoked whenever Codex work starts on a registered project. */
   setOnProjectWorked(fn: (projectId: string) => void): void {
     this.onProjectWorked = fn;
   }
 
-  // ---- Project Registry ----
+  // ---- Project Registry (owned by ProjectService; these only pass through) ----
 
   registerProject(input: RegisterProjectInput): ProjectRow {
-    const slug = input.slug.trim().toLowerCase();
-    const resolvedPath = path.resolve(input.rootPath);
-    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory()) {
-      throw new Error(`Project directory does not exist: ${resolvedPath}`);
-    }
-
-    const existing = this.getProjectBySlug(slug);
-    const ts = nowIso();
-    if (existing) {
-      this.database.db
-        .update(projects)
-        .set({
-          name: input.name ?? existing.name,
-          rootPath: resolvedPath,
-          description: input.description ?? existing.description,
-          defaultSandbox: input.defaultSandbox ?? existing.defaultSandbox,
-          defaultWorktree:
-            input.defaultWorktree !== undefined ? input.defaultWorktree : existing.defaultWorktree,
-          updatedAt: ts,
-        })
-        .where(eq(projects.id, existing.id))
-        .run();
-      return this.getProjectById(existing.id)!;
-    }
-
-    const row: ProjectRow = {
-      id: newId("proj"),
-      slug,
-      name: input.name ?? slug,
-      rootPath: resolvedPath,
-      description: input.description ?? "",
-      defaultSandbox: input.defaultSandbox ?? this.config.CODEX_DEFAULT_SANDBOX,
-      defaultWorktree: input.defaultWorktree ?? false,
-      createdAt: ts,
-      updatedAt: ts,
-    };
-    this.database.db.insert(projects).values(row).run();
-    return row;
+    return this.projectService.registerProject(input);
   }
 
   listProjects(): ProjectRow[] {
-    return this.database.db.select().from(projects).orderBy(projects.slug).all();
+    return this.projectService.listProjects();
   }
 
   getProjectBySlug(slug: string): ProjectRow | null {
-    return (
-      this.database.db
-        .select()
-        .from(projects)
-        .where(eq(projects.slug, slug.trim().toLowerCase()))
-        .get() ?? null
-    );
+    return this.projectService.getProjectBySlug(slug);
   }
 
   getProjectById(id: string): ProjectRow | null {
-    return this.database.db.select().from(projects).where(eq(projects.id, id)).get() ?? null;
+    return this.projectService.getProjectById(id);
   }
 
   removeProject(slug: string): boolean {
-    const res = this.database.db
-      .delete(projects)
-      .where(eq(projects.slug, slug.trim().toLowerCase()))
-      .run();
-    return res.changes > 0;
+    return this.projectService.removeProject(slug);
   }
 
   // ---- Sessions & Runs ----

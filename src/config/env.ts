@@ -64,6 +64,12 @@ const envSchema = z.object({
   TORO_PROJECTS_DIRS: z.string().default(""),
   CODEX_TIMEOUT_MS: z.coerce.number().int().min(5000).default(600000),
 
+  // T3 Code server that runs coding agents (`off` = not used). Plain http only on this machine:
+  // Toro's T3 sign-in travels with every request
+  T3_URL: z.string().default("http://127.0.0.1:3773"),
+  // T3's command line, used once by `npm run cli -- t3 connect`
+  T3_BIN: z.string().default("t3"),
+
   // Monitored chats: messages stack up for this long (fixed window from the first one), then get triaged together
   TRIAGE_WINDOW_MS: z.coerce.number().int().min(500).default(300000),
 
@@ -155,6 +161,8 @@ export type AppConfig = z.infer<typeof envSchema> & {
   resolvedStyleImportsDir: string;
   resolvedStyleSelfNames: string[];
   resolvedProjectsDirs: string[];
+  /** Origin of the T3 server, or null when off */
+  resolvedT3Url: string | null;
   /** ATTENTION_VIP_WHATSAPP split into entries */
   resolvedVipWhatsApp: string[];
   /** ATTENTION_VIP_TELEGRAM split into entries */
@@ -200,6 +208,17 @@ function parseDigestMinutes(raw: string): number[] {
         .filter((n): n is number => n !== null)
     ),
   ].sort((a, b) => a - b);
+}
+
+function parseT3Url(raw: string): string | null {
+  const clean = raw.trim();
+  if (!clean || clean.toLowerCase() === "off") return null;
+  const url = URL.canParse(clean) ? new URL(clean) : null;
+  const local = url !== null && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && local))) {
+    throw new Error("T3_URL must be an https:// address, http:// on this machine, or off");
+  }
+  return url.origin;
 }
 
 export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfig {
@@ -257,6 +276,7 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     resolvedStyleImportsDir,
     resolvedStyleSelfNames,
     resolvedProjectsDirs,
+    resolvedT3Url: parseT3Url(parsed.T3_URL),
     resolvedVipWhatsApp,
     resolvedVipTelegram,
     resolvedVipEmail,

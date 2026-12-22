@@ -22,6 +22,11 @@ import { WhatsAppService } from "./services/whatsapp.service.js";
 import { OAuthService } from "./services/oauth.service.js";
 import { McpHubService } from "./mcp/hub.service.js";
 import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createT3Service } from "./services/t3/t3.service.js";
+import { T3_PAIRING_SCOPES } from "./services/t3/auth.js";
+import { T3Error } from "./services/t3/client.js";
 import { createPersonalDataServices } from "./services/personal-data.js";
 import { collectionSlug } from "./services/calendar.service.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
@@ -46,6 +51,18 @@ function getFlag(args: string[], name: string): string | undefined {
 
 function hasFlag(args: string[], name: string): boolean {
   return args.includes(name);
+}
+
+/** Asks the T3 on this machine for a one-time code. Anyone who can run this already owns that T3. */
+async function createT3PairingCode(bin: string): Promise<string> {
+  const args = ["auth", "pairing", "create", ...T3_PAIRING_SCOPES.flatMap((s) => ["--scope", s]), "--ttl", "5m", "--label", "Toro", "--json"];
+  try {
+    const { stdout } = await promisify(execFile)(bin, args, { timeout: 30_000 });
+    return (JSON.parse(stdout.slice(stdout.indexOf("{"))) as { credential: string }).credential;
+  } catch (err) {
+    const reason = (err as { code?: string }).code === "ENOENT" ? `"${bin}" was not found (set T3_BIN)` : `"${bin} auth pairing create" failed`;
+    throw new Error(`${reason}. Create a pairing code in T3 yourself and pass it with --code.`);
+  }
 }
 
 async function main() {
@@ -245,6 +262,46 @@ async function main() {
         triageInstructions: getFlag(rest, "--instructions") ?? null,
       });
       console.log("Linked:", { linkId: link.id, project: project.slug, chat: conv.title });
+      return;
+    }
+
+    if (group === "t3") {
+      const t3 = createT3Service(config, codexService.projectService);
+      if (!t3) {
+        console.error("T3 is turned off: T3_URL=off in .env.");
+        process.exitCode = 1;
+        return;
+      }
+      if (cmd === "connect") {
+        const code = getFlag(rest, "--code") ?? (await createT3PairingCode(config.T3_BIN));
+        const session = await t3.auth.signIn(code);
+        const status = await t3.status();
+        console.log(`Signed in to T3 ${status?.version} at ${t3.url} until ${session.expiresAt.slice(0, 10)}.`);
+        const missing = (await t3.listProjects()).filter((p) => p.slug && !p.t3ProjectId);
+        for (const p of missing) console.log(`Not in T3 yet: ${p.slug} (${p.folder}). Add it: npm run cli -- t3 link ${p.slug}`);
+        return;
+      }
+      if (cmd === "disconnect") {
+        console.log((await t3.auth.signOut()) ? "Signed out of T3." : "Toro was not signed in to T3.");
+        return;
+      }
+      if (cmd === "link" && rest[0]) {
+        const project = await t3.linkProject(rest[0]);
+        console.log(`${project.slug}: ${project.created ? "added to T3" : "already in T3"} (${project.folder})`);
+        return;
+      }
+      if (cmd === "projects") {
+        console.table((await t3.listProjects()).map((p) => ({ toro: p.slug ?? "-", t3: p.t3ProjectId ? "yes" : "no", name: p.name, folder: p.folder })));
+        return;
+      }
+      if (cmd === "threads") {
+        const { threads, total } = await t3.listThreads({ projectSlug: rest[0], limit: 50 });
+        console.table(threads.map((t) => ({ title: t.title, project: t.projectSlug ?? t.projectName, status: t.status, model: t.model, updated: t.updatedAt })));
+        if (total > threads.length) console.log(`Showing ${threads.length} of ${total}.`);
+        return;
+      }
+      console.error("Usage: npm run cli -- t3 connect [--code <pairing code>] | disconnect | projects | link <slug> | threads [slug]");
+      process.exitCode = 1;
       return;
     }
 
@@ -739,6 +796,10 @@ async function main() {
         "  whatsapp chats                                  List your synced WhatsApp chats & groups",
         "  project add <slug> <path> [--worktree] [...]    Register a local coding project",
         "  project list                                    List registered projects",
+        "  t3 connect [--code <pairing code>]              Sign Toro in to T3 Code for 30 days (also renews)",
+        "  t3 projects | t3 link <slug>                    Compare projects with T3 | add a Toro project to T3",
+        "  t3 threads [slug]                               List T3 threads with their live status",
+        "  t3 disconnect                                   Sign Toro out of T3",
         "  codex share [session_id]                        Make saved Toro workers visible in Codex Remote",
         "  link <chat_id_or_wa_jid> <project_slug>         Link a Telegram/WhatsApp group to a project",
         "  email add --slug ... --email ... --imap-host ... --smtp-host ... --pass ...",
@@ -771,6 +832,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err);
+  // These already say what is wrong and what to do
+  console.error(err instanceof T3Error ? err.message : err);
   process.exit(1);
 });

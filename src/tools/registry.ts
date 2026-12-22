@@ -41,6 +41,7 @@ import { buildReminderTools } from "./reminder.tools.js";
 import { buildNoteTools } from "./note.tools.js";
 import { buildChatgptTools } from "./chatgpt.tools.js";
 import { buildGarminTools } from "./garmin.tools.js";
+import { buildT3Tools } from "./t3.tools.js";
 import { buildMessageTools } from "./messages.tools.js";
 import { buildStyleTools } from "./style.tools.js";
 import { buildWhatsAppMediaTools } from "./whatsapp-media.tools.js";
@@ -49,6 +50,7 @@ import type { ContactService } from "../services/contact.service.js";
 import type { NoteService } from "../services/note.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
 import type { GarminService } from "../services/garmin/garmin.service.js";
+import type { T3Service } from "../services/t3/t3.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 
 export type { ToolDefinition } from "./define.js";
@@ -91,6 +93,8 @@ export interface ToolServices {
   notebooks?: NotebookCatalog;
   /** Garmin Connect Personal API; absent = GARMIN_PERSONAL_API_KEY not set (no garmin_ tools) */
   garminService?: GarminService;
+  /** T3 Code, which runs the coding agents; absent = T3_URL is off */
+  t3Service?: T3Service;
   /** Outgoing personal-style humanizer middleware (sits in front of propose_send_*) */
   messageHumanizer?: MessageHumanizerService;
   openProjectTopic?: (project: ProjectRow) => Promise<{
@@ -130,6 +134,8 @@ export const PROJECT_MODE_EXCLUDED_TOOLS = new Set([
   "list_projects",
   "register_project",
   "open_project_topic",
+  "list_t3_projects",
+  "link_t3_project",
 ]);
 
 const ATTACHMENTS_ARG = z
@@ -2043,6 +2049,9 @@ export class ToolRegistry {
           };
         },
       }),
+
+      // ===================== T3 CODE (read-only for now: Codex tools below still start the work) =====================
+      ...(this.services.t3Service ? buildT3Tools(this.services.t3Service) : []),
 
       // ===================== CODEX PROJECTS & COMPUTER =====================
       defineTool({
