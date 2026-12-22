@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import it.toro.app.core.network.ConnectionState
+import it.toro.app.core.chatgpt.OpenChatgptEffect
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
@@ -63,10 +64,11 @@ fun TodayScreen(
     }
 
     // Partition single decisions vs multi-item groups while preserving urgent-first order
-    val (singleDecisions, groupedDecisions) = remember(state.decisions) {
-        val byGroup = state.decisions.filter { it.groupId != null }.groupBy { it.groupId!! }
+    val decisions = state.openDecisions
+    val (singleDecisions, groupedDecisions) = remember(decisions) {
+        val byGroup = decisions.filter { it.groupId != null }.groupBy { it.groupId!! }
         val multiGroupIds = byGroup.filterValues { it.size > 1 }.keys
-        val singles = state.decisions
+        val singles = decisions
             .filter { it.groupId == null || it.groupId !in multiGroupIds }
             .sortedByDescending { it.isUrgent }
         val groups = multiGroupIds.map { gid -> gid to byGroup[gid].orEmpty() }
@@ -128,11 +130,11 @@ fun TodayScreen(
                 }
 
                 // SECTION 1: Needs Decision (Approvals)
-                if (state.decisions.isNotEmpty()) {
+                if (decisions.isNotEmpty()) {
                     item(key = "decisionsHeader") {
                         ToroSectionHeader(
                             title = "Richiede una decisione",
-                            count = state.decisions.size,
+                            count = decisions.size,
                             modifier = Modifier.animateItem(),
                         )
                     }
@@ -296,7 +298,7 @@ fun TodayScreen(
                 }
 
                 // Calm All-Clear Hero when both Decisions & Alerts are empty
-                if (state.hasLoaded && state.decisions.isEmpty() && state.alerts.waiting.isEmpty()) {
+                if (state.hasLoaded && decisions.isEmpty() && state.alerts.waiting.isEmpty()) {
                     item(key = "allClear") {
                         AllClearCard(
                             modifier = Modifier.animateItem(),
@@ -345,6 +347,8 @@ fun TodayScreen(
         )
     }
 
+    OpenChatgptEffect(state.chatgptLink, model::chatgptOpened)
+
     // Detail sheets
     state.activeDecision?.let { decision ->
         DecisionDetailSheet(
@@ -353,6 +357,7 @@ fun TodayScreen(
             onDismiss = model::closeDecision,
             onSaveEdit = { text, dueAt, clearDue -> model.saveDecisionEdit(decision, text, dueAt, clearDue) },
             onRestyle = { model.restyleDecision(decision) },
+            onAskChatgpt = { text -> model.askChatgpt(decision, text) },
             onApprove = { text, dueAt, clearDue -> model.approveDecision(decision, text, dueAt, clearDue) },
             onReject = { model.rejectDecision(decision) },
             onOpenSession = { sid ->
@@ -371,6 +376,7 @@ fun TodayScreen(
             onDismiss = model::closeAlert,
             onDraft = { model.draftAlertReply(alert) },
             onManualReply = { text -> model.manualAlertReply(alert, text) },
+            onAskChatgpt = { model.askChatgpt(alert) },
             onSnooze = { mins, until -> model.snoozeAlert(alert, mins, until) },
             onUnsnooze = { model.unsnoozeAlert(alert) },
             onMoveToReminder = { model.moveAlertToReminder(alert) },
@@ -710,6 +716,8 @@ private fun GroupedDecisionCard(
     }
 }
 
+private val BLANK_LINES = Regex("\\n\\s*\\n")
+
 @Composable
 private fun AlertPreviewCard(
     alert: AlertItem,
@@ -770,7 +778,8 @@ private fun AlertPreviewCard(
         alert.messages.lastOrNull()?.content?.takeIf(String::isNotBlank)?.let { quote ->
             Spacer(Modifier.height(8.dp))
             Text(
-                "“$quote”",
+                // The blank line after an email subject would hide the message itself
+                "“${quote.replace(BLANK_LINES, "\n")}”",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
                 maxLines = 2,
@@ -781,14 +790,14 @@ private fun AlertPreviewCard(
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             FilledTonalButton(
-                onClick = { if (!busy) { acting = true; onDraft() } },
+                onClick = { if (!busy) { acting = alert.draftActionId == null; onDraft() } },
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Bozza AI")
+                Text(if (alert.draftActionId != null) "Bozza pronta" else "Bozza AI")
             }
             OutlinedButton(
                 onClick = { if (!busy) { acting = true; onSnooze() } },

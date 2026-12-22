@@ -10,8 +10,15 @@ import type { AiProvider, StructuredCompletionParams } from "./ai-provider.js";
 
 const execFileAsync = promisify(execFile);
 
+/** Everything that lets the model act: turned off when it reads text written by strangers. */
+const TOOL_FEATURES = [
+  "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use",
+  "in_app_browser", "multi_agent", "hooks", "image_generation", "view_image",
+];
+
 export class CodexCliProvider implements AiProvider {
   readonly name = "codex-cli-subscription";
+  private toollessArgs: Promise<string[]> | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -72,6 +79,7 @@ export class CodexCliProvider implements AiProvider {
       if (this.config.CODEX_BRAIN_REASONING_EFFORT) {
         args.push("-c", `model_reasoning_effort=${this.config.CODEX_BRAIN_REASONING_EFFORT}`);
       }
+      if (params.untrusted) args.push(...(await this.withoutTools()));
       args.push("-");
 
       const combinedPrompt = [
@@ -132,6 +140,29 @@ export class CodexCliProvider implements AiProvider {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * Flags that leave Codex with no tools. It refuses flags it does not know, so only features this
+   * version has are listed. Fails closed: without a way to turn the shell off, nothing runs.
+   */
+  private withoutTools(): Promise<string[]> {
+    this.toollessArgs ??= execFileAsync(this.config.CODEX_BIN, ["features", "list"], { timeout: 15_000 })
+      .then(({ stdout }) => {
+        const known = new Set(stdout.split("\n").map((line) => line.trim().split(/\s+/)[0]));
+        if (!known.has("shell_tool")) throw new Error("shell_tool is not a known feature");
+        return [
+          "--ignore-user-config",
+          ...TOOL_FEATURES.filter((name) => known.has(name)).flatMap((name) => ["--disable", name]),
+        ];
+      })
+      .catch((err) => {
+        this.toollessArgs = null;
+        throw new Error(
+          `This Codex version cannot run without tools, so it does not read emails (update it): ${err instanceof Error ? err.message : String(err)}`
+        );
+      });
+    return this.toollessArgs;
   }
 
   private spawnCodex(

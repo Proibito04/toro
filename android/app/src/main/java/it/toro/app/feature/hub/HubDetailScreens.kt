@@ -18,6 +18,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import it.toro.app.ToroApi
+import it.toro.app.core.chatgpt.AskChatgptButton
+import it.toro.app.core.chatgpt.OpenChatgptEffect
 import it.toro.app.core.theme.ThemeMode
 import it.toro.app.core.theme.ToroMonoBody
 import it.toro.app.core.theme.ToroMonoLabel
@@ -48,10 +50,18 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
     LaunchedEffect(Unit) { model.loadEmails() }
     var query by rememberSaveable { mutableStateOf("") }
     var showCompose by rememberSaveable { mutableStateOf(false) }
+    var showListening by rememberSaveable { mutableStateOf(false) }
+    OpenChatgptEffect(state.chatgptLink, model::chatgptOpened)
     val ext = ToroThemeTokens.colors
 
     Column(Modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
         ToroBackHeader("Email", onBack, working = state.isLoading || state.isWorking) {
+            IconButton(onClick = { showListening = true }, enabled = state.emailAccounts.isNotEmpty()) {
+                Icon(
+                    if (state.emailAccounts.any { it.listening }) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                    "Account che Toro ascolta",
+                )
+            }
             IconButton(onClick = { model.syncEmails() }, enabled = !state.isWorking) {
                 Icon(Icons.Rounded.Sync, "Sincronizza email")
             }
@@ -86,6 +96,19 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
             modifier = Modifier.weight(1f),
         ) {
             firstLoad(state, "emails") { model.loadEmails(query) }
+            if (state.emailAccounts.isNotEmpty() && state.emailAccounts.none { it.listening }) {
+                item(key = "listening") {
+                    ToroCard(onClick = { showListening = true }, contentPadding = PaddingValues(14.dp)) {
+                        Text("Vuoi che Toro ascolti le nuove email?", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Ti avvisa di quelle importanti e prepara una bozza di risposta. Scegli gli account.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             if (state.emails.isEmpty() && "emails" in state.loaded) {
                 item {
                     ToroEmptyState(
@@ -130,19 +153,62 @@ internal fun EmailsScreen(model: HubViewModel, state: HubUiState, onBack: () -> 
             onDismissRequest = model::closeEmail,
             title = { Text(mail.subject, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             text = {
-                LazyColumn(Modifier.heightIn(max = 380.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        Text("Da: ${mail.fromAddr}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                        if (mail.toAddrs.isNotBlank()) Text("A: ${mail.toAddrs}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                        Text(mail.textBody.ifBlank { mail.snippet }, style = MaterialTheme.typography.bodyMedium)
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 380.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
+                            Text("Da: ${mail.fromAddr}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            if (mail.toAddrs.isNotBlank()) Text("A: ${mail.toAddrs}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                            Text(mail.textBody.ifBlank { mail.snippet }, style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
+                    AskChatgptButton(
+                        onClick = { model.askChatgpt(mail) },
+                        enabled = !state.isWorking,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             },
             confirmButton = {
                 TextButton(onClick = { model.closeEmail(); showCompose = true }) { Text("Rispondi (bozza)") }
             },
             dismissButton = { TextButton(onClick = model::closeEmail) { Text("Chiudi") } },
+        )
+    }
+
+    if (showListening) {
+        AlertDialog(
+            onDismissRequest = { showListening = false },
+            title = { Text("Ascolto email") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Toro legge le email che arrivano da ora in poi: salta newsletter e spam, tiene un breve contesto di ogni mittente per 90 giorni, ti avvisa e prepara le bozze. Non invia nulla senza la tua conferma.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    state.emailAccounts.forEach { account ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text(account.slug, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    account.emailAddress,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Switch(
+                                checked = account.listening,
+                                onCheckedChange = { model.setEmailListening(account, it) },
+                                enabled = !state.isWorking,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showListening = false }) { Text("Fatto") } },
         )
     }
 

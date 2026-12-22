@@ -271,6 +271,12 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
     expect(mcpOk.statusCode).toBe(200);
     expect(mcpOk.body).toContain("toro-second-brain");
 
+    // The REST API can approve and send: the token must not open it
+    for (const url of ["/api/projects", "/api/actions", "/api/mobile/decisions", "/mcp/", "/%6dcp"]) {
+      const refused = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${access_token}` } });
+      expect([url, refused.statusCode]).toEqual([url, 403]);
+    }
+
     // 11. Auth code replay -> rejected AND revokes issued token family!
     const replay = await app.inject({
       method: "POST",
@@ -288,7 +294,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
 
     const revokedAfterReplay = await app.inject({
       method: "GET",
-      url: "/api/projects",
+      url: "/mcp",
       headers: { authorization: `Bearer ${access_token}` },
     });
     expect(revokedAfterReplay.statusCode).toBe(401);
@@ -358,11 +364,11 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       (
         await app.inject({
           method: "GET",
-          url: "/api/projects",
+          url: "/mcp",
           headers: { authorization: `Bearer ${t2.access_token}` },
         })
       ).statusCode
-    ).toBe(200);
+    ).toBe(405); // past the door: /mcp only takes POST
 
     // Reusing old refresh token triggers family revocation!
     const reuse = await app.inject({
@@ -384,7 +390,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       (
         await app.inject({
           method: "GET",
-          url: "/api/projects",
+          url: "/mcp",
           headers: { authorization: `Bearer ${t2.access_token}` },
         })
       ).statusCode

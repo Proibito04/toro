@@ -8,6 +8,8 @@ import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexExecutionResult, CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
+import type { ChatgptRequestService } from "../services/chatgpt-request.service.js";
+import type { EmailListenerService } from "../services/email-listener.service.js";
 import { emailToolAttachmentsSchema } from "../services/email-attachments.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
@@ -18,6 +20,8 @@ import {
   describeLinkRequestForAi,
   platformLabel,
   platformOfSource,
+  sourceLabel,
+  TRACKED_SOURCES,
   scoreText,
   type LinkOutcome,
   type LinkService,
@@ -35,6 +39,7 @@ import { defineTool, type ToolDefinition } from "./define.js";
 import { buildPersonalDataTools } from "./personal-data.tools.js";
 import { buildReminderTools } from "./reminder.tools.js";
 import { buildNoteTools } from "./note.tools.js";
+import { buildChatgptTools } from "./chatgpt.tools.js";
 import { buildGarminTools } from "./garmin.tools.js";
 import { buildMessageTools } from "./messages.tools.js";
 import { buildStyleTools } from "./style.tools.js";
@@ -52,6 +57,10 @@ export interface ToolServices {
   conversationService: ConversationService;
   memoryService: MemoryService;
   emailService: EmailService;
+  /** Daemon only: reads new mail of the accounts turned on */
+  emailListener?: EmailListenerService;
+  /** The way back from "Ask ChatGPT" (get_reply_request, submit_reply_draft) */
+  chatgptRequests?: ChatgptRequestService;
   codexService: CodexService;
   approvalService: ApprovalService;
   telegramUserService?: TelegramUserService;
@@ -243,7 +252,7 @@ export class ToolRegistry {
     if (tool?.brainOnly && ctx.source !== "brain") {
       return {
         ok: false,
-        error: `"${name}" is reserved for Edoardo: he approves or rejects proposals in Telegram or the Android app.`,
+        error: `"${name}" is reserved for Edoardo: he decides this himself in Telegram or the Android app.`,
       };
     }
     if (tool) {
@@ -468,7 +477,7 @@ export class ToolRegistry {
       chat_query?: string;
       conversation_id?: string;
       external_chat_id?: string;
-      platform?: "telegram" | "whatsapp" | "any";
+      platform?: "telegram" | "whatsapp" | "email" | "any";
     }):
       | { status: "found"; conversationId: string }
       | { status: "needs_choice" | "not_found"; [k: string]: unknown } => {
@@ -487,7 +496,9 @@ export class ToolRegistry {
         } else if (plat === "whatsapp") {
           conv = conversationService.getConversationByExternalId("whatsapp", ext);
         } else if (ext.includes("@")) {
-          conv = conversationService.getConversationByExternalId("whatsapp", ext);
+          conv =
+            (plat === "email" ? null : conversationService.getConversationByExternalId("whatsapp", ext)) ??
+            conversationService.getConversationByExternalId("email", ext.toLowerCase());
         } else {
           conv =
             conversationService.getConversationByExternalId("telegram_user", ext) ??
@@ -498,21 +509,18 @@ export class ToolRegistry {
       }
       if (!args.chat_query) throw new Error("Provide chat_query, conversation_id, or external_chat_id");
       const plat = args.platform ?? "any";
-      const candidates = linkService
-        ? linkService.findChatCandidates(args.chat_query, plat)
-        : conversationService
+      const stored = (matches: (source: string) => boolean) =>
+        conversationService
             .listConversations({ limit: 5000 })
             .map((c) => {
-              const p = platformOfSource(c.source);
-              if (!p) return null;
-              if (plat !== "any" && p !== plat) return null;
+              if (!matches(c.source)) return null;
               const raw = args.chat_query!.trim();
               let score = Math.max(scoreText(raw, c.title), scoreText(raw, c.username ?? ""));
               if (c.externalId.toLowerCase() === raw.toLowerCase()) score = 100;
               if (score <= 0) return null;
               return {
                 conversationId: c.id,
-                platform: p,
+                source: c.source,
                 externalId: c.externalId,
                 title: c.title,
                 chatType: c.chatType,
@@ -522,18 +530,26 @@ export class ToolRegistry {
             .filter((x): x is NonNullable<typeof x> => x !== null)
             .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
             .slice(0, 8);
+      const chats = plat === "email" ? [] : linkService
+        ? linkService.findChatCandidates(args.chat_query, plat)
+        : stored((source) => {
+            const p = platformOfSource(source);
+            return p !== null && (plat === "any" || p === plat);
+          });
+      // People often have both: a chat wins unless Edoardo said "email"
+      const candidates = chats.length > 0 || (plat !== "email" && plat !== "any") ? chats : stored((source) => source === "email");
       const exact = candidates.filter((c) => c.score >= 95);
       const pick = exact.length === 1 ? exact[0] : candidates.length === 1 ? candidates[0] : null;
       if (pick) return { status: "found", conversationId: pick.conversationId };
       if (candidates.length === 0) {
-        return { status: "not_found", hint: `No Telegram/WhatsApp chat matches "${args.chat_query}".` };
+        return { status: "not_found", hint: `No chat or email sender matches "${args.chat_query}".` };
       }
       return {
         status: "needs_choice",
         options: candidates.slice(0, 8).map((c) => ({
           conversation_id: c.conversationId,
           external_id: c.externalId,
-          platform: platformLabel(c.platform),
+          platform: "platform" in c ? platformLabel(c.platform) : sourceLabel(c.source),
           title: c.title,
           chat_type: c.chatType,
         })),
@@ -547,13 +563,13 @@ export class ToolRegistry {
       chat_query?: string;
       conversation_id?: string;
       external_chat_id?: string;
-      platform?: "telegram" | "whatsapp" | "any";
+      platform?: "telegram" | "whatsapp" | "email" | "any";
       sync_latest?: boolean;
       sync_limit?: number;
     }) => {
       const first = resolveChat(args);
       if (first.status !== "not_found") return first;
-      if (!telegramUserService?.isConnected() || args.platform === "whatsapp") return first;
+      if (!telegramUserService?.isConnected() || args.platform === "whatsapp" || args.platform === "email") return first;
 
       if (args.external_chat_id && !args.external_chat_id.includes("@") && (args.sync_latest ?? true)) {
         try {
@@ -1367,13 +1383,13 @@ export class ToolRegistry {
         category: "conversations",
         kind: "safe_write",
         description:
-          "Blacklist a Telegram/WhatsApp chat (person or group) Edoardo does not want tracked (tracked=false), or track it again (tracked=true). Every chat not blacklisted is tracked: Toro stores its messages, keeps a running context and can alert/propose reminders by Edoardo's importance rule. Blacklisting deletes its stored messages and context and stops monitoring it for projects (links stay as context). Use for 'non tracciare più X', 'ignora il gruppo Y', 'ricomincia a seguire Z'.",
+          "Blacklist a Telegram/WhatsApp chat (person or group) or an email sender (platform=email) Edoardo does not want tracked (tracked=false), or track it again (tracked=true). Every chat not blacklisted is tracked: Toro stores its messages, keeps a running context and can alert/propose reminders by Edoardo's importance rule. Blacklisting deletes its stored messages and context and stops monitoring it for projects (links stay as context). Use for 'non tracciare più X', 'ignora il gruppo Y', 'ricomincia a seguire Z'.",
         shape: {
           tracked: z.boolean().describe("false = blacklist (stop tracking); true = remove from the blacklist"),
           chat_query: z.string().optional().describe("Chat/group/person name as Edoardo said it"),
           conversation_id: z.string().optional().describe("Exact conversation id (conv_...) when known"),
           exclusion_id: z.string().optional().describe("Blacklist entry id (excl_...) from list_ignored_chats, for tracked=true"),
-          platform: z.enum(["telegram", "whatsapp", "any"]).optional().describe("Only if Edoardo said which app"),
+          platform: z.enum(["telegram", "whatsapp", "email", "any"]).optional().describe("Only if Edoardo said which app"),
         },
         execute: async (args) => {
           if (args.tracked) {
@@ -1408,12 +1424,11 @@ export class ToolRegistry {
           const found = resolveChat(args);
           if (found.status !== "found") return found;
           const res = conversationService.excludeChat(found.conversationId);
-          const platform = platformOfSource(res.conversation.source);
           return {
             status: res.alreadyExcluded ? "already_ignored" : "ignored",
             exclusion_id: res.exclusion.id,
             chat: res.conversation.title,
-            platform: platform ? platformLabel(platform) : res.conversation.source,
+            platform: sourceLabel(res.conversation.source),
             deleted_messages: res.deletedMessages,
             monitoring_stopped_for_projects: res.monitoringStopped,
           };
@@ -1430,7 +1445,7 @@ export class ToolRegistry {
           conversationService.listExclusions().map((e) => ({
             exclusion_id: e.id,
             title: e.title,
-            platform: platformOfSource(e.source) ? platformLabel(platformOfSource(e.source)!) : e.source,
+            platform: sourceLabel(e.source),
             chat_type: e.chatType,
             since: e.createdAt,
           })),
@@ -1441,12 +1456,12 @@ export class ToolRegistry {
         category: "conversations",
         kind: "read",
         description:
-          "Get Toro's up-to-date running context (short summary) of a single Telegram/WhatsApp chat: what it is about, open topics, decisions, questions for Edoardo, upcoming dates. By default (refresh=true) it syncs the latest Telegram messages (when connected) and folds any new messages into the context before returning (if there are no new messages it returns immediately without an AI call). Pass refresh=false to read only the cached context.",
+          "Get Toro's up-to-date running context (short summary) of a single Telegram/WhatsApp chat or email sender (platform=email): what it is about, open topics, decisions, questions for Edoardo, upcoming dates. By default (refresh=true) it syncs the latest Telegram messages (when connected) and folds any new messages into the context before returning (if there are no new messages it returns immediately without an AI call). Pass refresh=false to read only the cached context.",
         shape: {
           chat_query: z.string().optional().describe("Chat/group/person name or username as Edoardo said it"),
           conversation_id: z.string().optional().describe("Exact internal conversation ID (conv_...)"),
-          external_chat_id: z.string().optional().describe("Exact Telegram chat ID or WhatsApp JID"),
-          platform: z.enum(["telegram", "whatsapp", "any"]).optional().describe("Optional platform filter"),
+          external_chat_id: z.string().optional().describe("Exact Telegram chat ID, WhatsApp JID or email address"),
+          platform: z.enum(["telegram", "whatsapp", "email", "any"]).optional().describe("Optional platform filter"),
           refresh: z
             .boolean()
             .optional()
@@ -1491,8 +1506,8 @@ export class ToolRegistry {
         shape: {
           chat_query: z.string().optional().describe("Chat/group/person name or username"),
           conversation_id: z.string().optional().describe("Exact internal conversation ID (conv_...)"),
-          external_chat_id: z.string().optional().describe("Exact Telegram chat ID or WhatsApp JID"),
-          platform: z.enum(["telegram", "whatsapp", "any"]).optional().describe("Optional platform filter"),
+          external_chat_id: z.string().optional().describe("Exact Telegram chat ID, WhatsApp JID or email address"),
+          platform: z.enum(["telegram", "whatsapp", "email", "any"]).optional().describe("Optional platform filter"),
           context: z
             .string()
             .optional()
@@ -1607,7 +1622,7 @@ export class ToolRegistry {
             .listConversations({ limit: 5000 })
             .filter(
               (c) =>
-                (c.source === "telegram_user" || c.source === "whatsapp") &&
+                TRACKED_SOURCES.includes(c.source) &&
                 c.summary &&
                 (c.summaryUpdatedAt ?? "") >= sinceIso
             )
@@ -1617,7 +1632,7 @@ export class ToolRegistry {
             conversation_id: c.id,
             title: c.title,
             contact: conversationService.directContact(c),
-            platform: platformOfSource(c.source) ? platformLabel(platformOfSource(c.source)!) : c.source,
+            platform: sourceLabel(c.source),
             chat_type: c.chatType,
             context: c.summary,
             last_message_at: c.summaryUntil,
@@ -1763,6 +1778,9 @@ export class ToolRegistry {
           })
         : []),
 
+      // ===================== ASK CHATGPT (MCP/API only) =====================
+      ...(this.services.chatgptRequests ? buildChatgptTools(this.services.chatgptRequests) : []),
+
       // ===================== GARMIN (Garmin Connect Personal API, MCP/API only for now) =====================
       ...(this.services.garminService ? buildGarminTools({ garminService: this.services.garminService }) : []),
 
@@ -1849,9 +1867,32 @@ export class ToolRegistry {
         name: "list_email_accounts",
         category: "email",
         kind: "read",
-        description: "List all configured IMAP/SMTP email accounts.",
+        description:
+          "List all configured IMAP/SMTP email accounts. listening=true: Toro reads new mail as it arrives (alerts, sender contexts, reply drafts); `listener` tells what it did in the last 24 hours.",
         shape: {},
-        execute: async () => emailService.listAccounts(),
+        execute: async () => {
+          const status = this.services.emailListener?.status() ?? [];
+          return emailService.listAccounts().map((account) => ({
+            ...account, listener: status.find((s) => s.accountSlug === account.slug),
+          }));
+        },
+      }),
+
+      defineTool({
+        name: "set_email_listening",
+        category: "email",
+        kind: "safe_write",
+        brainOnly: true,
+        description:
+          "Turn the email listener on or off for one account, only when Edoardo asks. On = from now on Toro reads new mail as it arrives, keeps a short context per sender, alerts him and drafts replies.",
+        shape: {
+          account_slug: z.string().min(1),
+          enabled: z.boolean(),
+        },
+        execute: async (args) => {
+          (this.services.emailListener ?? emailService).setListening(args.account_slug, args.enabled);
+          return { account_slug: args.account_slug, listening: args.enabled };
+        },
       }),
 
       defineTool({
@@ -2017,10 +2058,9 @@ export class ToolRegistry {
             linkedChats: links
               .filter((l) => l.project.id === p.id && l.conversation)
               .map((l) => {
-                const platform = platformOfSource(l.conversation!.source);
                 return {
                   linkId: l.link.id,
-                  platform: platform ? platformLabel(platform) : l.conversation!.source,
+                  platform: sourceLabel(l.conversation!.source),
                   title: l.conversation!.title,
                   conversationId: l.conversation!.id,
                   externalId: l.conversation!.externalId,

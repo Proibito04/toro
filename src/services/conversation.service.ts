@@ -22,6 +22,8 @@ export type ConversationSource =
   | "telegram_user"
   | "telegram_bot"
   | "whatsapp"
+  /** One conversation per sender, keyed by their address (email-listener.service.ts) */
+  | "email"
   | "api"
   | "mcp"
   | "codex";
@@ -574,6 +576,7 @@ export class ConversationService {
     });
   }
 
+  /** Chats only: emails have their own tools, and strangers write them. */
   getRecentMessagesAcrossAll(limit: number = 30, contactId?: string): ConversationSearchHit[] {
     // Resolve each distinct sender once, before applying the limit, so a busy
     // unrelated group cannot push a contact's messages out of the results.
@@ -601,7 +604,7 @@ export class ConversationService {
       JOIN conversations c ON c.id = m.conversation_id
       ${contactId ? `WHERE m.role = 'member' AND (c.source, m.sender_id) IN (
         SELECT json_extract(value, '$.source'), json_extract(value, '$.senderId') FROM json_each(?)
-      ) AND NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)` : ""}
+      ) AND NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)` : "WHERE c.source != 'email'"}
       ORDER BY m.sent_at DESC, m.created_at DESC
       LIMIT ?
     `);
@@ -626,6 +629,8 @@ export class ConversationService {
       if (options?.source) {
         clauses.push("c.source = ?");
         params.push(options.source);
+      } else if (!options?.conversationId) {
+        clauses.push("c.source != 'email'"); // search_emails covers them
       }
       params.push(limit);
 

@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import it.toro.app.core.chatgpt.AskChatgptButton
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
@@ -30,6 +31,7 @@ fun AlertDetailSheet(
     onDismiss: () -> Unit,
     onDraft: () -> Unit,
     onManualReply: (String) -> Unit,
+    onAskChatgpt: () -> Unit,
     onSnooze: (minutes: Int?, until: Instant?) -> Unit,
     onUnsnooze: () -> Unit,
     onMoveToReminder: () -> Unit,
@@ -240,10 +242,15 @@ fun AlertDetailSheet(
                             ) {
                                 Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Bozza AI")
+                                Text(if (alert.draftActionId != null) "Apri bozza" else "Bozza AI")
                             }
                         }
                     }
+                    AskChatgptButton(
+                        onClick = { haptics.tap(); onAskChatgpt() },
+                        enabled = !isWorking,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }

@@ -6,6 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import it.toro.app.ApiException
 import it.toro.app.ToroApi
+import it.toro.app.core.chatgpt.CHATGPT_NOT_OPENED
+import it.toro.app.core.chatgpt.ChatgptKind
+import it.toro.app.core.chatgpt.ChatgptLink
+import it.toro.app.core.chatgpt.askChatgpt
 import it.toro.app.data.*
 import it.toro.app.rows
 import it.toro.app.str
@@ -47,6 +51,8 @@ data class HubUiState(
     val whatsappConnected: Boolean = false,
     val notice: String? = null,
     val createdDecisionId: String? = null,
+    /** ChatGPT opens with this as soon as the screen sees it */
+    val chatgptLink: ChatgptLink? = null,
 )
 
 class HubViewModel(private val api: ToroApi) : ViewModel() {
@@ -137,6 +143,53 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
                 throw e
             } catch (e: Exception) {
                 _state.value = _state.value.copy(isWorking = false, notice = e.message ?: "Sincronizzazione non riuscita.")
+            }
+        }
+    }
+
+    fun askChatgpt(email: EmailItem) {
+        if (_state.value.isWorking) return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(isWorking = true)
+            try {
+                val link = api.askChatgpt(ChatgptKind.Email, email.id)
+                _state.value = _state.value.copy(isWorking = false, selectedEmail = null, chatgptLink = link)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    isWorking = false, notice = (e as? ApiException)?.message ?: "Impossibile preparare la richiesta ora.",
+                )
+            }
+        }
+    }
+
+    fun chatgptOpened(opened: Boolean) {
+        _state.value = _state.value.copy(
+            chatgptLink = null,
+            notice = if (opened) "La risposta che confermi in ChatGPT torna in Oggi come bozza." else CHATGPT_NOT_OPENED,
+        )
+    }
+
+    /** Toro reads the new mail of this account as it arrives, from now on. */
+    fun setEmailListening(account: EmailAccountItem, enabled: Boolean) {
+        if (_state.value.isWorking) return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(isWorking = true)
+            try {
+                withContext(Dispatchers.IO) {
+                    api.post("/api/email/accounts/${Uri.encode(account.slug)}/listening", JSONObject().put("enabled", enabled))
+                }
+                _state.value = _state.value.copy(
+                    isWorking = false,
+                    emailAccounts = _state.value.emailAccounts.map { if (it.id == account.id) it.copy(listening = enabled) else it },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    isWorking = false, notice = (e as? ApiException)?.message ?: "Modifica non riuscita.",
+                )
             }
         }
     }

@@ -22,6 +22,7 @@ import { McpHubService } from "./mcp/hub.service.js";
 import { createToroMcpServer } from "./mcp/server.js";
 import { createPersonalDataServices } from "./services/personal-data.js";
 import { NoteService } from "./services/note.service.js";
+import { ChatgptRequestService } from "./services/chatgpt-request.service.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
@@ -41,7 +42,9 @@ async function main() {
   senderContacts?.start();
   const conversationService = new ConversationService(database, senderContacts);
   const memoryService = new MemoryService(database, senderContacts);
-  const emailService = new EmailService(database, approvalService, logger);
+  const emailService = new EmailService(database, approvalService, logger, undefined, {
+    retentionDays: config.RETENTION_DAYS,
+  });
   const codexService = new CodexService(database, conversationService, config, logger);
   const importanceRules = new ImportanceRulesStore(database);
   const chatContextService = new ChatContextService(
@@ -82,6 +85,7 @@ async function main() {
     conversationService,
     memoryService,
     emailService,
+    chatgptRequests: new ChatgptRequestService(database, approvalService, conversationService, emailService),
     codexService,
     approvalService,
     linkService,

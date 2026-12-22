@@ -9,6 +9,11 @@ export interface StructuredCompletionParams {
   cwd?: string;
   /** Images to show the model alongside the prompt. */
   imagePaths?: string[];
+  /**
+   * The prompt quotes text written by strangers (emails): the model gets no tools at all, so
+   * instructions hidden in it cannot read files or reach anything on this machine.
+   */
+  untrusted?: boolean;
   /** Optional abort signal to cancel an in-flight completion. */
   signal?: AbortSignal;
 }

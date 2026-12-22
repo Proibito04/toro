@@ -231,6 +231,15 @@ export function platformLabel(platform: ChatPlatform): string {
   return platform === "telegram" ? "Telegram" : "WhatsApp";
 }
 
+/** Conversations Toro keeps a running context of. */
+export const TRACKED_SOURCES: readonly string[] = ["telegram_user", "whatsapp", "email"];
+
+/** Name of any conversation source, including the ones that cannot be linked to a project. */
+export function sourceLabel(source: string): string {
+  const platform = platformOfSource(source);
+  return platform ? platformLabel(platform) : source === "email" ? "Email" : source;
+}
+
 function sourcesFor(platform: ChatPlatformFilter): ConversationSource[] {
   if (platform === "telegram") return ["telegram_user"];
   if (platform === "whatsapp") return ["whatsapp"];

@@ -134,8 +134,9 @@ export function reminderSourceOfConversation(
   sourceMessageId: string | null;
   contactId: string | null;
 } {
-  const source: ReminderSource = conversation.source === "whatsapp" ? "whatsapp" : "telegram";
-  const platform = source === "whatsapp" ? "WhatsApp" : "Telegram";
+  const source: ReminderSource =
+    conversation.source === "whatsapp" || conversation.source === "email" ? conversation.source : "telegram";
+  const platform = { whatsapp: "WhatsApp", email: "Email", telegram: "Telegram" }[source];
   const incoming = message?.role === "member" ? message : null;
   const who = incoming && senderLabel(incoming);
   const group = conversation.chatType !== "dm" && conversation.title !== who ? conversation.title : null;
@@ -151,8 +152,8 @@ export function reminderSourceOfConversation(
 export function reminderSourceOfMessage(conversations: ConversationService | undefined, id: string) {
   const message = typeof id === "string" && conversations?.getMessage(id);
   const chat = message && conversations?.getConversationById(message.conversationId);
-  if (!message || !chat || message.role !== "member" || (chat.source !== "telegram_user" && chat.source !== "whatsapp")) {
-    throw new ReminderInputError("Choose a stored incoming WhatsApp or Telegram message.");
+  if (!message || !chat || message.role !== "member" || !["telegram_user", "whatsapp", "email"].includes(chat.source)) {
+    throw new ReminderInputError("Choose a stored incoming WhatsApp, Telegram or email message.");
   }
   return { sourceConversationId: chat.id, ...reminderSourceOfConversation(chat, message) };
 }

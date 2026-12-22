@@ -317,9 +317,42 @@ export const emailCache = sqliteTable(
     isRead: integer("is_read", { mode: "boolean" }).notNull().default(false),
     isFlagged: integer("is_flagged", { mode: "boolean" }).notNull().default(false),
     fetchedAt: text("fetched_at").notNull(),
+    /** Reply-To address, when the sender asked for replies elsewhere */
+    replyTo: text("reply_to"),
+    /** Message-IDs of the thread so far, oldest first, space separated (for a reply's References) */
+    threadRefs: text("thread_refs"),
   },
   (table) => [uniqueIndex("email_cache_acct_box_uid_idx").on(table.accountId, table.mailbox, table.uid)]
 );
+
+/** What the email listener decided about each new email (services/email-listener.service.ts). */
+export const emailIntake = sqliteTable("email_intake", {
+  emailId: text("email_id").primaryKey().references(() => emailCache.id, { onDelete: "cascade" }),
+  accountId: text("account_id").notNull(),
+  direction: text("direction", { enum: ["in", "out"] }).notNull(),
+  status: text("status", { enum: ["new", "done", "failed"] }).notNull().default("new"),
+  /** newsletter | automatic | unverified | spam | context | important | drafted | ... */
+  outcome: text("outcome").notNull().default(""),
+  headersJson: text("headers_json").notNull().default("{}"),
+  receivedAt: text("received_at").notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  nextTryAt: text("next_try_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+/** One tap on "Ask ChatGPT": what the conversation there may read and which draft it may write. */
+export const chatgptRequests = sqliteTable("chatgpt_requests", {
+  id: text("id").primaryKey(),
+  /** The message to answer (messages.id), or... */
+  messageId: text("message_id"),
+  /** ...the cached email to answer, when Toro keeps no context for its sender */
+  emailId: text("email_id"),
+  actionId: text("action_id"),
+  createdAt: text("created_at").notNull(),
+  expiresAt: text("expires_at").notNull(),
+  submittedAt: text("submitted_at"),
+});
 
 export const codexSessions = sqliteTable("codex_sessions", {
   id: text("id").primaryKey(),
@@ -512,6 +545,8 @@ export type GoalRow = typeof goals.$inferSelect;
 export type ReminderRow = typeof reminders.$inferSelect;
 export type NoteRow = typeof notes.$inferSelect;
 export type EmailAccountRow = typeof emailAccounts.$inferSelect;
+export type EmailIntakeRow = typeof emailIntake.$inferSelect;
+export type ChatgptRequestRow = typeof chatgptRequests.$inferSelect;
 export type EmailCacheRow = typeof emailCache.$inferSelect;
 export type CodexSessionRow = typeof codexSessions.$inferSelect;
 export type CodexRunRow = typeof codexRuns.$inferSelect;

@@ -85,7 +85,8 @@ Enable only the integrations you want. Restart the server after changing `.env`.
 
 - [Telegram and WhatsApp](docs/integrations.md#messaging) can flag direct questions, group mentions and VIP messages. The private control bot and your personal Telegram session have separate logins.
 - [Projects and Codex](docs/integrations.md#projects-and-codex) link chats to local repositories and let you continue coding sessions from Telegram.
-- [Email](docs/integrations.md#email) supports multiple IMAP and SMTP accounts, searchable messages and drafts with attachments.
+- [Email](docs/integrations.md#email) supports multiple IMAP and SMTP accounts, searchable messages and drafts with attachments. Toro can [listen to new mail](docs/integrations.md#listening-to-new-mail) on the accounts you choose, flag what matters and prepare replies.
+- [Ask ChatGPT](docs/integrations.md#ask-chatgpt) opens a ready ChatGPT chat from an alert, a draft or an email, and brings the reply back as a draft to approve.
 - [Calendars and contacts](docs/integrations.md#calendars-and-contacts) sync tasks and notes through CalDAV and match senders to CardDAV contacts.
 - [Garmin Connect](docs/integrations.md#garmin-connect) exposes read-only health and training tools over MCP and REST.
 - [MCP clients and servers](docs/integrations.md#mcp-clients-and-servers) can connect locally, use OAuth over HTTPS or add upstream tools to Toro.
@@ -95,7 +96,7 @@ Enable only the integrations you want. Restart the server after changing `.env`.
 **Run Toro as a single-user service.** The default listener is `127.0.0.1:3456`. Keep it private. A client with access can read personal data and start Codex jobs. A REST client can also approve queued actions through `/api/actions`, while MCP clients can only propose them. The health endpoint and tool schema are public to anyone who can reach the server. Disabling OAuth with no API key configured leaves the API unauthenticated.
 
 - **Storage.** Keep `.env`, `mcp-servers.json`, `data/` and backups private. The database can contain session credentials, email passwords, messages, drafts and writing samples. If you change storage paths, protect those locations too.
-- **Chat history.** Toro tracks incoming personal chats by default. The bot command `/ignore` removes a chat's stored messages and context and stops tracking it. Message retention defaults to 90 days. Notes, memories and saved writing examples can persist longer.
+- **Chat history.** Toro tracks incoming personal chats by default. The bot command `/ignore` removes a chat's stored messages and context and stops tracking it. Message retention defaults to 90 days, for chats and for Toro's copy of your email. Notes, memories and saved writing examples can persist longer.
 - **External services.** Account sync and AI features can send content to the configured providers. Review [writing-style collection](docs/integrations.md#writing-style) before connecting accounts.
 - **Codex access.** The example configuration selects `read-only`. Omitting `CODEX_DEFAULT_SANDBOX` falls back to `danger-full-access` in the [runtime configuration](src/config/env.ts). Check each project's sandbox setting and keep `CODEX_BYPASS_SANDBOX=false`.
 

@@ -8,8 +8,11 @@ import type {
   AttentionService,
 } from "../services/attention.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
-import { platformLabel, platformOfSource } from "../services/link.service.js";
+import { chatReplyAction, emailOriginOfMessage } from "../services/chat-reply.js";
+import { replyTextOf } from "../services/codex-handoff.js";
+import { outgoingChannel } from "../services/outgoing-draft.js";
 import { reminderSourceOfConversation, type ReminderService } from "../services/reminder.service.js";
+import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import type { Logger } from "../utils/logger.js";
 import {
@@ -17,6 +20,7 @@ import {
   renderAlertDrafting,
   renderAlertReplyPreview,
   renderAlertsBoard,
+  renderAskChatgpt,
   renderDigestPing,
   renderMutedView,
   renderSnoozedView,
@@ -87,6 +91,8 @@ export class AlertsBoardController {
       reminderService: ReminderService;
       approvalService: ApprovalService;
       messageHumanizer?: MessageHumanizerService;
+      /** Absent = no "Ask ChatGPT" button */
+      chatgptRequests?: ChatgptRequestService;
       logger: Logger;
       port: AlertsBoardPort;
       now?: () => Date;
@@ -327,10 +333,12 @@ export class AlertsBoardController {
               entry,
               text: state.draftText,
               source: state.draftSource,
+              destination: this.emailDestination(state.sourceMessageId),
+              canAskChatgpt: Boolean(this.deps.chatgptRequests),
               error: state.error,
             });
           }
-          return renderAlertDetail(entry, { backToBoard: true });
+          return renderAlertDetail(entry, { backToBoard: true, ...this.detailOptions(entry) });
         }
         // Item was answered or dismissed: return cleanly to main list
         const { waiting, snoozed } = this.deps.attentionService.listBoardEntries({ includeSnoozed: true });
@@ -359,11 +367,31 @@ export class AlertsBoardController {
         entry,
         text: state.draftText,
         source: state.draftSource,
+        destination: this.emailDestination(state.sourceMessageId),
+        canAskChatgpt: Boolean(this.deps.chatgptRequests),
         error: state.error,
       });
     }
-    if (state.mode === "item") return renderAlertDetail(entry, { backToBoard: false });
+    if (state.mode === "item") return renderAlertDetail(entry, { backToBoard: false, ...this.detailOptions(entry) });
     return renderUrgentPingCard(entry);
+  }
+
+  private detailOptions(entry: AttentionBoardEntry) {
+    return { draftReady: Boolean(this.readyDraft(entry)), canAskChatgpt: Boolean(this.deps.chatgptRequests) };
+  }
+
+  /** The reply Toro already prepared for this alert (Android, or the email listener, asked for it). */
+  private readyDraft(entry: AttentionBoardEntry): { messageId: string; text: string } | null {
+    const messageId = entry.item.messageId ?? entry.messages.at(-1)?.id;
+    const row = this.deps.approvalService.openAlertDraft(messageId);
+    const text = row && replyTextOf(row);
+    return messageId && text ? { messageId, text } : null;
+  }
+
+  /** Emails can ask for the answer elsewhere (Reply-To): show where it really goes. */
+  private emailDestination(messageId: string | null): string | undefined {
+    const origin = emailOriginOfMessage(messageId ? this.deps.conversationService.getMessage(messageId) : null);
+    return origin ? `To ${origin.to} · ${origin.subject}` : undefined;
   }
 
   private async redraw(chatId: number | string, messageId: number, state: BoardState): Promise<void> {
@@ -608,6 +636,16 @@ export class AlertsBoardController {
           else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
           return true;
         }
+        // "Redraft" asks for a new one; the first tap shows what is already there
+        const ready = current.mode === "reply" ? null : this.readyDraft(entry);
+        if (ready) {
+          await toast();
+          await this.redraw(chatId, messageId, {
+            type: isPing ? "ping" : "board", mode: "reply", itemId: id, sourceMessageId: ready.messageId,
+            draftText: ready.text, draftSource: "ai", aiOriginalDraft: ready.text,
+          });
+          return true;
+        }
         await toast("✍️ Drafting reply…");
         await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "drafting", itemId: id });
         try {
@@ -631,12 +669,29 @@ export class AlertsBoardController {
           if (fresh) {
             const { html, keyboard } = renderAlertDetail(fresh, {
               backToBoard: !isPing,
+              ...this.detailOptions(fresh),
               statusNote: "Could not draft a reply right now — try 💬 Reply or retry.",
             });
             this.setState(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
             await this.deps.port.editHtml(chatId, messageId, html, keyboard);
           }
         }
+        return true;
+      }
+
+      if (act === "gpt" && this.deps.chatgptRequests) {
+        let url: string;
+        try {
+          url = this.deps.chatgptRequests.create("alert", id).url;
+        } catch (err) {
+          if (!(err instanceof ChatgptRequestError)) throw err;
+          await toast("Already handled");
+          return true;
+        }
+        await toast();
+        this.setState(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+        const { html, keyboard } = renderAskChatgpt(url, `ai:o:${id}`);
+        await this.deps.port.editHtml(chatId, messageId, html, keyboard);
         return true;
       }
 
@@ -692,11 +747,6 @@ export class AlertsBoardController {
           else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
           return true;
         }
-        const platform = platformOfSource(entry.conversation.source);
-        if (!platform) {
-          await toast("Cannot send to this chat");
-          return true;
-        }
         const sourceMessageId = entry.item.messageId ?? entry.messages.at(-1)?.id;
         const targetMsg = sourceMessageId && this.deps.conversationService.getMessage(sourceMessageId);
         if (!targetMsg || targetMsg.id !== current.sourceMessageId || entry.item.status !== "open") {
@@ -705,20 +755,18 @@ export class AlertsBoardController {
           return true;
         }
         const replyText = current.draftText.trim();
-        const payload =
-          platform === "telegram"
-            ? {
-                externalChatId: entry.conversation.externalId,
-                text: replyText,
-                ...(targetMsg?.externalMsgId ? { replyToMsgId: targetMsg.externalMsgId } : {}),
-              }
-            : { jid: entry.conversation.externalId, text: replyText };
+        const reply = chatReplyAction(entry.conversation, targetMsg, replyText, {
+          requester: entry.senderName ?? entry.conversation.title,
+        });
+        if (!reply) {
+          await toast("Cannot send to this chat");
+          return true;
+        }
 
         const action = this.deps.approvalService.prepareAlertReply(targetMsg.id, {
-          actionType: platform === "telegram" ? "send_telegram_message" : "send_whatsapp_message",
+          ...reply,
           sourceConversationId: entry.conversation.id,
-          payload: { ...payload, sourceMessageId: targetMsg.id },
-          previewText: `Reply to ${entry.senderName ?? entry.conversation.title} in "${entry.conversation.title}" (${platformLabel(platform)}):\n${replyText}`,
+          payload: { ...reply.payload, sourceMessageId: targetMsg.id },
           requestedBy: "brain",
           ttlMinutes: 10,
         });
@@ -745,7 +793,7 @@ export class AlertsBoardController {
           current.aiOriginalDraft.trim() !== replyText
         ) {
           this.deps.messageHumanizer.recordEdit({
-            platform: platform === "telegram" ? "telegram" : "whatsapp",
+            platform: outgoingChannel(action.actionType) ?? "whatsapp",
             conversationId: entry.conversation.id,
             chatTitle: entry.conversation.title,
             contextSummary: entry.summary || entry.messages.slice(-2).map((m) => m.content).join(" | ").slice(0, 200),
@@ -757,7 +805,7 @@ export class AlertsBoardController {
 
         // Ensure the alert closes immediately even if handler didn't trigger onIncoming
         this.deps.attentionService.markAnsweredByExternalId(
-          entry.conversation.source as "telegram_user" | "whatsapp",
+          entry.conversation.source as "telegram_user" | "whatsapp" | "email",
           entry.conversation.externalId,
           undefined,
           "toro"

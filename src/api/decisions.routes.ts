@@ -63,7 +63,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
   const message = sourceMessageId && deps.conversationService.getMessage(sourceMessageId);
   const chat = row.sourceConversationId ? deps.conversationService.getConversationById(row.sourceConversationId) : null;
   const source = message && message.conversationId === chat?.id ? message : null;
-  const platform = chat && platformOfSource(chat.source);
+  const platform = chat && (chat.source === "email" ? "email" : platformOfSource(chat.source));
   const destination = channel === "email" ? readString(payload.to)
     : channel === "telegram" ? readString(payload.externalChatId)
     : channel === "whatsapp" ? readString(payload.jid) : undefined;

@@ -1,6 +1,8 @@
 package it.toro.app
 
+import it.toro.app.core.chatgpt.ChatgptLink
 import it.toro.app.data.*
+import it.toro.app.feature.today.TodayUiState
 import it.toro.app.widget.ToroRemindersWidget
 import java.time.Instant
 import org.json.JSONObject
@@ -93,6 +95,37 @@ class ToroModelsAndApiTest {
         assertEquals(1, snap.muted.size)
         assertEquals(1, snap.excluded.size)
         assertFalse(snap.quietNow)
+    }
+
+    @Test
+    fun draftOfAnAlertIsShownOnTheAlertOnly() {
+        fun decision(id: String) = DecisionItem.read(
+            JSONObject().put("id", id).put("version", "v").put("actionType", "send_email").put("status", "pending")
+        )
+        val alert = AlertItem.read(
+            JSONObject().put("id", "att_1").put("title", "Ada").put("platform", "Email").put("priority", "normal").put("draftActionId", "act_1")
+        )
+        assertEquals("act_1", alert.draftActionId)
+        val decisions = listOf(decision("act_1"), decision("act_2"))
+        val state = TodayUiState(decisions = decisions, alerts = AlertsSnapshot(waiting = listOf(alert)))
+        assertEquals(listOf("act_2"), state.openDecisions.map { it.id })
+        assertEquals(2, state.badgeCount)
+        assertEquals(decisions, TodayUiState(decisions = decisions).openDecisions)
+        assertEquals(1, TodayUiState(decisions = decisions, alerts = AlertsSnapshot(snoozed = listOf(alert))).badgeCount)
+    }
+
+    @Test
+    fun chatgptLinkOpensOnlyChatgpt() {
+        val link = ChatgptLink.read(JSONObject().put("url", "https://chatgpt.com/?q=ciao").put("prompt", "ciao"))
+        assertTrue(link.isValid)
+        assertFalse(link.copy(url = "https://chatgpt.com.example.test/?q=ciao").isValid)
+        assertFalse(link.copy(url = "intent://x").isValid)
+    }
+
+    @Test
+    fun emailAccountKnowsIfToroListens() {
+        assertTrue(EmailAccountItem.read(JSONObject().put("id", "a").put("listening", true)).listening)
+        assertFalse(EmailAccountItem.read(JSONObject().put("id", "a")).listening)
     }
 
     @Test

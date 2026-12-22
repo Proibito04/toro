@@ -70,6 +70,8 @@ const envSchema = z.object({
   ATTENTION_VIP_WHATSAPP: z.string().default(""),
   // Telegram contacts whose every message pings you: names, @usernames or numeric IDs, comma-separated
   ATTENTION_VIP_TELEGRAM: z.string().default(""),
+  // Email senders whose every message pings you: full addresses or @domains, comma-separated
+  ATTENTION_VIP_EMAIL: z.string().default(""),
   // A chat's messages that may need you are collected this long, then sent as one notification.
   // It is also how fast a monitored chat is checked when someone tags you there.
   ATTENTION_BURST_MS: z.coerce.number().int().min(500).default(300000),
@@ -79,6 +81,14 @@ const envSchema = z.object({
   ATTENTION_QUIET_HOURS: z.string().default("22:30-08:30"),
   // Local digest times (comma-separated HH:MM in TZ) for a single calm check-in when items are waiting; empty or "off" disables
   ATTENTION_DIGEST_HOURS: z.string().default("13:00,19:00"),
+
+  // Email listener (email-listener.service.ts). It reads only the accounts you turn on with
+  // `npm run cli -- email listen <slug>` or in the Android app; false stops it for all of them
+  EMAIL_LISTENER_ENABLED: boolString.default(true),
+  // New mail arrives at once over IMAP IDLE; this check is the backup and also reads your Sent folder
+  EMAIL_POLL_MS: z.coerce.number().int().min(30000).default(300000),
+  // Prepare a reply when an important email needs one (nothing is sent without your approval)
+  EMAIL_AUTO_DRAFT: boolString.default(true),
 
   // Rolling context of every tracked chat (chat-context.service.ts)
   CONTEXT_ENABLED: boolString.default(true),
@@ -147,6 +157,8 @@ export type AppConfig = z.infer<typeof envSchema> & {
   resolvedVipWhatsApp: string[];
   /** ATTENTION_VIP_TELEGRAM split into entries */
   resolvedVipTelegram: string[];
+  /** ATTENTION_VIP_EMAIL split into entries */
+  resolvedVipEmail: string[];
   /** ATTENTION_FOLLOWUP_MINUTES as ascending, positive minutes */
   resolvedFollowupMinutes: number[];
   /** Local quiet-hours window in minutes since midnight, or null when disabled */
@@ -216,6 +228,9 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
   const resolvedVipTelegram = parsed.ATTENTION_VIP_TELEGRAM.split(",")
     .map((v) => v.trim())
     .filter(Boolean);
+  const resolvedVipEmail = parsed.ATTENTION_VIP_EMAIL.split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
   const resolvedFollowupMinutes = [
     ...new Set(
       parsed.ATTENTION_FOLLOWUP_MINUTES.split(",")
@@ -242,6 +257,7 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     resolvedProjectsDirs,
     resolvedVipWhatsApp,
     resolvedVipTelegram,
+    resolvedVipEmail,
     resolvedFollowupMinutes,
     resolvedQuietHours,
     resolvedDigestMinutes,
