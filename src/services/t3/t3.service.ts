@@ -44,6 +44,29 @@ export interface T3ThreadDetail extends T3ThreadView {
   earlierPosition: number | null;
 }
 
+export interface T3StartInput {
+  projectSlug?: string;
+  title: string;
+  message: string;
+  providerInstanceId?: string;
+  model?: string;
+  worktree?: { baseRef: string; startFromOrigin?: boolean; branch?: string };
+  clientRequestId: string;
+  origin: string;
+}
+
+export interface T3Run {
+  threadId: string;
+  link?: string;
+  runId: string | null;
+  status: string | null;
+}
+
+export interface T3QuestionRequest {
+  requestId: string;
+  questions: Record<string, unknown>[];
+}
+
 export interface T3Status {
   url: string;
   signedIn: boolean;
@@ -68,11 +91,37 @@ interface RawItem { position: number; type: string; text: string | null; textTru
  */
 export class T3Service {
   constructor(
-    private readonly client: T3Client,
+    readonly client: T3Client,
     readonly auth: T3Auth,
     private readonly projects: ProjectService,
     readonly url: string
   ) {}
+
+  onThreadStarted?: (threadId: string, origin: string) => void;
+
+  async startThread(input: T3StartInput): Promise<T3Run> {
+    throw new Error("not implemented");
+  }
+
+  async sendMessage(threadId: string, message: string, clientRequestId?: string): Promise<T3Run> {
+    throw new Error("not implemented");
+  }
+
+  async stopThread(threadId: string): Promise<T3Run> {
+    throw new Error("not implemented");
+  }
+
+  async listQuestions(threadId: string): Promise<T3QuestionRequest[]> {
+    throw new Error("not implemented");
+  }
+
+  async answerQuestion(threadId: string, requestId: string, answers: Record<string, unknown>): Promise<unknown> {
+    throw new Error("not implemented");
+  }
+
+  async listModels(search?: string): Promise<unknown> {
+    throw new Error("not implemented");
+  }
 
   /** Tries T3 for real. Null = Toro never signed in, so T3 is not in use. */
   async status(): Promise<T3Status | null> {
