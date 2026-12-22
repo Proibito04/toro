@@ -72,7 +72,9 @@ When the daemon is unavailable, new jobs can use `codex exec`. Shared sessions r
 
 [T3 Code](https://github.com/pingdotgg/t3code) runs coding agents and has its own desktop app. Toro connects to the same T3 server, so a thread you start in the app appears in Toro. T3 is the only place that stores threads, messages and their status. Toro reads them live and keeps no copy.
 
-For now Toro only reads threads and adds projects. New coding work from Toro still runs in Codex, as described above.
+Toro launches T3 threads with **full access**. Use direct launch only for work the owner requested. For a recommendation, propose a thread and let the owner review the title, prompt, workspace and model before approving. Proposal content lives in memory for up to two hours. After a Toro restart, submit a fresh proposal. Approval records retain identifiers and links only. External clients can answer user questions. Permission prompts must be handled in T3.
+
+Launch and send return immediately with run information. Use the thread link and read the thread again for progress. Codex remains available separately.
 
 On the machine that runs both Toro and T3, sign in as the OS user that runs them.
 
@@ -93,7 +95,30 @@ npm run cli -- t3 threads
 | `link_t3_project` | `POST /api/t3/projects/:slug/link` |
 | `list_t3_threads` | `GET /api/t3/threads?projectSlug=&status=running,waiting&title=&limit=&cursor=` |
 | `get_t3_thread` | `GET /api/t3/threads/:id?limit=&before=` |
+| `list_t3_models` | `GET /api/t3/models?search=` |
+| `start_t3_thread` | `POST /api/t3/threads` |
+| `propose_t3_thread` | `POST /api/t3/proposals` |
+| `send_t3_message` | `POST /api/t3/threads/:id/messages` |
+| `stop_t3_thread` | `POST /api/t3/threads/:id/stop` |
+| `list_t3_questions` | `GET /api/t3/threads/:id/questions` |
+| `answer_t3_question` | `POST /api/t3/threads/:id/questions/:requestId/answer` |
 | | `GET /api/t3/status` |
+
+Example launch or proposal body for REST
+
+```json
+{
+  "projectSlug": "toro",
+  "title": "Check the build",
+  "message": "Run the type check and explain any failures.",
+  "clientRequestId": "build-check-42",
+  "worktree": { "baseRef": "origin/main", "startFromOrigin": true, "branch": "build-check" }
+}
+```
+
+Choose a unique `clientRequestId` for each launch and reuse it on retries. Omit `worktree` for the checkout. Omit both `projectSlug` and `worktree` for scratch. Supply `providerInstanceId` and `model` together to override the defaults. Send takes `message` and an optional `clientRequestId`. Answer takes `{"answers":{"question-id":"choice"}}` using IDs from the live questions.
+
+MCP uses snake_case for these fields, including `worktree.base_ref`, and takes `thread_id` and `request_id` in place of URL parameters. In project mode the active project is implicit and existing thread IDs are checked against it.
 
 Encode the thread ID in the URL, because T3 IDs can contain `:`. In project mode, the Telegram assistant sees only the active project's threads.
 

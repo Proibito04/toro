@@ -890,7 +890,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   }));
 
   // ---- T3 Code ----
-  if (deps.t3Service) registerT3Routes(app, deps.t3Service);
+  if (deps.t3Service) registerT3Routes(app, deps.t3Service, deps.approvalService);
 
   // ---- Pending Actions / Permissions ----
   app.get("/api/actions/pending", async () => deps.approvalService.listPendingActions());
