@@ -1,7 +1,7 @@
 import { InlineKeyboard } from "grammy";
 import type { AlertMuteRow } from "../db/schema.js";
 import type { AttentionBoardEntry, AttentionNotification } from "../services/attention.service.js";
-import { platformLabel, platformOfSource } from "../services/link.service.js";
+import { sourceLabel } from "../services/link.service.js";
 import { formatDuration } from "../utils/time.js";
 import { formatDue } from "./reminder-board.view.js";
 import { escapeRichHtml as esc } from "./rich.js";
@@ -114,7 +114,7 @@ export function renderAlertsBoard(data: AlertsBoardViewData): { html: string; ke
 
 export function renderAlertDetail(
   entry: AttentionBoardEntry,
-  options: { backToBoard: boolean; statusNote?: string }
+  options: { backToBoard: boolean; statusNote?: string; draftReady?: boolean; canAskChatgpt?: boolean }
 ): { html: string; keyboard: InlineKeyboard } {
   const isGroup = entry.conversation.chatType !== "dm";
   const icon = entry.priority === "urgent" ? "🔥" : "💬";
@@ -152,7 +152,8 @@ export function renderAlertDetail(
   const id = entry.item.id;
   const kb = new InlineKeyboard();
   if (entry.deepLink) kb.url("↗️ Open", entry.deepLink);
-  kb.text("✍️ Draft", `ai:dr:${id}`).text("💬 Reply", `ai:rp:${id}`);
+  kb.text(options.draftReady ? "✍️ Draft ready" : "✍️ Draft", `ai:dr:${id}`).text("💬 Reply", `ai:rp:${id}`);
+  if (options.canAskChatgpt) kb.row().text("🤖 Ask ChatGPT", `ai:gpt:${id}`);
   kb.row()
     .text("⏰ 2h", `ai:sz:${id}:120`)
     .text("🌅 Tomorrow", `ai:sz:${id}:tom`)
@@ -183,9 +184,12 @@ export function renderAlertReplyPreview(input: {
   entry: AttentionBoardEntry;
   text: string;
   source: "ai" | "manual";
+  /** Recipient and subject of an email */
+  destination?: string;
+  canAskChatgpt?: boolean;
   error?: string;
 }): { html: string; keyboard: InlineKeyboard } {
-  const { entry, text, source, error } = input;
+  const { entry, text, source, destination, error } = input;
   const isGroup = entry.conversation.chatType !== "dm";
   const target = isGroup
     ? `${entry.conversation.title}`
@@ -195,6 +199,7 @@ export function renderAlertReplyPreview(input: {
   const blocks = [
     `<h3>${heading} · ${esc(clip(target, 50))}</h3>`,
     `<p><i>${esc(entry.platform)}${isGroup && entry.senderName ? ` · replying to ${esc(entry.senderName)}` : ""}</i></p>`,
+    ...(destination ? [`<p><i>${esc(clip(destination, 200))}</i></p>`] : []),
     `<blockquote>${esc(clipMultiline(text, 1500))}</blockquote>`,
   ];
   if (error) {
@@ -206,9 +211,21 @@ export function renderAlertReplyPreview(input: {
     .text("📤 Send", `ai:sd:${id}`)
     .text("✏️ Edit", `ai:ed:${id}`);
   if (source === "ai") kb.text("🔄 Redraft", `ai:dr:${id}`);
+  if (input.canAskChatgpt) kb.row().text("🤖 Ask ChatGPT", `ai:gpt:${id}`);
   kb.row().text("← Back", `ai:o:${id}`);
 
   return { html: blocks.join("\n"), keyboard: kb };
+}
+
+/** Second tap of "Ask ChatGPT": Telegram buttons can open a link only when it is known beforehand. */
+export function renderAskChatgpt(url: string, backTo: string): { html: string; keyboard: InlineKeyboard } {
+  return {
+    html: [
+      "<h3>🤖 Ask ChatGPT</h3>",
+      "<p>ChatGPT reads the message from Toro, looks in your documents, chats and photos, and saves the reply you confirm as a draft here. Nothing is sent until you approve it.</p>",
+    ].join("\n"),
+    keyboard: new InlineKeyboard().url("Open ChatGPT ↗️", url).row().text("← Back", backTo),
+  };
 }
 
 export function renderUrgentPingCard(
@@ -321,8 +338,7 @@ export function renderMutedView(muted: AlertMuteRow[]): { html: string; keyboard
   } else {
     const shown = muted.slice(0, 15);
     const lines = shown.map((m, i) => {
-      const p = platformOfSource(m.source);
-      const plat = p ? platformLabel(p) : m.source;
+      const plat = sourceLabel(m.source);
       return `<b>${i + 1}.</b> <b>${esc(clip(m.title || m.externalId, 45))}</b> · <i>${esc(plat)}</i>`;
     });
     blocks.push(`<p>${lines.join("<br>")}</p>`);

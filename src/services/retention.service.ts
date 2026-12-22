@@ -2,6 +2,7 @@ import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { Logger } from "../utils/logger.js";
 import { pruneSenderPhones } from "./sender-contact.service.js";
+import { pruneEmailCache } from "./email.service.js";
 import { deleteWhatsAppDownloads } from "./whatsapp-media.js";
 
 const RUN_EVERY_MS = 6 * 3600_000;
@@ -17,13 +18,15 @@ export interface RetentionResult {
   triageRuns: number;
   pendingActions: number;
   linkRequests: number;
+  /** Cached emails, of every account and folder */
+  emails: number;
   /** WhatsApp files downloaded from the deleted messages */
   downloads: number;
 }
 
 /**
- * Deletes everything older than RETENTION_DAYS: messages of every chat, chats left empty,
- * and the bookkeeping that came from them. Memories, reminders, goals, the blacklist and
+ * Deletes everything older than RETENTION_DAYS: messages of every chat and email sender, those left
+ * empty (with their context), cached emails, and the bookkeeping that came from them. Memories, reminders, goals, the blacklist and
  * chat<->project links are kept. Runs at start and every 6 hours.
  */
 export class RetentionService {
@@ -64,7 +67,7 @@ export class RetentionService {
         const conversations = sql
           .prepare(
             `DELETE FROM conversations
-             WHERE source IN ('telegram_user', 'whatsapp')
+             WHERE source IN ('telegram_user', 'whatsapp', 'email')
                AND updated_at < ?
                AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.id)
                AND NOT EXISTS (SELECT 1 FROM project_links pl WHERE pl.conversation_id = conversations.id)`
@@ -87,7 +90,9 @@ export class RetentionService {
         const linkRequests = sql
           .prepare(`DELETE FROM link_requests WHERE status != 'open' AND created_at < ?`)
           .run(cutoff).changes;
-        return { cutoff, messages, conversations, contexts, attentionItems, triageRuns, pendingActions, linkRequests };
+        const emails = pruneEmailCache(this.database, cutoff);
+        sql.prepare(`DELETE FROM chatgpt_requests WHERE expires_at < ?`).run(cutoff);
+        return { cutoff, messages, conversations, contexts, attentionItems, triageRuns, pendingActions, linkRequests, emails };
       })();
       // Files go only once their messages are gone for good
       const downloads = deleteWhatsAppDownloads(sql.name, downloadMetadata.map((d) => d.metadataJson));
@@ -97,7 +102,7 @@ export class RetentionService {
         .reduce((n, [, v]) => n + (v as number), downloads);
       if (total > 0) {
         this.logger.info(
-          `[retention] older than ${this.config.RETENTION_DAYS} days (before ${cutoff.slice(0, 10)}): deleted ${result.messages} message(s), ${result.conversations} empty chat(s), cleared ${result.contexts} context(s), ${downloads} downloaded WhatsApp file(s), plus ${result.attentionItems + result.triageRuns + result.pendingActions + result.linkRequests} old log rows`
+          `[retention] older than ${this.config.RETENTION_DAYS} days (before ${cutoff.slice(0, 10)}): deleted ${result.messages} message(s), ${result.conversations} empty chat(s), cleared ${result.contexts} context(s), ${result.emails} cached email(s), ${downloads} downloaded WhatsApp file(s), plus ${result.attentionItems + result.triageRuns + result.pendingActions + result.linkRequests} old log rows`
         );
       } else {
         this.logger.debug(`[retention] nothing older than ${this.config.RETENTION_DAYS} days`);
@@ -114,6 +119,7 @@ export class RetentionService {
         triageRuns: 0,
         pendingActions: 0,
         linkRequests: 0,
+        emails: 0,
         downloads: 0,
       };
     }

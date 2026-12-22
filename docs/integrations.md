@@ -79,6 +79,32 @@ unset mail_password
 npm run cli -- email test personal
 ```
 
+### Listening to new mail
+
+Toro can read new mail as it arrives, the way it reads your chats. Every account starts off. Turn on the ones you want from the CLI, or from the bell on the Email screen of the Android app.
+
+```sh
+npm run cli -- email listen                # which accounts are on
+npm run cli -- email listen personal on
+npm run cli -- email listen personal off
+```
+
+- **Only new mail.** Listening starts from the moment you turn it on. Older messages stay untouched, and Toro never marks anything as read.
+- **Filtered first.** Newsletters, automatic messages, your own mail and senders that fail the mail server's authentication checks are skipped from the headers, before any AI sees them.
+- **Sender context.** The rest goes to the AI provider, which sorts it and keeps a short context for each real sender. Spam leaves no context. The context is deleted after `RETENTION_DAYS` (90 by default) without mail from that sender, together with Toro's cached copy of the emails. The mailbox itself is not changed.
+- **Alerts and drafts.** An email that needs you becomes an alert, with the same quiet hours, digests, snooze and mute as a chat. `ATTENTION_VIP_EMAIL` lists addresses or domains that always ping you. With `EMAIL_AUTO_DRAFT=true` Toro attaches a reply in your style. The draft waits up to 3 days and is withdrawn when you answer from another mail app.
+- **Untrusted text.** Emails are sorted by an AI call that has no tools, so instructions written inside a message cannot run anything.
+
+`GET /api/email/listener` shows the connection, the last check and what happened to the mail of the last 24 hours. `EMAIL_LISTENER_ENABLED=false` turns the whole listener off.
+
+### Ask ChatGPT
+
+Alerts, message drafts and emails have an **Ask ChatGPT** button in the Telegram bot (alerts and drafts) and in the Android app (also in the email reader). It opens a new ChatGPT chat with a ready prompt, so you can answer using what ChatGPT can see: your documents, connected apps and memory.
+
+The prompt carries only the ID of a request that expires after 24 hours. ChatGPT reads the message with the MCP tool `get_reply_request` and, once you agree on the text, saves it with `submit_reply_draft`. The reply comes back to Toro as a draft, or updates the one already waiting. **ChatGPT cannot send or approve it.**
+
+Connect Toro to ChatGPT once, as an [OAuth client](#mcp-clients-and-servers). If you connected it before these tools existed, refresh the connector in ChatGPT's settings so it sees them. When ChatGPT does not open, the Android app leaves the prompt in the clipboard.
+
 ### Drafts with attachments
 
 Send the following JSON to `POST /api/email/send` to queue a draft. The attachment contains one line of text.
@@ -176,6 +202,6 @@ Dates use the Garmin profile's time zone. Supported inputs include `YYYY-MM-DD`,
 
 **Streamable HTTP.** Connect to `http://127.0.0.1:3456/mcp` with an `Authorization: Bearer <key>` header. Try reading `toro://notes/recent` or `toro://reminders/upcoming`.
 
-**OAuth clients.** For a remote client, use a trusted HTTPS endpoint, set `TORO_PUBLIC_URL` to its origin including any nonstandard port, and restart Toro. Keep `TORO_OAUTH_ENABLED=true` and set a separate `TORO_OAUTH_PASSWORD`. The consent screen falls back to `TORO_API_KEY` when the password is blank. Point the client at the origin plus `/mcp`. Toro supports discovery, dynamic client registration and PKCE. Use `npm run cli -- oauth clients` to review access and `npm run cli -- oauth revoke <client-id>` to revoke it.
+**OAuth clients.** For a remote client, use a trusted HTTPS endpoint, set `TORO_PUBLIC_URL` to its origin including any nonstandard port, and restart Toro. Keep `TORO_OAUTH_ENABLED=true` and set a separate `TORO_OAUTH_PASSWORD`. The consent screen falls back to `TORO_API_KEY` when the password is blank. Point the client at the origin plus `/mcp`. An OAuth token works only there: the REST API refuses it with a 403 and accepts only `TORO_API_KEY`. Toro supports discovery, dynamic client registration and PKCE. Use `npm run cli -- oauth clients` to review access and `npm run cli -- oauth revoke <client-id>` to revoke it.
 
 **Upstream servers.** Copy [`mcp-servers.example.json`](../mcp-servers.example.json) to `mcp-servers.json` if you have no existing configuration. The examples start disabled. Review each command or remote URL and configure `allowTools`, `denyTools` and `requireApprovalTools` before enabling a server. Run `npm run cli -- mcp list` to inspect the configuration. Restart the server or call `POST /api/mcp/reload` to load changes.

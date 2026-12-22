@@ -117,6 +117,7 @@ export class MessageHumanizerService {
       chatLimit: options?.chatLimit,
       emailLimit: options?.emailLimit,
     });
+    if (options?.syncSentEmail) this.emailService?.pruneOldEmails();
     if (res.chatInserted > 0 || res.emailInserted > 0) {
       this.logger.info(
         { chatInserted: res.chatInserted, emailInserted: res.emailInserted },
@@ -333,6 +334,8 @@ export class MessageHumanizerService {
         jsonSchema: HUMANIZE_JSON_SCHEMA,
         schemaName: "humanize_outgoing_message",
         model: this.config.STYLE_MODEL,
+        // An email draft can carry words of whoever wrote the email
+        untrusted: input.platform === "email",
         timeoutMs: 60_000,
       });
 

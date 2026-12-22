@@ -4,6 +4,7 @@ import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
+import { sourceLabel, TRACKED_SOURCES } from "../services/link.service.js";
 import type { MemoryService } from "../services/memory.service.js";
 import { noteDisplayTitle, type NoteService } from "../services/note.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
@@ -32,7 +33,12 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
   // Register every native Toro tool from the Unified ToolRegistry (decisions on Edoardo's queue stay his)
   for (const tool of deps.toolRegistry.listTools()) {
     if (tool.brainOnly) continue;
-    server.tool(tool.name, tool.description, tool.shape, async (args) => {
+    // Clients ask for confirmation before tools that are not marked read-only. Proposals destroy nothing either
+    const annotations = {
+      readOnlyHint: tool.kind === "read",
+      ...(tool.kind === "permission_required" ? { destructiveHint: false } : {}),
+    };
+    server.tool(tool.name, tool.description, tool.shape, annotations, async (args) => {
       const ctx: ToolExecutionContext = {
         source: "mcp",
         createdPendingActions: [],
@@ -216,13 +222,13 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
           .listConversations({ limit: 100 })
           .filter(
             (c) =>
-              (c.source === "telegram_user" || c.source === "whatsapp") &&
+              TRACKED_SOURCES.includes(c.source) &&
               !deps.conversationService.isExcluded(c.source, c.externalId)
           );
         return {
           resources: convs.map((c) => ({
             uri: `toro://conversations/${c.id}/context`,
-            name: `${c.title} (${c.source === "whatsapp" ? "WhatsApp" : "Telegram"})`,
+            name: `${c.title} (${sourceLabel(c.source)})`,
             description: `Up-to-date running context for ${c.chatType} "${c.title}"`,
             mimeType: "application/json",
           })),

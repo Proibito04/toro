@@ -165,7 +165,9 @@ class ToroSyncWorker(
                 )
             }
 
-            val topDecision = decisions.firstOrNull { it.isPending && it.isUrgent } ?: decisions.firstOrNull { it.isPending }
+            // The draft of the alert just announced is not a second piece of news
+            val news = decisions.filter { it.isPending && (urgentAlert == null || it.id != urgentAlert.draftActionId) }
+            val topDecision = news.firstOrNull { it.isUrgent } ?: news.firstOrNull()
             if (topDecision != null && api.getLastNotifiedId("decision") != topDecision.id) {
                 api.setLastNotifiedId("decision", topDecision.id)
                 ToroNotifications.showDeepLinkNotification(

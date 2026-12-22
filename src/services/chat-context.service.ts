@@ -16,7 +16,7 @@ import type { ApprovalService } from "./approval.service.js";
 import type { AttentionService } from "./attention.service.js";
 import type { ConversationService, ConversationSource } from "./conversation.service.js";
 import type { ImportanceRulesStore } from "./importance-rules.js";
-import { platformLabel, platformOfSource } from "./link.service.js";
+import { sourceLabel, TRACKED_SOURCES } from "./link.service.js";
 import type { TelegramUserService } from "./telegram-user.service.js";
 import { mentionsMe } from "./triage.service.js";
 import { senderLabel, type ChatMessage, type SenderContact } from "./sender-contact.service.js";
@@ -30,7 +30,7 @@ export interface ContextAlert {
 /** Something important found while updating a chat's context. */
 export interface ContextNotification {
   conversation: ConversationRow;
-  /** "Telegram" | "WhatsApp" */
+  /** "Telegram" | "WhatsApp" | "Email" */
   platform: string;
   alerts: ContextAlert[];
   /** Proposed reminders (create_reminder actions waiting for approval) */
@@ -80,14 +80,13 @@ export function buildChatContextView(
   conversationService: ConversationService,
   conversation: ConversationRow
 ): ChatContextView {
-  const platform = platformOfSource(conversation.source);
   const contact = conversationService.directContact(conversation);
   return {
     conversationId: conversation.id,
     ...(contact ? { contact } : {}),
     externalId: conversation.externalId,
     title: conversation.title,
-    platform: platform ? platformLabel(platform) : conversation.source,
+    platform: sourceLabel(conversation.source),
     chatType: conversation.chatType,
     context: conversation.summary,
     updatedAt: conversation.summaryUpdatedAt,
@@ -251,6 +250,8 @@ export class ChatContextService {
     if (this.conversationService.isExcluded(conversation.source, conversation.externalId)) {
       return this.getContext(conversationId);
     }
+    // The email listener keeps these, with a prompt for text written by strangers
+    if (conversation.source === "email") return this.getContext(conversationId);
 
     if (
       conversation.source === "telegram_user" &&
@@ -340,9 +341,7 @@ export class ChatContextService {
     const rows = this.conversationService
       .listConversations({ source: options?.source, limit: 5000 })
       .filter((c) => {
-        if (!options?.source && c.source !== "telegram_user" && c.source !== "whatsapp") {
-          return false;
-        }
+        if (!options?.source && !TRACKED_SOURCES.includes(c.source)) return false;
         if (this.conversationService.isExcluded(c.source, c.externalId)) return false;
         if (!options?.includeEmpty && !c.summary) return false;
         if (sinceIso && (c.summaryUpdatedAt ?? "") < sinceIso) return false;
@@ -475,8 +474,7 @@ export class ChatContextService {
   }
 
   private platformName(c: ConversationRow): string {
-    const p = platformOfSource(c.source);
-    return p ? platformLabel(p) : c.source;
+    return sourceLabel(c.source);
   }
 
   private formatTime(iso: string): string {

@@ -280,10 +280,37 @@ CREATE TABLE IF NOT EXISTS email_cache (
   sent_at TEXT NOT NULL,
   is_read INTEGER NOT NULL DEFAULT 0,
   is_flagged INTEGER NOT NULL DEFAULT 0,
-  fetched_at TEXT NOT NULL
+  fetched_at TEXT NOT NULL,
+  reply_to TEXT,
+  thread_refs TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS email_cache_acct_box_uid_idx
   ON email_cache (account_id, mailbox, uid);
+
+CREATE TABLE IF NOT EXISTS email_intake (
+  email_id TEXT PRIMARY KEY REFERENCES email_cache(id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new',
+  outcome TEXT NOT NULL DEFAULT '',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  received_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_try_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS email_intake_status_idx ON email_intake (status, next_try_at);
+
+CREATE TABLE IF NOT EXISTS chatgpt_requests (
+  id TEXT PRIMARY KEY,
+  message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+  email_id TEXT REFERENCES email_cache(id) ON DELETE CASCADE,
+  action_id TEXT REFERENCES pending_actions(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  submitted_at TEXT
+);
 
 CREATE TABLE IF NOT EXISTS codex_sessions (
   id TEXT PRIMARY KEY,
@@ -676,6 +703,14 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   }
   if (!colNames.has("smtp_password")) {
     sqlite.exec(`ALTER TABLE email_accounts ADD COLUMN smtp_password TEXT`);
+  }
+
+  // Where a reply goes and which thread it belongs to
+  const mailCols = new Set(
+    (sqlite.prepare(`PRAGMA table_info(email_cache)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  for (const name of ["reply_to", "thread_refs"]) {
+    if (!mailCols.has(name)) sqlite.exec(`ALTER TABLE email_cache ADD COLUMN ${name} TEXT`);
   }
 
   // Rolling chat context: up to which message the summary is written, and when

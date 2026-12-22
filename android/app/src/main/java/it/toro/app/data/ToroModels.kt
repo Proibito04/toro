@@ -219,6 +219,8 @@ data class AlertItem(
     val projectSlugs: List<String>,
     val context: String?,
     val messages: List<AlertMessage>,
+    /** The reply that already waits for approval */
+    val draftActionId: String? = null,
 ) {
     val isUrgent: Boolean get() = priority == "urgent"
     val displayWho: String get() = senderName?.takeIf(String::isNotBlank) ?: title
@@ -243,6 +245,7 @@ data class AlertItem(
             }.orEmpty(),
             context = o.optStr("context"),
             messages = o.optJSONArray("messages")?.rows()?.map(AlertMessage::read).orEmpty(),
+            draftActionId = o.optStr("draftActionId"),
         )
     }
 }
@@ -657,6 +660,8 @@ data class EmailAccountItem(
     val emailAddress: String,
     val displayName: String,
     val lastSyncAt: String?,
+    /** Toro reads new mail as it arrives: alerts, sender contexts and reply drafts */
+    val listening: Boolean = false,
 ) {
     companion object {
         fun read(o: JSONObject) = EmailAccountItem(
@@ -665,6 +670,7 @@ data class EmailAccountItem(
             emailAddress = o.str("emailAddress"),
             displayName = o.str("displayName"),
             lastSyncAt = o.optStr("lastSyncAt"),
+            listening = o.optBoolean("listening", false),
         )
     }
 }

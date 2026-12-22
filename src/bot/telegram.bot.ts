@@ -16,6 +16,8 @@ import type { MemoryService } from "../services/memory.service.js";
 import {
   platformLabel,
   platformOfSource,
+  sourceLabel,
+  TRACKED_SOURCES,
   type LinkedResult,
   type LinkOutcome,
   type LinkRequestView,
@@ -52,6 +54,7 @@ import {
   type PendingTriageWindowSummary,
 } from "../services/job-tracker.service.js";
 import type { McpHubService } from "../mcp/hub.service.js";
+import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { Logger } from "../utils/logger.js";
 import { chunkTelegramMessage, markdownToTelegramHtml } from "./formatters.js";
 import {
@@ -103,6 +106,8 @@ import {
   type TurnProgressState,
 } from "./tool-status.js";
 
+const SHORT_LABEL: Record<string, string> = { telegram_user: "TG", whatsapp: "WA", email: "Email" };
+
 function readCodexDefaultConfig(): { model: string | null; reasoningEffort: string | null } {
   try {
     const raw = fs.readFileSync(path.join(os.homedir(), ".codex", "config.toml"), "utf8");
@@ -150,6 +155,8 @@ export interface TelegramBotDeps {
   reminderLists?: ReminderListCatalog;
   /** Outgoing personal-style humanizer middleware */
   messageHumanizer?: MessageHumanizerService;
+  /** Absent = no "Ask ChatGPT" button */
+  chatgptRequests?: ChatgptRequestService;
   /** Optional Bot factory override (used in tests) */
   createBot?: (token: string) => Bot;
 }
@@ -506,6 +513,7 @@ export class TelegramBotService {
       reminderService: this.deps.memoryService.reminders,
       approvalService: this.deps.approvalService,
       messageHumanizer: this.deps.messageHumanizer,
+      chatgptRequests: this.deps.chatgptRequests,
       logger: this.deps.logger,
       port: {
         ownerChatId: () => this.getOwnerChatId(),
@@ -1271,6 +1279,7 @@ export class TelegramBotService {
         kb.text(payload.showingOriginal ? "✨ Styled" : "📄 Original", `rp_orig:${action.id}`);
       }
     }
+    if (this.deps.chatgptRequests) kb.row().text("🤖 Ask ChatGPT", `gpt:${action.id}`);
     return kb;
   }
 
@@ -1786,8 +1795,7 @@ export class TelegramBotService {
   /** Blacklist a chat and say what it removed, with an undo button. */
   private async ignoreChat(chatId: number, conversationId: string, threadId?: number): Promise<void> {
     const res = this.deps.conversationService.excludeChat(conversationId);
-    const platform = platformOfSource(res.conversation.source);
-    const label = `"${res.conversation.title}" (${platform ? platformLabel(platform) : res.conversation.source})`;
+    const label = `"${res.conversation.title}" (${sourceLabel(res.conversation.source)})`;
     const lines = [
       res.alreadyExcluded
         ? `${label} was already ignored.`
@@ -2301,7 +2309,7 @@ export class TelegramBotService {
               .listConversations({ limit: 20 })
               .filter(
                 (c) =>
-                  (c.source === "telegram_user" || c.source === "whatsapp") &&
+                  TRACKED_SOURCES.includes(c.source) &&
                   !this.deps.conversationService.isExcluded(c.source, c.externalId)
               )
               .slice(0, 10)
@@ -2356,8 +2364,7 @@ export class TelegramBotService {
         }
         const kb = new InlineKeyboard();
         for (const { conversation: c, messages: n } of busiest) {
-          const p = platformOfSource(c.source);
-          kb.text(`${c.title} · ${p === "whatsapp" ? "WA" : "TG"} · ${n}`.slice(0, 60), `ign:${c.id}`).row();
+          kb.text(`${c.title} · ${SHORT_LABEL[c.source] ?? c.source} · ${n}`.slice(0, 60), `ign:${c.id}`).row();
         }
         await ctx.reply("Your busiest tracked chats (messages in the last 7 days). Tap one to stop tracking it:", {
           reply_markup: kb,
@@ -2390,8 +2397,7 @@ export class TelegramBotService {
       }
       const kb = new InlineKeyboard();
       for (const e of list.slice(0, 40)) {
-        const p = platformOfSource(e.source);
-        kb.text(`Track again: ${e.title} · ${p === "whatsapp" ? "WA" : "TG"}`.slice(0, 60), `unign:${e.id}`).row();
+        kb.text(`Track again: ${e.title} · ${SHORT_LABEL[e.source] ?? e.source}`.slice(0, 60), `unign:${e.id}`).row();
       }
       await ctx.reply(`Blacklisted chats (${list.length}): nothing is stored or notified for them.`, {
         reply_markup: kb,
@@ -3011,6 +3017,23 @@ export class TelegramBotService {
         if (prefix === "rp_send" && arg1) {
           await ctx.answerCallbackQuery({ text: "📤 Sending…" });
           await this.sendChatReply(chatId, arg1, threadId, ctx, arg2);
+          return;
+        }
+
+        if (prefix === "gpt" && arg1 && this.deps.chatgptRequests) {
+          try {
+            const { url } = this.deps.chatgptRequests.create("decision", arg1);
+            await ctx.answerCallbackQuery();
+            await this.sendMarkdown(
+              chatId,
+              "**Ask ChatGPT**\nIt reads the message from Toro and saves the reply you confirm as this draft. Nothing is sent until you approve it.",
+              new InlineKeyboard().url("Open ChatGPT ↗️", url),
+              threadId
+            );
+          } catch (err) {
+            if (!(err instanceof ChatgptRequestError)) throw err;
+            await ctx.answerCallbackQuery({ text: "Already handled" });
+          }
           return;
         }
 

@@ -6,6 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import it.toro.app.ApiException
 import it.toro.app.ToroApi
+import it.toro.app.core.chatgpt.CHATGPT_NOT_OPENED
+import it.toro.app.core.chatgpt.ChatgptKind
+import it.toro.app.core.chatgpt.ChatgptLink
+import it.toro.app.core.chatgpt.askChatgpt
 import it.toro.app.data.*
 import it.toro.app.rows
 import java.time.Instant
@@ -42,11 +46,20 @@ data class TodayUiState(
     val notice: String? = null,
     /** When decisions and alerts were last both read from the server (0 = not yet) */
     val syncedAt: Long = 0L,
+    /** ChatGPT opens with this as soon as the screen sees it */
+    val chatgptLink: ChatgptLink? = null,
 ) {
+    /** A draft that answers an alert is reached from the alert: one message, one card */
+    val openDecisions: List<DecisionItem> = withoutAlertDrafts(decisions, alerts)
     val urgentCount: Int
-        get() = decisions.count { it.isUrgent } + alerts.waiting.count { it.isUrgent }
+        get() = openDecisions.count { it.isUrgent } + alerts.waiting.count { it.isUrgent }
     val badgeCount: Int
-        get() = decisions.size + alerts.waiting.size
+        get() = openDecisions.size + alerts.waiting.size
+}
+
+internal fun withoutAlertDrafts(decisions: List<DecisionItem>, alerts: AlertsSnapshot): List<DecisionItem> {
+    val onAlerts = (alerts.waiting + alerts.snoozed).mapNotNullTo(HashSet()) { it.draftActionId }
+    return if (onAlerts.isEmpty()) decisions else decisions.filterNot { it.id in onAlerts }
 }
 
 class TodayViewModel(private val api: ToroApi) : ViewModel() {
@@ -165,6 +178,11 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
                 jobs = jobs,
                 briefing = briefing,
                 activeDecision = refreshedActiveDec,
+                // ChatGPT may have written a draft for the open alert meanwhile
+                activeAlert = _state.value.activeAlert?.let { open ->
+                    val listed = (alerts.waiting + alerts.snoozed).firstOrNull { it.id == open.id }
+                    if (listed == null) open else open.copy(draftActionId = listed.draftActionId)
+                },
                 syncedAt = if (fresh) System.currentTimeMillis() else _state.value.syncedAt,
             )
             if (fresh) closeHandledSheets(decisions, alerts)
@@ -196,6 +214,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
         val notice = when (raw.optString("dismissedReason")) {
             "answered_in_chat" -> "Hai già risposto in chat: bozza ritirata."
             "alert_dismissed" -> "Avviso chiuso: bozza ritirata."
+            "superseded" -> "È arrivato un nuovo messaggio: bozza sostituita."
             else -> "Proposta già gestita altrove."
         }
         _state.value = _state.value.copy(activeDecision = null, notice = notice)
@@ -486,8 +505,55 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
         "${alert.title} esclusa dal monitoraggio e storico eliminato.",
     )
 
+    // =========================================================================
+    // Ask ChatGPT
+    // =========================================================================
+
+    fun askChatgpt(alert: AlertItem) = askChatgpt { api.askChatgpt(ChatgptKind.Alert, alert.id) }
+
+    /** ChatGPT sees the draft as Toro has it: save what Edoardo changed first. */
+    fun askChatgpt(decision: DecisionItem, editedText: String?) = askChatgpt {
+        if (editedText != null && editedText.isNotBlank() && editedText.trim() != decision.text.orEmpty().trim()) {
+            val body = JSONObject().put("version", decision.version).put("text", editedText.trim())
+            val saved = withContext(Dispatchers.IO) {
+                DecisionItem.read(JSONObject(api.patch("/api/mobile/decisions/${Uri.encode(decision.id)}", body)))
+            }
+            _state.value = _state.value.copy(activeDecision = saved)
+        }
+        api.askChatgpt(ChatgptKind.Decision, decision.id)
+    }
+
+    private fun askChatgpt(request: suspend () -> ChatgptLink) {
+        if (_state.value.isWorking) return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(isWorking = true, notice = null)
+            try {
+                val link = request()
+                _state.value = _state.value.copy(isWorking = false, chatgptLink = link)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                _state.value = _state.value.copy(isWorking = false, notice = e.message)
+                refresh()
+            } catch (_: Exception) {
+                _state.value = _state.value.copy(isWorking = false, notice = "Impossibile preparare la richiesta ora.")
+            }
+        }
+    }
+
+    fun chatgptOpened(opened: Boolean) {
+        _state.value = _state.value.copy(
+            chatgptLink = null, notice = if (opened) _state.value.notice else CHATGPT_NOT_OPENED,
+        )
+    }
+
     fun draftAlertReply(alert: AlertItem) {
         if (_state.value.isWorking) return
+        alert.draftActionId?.let { ready ->
+            _state.value = _state.value.copy(activeAlert = null)
+            openDecision(ready)
+            return
+        }
         viewModelScope.launch {
             _state.value = _state.value.copy(isWorking = true, notice = null)
             try {

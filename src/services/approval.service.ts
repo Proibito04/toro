@@ -62,7 +62,7 @@ export function actionVersion(row: PendingActionRow): string {
 }
 
 /** Why a reply draft left the queue without a decision on the draft itself. */
-export type DraftDismissReason = "answered_in_chat" | "alert_dismissed";
+export type DraftDismissReason = "answered_in_chat" | "alert_dismissed" | "superseded";
 
 export interface ChatDraftTarget {
   source: string;
@@ -77,9 +77,18 @@ export interface ActionCard {
   mode: "delete" | "strip";
 }
 
-const DRAFT_TARGETS: Record<string, { actionType: PendingActionType; field: string }> = {
-  telegram_user: { actionType: "send_telegram_message", field: "$.externalChatId" },
-  whatsapp: { actionType: "send_whatsapp_message", field: "$.jid" },
+/** Which proposals answer a chat: `match` compares them with the chat's external ID. */
+const DRAFT_TARGETS: Record<string, { actionType: PendingActionType; match: string; writtenAt?: string }> = {
+  telegram_user: { actionType: "send_telegram_message", match: "json_extract(payload_json, '$.externalChatId') = ?" },
+  whatsapp: { actionType: "send_whatsapp_message", match: "json_extract(payload_json, '$.jid') = ?" },
+  // Replies can go to another address than the sender's (Reply-To): follow the conversation instead
+  email: {
+    actionType: "send_email",
+    match: "source_conversation_id = (SELECT id FROM conversations WHERE source = 'email' AND external_id = ?)",
+    // His own answer is noticed minutes later, maybe after the draft was written: what counts is
+    // whether the email the draft answers was already there
+    writtenAt: `COALESCE((SELECT sent_at FROM messages WHERE id = json_extract(payload_json, '$.sourceMessageId')), created_at)`,
+  },
 };
 /** How long after approving a draft its own echo from the chat is still recognised. */
 const OWN_ECHO_MS = 10 * 60_000;
@@ -127,10 +136,11 @@ export class ApprovalService {
    * Every reply draft for that chat queued before then is stale: it leaves the queue as
    * rejected, with the reason in its result. A message Toro just sent for an approved
    * draft (`ownText` matches it) is not his own reply and dismisses nothing.
+   * `untouchedOnly` spares the drafts he (or ChatGPT for him) wrote or changed.
    */
   dismissChatDrafts(
     target: ChatDraftTarget,
-    input: { at: string; reason: DraftDismissReason; ownText?: string }
+    input: { at: string; reason: DraftDismissReason; ownText?: string; untouchedOnly?: boolean }
   ): PendingActionRow[] {
     const kind = DRAFT_TARGETS[target.source];
     if (!kind || !target.externalId) return [];
@@ -139,7 +149,7 @@ export class ApprovalService {
       if (ownText) {
         const echo = this.database.sqlite.prepare(`
           SELECT 1 FROM pending_actions
-          WHERE action_type = ? AND json_extract(payload_json, '${kind.field}') = ?
+          WHERE action_type = ? AND ${kind.match}
             AND status IN ('approved', 'executed', 'failed') AND resolved_at >= ?
             AND trim(json_extract(payload_json, '$.text')) = ?
           LIMIT 1
@@ -148,8 +158,9 @@ export class ApprovalService {
       }
       const ids = this.database.sqlite.prepare(`
         SELECT id FROM pending_actions
-        WHERE status = 'pending' AND action_type = ? AND json_extract(payload_json, '${kind.field}') = ?
-          AND created_at <= ?
+        WHERE status = 'pending' AND action_type = ? AND ${kind.match}
+          AND ${kind.writtenAt ?? "created_at"} <= ?
+          ${input.untouchedOnly ? "AND json_extract(payload_json, '$.autoDraft') = json_extract(payload_json, '$.text')" : ""}
       `).pluck().all(kind.actionType, target.externalId, input.at) as string[];
       const ts = nowIso();
       const stmt = this.database.sqlite.prepare(`
@@ -161,6 +172,14 @@ export class ApprovalService {
     }).immediate();
     if (dismissed.length > 0) this.emitChange();
     return dismissed;
+  }
+
+  /** True while a reply to this chat waits for approval. */
+  hasChatDraft(target: ChatDraftTarget): boolean {
+    const kind = DRAFT_TARGETS[target.source];
+    return Boolean(kind && this.database.sqlite.prepare(`
+      SELECT 1 FROM pending_actions WHERE status = 'pending' AND expires_at > ? AND action_type = ? AND ${kind.match} LIMIT 1
+    `).get(nowIso(), kind.actionType, target.externalId));
   }
 
   /** Remembers a Telegram message whose buttons act on these proposals. */
@@ -298,6 +317,12 @@ export class ApprovalService {
     const id = this.database.sqlite.prepare("SELECT action_id FROM alert_drafts WHERE message_id = ?")
       .pluck().get(messageId) as string | undefined;
     return id ? this.getAction(id) : null;
+  }
+
+  /** The reply to this message that waits for approval, if any. */
+  openAlertDraft(messageId: string | null | undefined): PendingActionRow | null {
+    const draft = messageId ? this.getAlertDraft(messageId) : null;
+    return draft?.status === "pending" && draft.expiresAt > nowIso() ? draft : null;
   }
 
   linkAlertDraft(messageId: string, actionId: string): void {

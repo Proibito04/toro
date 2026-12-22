@@ -15,6 +15,9 @@ import {
 import type { CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
+import type { ChatgptRequestService } from "../services/chatgpt-request.service.js";
+import type { EmailListenerService } from "../services/email-listener.service.js";
+import { TRACKED_SOURCES } from "../services/link.service.js";
 import { EMAIL_BODY_LIMIT, emailAttachmentsSchema } from "../services/email-attachments.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
 import { reminderSourceOfMessage, type ReminderRecurrence, type ReminderStatusFilter } from "../services/reminder.service.js";
@@ -44,6 +47,9 @@ export interface ApiServerDeps {
   memoryService: MemoryService;
   approvalService: ApprovalService;
   emailService: EmailService;
+  /** Daemon only: reads new mail of the accounts turned on */
+  emailListener?: EmailListenerService;
+  chatgptRequests?: ChatgptRequestService;
   codexService: CodexService;
   brainService: BrainService;
   toolRegistry: ToolRegistry;
@@ -97,7 +103,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     registerOAuthRoutes(app, deps.oauthService, deps.config);
   }
 
-  // CORS headers + unified Bearer auth (OAuth 2.1 access token OR static TORO_API_KEY)
+  // CORS headers + Bearer auth: the static TORO_API_KEY everywhere, OAuth 2.1 access tokens on /mcp only
   app.addHook("onRequest", async (req, reply) => {
     reply.header("Access-Control-Allow-Origin", "*");
     reply.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
@@ -142,6 +148,10 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       return reply.code(401).send({
         error: "Unauthorized: valid OAuth 2.1 Bearer access token or API key required.",
       });
+    }
+    // An MCP client may propose, never approve: the REST API could do both
+    if (!validApiKey && pathOnly !== "/mcp") {
+      return reply.code(403).send({ error: "OAuth access tokens only work on /mcp. Use the API key here." });
     }
   });
 
@@ -553,7 +563,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     return deps.conversationService
       .listConversations({ source, limit: 5000 })
       .filter((c) => {
-        if (!source && c.source !== "telegram_user" && c.source !== "whatsapp") return false;
+        if (!source && !TRACKED_SOURCES.includes(c.source)) return false;
         if (deps.conversationService.isExcluded(c.source, c.externalId)) return false;
         if (!includeEmpty && !c.summary) return false;
         if (sinceIso && (c.summaryUpdatedAt ?? "") < sinceIso) return false;
@@ -764,6 +774,20 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   app.post<{ Params: { slug: string } }>("/api/email/accounts/:slug/test", async (req) =>
     deps.emailService.testAccount(req.params.slug)
   );
+
+  // Which accounts Toro listens to: alerts, sender contexts and drafts come only from these
+  app.get("/api/email/listener", async () => ({
+    enabled: deps.config.EMAIL_LISTENER_ENABLED,
+    accounts: deps.emailListener?.status() ?? [],
+  }));
+  app.post<{ Params: { slug: string } }>("/api/email/accounts/:slug/listening", async (req) => {
+    const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(req.body);
+    if (!deps.emailService.getAccountBySlug(req.params.slug)) {
+      throw Object.assign(new Error("Email account not found"), { statusCode: 404 });
+    }
+    (deps.emailListener ?? deps.emailService).setListening(req.params.slug, enabled);
+    return { accountSlug: req.params.slug, listening: enabled };
+  });
 
   app.post<{ Params: { slug: string }; Body: { mailbox?: string; limit?: number } }>(
     "/api/email/accounts/:slug/sync",

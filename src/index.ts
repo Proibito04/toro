@@ -19,6 +19,8 @@ import { TriageQueueStore } from "./services/triage-queue.js";
 import { AttentionService } from "./services/attention.service.js";
 import { ImportanceRulesStore } from "./services/importance-rules.js";
 import { ChatContextService } from "./services/chat-context.service.js";
+import { ChatgptRequestService } from "./services/chatgpt-request.service.js";
+import { EmailListenerService } from "./services/email-listener.service.js";
 import { RetentionService } from "./services/retention.service.js";
 import { TelegramUserService } from "./services/telegram-user.service.js";
 import { WhatsAppService } from "./services/whatsapp.service.js";
@@ -57,7 +59,9 @@ async function main() {
   senderContacts?.start();
   const conversationService = new ConversationService(database, senderContacts);
   const memoryService = new MemoryService(database, senderContacts);
-  const emailService = new EmailService(database, approvalService, logger);
+  const emailService = new EmailService(database, approvalService, logger, undefined, {
+    retentionDays: config.RETENTION_DAYS,
+  });
   const codexService = new CodexService(database, conversationService, config, logger, jobTracker);
   const triageService = new TriageService(
     config,
@@ -110,6 +114,22 @@ async function main() {
     importanceRules,
     logger,
     attentionService
+  );
+  // New mail of the accounts Edoardo turned on: sender contexts, alerts and reply drafts
+  const emailListener = new EmailListenerService(
+    config,
+    database,
+    emailService,
+    conversationService,
+    attentionService,
+    approvalService,
+    aiProvider,
+    importanceRules,
+    logger
+  );
+  // "Ask ChatGPT" on alerts, drafts and emails
+  const chatgptRequests = new ChatgptRequestService(
+    database, approvalService, conversationService, emailService, attentionService
   );
   // Messages older than RETENTION_DAYS (90) are deleted
   const retentionService = new RetentionService(config, database, logger);
@@ -201,6 +221,8 @@ async function main() {
     conversationService,
     memoryService,
     emailService,
+    emailListener,
+    chatgptRequests,
     codexService,
     approvalService,
     telegramUserService,
@@ -265,6 +287,7 @@ async function main() {
     topicsService,
     reminderLists,
     messageHumanizer,
+    chatgptRequests,
   });
   telegramBotServiceRef = telegramBotService;
 
@@ -287,6 +310,9 @@ async function main() {
     await telegramBotService.sendAttentionDigest(digest);
   });
   chatContextService.setNotifier(async (notification) => {
+    await telegramBotService.sendContextNotification(notification);
+  });
+  emailListener.setNotifier(async (notification) => {
     await telegramBotService.sendContextNotification(notification);
   });
   triageService.setCodexCompletionNotifier(async (completion) => {
@@ -317,6 +343,8 @@ async function main() {
     memoryService,
     approvalService,
     emailService,
+    emailListener,
+    chatgptRequests,
     codexService,
     brainService,
     toolRegistry,
@@ -363,6 +391,7 @@ async function main() {
   triageService.start();
   attentionService.start();
   chatContextService.start();
+  emailListener.start();
   retentionService.start();
   messageHumanizer.start();
 
@@ -376,6 +405,7 @@ async function main() {
     triageService.stop();
     attentionService.stop();
     chatContextService.stop();
+    emailListener.stop();
     retentionService.stop();
     messageHumanizer.stop();
     await mcpHub.stop();

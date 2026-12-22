@@ -3,7 +3,7 @@ import type { AiProvider } from "../providers/ai-provider.js";
 import type { ApprovalService, CodexReplyLink } from "./approval.service.js";
 import type { CodexExecutionResult } from "./codex.service.js";
 import type { ConversationService } from "./conversation.service.js";
-import { platformLabel, platformOfSource } from "./link.service.js";
+import { chatReplyAction } from "./chat-reply.js";
 import type { MessageHumanizerService } from "./style/message-humanizer.service.js";
 
 /**
@@ -61,8 +61,8 @@ function safeParse(text: string): unknown {
 }
 
 /**
- * A send_telegram_message / send_whatsapp_message proposal that answers the request in its
- * own chat (on Telegram as a reply to that message). Null for chats Toro cannot write to.
+ * A send_telegram_message / send_whatsapp_message / send_email proposal that answers the request
+ * in its own chat (on Telegram as a reply to that message, by email in the same thread). Null for chats Toro cannot write to.
  */
 export function proposeChatReply(
   deps: { approvalService: ApprovalService; conversationService: ConversationService },
@@ -74,6 +74,8 @@ export function proposeChatReply(
     register?: string;
     projectId?: string | null;
     mobileAlert?: boolean;
+    /** Toro wrote it unasked: a newer message may replace it as long as Edoardo has not touched it */
+    automatic?: boolean;
     replyLink?: Omit<CodexReplyLink, "messageId">;
   }
 ): PendingActionRow | null {
@@ -81,38 +83,23 @@ export function proposeChatReply(
   if (!text) return null;
   const conversation = deps.conversationService.getConversationById(input.origin.conversationId);
   if (!conversation || deps.conversationService.isExcluded(conversation.source, conversation.externalId)) return null;
-  const platform = platformOfSource(conversation.source);
-  if (!platform) return null;
 
   const request = deps.conversationService.getMessage(input.origin.messageId);
   if (request && request.conversationId !== conversation.id) return null;
-  const styleMeta =
-    input.originalText !== undefined
-      ? {
-          originalText: input.originalText,
-          humanized: Boolean(input.humanized),
-          ...(input.register ? { register: input.register } : {}),
-        }
-      : {};
-  const payload =
-    platform === "telegram"
-      ? {
-          externalChatId: conversation.externalId,
-          text,
-          ...styleMeta,
-          ...(request?.externalMsgId ? { replyToMsgId: request.externalMsgId } : {}),
-        }
-      : { jid: conversation.externalId, text, ...styleMeta };
+  const reply = chatReplyAction(conversation, request, text, { requester: input.origin.requester, style: input });
+  if (!reply) return null;
 
   return deps.approvalService.createPendingAction({
-    actionType: platform === "telegram" ? "send_telegram_message" : "send_whatsapp_message",
+    ...reply,
     sourceConversationId: conversation.id,
     projectId: input.projectId,
     replyLink: input.replyLink && { ...input.replyLink, messageId: request?.id ?? null },
-    payload: input.mobileAlert ? { ...payload, sourceMessageId: request?.id } : payload,
-    previewText: `Reply to ${input.origin.requester ?? "them"} in "${conversation.title}" (${platformLabel(platform)}):\n${text}`,
+    payload: {
+      ...reply.payload,
+      ...(input.mobileAlert ? { sourceMessageId: request?.id } : {}),
+      ...(input.automatic ? { autoDraft: text } : {}),
+    },
     requestedBy: "triage",
-    ttlMinutes: 24 * 60,
   });
 }
 

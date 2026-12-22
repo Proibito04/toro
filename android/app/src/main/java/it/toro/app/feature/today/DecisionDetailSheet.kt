@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import it.toro.app.core.chatgpt.AskChatgptButton
 import it.toro.app.core.theme.ToroMonoBody
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroMotion
@@ -36,6 +37,7 @@ fun DecisionDetailSheet(
     onDismiss: () -> Unit,
     onSaveEdit: (text: String?, dueAt: String?, clearDue: Boolean) -> Unit,
     onRestyle: () -> Unit,
+    onAskChatgpt: (editedText: String?) -> Unit,
     onApprove: (text: String?, dueAt: String?, clearDue: Boolean) -> Unit,
     onReject: () -> Unit,
     onOpenSession: (String) -> Unit,
@@ -183,7 +185,7 @@ fun DecisionDetailSheet(
                     ToroCard(contentPadding = PaddingValues(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                listOfNotNull(decision.sender, decision.chatTitle).joinToString(" · ").ifEmpty { "Origine" },
+                                listOfNotNull(decision.sender, decision.chatTitle).distinct().joinToString(" · ").ifEmpty { "Origine" },
                                 style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.weight(1f),
                             )
@@ -339,6 +341,16 @@ fun DecisionDetailSheet(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (decision.isOutgoing) {
+                            AskChatgptButton(
+                                onClick = {
+                                    haptics.tap()
+                                    onAskChatgpt(if (hasTextEdit) draftText else null)
+                                },
+                                enabled = !isWorking,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = {

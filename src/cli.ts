@@ -365,6 +365,18 @@ async function main() {
       return;
     }
 
+    if (group === "email" && cmd === "listen") {
+      const [slug, state = "on"] = rest;
+      if (slug && !["on", "off"].includes(state)) {
+        console.error("Usage: npm run cli -- email listen [<slug> [on|off]]");
+        process.exit(1);
+      }
+      if (slug) emailService.setListening(slug, state === "on");
+      console.table(emailService.listAccounts().map((a) => ({ slug: a.slug, email: a.emailAddress, listening: a.listening })));
+      if (slug && state === "on") console.log("Toro reads the mail that arrives from now on (it starts within a minute).");
+      return;
+    }
+
     if (group === "oauth" && cmd === "clients") {
       const oauth = new OAuthService(database, config, logger);
       const list = oauth.listClients();
