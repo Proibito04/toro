@@ -42,6 +42,16 @@ export interface T3ClientOptions {
 
 type Json = Record<string, unknown>;
 
+export type T3EventName = "thread.run_settled" | "thread.needs_input" | "thread.input_resolved";
+
+export interface T3EventPage {
+  events: Array<{ data: Json }>;
+  cursor: string;
+  truncated: boolean;
+  hasMore: boolean;
+  nextPollMs: number;
+}
+
 export class T3Client {
   private nextId = 0;
 
@@ -67,6 +77,10 @@ export class T3Client {
     }
     if (data === undefined) throw new T3Error(`T3 sent no result for ${name}`, "refused");
     return data as T;
+  }
+
+  async pollEvents(name: T3EventName, cursor: string | null): Promise<T3EventPage> {
+    return (await this.request("events/poll", { name, arguments: {}, cursor }, name)) as unknown as T3EventPage;
   }
 
   private async request(method: string, params: Json, target: string): Promise<Json> {

@@ -1,3 +1,5 @@
+import type { ApprovalService } from "../services/approval.service.js";
+import { answers, identifier, message, proposeThread, requestId, startInput } from "../tools/t3.inputs.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { T3_THREAD_STATUSES, type T3Service } from "../services/t3/t3.service.js";
@@ -23,7 +25,25 @@ const readQuery = z.object({
   before: z.coerce.number().int().min(0).optional(),
 });
 
-export function registerT3Routes(app: FastifyInstance, t3: T3Service): void {
+export function registerT3Routes(app: FastifyInstance, t3: T3Service, approvals?: ApprovalService): void {
+  app.get("/api/t3/models", (req) => t3.listModels(z.object({ search: identifier.optional() }).parse(req.query).search));
+
+  app.post("/api/t3/threads", (req) => t3.startThread({ ...startInput.parse(req.body), origin: "api" }));
+  app.post("/api/t3/proposals", async (req) =>
+    proposeThread(t3, approvals, { ...startInput.parse(req.body), origin: "api" })
+  );
+
+  type Thread = { Params: { id: string } };
+  app.post<Thread>("/api/t3/threads/:id/messages", (req) => {
+    const body = z.object({ message, clientRequestId: requestId.optional() }).strict().parse(req.body);
+    return t3.sendMessage(req.params.id, body.message, body.clientRequestId);
+  });
+  app.post<Thread>("/api/t3/threads/:id/stop", (req) => t3.stopThread(req.params.id));
+  app.get<Thread>("/api/t3/threads/:id/questions", (req) => t3.listQuestions(req.params.id));
+  app.post<{ Params: { id: string; requestId: string } }>("/api/t3/threads/:id/questions/:requestId/answer", (req) =>
+    t3.answerQuestion(req.params.id, req.params.requestId, z.object({ answers }).strict().parse(req.body).answers)
+  );
+
   app.get("/api/t3/status", async () => (await t3.status()) ?? { url: t3.url, signedIn: false });
 
   app.get("/api/t3/projects", () => t3.listProjects());

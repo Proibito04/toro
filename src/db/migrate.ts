@@ -2,6 +2,12 @@ import type Database from "better-sqlite3";
 import { categoryKey, selectCategories } from "../services/categories.js";
 
 const BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS t3_threads (
+  thread_id TEXT PRIMARY KEY,
+  origin TEXT NOT NULL,
+  last_reported_run_id TEXT
+);
+
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
