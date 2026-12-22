@@ -24,6 +24,8 @@ const envSchema = z.object({
   TORO_DB_PATH: z.string().default("./data/toro.db"),
   TORO_MCP_SERVERS_PATH: z.string().default("./mcp-servers.json"),
   TORO_PUBLIC_URL: emptyToUndefined(z.string().optional()),
+  // HTTPS address only your own devices reach (VPN, Tailscale); the email password page opens here
+  TORO_PRIVATE_URL: emptyToUndefined(z.string().optional()),
   TORO_API_KEY: emptyToUndefined(z.string().optional()),
 
   // OAuth 2.1 Authorization Server (for ChatGPT MCP connectors & other MCP clients)

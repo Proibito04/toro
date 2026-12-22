@@ -1,4 +1,5 @@
 import readline from "node:readline/promises";
+import { Writable } from "node:stream";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TelegramClient } from "telegram";
@@ -365,6 +366,28 @@ async function main() {
       return;
     }
 
+    if (group === "email" && cmd === "password") {
+      const slug = rest[0];
+      if (!slug || !emailService.getAccountBySlug(slug)) {
+        console.error("Usage: npm run cli -- email password <slug>");
+        process.exit(1);
+      }
+      // Typed into a hidden prompt, so it stays out of the shell history
+      process.stdout.write(`New password for ${slug} (not shown): `);
+      const hidden = new Writable({ write: (_chunk, _encoding, done) => done() });
+      const rl = readline.createInterface({ input: process.stdin, output: hidden, terminal: process.stdin.isTTY });
+      const password = await rl.question("");
+      rl.close();
+      console.log("\nChecking...");
+      const { saved, imapOk, smtpOk, loginRefused } = await emailService.changePassword(slug, password);
+      if (saved) console.log(`Saved. Reading mail: ${imapOk ? "ok" : "failed"}. Sending mail: ${smtpOk ? "ok" : "failed"}.`);
+      else {
+        console.error(loginRefused ? "The mail server refused this password. Nothing was changed." : "The mail server does not answer. Nothing was changed.");
+        process.exitCode = 1;
+      }
+      return;
+    }
+
     if (group === "email" && cmd === "listen") {
       const [slug, state = "on"] = rest;
       if (slug && !["on", "off"].includes(state)) {
@@ -720,6 +743,7 @@ async function main() {
         "  link <chat_id_or_wa_jid> <project_slug>         Link a Telegram/WhatsApp group to a project",
         "  email add --slug ... --email ... --imap-host ... --smtp-host ... --pass ...",
         "  email test <slug>                               Test IMAP & SMTP connectivity",
+        "  email password <slug>                           Set a new password (asked, checked, then saved)",
         "  caldav status                                   Check Radicale (calendars, task lists, address books)",
         "  contacts import <file.vcf> [--book <slug>]      Import a contacts export (e.g. Google Contacts vCard)",
         "  contacts search <text>                          Find contacts by name, email or phone",

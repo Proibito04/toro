@@ -99,6 +99,26 @@ describe("file-backed email login", () => {
     expect(nodemailer.createTransport).not.toHaveBeenCalled();
   });
 
+  it("changes the password in the file and says when the server refuses it", async () => {
+    const imap = { on: vi.fn(), connect: vi.fn(), authenticated: true, logout: vi.fn().mockResolvedValue(true) };
+    const smtp = { verify: vi.fn().mockResolvedValue(true), sendMail: vi.fn(), close: vi.fn() };
+    vi.mocked(ImapFlow).mockImplementation(() => imap as unknown as ImapFlow);
+    vi.mocked(nodemailer.createTransport).mockReturnValue(smtp as never);
+    const next = randomUUID();
+    expect(await service.changePassword(account.slug, next)).toMatchObject({ saved: true, imapOk: true, smtpOk: true });
+    expect(emailPassword(service.getAccountBySlug(account.slug)!)).toBe(next);
+    expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+    expect(db.sqlite.serialize().includes(Buffer.from(next))).toBe(false);
+    // Without this nodemailer calls a login it never tried a success
+    expect(vi.mocked(nodemailer.createTransport).mock.calls[0][0]).toMatchObject({ forceAuth: true });
+
+    imap.connect.mockRejectedValue(Object.assign(new Error("Command failed"), { authenticationFailed: true }));
+    smtp.verify.mockRejectedValue(Object.assign(new Error("535"), { code: "EAUTH" }));
+    expect(await service.changePassword(account.slug, "typo")).toEqual({ saved: false, imapOk: false, smtpOk: false, loginRefused: true });
+    expect(emailPassword(account)).toBe(next);
+    await expect(service.syncAccount(account.slug)).rejects.toThrow(/refused the password of "example".*\/password/);
+  });
+
   it("rejects unsafe permissions, symlinks, missing files and changed destinations", () => {
     expect(emailPassword(account)).toBe(fixture);
     expect(emailPassword({ ...account, password: "legacy" })).toBe("legacy");

@@ -12,6 +12,9 @@ import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
+import type { EmailPasswordLinks } from "../services/email-password-links.js";
+import type { ServiceStatusService } from "../services/service-status.service.js";
+import { buildServiceStatusView } from "./service-status.view.js";
 import type { MemoryService } from "../services/memory.service.js";
 import {
   platformLabel,
@@ -157,6 +160,10 @@ export interface TelegramBotDeps {
   messageHumanizer?: MessageHumanizerService;
   /** Absent = no "Ask ChatGPT" button */
   chatgptRequests?: ChatgptRequestService;
+  /** Live check of everything Toro depends on (/status) */
+  serviceStatus?: ServiceStatusService;
+  /** One-time pages to set an email password (/password) */
+  emailPasswordLinks?: EmailPasswordLinks;
   /** Optional Bot factory override (used in tests) */
   createBot?: (token: string) => Bot;
 }
@@ -195,6 +202,8 @@ function quoteLines(text: string): string {
  * (and to clear menus left by any other app that used the same token).
  */
 export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = [
+  { command: "status", description: "Check that every service works" },
+  { command: "password", description: "Set a new password for an email account" },
   { command: "jobs", description: "See what Toro is currently doing" },
   { command: "cancel", description: "Cancel a running job (/cancel [job_id])" },
   { command: "project", description: "Open or inspect a project subtopic (/project <name>)" },
@@ -2166,7 +2175,7 @@ export class TelegramBotService {
       const threadId = this.extractThreadId(ctx);
       await this.sendMarkdown(
         ctx.chat.id,
-        "Send any normal message to chat with Toro (it automatically picks the right tools). Toro keeps a fixed **Reminders** subtopic (due reminders, proposed reminders, unanswered follow-ups) and one always-open subtopic per followed project — write directly inside a project topic to talk about that project without `/project`. Use `/topics` to list or sync subtopics, `/project <name>` to open a project subtopic (or enter project mode in General chat), `/clear` to reset Toro's conversation context without deleting your Telegram messages, `/jobs` to see what Toro is doing, and `/cancel` to stop a stuck job. Every chat is tracked unless you blacklist it: `/context <name>` reads and updates a chat's context, `/ignore <name>` (or `/ignore` to pick from your busiest chats), `/ignored` to track one again, `/rules` to see or change what is important to you. Shortcuts: `/topics`, `/project`, `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/context`, `/link`, `/links`, `/codex`, `/reply`, `/sessions`, `/emails`, `/reminders`, `/goals`, `/memory`, `/pending`.",
+        "Send any normal message to chat with Toro (it automatically picks the right tools). Toro keeps a fixed **Reminders** subtopic (due reminders, proposed reminders, unanswered follow-ups) and one always-open subtopic per followed project — write directly inside a project topic to talk about that project without `/project`. Use `/topics` to list or sync subtopics, `/project <name>` to open a project subtopic (or enter project mode in General chat), `/clear` to reset Toro's conversation context without deleting your Telegram messages, `/jobs` to see what Toro is doing, and `/cancel` to stop a stuck job. `/status` checks every service, and `/password` sets a new password for an email account. Every chat is tracked unless you blacklist it: `/context <name>` reads and updates a chat's context, `/ignore <name>` (or `/ignore` to pick from your busiest chats), `/ignored` to track one again, `/rules` to see or change what is important to you. Shortcuts: `/topics`, `/project`, `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/context`, `/link`, `/links`, `/codex`, `/reply`, `/sessions`, `/emails`, `/reminders`, `/goals`, `/memory`, `/pending`.",
         undefined,
         threadId
       );
@@ -2180,6 +2189,14 @@ export class TelegramBotService {
       const threadId = this.extractThreadId(ctx);
       const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
       await this.sendRichHtml(ctx.chat.id, html, keyboard, threadId);
+    });
+
+    bot.command("status", async (ctx) => {
+      this.showServiceStatus(ctx.chat.id, this.extractThreadId(ctx));
+    });
+
+    bot.command("password", async (ctx) => {
+      await this.askEmailPassword(ctx.chat.id, this.extractThreadId(ctx), (ctx.match ?? "").trim());
     });
 
     bot.command("cancel", async (ctx) => {
@@ -2818,6 +2835,13 @@ export class TelegramBotService {
 
       if (prefix === "jobs") {
         await this.handleJobsCallback(ctx, arg1, arg2, arg3);
+        return;
+      }
+
+      if (prefix === "st") {
+        await ctx.answerCallbackQuery(arg1 === "refresh" ? { text: "Checking…" } : undefined).catch(() => undefined);
+        if (arg1 === "refresh") this.showServiceStatus(chatId, threadId, cardMessageId);
+        else await this.askEmailPassword(chatId, threadId, arg2);
         return;
       }
 
@@ -3924,6 +3948,64 @@ export class TelegramBotService {
       kb.row().text(btn, `jobs:ok:${approvalButton(act)}`).text("❌ Reject", `jobs:no:${act.id}`);
     });
     return { html, keyboard: kb };
+  }
+
+  /** Not awaited by the handlers: a check can take 30 seconds and the bot must keep answering. */
+  private showServiceStatus(chatId: number, threadId?: number, messageId?: number): void {
+    const status = this.deps.serviceStatus;
+    const show = async () => {
+      if (!status) {
+        await this.sendMarkdown(chatId, "The service check is not available.", undefined, threadId);
+        return;
+      }
+      const target = messageId
+        ?? (await this.sendRichHtml(chatId, "<p>🩺 Checking every service…</p>", undefined, threadId));
+      const { html, keyboard } = buildServiceStatusView(await status.check(), { timeZone: this.deps.config.TZ });
+      if (target !== null && (await this.editRichHtml(chatId, target, html, keyboard))) return;
+      await this.sendRichHtml(chatId, html, keyboard, threadId);
+    };
+    void show().catch((err) => this.deps.logger.error({ err }, "Could not show the service status"));
+  }
+
+  /** Sends the one-time page for an account (by id or slug), or asks which account. */
+  private async askEmailPassword(chatId: number, threadId?: number, wanted?: string): Promise<void> {
+    const accounts = this.deps.emailService.listAccounts();
+    if (accounts.length === 0) {
+      await this.sendMarkdown(chatId, "No email account is set up yet.", undefined, threadId);
+      return;
+    }
+    const account = accounts.find((a) => a.id === wanted || a.slug === wanted?.toLowerCase());
+    if (!account) {
+      const pick = new InlineKeyboard();
+      for (const a of accounts) pick.text(`${a.slug} · ${a.emailAddress}`.slice(0, 60), `st:pw:${a.id}`).row();
+      await this.sendMarkdown(chatId, "Which email account gets a new password?", pick, threadId);
+      return;
+    }
+    const url = this.deps.emailPasswordLinks?.create(account.slug);
+    if (!url) {
+      await this.sendMarkdown(
+        chatId,
+        `The password page needs an \`https://\` address in \`TORO_PRIVATE_URL\`. Until then, run this on the server:\n\n\`npm run cli -- email password ${account.slug}\``,
+        undefined,
+        threadId
+      );
+      return;
+    }
+    const text = `**New password for ${account.slug}** (${account.emailAddress})\n\nType it on the page below, not in this chat. Toro tries it first and saves it only if it works. The link lasts 15 minutes.`;
+    try {
+      await this.sendMarkdown(chatId, text, new InlineKeyboard().url("🔑 Open the password page", url), threadId);
+    } catch {
+      // Telegram may refuse a button to a private host name: the address can still be copied
+      await this.sendMarkdown(chatId, `${text}\n\n\`${url}\``, undefined, threadId);
+    }
+  }
+
+  async sendEmailPasswordSaved(saved: { slug: string; imapOk: boolean; smtpOk: boolean }): Promise<void> {
+    const mark = (works: boolean) => (works ? "✅" : "❌");
+    await this.sendOwnerMessage(
+      `🔑 **New password saved for ${saved.slug}**\n- ${mark(saved.imapOk)} Reading mail\n- ${mark(saved.smtpOk)} Sending mail`,
+      new InlineKeyboard().text("🩺 Check every service", "st:refresh")
+    );
   }
 
   private async handleJobsCallback(

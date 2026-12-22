@@ -21,6 +21,8 @@ import { ImportanceRulesStore } from "./services/importance-rules.js";
 import { ChatContextService } from "./services/chat-context.service.js";
 import { ChatgptRequestService } from "./services/chatgpt-request.service.js";
 import { EmailListenerService } from "./services/email-listener.service.js";
+import { EmailPasswordLinks } from "./services/email-password-links.js";
+import { ServiceStatusService } from "./services/service-status.service.js";
 import { RetentionService } from "./services/retention.service.js";
 import { TelegramUserService } from "./services/telegram-user.service.js";
 import { WhatsAppService } from "./services/whatsapp.service.js";
@@ -217,6 +219,22 @@ async function main() {
       })
     : undefined;
 
+  // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
+  const garminService = createGarminService(config, logger);
+  // Telegram /status and /password
+  const serviceStatus = new ServiceStatusService({
+    config,
+    aiProvider,
+    emailService,
+    telegramUserService,
+    whatsappService,
+    calendarService,
+    contactService,
+    garminService,
+    mcpHub,
+  });
+  const emailPasswordLinks = new EmailPasswordLinks(emailService, config.TORO_PRIVATE_URL);
+
   const toolRegistry = new ToolRegistry({
     conversationService,
     memoryService,
@@ -240,8 +258,7 @@ async function main() {
     noteService,
     notebooks,
     messageHumanizer,
-    // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
-    garminService: createGarminService(config, logger),
+    garminService,
     openProjectTopic: (project) =>
       telegramBotServiceRef
         ? telegramBotServiceRef.openProjectTopicForOwner(project)
@@ -288,8 +305,15 @@ async function main() {
     reminderLists,
     messageHumanizer,
     chatgptRequests,
+    serviceStatus,
+    emailPasswordLinks,
   });
   telegramBotServiceRef = telegramBotService;
+  emailPasswordLinks.setOnSaved((saved) => {
+    void telegramBotService.sendEmailPasswordSaved(saved).catch((err) => {
+      logger.warn({ err }, "Could not confirm the new email password in Telegram");
+    });
+  });
 
   // Auto-open a persistent project subtopic whenever a chat is linked or Codex starts work on a project
   conversationService.setOnProjectLinked((projectId) => {
@@ -344,6 +368,7 @@ async function main() {
     approvalService,
     emailService,
     emailListener,
+    emailPasswordLinks,
     chatgptRequests,
     codexService,
     brainService,

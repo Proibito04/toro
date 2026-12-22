@@ -20,7 +20,7 @@ import type { ApprovalService } from "./approval.service.js";
 import type { Logger } from "../utils/logger.js";
 import { attachmentDirectory } from "./attachment.service.js";
 import { prepareEmailAttachments, type EmailAttachment, type EmailAttachmentInput } from "./email-attachments.js";
-import { EMAIL_SECRET_FILE, emailPassword } from "./email-secret.js";
+import { EMAIL_SECRET_FILE, emailPassword, writeEmailSecret } from "./email-secret.js";
 import { ASK_PATTERN } from "./attention-patterns.js";
 import { emailAddresses, readEmailHeaders, threadReferences, type EmailHeaders } from "./email-headers.js";
 
@@ -132,6 +132,28 @@ export interface SentMessage {
 // These providers file SMTP submissions in Sent themselves; another copy would be a duplicate.
 const SAVES_SENT_ITSELF = /(^|\.)(gmail|googlemail|office365|outlook)\.com$/i;
 
+export interface EmailLoginCheck {
+  imapOk: boolean;
+  smtpOk: boolean;
+  /** A server answered and refused the login: the password is wrong, changed or expired */
+  loginRefused?: boolean;
+  details: string;
+}
+
+/** imapflow and nodemailer each have their own way to say "wrong password". */
+function isLoginRefused(err: unknown): boolean {
+  const { authenticationFailed, code } = (err ?? {}) as { authenticationFailed?: boolean; code?: string };
+  return authenticationFailed === true || code === "EAUTH";
+}
+
+/** What went wrong in words Edoardo can act on; a file-backed login never leaks the server's text. */
+function mailError(account: EmailAccountRow, err: unknown, generic: string): unknown {
+  if (isLoginRefused(err)) {
+    return new Error(`The mail server refused the password of "${account.slug}". Set the new one with /password in Telegram.`);
+  }
+  return account.password === EMAIL_SECRET_FILE ? new Error(generic) : err;
+}
+
 export interface EmailTransportAdapter {
   fetchMessages(
     account: EmailAccountRow,
@@ -155,7 +177,7 @@ export interface EmailTransportAdapter {
     account: EmailAccountRow,
     options: { mailbox: string; raw: Buffer; messageId: string }
   ): Promise<boolean>;
-  testConnection(account: EmailAccountRow): Promise<{ imapOk: boolean; smtpOk: boolean; details: string }>;
+  testConnection(account: EmailAccountRow): Promise<EmailLoginCheck>;
 }
 
 export class RealEmailTransportAdapter implements EmailTransportAdapter {
@@ -176,14 +198,14 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     return client;
   }
 
-  private smtpTransport(account: EmailAccountRow) {
+  private smtpTransport(account: EmailAccountRow, forceAuth = account.password === EMAIL_SECRET_FILE) {
     const options = {
       host: account.smtpHost,
       port: account.smtpPort,
       secure: account.smtpSecure,
       tls: { rejectUnauthorized: true },
       // Nodemailer can otherwise report success without trying AUTH.
-      forceAuth: account.password === EMAIL_SECRET_FILE,
+      forceAuth,
       auth: {
         user: account.smtpUsername || account.username,
         pass: account.smtpPassword || emailPassword(account),
@@ -276,8 +298,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
         }
       }
     } catch (err) {
-      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP check failed");
-      throw err;
+      throw mailError(account, err, "IMAP check failed");
     } finally {
       await client.logout().catch(() => undefined);
     }
@@ -296,8 +317,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       await client.mailboxOpen(mailbox, { readOnly: true });
     } catch (err) {
       client.close();
-      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP connection failed");
-      throw err;
+      throw mailError(account, err, "IMAP connection failed");
     }
     // Right away: imapflow by itself waits 15 seconds. It keeps restarting until the connection ends
     void client.idle().catch(() => client.close());
@@ -332,8 +352,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
         results.push(await this.parseMessage(msg, clean));
       }
     } catch (err) {
-      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP sync failed");
-      throw err;
+      throw mailError(account, err, "IMAP sync failed");
     } finally {
       lock?.release();
       await client.logout().catch(() => undefined);
@@ -352,8 +371,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
         ...(b.specialUse ? { specialUse: b.specialUse } : {}),
       }));
     } catch (err) {
-      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP mailbox listing failed");
-      throw err;
+      throw mailError(account, err, "IMAP mailbox listing failed");
     } finally {
       await client.logout().catch(() => undefined);
     }
@@ -393,8 +411,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       disableFileAccess: true,
       disableUrlAccess: true,
     }).catch((err) => {
-      if (account.password === EMAIL_SECRET_FILE) throw new Error("SMTP delivery failed");
-      throw err;
+      throw mailError(account, err, "SMTP delivery failed");
     });
 
     return {
@@ -421,18 +438,16 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       await client.append(options.mailbox, options.raw, ["\\Seen"]);
       return true;
     } catch (err) {
-      if (account.password === EMAIL_SECRET_FILE) throw new Error("IMAP append failed");
-      throw err;
+      throw mailError(account, err, "IMAP append failed");
     } finally {
       await client.logout().catch(() => undefined);
     }
   }
 
-  async testConnection(
-    account: EmailAccountRow
-  ): Promise<{ imapOk: boolean; smtpOk: boolean; details: string }> {
+  async testConnection(account: EmailAccountRow): Promise<EmailLoginCheck> {
     let imapOk = false;
     let smtpOk = false;
+    let loginRefused = false;
     const notes: string[] = [];
 
     const imap = this.imapClient(account);
@@ -441,17 +456,19 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       imapOk = Boolean(imap.authenticated);
       if (!imapOk) notes.push("IMAP authentication failed");
     } catch (err) {
+      loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
         ? "IMAP connection failed" : `IMAP error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       await imap.logout().catch(() => undefined);
     }
 
-    const smtp = this.smtpTransport(account);
+    const smtp = this.smtpTransport(account, true);
     try {
       await smtp.verify();
       smtpOk = true;
     } catch (err) {
+      loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
         ? "SMTP connection failed" : `SMTP error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -461,6 +478,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     return {
       imapOk,
       smtpOk,
+      loginRefused,
       details: notes.length === 0 ? "IMAP and SMTP verified successfully" : notes.join("; "),
     };
   }
@@ -784,6 +802,27 @@ export class EmailService {
     const acct = this.getAccountBySlug(slug);
     if (!acct) throw new Error(`Email account not found: ${slug}`);
     return this.transport.testConnection(acct);
+  }
+
+  /**
+   * Tries the new password on the mail servers and stores it only when one of them accepts it, so a
+   * typo never replaces a password that works. Never returns or logs the password or the server's text.
+   */
+  async changePassword(slug: string, password: string): Promise<Omit<EmailLoginCheck, "details"> & { saved: boolean }> {
+    const acct = this.getAccountBySlug(slug);
+    if (!acct) throw new Error(`Email account not found: ${slug}`);
+    if (!password || /[\r\n\0]/.test(password) || password === EMAIL_SECRET_FILE) throw new Error("Invalid password");
+
+    // A separate SMTP password stays, unless it was just a copy of the old one
+    const smtpPassword = acct.smtpPassword === acct.password ? null : acct.smtpPassword;
+    const { imapOk, smtpOk, loginRefused } = await this.transport.testConnection({ ...acct, password, smtpPassword });
+    const saved = imapOk || (smtpOk && !smtpPassword);
+    if (saved) {
+      if (acct.password === EMAIL_SECRET_FILE) writeEmailSecret(acct, password);
+      else this.database.db.update(emailAccounts).set({ password, smtpPassword }).where(eq(emailAccounts.id, acct.id)).run();
+    }
+    this.logger.info({ slug: acct.slug, saved, imapOk, smtpOk }, "Email password change");
+    return { saved, imapOk, smtpOk, loginRefused };
   }
 
   async syncAccount(

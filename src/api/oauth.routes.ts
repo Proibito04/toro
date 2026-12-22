@@ -6,7 +6,7 @@ import {
   type RegisterClientInput,
 } from "../services/oauth.service.js";
 
-function escapeHtml(str: string): string {
+export function escapeHtml(str: string): string {
   return str
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -171,12 +171,9 @@ function sendOAuthError(reply: FastifyReply, err: unknown) {
   });
 }
 
-export function registerOAuthRoutes(
-  app: FastifyInstance,
-  oauthService: OAuthService,
-  config: AppConfig
-): void {
-  // Support application/x-www-form-urlencoded (required by OAuth 2.1 /authorize, /token, /revoke)
+/** application/x-www-form-urlencoded: HTML forms, and OAuth 2.1 /authorize, /token and /revoke. */
+export function registerFormParser(app: FastifyInstance): void {
+  if (app.hasContentTypeParser("application/x-www-form-urlencoded")) return;
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",
     { parseAs: "string" },
@@ -193,6 +190,14 @@ export function registerOAuthRoutes(
       }
     }
   );
+}
+
+export function registerOAuthRoutes(
+  app: FastifyInstance,
+  oauthService: OAuthService,
+  config: AppConfig
+): void {
+  registerFormParser(app);
 
   // ---- RFC 9728 Protected Resource Metadata ----
   app.get("/.well-known/oauth-protected-resource", async (req) => {
