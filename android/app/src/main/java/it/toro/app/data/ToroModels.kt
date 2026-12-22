@@ -622,33 +622,90 @@ data class ChatProjectLink(
 // Hub: Briefing, Emails, Notes, Memories, Goals, Contexts, Rules, Models, MCP
 // ============================================================================
 
+/** A row of the email list. In the briefing only account, sender, subject and priority are known. */
 @Immutable
 data class EmailItem(
     val id: String,
     val accountSlug: String,
-    val fromAddr: String,
-    val toAddrs: String,
+    val fromName: String,
+    val fromAddress: String,
+    val to: String,
     val subject: String,
     val snippet: String,
-    val textBody: String,
     val sentAt: String,
     val isRead: Boolean,
     val isFlagged: Boolean,
     val priority: Boolean,
+    /** He wrote it himself: only a search shows these */
+    val outgoing: Boolean,
+    /** A reply waits for his approval */
+    val hasDraft: Boolean,
 ) {
     companion object {
         fun read(o: JSONObject) = EmailItem(
             id = o.str("id"),
             accountSlug = o.str("accountSlug"),
-            fromAddr = o.str("fromAddr"),
-            toAddrs = o.str("toAddrs"),
+            fromName = o.optStr("fromName") ?: o.str("fromAddr").substringBefore(" <"),
+            fromAddress = o.str("fromAddress"),
+            to = o.str("to"),
             subject = o.str("subject").ifEmpty { "(Senza oggetto)" },
             snippet = o.str("snippet"),
-            textBody = o.str("textBody"),
             sentAt = o.str("sentAt"),
             isRead = o.optBoolean("isRead", false),
             isFlagged = o.optBoolean("isFlagged", false),
             priority = o.optBoolean("priority", false),
+            outgoing = o.optBoolean("outgoing", false),
+            hasDraft = o.optBoolean("hasDraft", false),
+        )
+    }
+}
+
+@Immutable
+data class EmailPage(val messages: List<EmailItem>, val unread: Int, val hasMore: Boolean) {
+    companion object {
+        fun read(o: JSONObject) = EmailPage(
+            messages = o.optJSONArray("messages")?.rows()?.map(EmailItem::read).orEmpty(),
+            unread = o.optInt("unread"),
+            hasMore = o.optBoolean("hasMore"),
+        )
+    }
+}
+
+/** An email to read: clean text, the earlier thread apart, and what Toro knows about the sender. */
+@Immutable
+data class EmailDetail(
+    val item: EmailItem,
+    val body: String,
+    val quoted: String,
+    val canReply: Boolean,
+    val draftActionId: String?,
+    val answeredAt: String?,
+    val context: String?,
+    /** The latest emails before this one with the same person, newest first */
+    val history: List<EmailHistoryItem>,
+) {
+    companion object {
+        fun read(o: JSONObject) = EmailDetail(
+            item = EmailItem.read(o),
+            body = o.str("body"),
+            quoted = o.str("quoted"),
+            canReply = o.optBoolean("canReply"),
+            draftActionId = o.optStr("draftActionId"),
+            answeredAt = o.optStr("answeredAt"),
+            context = o.optStr("context"),
+            history = o.optJSONArray("history")?.rows()?.map(EmailHistoryItem::read).orEmpty(),
+        )
+    }
+}
+
+@Immutable
+data class EmailHistoryItem(val id: String, val subject: String, val sentAt: String, val outgoing: Boolean) {
+    companion object {
+        fun read(o: JSONObject) = EmailHistoryItem(
+            id = o.str("id"),
+            subject = o.str("subject").ifEmpty { "(Senza oggetto)" },
+            sentAt = o.str("sentAt"),
+            outgoing = o.optBoolean("outgoing"),
         )
     }
 }

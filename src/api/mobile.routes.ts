@@ -13,6 +13,7 @@ import type { TriageService } from "../services/triage.service.js";
 import { describeMonitoredChats, TriageQueueStore } from "../services/triage-queue.js";
 import { registerAlertRoutes } from "./mobile-alerts.routes.js";
 import { registerChatRoutes } from "./mobile-chat.routes.js";
+import { registerEmailRoutes } from "./mobile-emails.routes.js";
 import { registerMobileReminderRoutes } from "./mobile-reminders.routes.js";
 import { attachmentScope, mobileError, MobileReceipts, requireProject, requireService } from "./mobile-support.js";
 import type { ApiServerDeps } from "./server.js";
@@ -52,6 +53,7 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
   const receipts = new MobileReceipts(deps.database);
   registerChatRoutes(app, deps, receipts);
   registerAlertRoutes(app, deps);
+  registerEmailRoutes(app, deps);
   registerMobileReminderRoutes(app, deps, receipts);
 
   // ---- Real-time SSE event stream for native Android updates ----

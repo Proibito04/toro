@@ -55,6 +55,17 @@ export function extractEmojis(text: string): string[] {
   return matches.filter((m) => !/^[#*0-9]+$/.test(m));
 }
 
+/** True where a mail program begins the quoted thread: "On … wrote:", "Il … ha scritto:", "Da: …" (Italian & English). */
+export function startsQuotedThread(lines: string[], i: number): boolean {
+  const line = lines[i].trim();
+  return /^on .+ wrote:$/i.test(line) ||
+    /^il (giorno )?.+ ha scritto:$/i.test(line) ||
+    /^-{2,}\s*(original message|messaggio originale|forwarded message|messaggio inoltrato)\s*-{2,}$/i.test(line) ||
+    /^(from|da):\s.+@./i.test(line) ||
+    // The header can wrap: "On ... \n ... wrote:"
+    (/^(on|il) /i.test(line) && i + 1 < lines.length && /(wrote|ha scritto):\s*$/i.test(lines[i + 1].trim()));
+}
+
 /**
  * Strips quoted reply threads, forwarded headers, and common email signatures
  * so only Edoardo's own written email body remains.
@@ -77,24 +88,7 @@ export function stripEmailQuotesAndSignature(rawBody: string): string {
       break;
     }
 
-    // Quoted reply headers (Italian & English)
-    if (
-      /^on .+ wrote:$/i.test(trimmed) ||
-      /^il (giorno )?.+ ha scritto:$/i.test(trimmed) ||
-      /^-{2,}\s*(original message|messaggio originale|forwarded message|messaggio inoltrato)\s*-{2,}$/i.test(trimmed) ||
-      /^(from|da):\s+.+@.+$/i.test(trimmed)
-    ) {
-      break;
-    }
-
-    // Multi-line "On ... \n ... wrote:" header
-    if (
-      (/^on /i.test(trimmed) || /^il (giorno )?/i.test(trimmed)) &&
-      i + 1 < lines.length &&
-      /(wrote|ha scritto):\s*$/i.test(lines[i + 1].trim())
-    ) {
-      break;
-    }
+    if (startsQuotedThread(lines, i)) break;
 
     // Skip quoted lines
     if (trimmed.startsWith(">")) continue;

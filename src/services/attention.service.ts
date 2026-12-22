@@ -143,6 +143,26 @@ const DRAFT_REPLY_SCHEMA: Record<string, unknown> = {
   required: ["reply"],
   properties: { reply: { type: "string" } },
 };
+const EMAIL_REPLY_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["reply", "context"],
+  properties: { reply: { type: "string" }, context: { type: "string" } },
+};
+
+/** What Toro keeps about an email sender, whoever asks the AI for it. */
+export const SENDER_CONTEXT_RULE =
+  "who this sender is to Edoardo, what you are discussing, open questions, decisions and dates, rewritten from the context so far plus these emails, in the language of the emails, at most ~500 characters of plain text. Never copy passwords, codes, card or account numbers.";
+export const MAX_SENDER_CONTEXT_CHARS = 1000;
+
+export interface ReplyDraft {
+  reply: string;
+  originalReply?: string;
+  humanized?: boolean;
+  register?: string;
+  /** Only when asked for: the sender's context, brought up to date */
+  context?: string;
+}
 
 const EMAIL_DRAFT_PROMPT = [
   "Write the body of the email Edoardo can send to answer the latest email of this person.",
@@ -765,29 +785,58 @@ export class AttentionService {
   }
 
   /** Uses the AI to draft a short, natural first-person reply for an open attention item. */
-  async draftReply(itemId: string): Promise<{
-    reply: string;
-    originalReply?: string;
-    humanized?: boolean;
-    register?: string;
+  async draftReply(itemId: string): Promise<(ReplyDraft & {
     conversation: ConversationRow;
     targetMessageId: string | null;
     requester: string | null;
-  } | null> {
+  }) | null> {
     const entry = this.getBoardEntry(itemId);
     if (!entry) return null;
-    const { conversation } = entry;
+    const { conversation, item } = entry;
+    const { context: _unused, ...draft } = await this.writeReply({
+      conversation, platform: entry.platform, messageId: item.messageId, summary: entry.summary,
+      recent: this.conversationService.getMessages(conversation.id, conversation.source === "email" ? 6 : 14),
+    });
+    const target = entry.messages[entry.messages.length - 1];
+    return {
+      ...draft,
+      conversation,
+      targetMessageId: item.messageId ?? target?.id ?? null,
+      requester: entry.senderName,
+    };
+  }
+
+  /**
+   * The answer to an email Edoardo opened himself, with or without an alert, and what Toro now knows
+   * about its sender. Nothing sent after that email is considered: it may be an older one.
+   */
+  async draftEmailReply(conversation: ConversationRow, message: MessageRow): Promise<ReplyDraft> {
+    return this.writeReply({
+      conversation, platform: "Email", messageId: message.id, withContext: true,
+      recent: this.conversationService.getMessages(conversation.id, 60)
+        .filter((m) => m.id === message.id || m.sentAt < message.sentAt).slice(-6),
+    });
+  }
+
+  private async writeReply(input: {
+    conversation: ConversationRow;
+    platform: string;
+    messageId: string | null;
+    recent: MessageRow[];
+    summary?: string | null;
+    withContext?: boolean;
+  }): Promise<ReplyDraft> {
+    const { conversation, messageId, withContext } = input;
     const isEmail = conversation.source === "email";
-    const recent = this.conversationService.getMessages(conversation.id, isEmail ? 6 : 14);
-    const transcript = recent
+    const transcript = input.recent
       .map((m) => {
         const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "someone");
-        const max = !isEmail ? MAX_CHARS : m.id === entry.item.messageId ? 4000 : 1000;
+        const max = !isEmail ? MAX_CHARS : m.id === messageId ? 4000 : 1000;
         return `[${m.sentAt}] ${who}: ${clip(m.content, max)}`;
       })
       .join("\n");
 
-    const systemPrompt = isEmail ? EMAIL_DRAFT_PROMPT : [
+    const systemPrompt = isEmail ? [EMAIL_DRAFT_PROMPT, ...(withContext ? [`Also return context: ${SENDER_CONTEXT_RULE}`] : [])].join("\n") : [
       "Write a short, natural reply that Edoardo can send in this chat to answer the waiting message(s).",
       "Use the language of the chat and Edoardo's informal first-person voice.",
       "Keep it concise (1-3 sentences, plain text, no markdown headings). Never mention AI or Toro.",
@@ -796,18 +845,18 @@ export class AttentionService {
 
     const userPrompt = [
       `Current time: ${formatLocalNow(this.config.TZ)}`,
-      `Chat: "${conversation.title}" (${entry.platform} ${conversation.chatType === "dm" ? "private chat" : "group"})`,
+      `Chat: "${conversation.title}" (${input.platform} ${conversation.chatType === "dm" ? "private chat" : "group"})`,
       ...(conversation.summary ? [`Chat context: ${conversation.summary}`] : []),
-      ...(entry.summary ? [`What needs an answer: ${entry.summary}`] : []),
+      ...(input.summary ? [`What needs an answer: ${input.summary}`] : []),
       "",
       "Recent messages:",
       transcript || "(none)",
     ].join("\n");
 
-    const out = await this.aiProvider.completeStructured<{ reply: string }>({
+    const out = await this.aiProvider.completeStructured<{ reply: string; context?: string }>({
       systemPrompt,
       userPrompt,
-      jsonSchema: DRAFT_REPLY_SCHEMA,
+      jsonSchema: withContext ? EMAIL_REPLY_SCHEMA : DRAFT_REPLY_SCHEMA,
       schemaName: "attention_reply_draft",
       timeoutMs: 90_000,
       untrusted: isEmail,
@@ -819,20 +868,16 @@ export class AttentionService {
         ? await this.messageHumanizer.humanize({
             text: rawReply,
             platform: isEmail ? "email" : conversation.source === "whatsapp" ? "whatsapp" : "telegram",
-            ...(isEmail ? { recipient: conversation.title, subject: this.emailSubject(entry.item.messageId) } : {}),
+            ...(isEmail ? { recipient: conversation.title, subject: this.emailSubject(messageId) } : {}),
             conversationId: conversation.id,
             chatTitle: conversation.title,
             chatType: conversation.chatType,
           })
         : null;
-
-    const target = entry.messages[entry.messages.length - 1];
     return {
       reply: styled ? styled.text : rawReply,
       ...(styled ? { originalReply: rawReply, humanized: styled.changed, register: styled.register } : {}),
-      conversation,
-      targetMessageId: entry.item.messageId ?? target?.id ?? null,
-      requester: entry.senderName,
+      ...(out.context?.trim() ? { context: out.context.trim() } : {}),
     };
   }
 

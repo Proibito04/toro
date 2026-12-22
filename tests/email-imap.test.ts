@@ -36,6 +36,9 @@ async function imapServer(mails: Array<{ uid: number; source: string }>) {
         else if (/^(SELECT|EXAMINE)/i.test(command)) {
           say("* FLAGS (\\Seen)", `* ${mails.length} EXISTS`, "* OK [UIDVALIDITY 7] ok",
             `* OK [UIDNEXT ${(mails.at(-1)?.uid ?? 0) + 1}] ok`, `${tag} OK [READ-ONLY] open`);
+        } else if (/^UID SEARCH HEADER/i.test(command)) {
+          const id = /"?(<[^>]+>)"?$/.exec(command)?.[1];
+          say(`* SEARCH ${mails.filter((m) => m.source.includes(`Message-ID: ${id}`)).map((m) => m.uid).join(" ")}`, `${tag} OK`);
         } else if (/^UID SEARCH/i.test(command)) {
           const from = Number(/UID (\d+):\*/i.exec(command)?.[1]);
           // As the RFC says: "*" is the last message, so the range always matches it
@@ -131,6 +134,19 @@ describe("IMAP listener connection", () => {
     await expect.poll(() => heard, { timeout: 2000 }).toBe(1);
     for (const socket of server.sockets) socket.destroy();
     await watch.closed;
+  });
+
+  it("marks emails as read by who they are, not by a number that may have changed", async () => {
+    server = await imapServer([mail(1), mail(9)]);
+    await transport.setReadFlags(account(server.port), [
+      { mailbox: "INBOX", uid: 4, messageId: "<m9@friends.test>", isRead: true },
+      { mailbox: "INBOX", uid: 5, messageId: "<gone@friends.test>", isRead: true },
+      { mailbox: "INBOX", uid: 1, messageId: null, isRead: false },
+    ]);
+    expect(server.commands.filter((c) => /^UID STORE/i.test(c))).toEqual([
+      "UID STORE 9 +FLAGS (\\Seen)", "UID STORE 1 -FLAGS (\\Seen)",
+    ]);
+    expect(server.commands.some((c) => /^SELECT/i.test(c))).toBe(true);
   });
 
   it("reports a server it cannot reach", async () => {

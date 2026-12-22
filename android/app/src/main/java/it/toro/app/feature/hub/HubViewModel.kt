@@ -6,10 +6,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import it.toro.app.ApiException
 import it.toro.app.ToroApi
-import it.toro.app.core.chatgpt.CHATGPT_NOT_OPENED
-import it.toro.app.core.chatgpt.ChatgptKind
-import it.toro.app.core.chatgpt.ChatgptLink
-import it.toro.app.core.chatgpt.askChatgpt
 import it.toro.app.data.*
 import it.toro.app.rows
 import it.toro.app.str
@@ -34,10 +30,6 @@ data class HubUiState(
     val loaded: Set<String> = emptySet(),
     val failed: Set<String> = emptySet(),
     val isWorking: Boolean = false,
-    val emails: List<EmailItem> = emptyList(),
-    val emailAccounts: List<EmailAccountItem> = emptyList(),
-    val selectedEmail: EmailItem? = null,
-    val unreadOnlyEmails: Boolean = false,
     val notes: List<NoteItem> = emptyList(),
     val memories: List<MemoryItem> = emptyList(),
     val goals: List<GoalItem> = emptyList(),
@@ -50,9 +42,6 @@ data class HubUiState(
     val telegramConnected: Boolean = false,
     val whatsappConnected: Boolean = false,
     val notice: String? = null,
-    val createdDecisionId: String? = null,
-    /** ChatGPT opens with this as soon as the screen sees it */
-    val chatgptLink: ChatgptLink? = null,
 )
 
 class HubViewModel(private val api: ToroApi) : ViewModel() {
@@ -84,141 +73,6 @@ class HubViewModel(private val api: ToroApi) : ViewModel() {
 
     fun dismissNotice() {
         _state.value = _state.value.copy(notice = null)
-    }
-
-    fun consumeCreatedDecision(): String? {
-        val id = _state.value.createdDecisionId
-        if (id != null) _state.value = _state.value.copy(createdDecisionId = null)
-        return id
-    }
-
-    // ---- Emails ----
-
-    fun loadEmails(query: String = "", unreadOnly: Boolean = _state.value.unreadOnlyEmails) {
-        _state.value = _state.value.copy(unreadOnlyEmails = unreadOnly)
-        load("emails", query.isNotBlank(), "Errore caricamento email.") {
-            coroutineScope {
-                val accounts = async { runCatching { JSONArray(api.get("/api/email/accounts")).rows().map(EmailAccountItem::read) }.getOrNull() }
-                val path = buildString {
-                    append("/api/email/messages?limit=40")
-                    if (unreadOnly) append("&unreadOnly=true")
-                    if (query.isNotBlank()) append("&q=${Uri.encode(query.trim())}")
-                }
-                val messages = JSONArray(api.get(path)).rows().map(EmailItem::read)
-                val known = accounts.await();
-                { copy(emails = messages, emailAccounts = known ?: emailAccounts) }
-            }
-        }
-    }
-
-    fun openEmail(id: String) {
-        val local = _state.value.emails.firstOrNull { it.id == id }
-        _state.value = _state.value.copy(selectedEmail = local)
-        viewModelScope.launch {
-            try {
-                val full = withContext(Dispatchers.IO) {
-                    EmailItem.read(JSONObject(api.get("/api/email/messages/${Uri.encode(id)}")))
-                }
-                _state.value = _state.value.copy(selectedEmail = full)
-            } catch (_: Exception) {
-                // keep cached preview
-            }
-        }
-    }
-
-    fun closeEmail() {
-        _state.value = _state.value.copy(selectedEmail = null)
-    }
-
-    fun syncEmails(accountSlug: String? = null) {
-        if (_state.value.isWorking) return
-        viewModelScope.launch {
-            _state.value = _state.value.copy(isWorking = true)
-            try {
-                val body = JSONObject().apply { if (accountSlug != null) put("accountSlug", accountSlug) }
-                withContext(Dispatchers.IO) { api.post("/api/mobile/email/sync", body) }
-                _state.value = _state.value.copy(isWorking = false, notice = "Sincronizzazione email completata.")
-                loadEmails()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isWorking = false, notice = e.message ?: "Sincronizzazione non riuscita.")
-            }
-        }
-    }
-
-    fun askChatgpt(email: EmailItem) {
-        if (_state.value.isWorking) return
-        viewModelScope.launch {
-            _state.value = _state.value.copy(isWorking = true)
-            try {
-                val link = api.askChatgpt(ChatgptKind.Email, email.id)
-                _state.value = _state.value.copy(isWorking = false, selectedEmail = null, chatgptLink = link)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(
-                    isWorking = false, notice = (e as? ApiException)?.message ?: "Impossibile preparare la richiesta ora.",
-                )
-            }
-        }
-    }
-
-    fun chatgptOpened(opened: Boolean) {
-        _state.value = _state.value.copy(
-            chatgptLink = null,
-            notice = if (opened) "La risposta che confermi in ChatGPT torna in Oggi come bozza." else CHATGPT_NOT_OPENED,
-        )
-    }
-
-    /** Toro reads the new mail of this account as it arrives, from now on. */
-    fun setEmailListening(account: EmailAccountItem, enabled: Boolean) {
-        if (_state.value.isWorking) return
-        viewModelScope.launch {
-            _state.value = _state.value.copy(isWorking = true)
-            try {
-                withContext(Dispatchers.IO) {
-                    api.post("/api/email/accounts/${Uri.encode(account.slug)}/listening", JSONObject().put("enabled", enabled))
-                }
-                _state.value = _state.value.copy(
-                    isWorking = false,
-                    emailAccounts = _state.value.emailAccounts.map { if (it.id == account.id) it.copy(listening = enabled) else it },
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(
-                    isWorking = false, notice = (e as? ApiException)?.message ?: "Modifica non riuscita.",
-                )
-            }
-        }
-    }
-
-    fun proposeEmail(accountSlug: String, to: String, cc: String, subject: String, text: String) {
-        if (_state.value.isWorking) return
-        viewModelScope.launch {
-            _state.value = _state.value.copy(isWorking = true)
-            try {
-                val body = JSONObject()
-                    .put("accountSlug", accountSlug)
-                    .put("to", to.trim())
-                    .put("subject", subject.trim())
-                    .put("text", text.trim())
-                    .put("confirmed", false)
-                if (cc.isNotBlank()) body.put("cc", cc.trim())
-                val res = withContext(Dispatchers.IO) { JSONObject(api.post("/api/email/send", body)) }
-                val actionId = res.optString("id").takeIf(String::isNotBlank)
-                _state.value = _state.value.copy(
-                    isWorking = false,
-                    createdDecisionId = actionId,
-                    notice = "Bozza email preparata: confermala prima dell'invio.",
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(isWorking = false, notice = e.message ?: "Impossibile preparare l'email.")
-            }
-        }
     }
 
     // ---- Notes ----

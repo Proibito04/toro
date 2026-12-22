@@ -182,6 +182,24 @@ export class ApprovalService {
     `).get(nowIso(), kind.actionType, target.externalId));
   }
 
+  /** The reply to an email that waits for approval, whoever prepared it (Toro, ChatGPT or Edoardo). */
+  openEmailReply(inReplyTo: string | null): PendingActionRow | null {
+    const id = inReplyTo && this.database.sqlite.prepare(`
+      SELECT id FROM pending_actions
+      WHERE status = 'pending' AND expires_at > ? AND action_type = 'send_email' AND json_extract(payload_json, '$.inReplyTo') = ?
+      ORDER BY created_at DESC LIMIT 1
+    `).pluck().get(nowIso(), inReplyTo) as string | undefined;
+    return id ? this.getAction(id) : null;
+  }
+
+  /** The email accounts where a reply to a known sender waits for approval. */
+  accountsWithReplies(): string[] {
+    return this.database.sqlite.prepare(`
+      SELECT DISTINCT json_extract(payload_json, '$.accountSlug') FROM pending_actions
+      WHERE status = 'pending' AND expires_at > ? AND action_type = 'send_email' AND source_conversation_id IS NOT NULL
+    `).pluck().all(nowIso()) as string[];
+  }
+
   /** Remembers a Telegram message whose buttons act on these proposals. */
   trackCard(card: ActionCard, actionIds: string[]): void {
     const stmt = this.database.sqlite.prepare(`

@@ -26,6 +26,7 @@ import { emailAddresses, readEmailHeaders, threadReferences, type EmailHeaders }
 
 const TRIAGE_PREFIX = "email_triage:";
 const LISTEN_PREFIX = "email_listen:";
+const SENT_PREFIX = "email_sent_position:";
 /** Largest part of one email the listener downloads: attachments are not kept anyway */
 const MAX_LISTEN_BYTES = 2_000_000;
 /** Drafts wait for Edoardo this long; an email is rarely answered within the hour */
@@ -106,6 +107,14 @@ export interface MailboxWatch {
   close(): void;
 }
 
+/** One email whose read flag Edoardo changed in Toro. */
+export interface ReadFlag {
+  mailbox: string;
+  uid: number;
+  messageId: string | null;
+  isRead: boolean;
+}
+
 interface ListenState {
   inbox: MailboxCursor | null;
   sent: MailboxCursor | null;
@@ -177,6 +186,8 @@ export interface EmailTransportAdapter {
     account: EmailAccountRow,
     options: { mailbox: string; raw: Buffer; messageId: string }
   ): Promise<boolean>;
+  /** Marks emails read or unread on the server, so every mail app agrees. */
+  setReadFlags?(account: EmailAccountRow, flags: ReadFlag[]): Promise<void>;
   testConnection(account: EmailAccountRow): Promise<EmailLoginCheck>;
 }
 
@@ -444,6 +455,31 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     }
   }
 
+  async setReadFlags(account: EmailAccountRow, flags: ReadFlag[]): Promise<void> {
+    const client = this.imapClient(account);
+    try {
+      await client.connect();
+      for (const mailbox of new Set(flags.map((f) => f.mailbox))) {
+        const lock = await client.getMailboxLock(mailbox);
+        try {
+          for (const { uid, messageId, isRead } of flags.filter((f) => f.mailbox === mailbox)) {
+            // UIDs change when a mailbox is rebuilt: the Message-ID says which email it really is
+            const found = messageId ? await client.search({ header: { "message-id": messageId } }, { uid: true }) : [uid];
+            if (!found || found.length === 0) continue; // moved or deleted meanwhile
+            if (isRead) await client.messageFlagsAdd(found, ["\\Seen"], { uid: true });
+            else await client.messageFlagsRemove(found, ["\\Seen"], { uid: true });
+          }
+        } finally {
+          lock.release();
+        }
+      }
+    } catch (err) {
+      throw mailError(account, err, "IMAP flag update failed");
+    } finally {
+      await client.logout().catch(() => undefined);
+    }
+  }
+
   async testConnection(account: EmailAccountRow): Promise<EmailLoginCheck> {
     let imapOk = false;
     let smtpOk = false;
@@ -514,8 +550,17 @@ export function emailPreview(
   ].join("\n");
 }
 
+/** A read flag he changed, until a sync that started after the server took it. */
+interface ReadMark extends ReadFlag {
+  accountId: string;
+  savedAt: number | null;
+}
+
 export class EmailService {
   private readonly sentListeners = new Set<(mail: SentEmail) => void>();
+  private readonly readMarks = new Map<string, ReadMark>();
+  /** One connection per account at a time: "read" then "unread" must arrive in that order */
+  private readonly flagging = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly database: ToroDatabase,
@@ -611,8 +656,8 @@ export class EmailService {
     const account = this.getAccountBySlug(slug);
     if (!account) return false;
     return this.database.sqlite.transaction(() => {
-      this.database.sqlite.prepare("DELETE FROM app_settings WHERE key IN (?, ?)")
-        .run(TRIAGE_PREFIX + account.id, LISTEN_PREFIX + account.id);
+      this.database.sqlite.prepare("DELETE FROM app_settings WHERE key IN (?, ?, ?)")
+        .run(TRIAGE_PREFIX + account.id, LISTEN_PREFIX + account.id, SENT_PREFIX + account.id);
       return this.database.db.delete(emailAccounts).where(eq(emailAccounts.id, account.id)).run().changes > 0;
     })();
   }
@@ -696,6 +741,29 @@ export class EmailService {
       if (inbox[0]?.messages.length) this.updateBriefingTriage(acct.id);
     }).immediate();
     return { queued, more: [...inbox, ...sent].some((box) => box.more) };
+  }
+
+  /**
+   * The mail sent since the last look, for an account nobody listens to. The first look only finds
+   * where the Sent folder ends.
+   */
+  async collectSentMail(slug: string, limit = 25): Promise<Array<{ row: EmailCacheRow; mail: FetchedImapMessage }>> {
+    const acct = this.getAccountBySlug(slug);
+    if (!acct || !this.transport.fetchNewMail) return [];
+    const key = SENT_PREFIX + acct.id;
+    const last = safeJsonParse<{ mailbox: string; cursor: MailboxCursor } | null>(this.database.getSetting(key), null);
+    const mailbox = last?.mailbox ?? (await this.findSentMailbox(slug)) ?? "Sent";
+    const [sent] = await this.transport.fetchNewMail(acct, [{ mailbox, cursor: last?.cursor ?? null }], limit);
+    if (!sent) return [];
+    return this.database.sqlite.transaction(() => {
+      this.database.setSetting(key, JSON.stringify({ mailbox, cursor: sent.cursor }));
+      return this.storeMessages(acct, mailbox, sent.messages, nowIso());
+    }).immediate();
+  }
+
+  forgetSentPosition(slug: string): void {
+    const acct = this.getAccountBySlug(slug);
+    if (acct) this.database.sqlite.prepare("DELETE FROM app_settings WHERE key = ?").run(SENT_PREFIX + acct.id);
   }
 
   getIntake(emailId: string): EmailIntakeRow | null {
@@ -834,7 +902,9 @@ export class EmailService {
 
     const mailbox = options?.mailbox ?? "INBOX";
     const limit = options?.limit ?? 30;
-    const fetched = await this.transport.fetchMessages(acct, { mailbox, limit });
+    await this.saveReadMarks(acct); // a server that was down gets them now
+    const startedAt = Date.now();
+    const fetched = this.keepReadMarks(acct.id, mailbox, startedAt, await this.transport.fetchMessages(acct, { mailbox, limit }));
     const ts = nowIso();
     this.storeMessages(acct, mailbox, fetched, ts, options?.keepOld);
 
@@ -847,6 +917,58 @@ export class EmailService {
 
     this.logger.info({ slug, mailbox, count: fetched.length }, "Synced email account");
     return { accountSlug: acct.slug, syncedCount: fetched.length, mailbox };
+  }
+
+  // ---- Read and unread ----
+
+  /**
+   * Edoardo opened an email (or wants it back as unread): at once in Toro, then in the mailbox. When
+   * the server does not answer, `synced` is false and the next sync tries again.
+   */
+  async setRead(id: string, isRead: boolean): Promise<{ id: string; isRead: boolean; synced: boolean } | null> {
+    const mail = this.readEmail(id);
+    const acct = mail && this.getAccountBySlug(mail.accountSlug);
+    if (!mail || !acct) return null;
+    const key = `${acct.id}:${mail.mailbox}:${mail.uid}`;
+    if (mail.isRead === isRead && this.readMarks.get(key)?.savedAt !== null) return { id, isRead, synced: true };
+    this.database.sqlite.prepare("UPDATE email_cache SET is_read = ? WHERE id = ?").run(isRead ? 1 : 0, id);
+    if (mail.mailbox === "INBOX") this.updateBriefingTriage(acct.id);
+    const { mailbox, uid, messageId } = mail;
+    this.readMarks.set(key, { accountId: acct.id, mailbox, uid, messageId, isRead, savedAt: null });
+    return { id, isRead, synced: await this.saveReadMarks(acct) };
+  }
+
+  /** Sends the changed flags of an account together. Never throws: Toro already shows them. */
+  private saveReadMarks(acct: EmailAccountRow): Promise<boolean> {
+    const run = (this.flagging.get(acct.id) ?? Promise.resolve()).then(async () => {
+      const marks = [...this.readMarks.values()].filter((m) => m.accountId === acct.id && m.savedAt === null);
+      if (marks.length === 0) return true;
+      if (!this.transport.setReadFlags) return false;
+      try {
+        await this.transport.setReadFlags(acct, marks);
+        for (const mark of marks) mark.savedAt = Date.now();
+        return true;
+      } catch (err) {
+        this.logger.warn({ err, slug: acct.slug }, "Could not mark email on the server, retrying at the next sync");
+        return false;
+      }
+    });
+    this.flagging.set(acct.id, run);
+    return run;
+  }
+
+  /** A sync that was already reading, or a flag the server does not have yet, must not undo what he did. */
+  private keepReadMarks(
+    accountId: string, mailbox: string, startedAt: number, fetched: FetchedImapMessage[]
+  ): FetchedImapMessage[] {
+    return fetched.map((mail) => {
+      const key = `${accountId}:${mailbox}:${mail.uid}`;
+      const mark = this.readMarks.get(key);
+      if (!mark) return mail;
+      if (mark.savedAt === null || mark.savedAt >= startedAt) return { ...mail, isRead: mark.isRead };
+      this.readMarks.delete(key);
+      return mail;
+    });
   }
 
   async syncAllAccounts(limit: number = 25) {
@@ -1007,11 +1129,11 @@ export class EmailService {
 
   searchEmails(
     query: string,
-    options?: { accountSlug?: string; limit?: number }
+    options?: { accountSlug?: string; unreadOnly?: boolean; limit?: number }
   ): Array<EmailCacheRow & { accountSlug: string }> {
     const limit = options?.limit ?? 20;
     const ftsQuery = toSafeFtsQuery(query, "OR");
-    if (!ftsQuery) return this.listEmails({ accountSlug: options?.accountSlug, limit });
+    if (!ftsQuery) return this.listEmails({ accountSlug: options?.accountSlug, unreadOnly: options?.unreadOnly, limit });
 
     const clauses = ["email_cache_fts MATCH ?"];
     const params: unknown[] = [ftsQuery];
@@ -1019,6 +1141,7 @@ export class EmailService {
       clauses.push("a.slug = ?");
       params.push(options.accountSlug.trim().toLowerCase());
     }
+    if (options?.unreadOnly) clauses.push("e.is_read = 0");
     params.push(limit);
 
     const rows = this.database.sqlite

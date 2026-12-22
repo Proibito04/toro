@@ -1,6 +1,7 @@
 import type { ToroDatabase } from "../db/client.js";
+import type { ConversationRow } from "../db/schema.js";
 import type { ApprovalService } from "./approval.service.js";
-import type { AttentionService } from "./attention.service.js";
+import type { AttentionService, ReplyDraft } from "./attention.service.js";
 import { proposeChatReply, replyTextOf } from "./codex-handoff.js";
 import type { ConversationService } from "./conversation.service.js";
 
@@ -28,21 +29,49 @@ export function requireOpenAlert(deps: Pick<AlertReplyDeps, "attentionService">,
   return entry;
 }
 
-/**
- * The one reply waiting for approval for an alert: `text` when Edoardo wrote it, otherwise drafted by
- * the AI. Android, Telegram and the email listener share it, so a message never gets two drafts.
- */
+export interface ReplyOptions {
+  /** What Edoardo wrote; omitted = drafted by the AI */
+  text?: string;
+  automatic?: boolean;
+}
+
+/** The one reply waiting for approval for an alert. Android, Telegram and the email listener share it. */
 export async function proposeAlertReply(
-  deps: AlertReplyDeps, itemId: string, options: { text?: string; automatic?: boolean } = {}
+  deps: AlertReplyDeps, itemId: string, options: ReplyOptions = {}
+): Promise<{ actionId: string }> {
+  const { conversation, item, messages, senderName } = requireOpenAlert(deps, itemId);
+  const messageId = item.messageId ?? messages.at(-1)?.id;
+  if (!messageId) throw new AlertReplyError(410, "Il messaggio originale non è più disponibile.");
+  return proposeReply(deps, {
+    conversation, messageId, requester: senderName,
+    write: () => deps.attentionService.draftReply(item.id),
+    // A new message, dismissal, or a concurrent draft may arrive during the AI call.
+    recheck: () => void requireOpenAlert(deps, item.id, item.messageId),
+  }, options);
+}
+
+/**
+ * The one reply waiting for approval for a stored message, so it never gets two drafts, wherever he
+ * asks for it. `again` allows a new one after an earlier reply was sent.
+ */
+export async function proposeReply(
+  deps: AlertReplyDeps,
+  target: {
+    conversation: ConversationRow;
+    messageId: string;
+    requester: string | null;
+    write: () => Promise<ReplyDraft | null>;
+    recheck?: () => void;
+    again?: boolean;
+  },
+  options: ReplyOptions = {}
 ): Promise<{ actionId: string }> {
   const { text } = options;
-  const entry = requireOpenAlert(deps, itemId);
-  const { conversation, item } = entry;
-  const messageId = item.messageId ?? entry.messages.at(-1)?.id;
-  if (!messageId) throw new AlertReplyError(410, "Il messaggio originale non è più disponibile.");
+  const { conversation, messageId } = target;
   const existing = () => {
     const row = deps.approvalService.getAlertDraft(messageId);
     if (!row || row.status === "expired" || row.status === "rejected") return;
+    if (row.status === "executed" && target.again) return;
     if (row.status !== "pending") throw new AlertReplyError(409, "Risposta già gestita. Verifica lo stato dell'invio.");
     if (text && replyTextOf(row) !== text) {
       throw new AlertReplyError(409, "C'è già una bozza per questo messaggio. Aprila per modificarla.");
@@ -52,12 +81,11 @@ export async function proposeAlertReply(
   deps.approvalService.expireStaleActions();
   const previous = existing();
   if (previous) return previous;
-  const draft = text ? null : await deps.attentionService.draftReply(item.id);
+  const draft = text ? null : await target.write();
   const reply = text ?? draft?.reply;
   if (!reply) throw new AlertReplyError(409, "Nessuna bozza disponibile.");
-  // A new message, dismissal, or a concurrent draft may arrive during the AI call.
   return deps.database.sqlite.transaction(() => {
-    requireOpenAlert(deps, item.id, item.messageId);
+    target.recheck?.();
     const concurrent = existing();
     if (concurrent) return concurrent;
     const message = deps.conversationService.getMessage(messageId);
@@ -71,7 +99,7 @@ export async function proposeAlertReply(
       humanized: draft?.humanized,
       register: draft?.register,
       origin: {
-        conversationId: conversation.id, messageId, requester: entry.senderName,
+        conversationId: conversation.id, messageId, requester: target.requester,
         request: message.content, ackReply: "",
       },
       projectId: projects.length === 1 ? projects[0].project.id : undefined,

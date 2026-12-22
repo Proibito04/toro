@@ -25,17 +25,20 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import it.toro.app.*
+import it.toro.app.core.chatgpt.OpenChatgptEffect
 import it.toro.app.core.network.LiveTopic
 import it.toro.app.core.network.ToroEventStream
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.ui.DockTab
 import it.toro.app.core.ui.DockHeight
 import it.toro.app.core.ui.ToroDock
+import it.toro.app.feature.email.EmailViewModel
 import it.toro.app.feature.hub.HubHostScreen
 import it.toro.app.feature.hub.HubViewModel
 import it.toro.app.feature.onboarding.ConnectScreen
 import it.toro.app.feature.projects.ProjectsScreen
 import it.toro.app.feature.projects.ProjectsViewModel
+import it.toro.app.feature.today.ActiveDecisionSheet
 import it.toro.app.feature.today.TodayScreen
 import it.toro.app.feature.today.TodayViewModel
 import it.toro.app.core.notifications.ToroNotifications
@@ -107,6 +110,7 @@ private fun ToroMainShell(
                 ProjectsViewModel::class.java -> ProjectsViewModel(api) as T
                 ReminderViewModel::class.java -> ReminderViewModel(api) as T
                 HubViewModel::class.java -> HubViewModel(api) as T
+                EmailViewModel::class.java -> EmailViewModel(api) as T
                 else -> error("Unknown ViewModel: $modelClass")
             }
         }
@@ -117,6 +121,7 @@ private fun ToroMainShell(
     val projectsVm: ProjectsViewModel = viewModel(factory = factory)
     val reminderVm: ReminderViewModel = viewModel(factory = factory)
     val hubVm: HubViewModel = viewModel(factory = factory)
+    val emailVm: EmailViewModel = viewModel(factory = factory)
 
     val todayState by todayVm.state.collectAsState()
     val projectsState by projectsVm.state.collectAsState()
@@ -158,6 +163,7 @@ private fun ToroMainShell(
                 }
                 LiveTopic.Decisions, LiveTopic.Alerts -> {
                     todayVm.refresh()
+                    if (event.topic == LiveTopic.Decisions) emailVm.onDecisionsChanged()
                 }
                 LiveTopic.Reminders -> {
                     reminderVm.refresh()
@@ -267,12 +273,16 @@ private fun ToroMainShell(
             if (showHub) HubHostScreen(
                 api = api,
                 model = hubVm,
+                emails = emailVm,
                 initialSection = hubInitialSection,
-                onBack = { hubOpen = false; hubInitialSection = null },
-                onOpenDecision = { id ->
-                    selectedTab = 0
-                    todayVm.openDecision(id)
+                onBack = {
+                    hubOpen = false
+                    hubInitialSection = null
+                    todayVm.refresh() // emails read or drafted meanwhile
                 },
+                onOpenDecision = todayVm::openDecision,
+                decisionNotice = todayState.notice,
+                onDecisionNoticeShown = todayVm::dismissNotice,
                 onDisconnected = {
                     hubOpen = false
                     eventStream.stop()
@@ -348,6 +358,23 @@ private fun ToroMainShell(
                         focusComposerNonce = reminderComposerFocusNonce,
                     )
                 } }
+            }
+        }
+
+        LaunchedEffect(hubOpen) { if (!hubOpen) emailVm.close() }
+        if (hubOpen) {
+            // Today shows its own sheets; over the emails only the draft he opened from there
+            OpenChatgptEffect(todayState.chatgptLink, todayVm::chatgptOpened)
+            ActiveDecisionSheet(todayVm, todayState) { sessionId ->
+                hubOpen = false
+                projectsVm.openSession(sessionId)
+                selectedTab = 2
+            }
+            val draftOpen = todayState.activeDecision != null
+            var wasOpen by remember { mutableStateOf(false) }
+            LaunchedEffect(draftOpen) {
+                if (wasOpen && !draftOpen) emailVm.refreshOpen()
+                wasOpen = draftOpen
             }
         }
 

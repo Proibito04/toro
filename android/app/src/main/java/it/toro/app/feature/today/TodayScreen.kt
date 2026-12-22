@@ -350,24 +350,7 @@ fun TodayScreen(
     OpenChatgptEffect(state.chatgptLink, model::chatgptOpened)
 
     // Detail sheets
-    state.activeDecision?.let { decision ->
-        DecisionDetailSheet(
-            decision = decision,
-            isWorking = state.isWorking,
-            onDismiss = model::closeDecision,
-            onSaveEdit = { text, dueAt, clearDue -> model.saveDecisionEdit(decision, text, dueAt, clearDue) },
-            onRestyle = { model.restyleDecision(decision) },
-            onAskChatgpt = { text -> model.askChatgpt(decision, text) },
-            onApprove = { text, dueAt, clearDue -> model.approveDecision(decision, text, dueAt, clearDue) },
-            onReject = { model.rejectDecision(decision) },
-            onOpenSession = { sid ->
-                model.closeDecision()
-                onOpenSession(sid)
-            },
-            onOpenRelatedDecision = { id -> model.openDecision(id) },
-            onRefresh = { model.openDecision(decision.id) },
-        )
-    }
+    ActiveDecisionSheet(model, state, onOpenSession)
 
     state.activeAlert?.let { alert ->
         AlertDetailSheet(
@@ -403,6 +386,28 @@ fun TodayScreen(
             },
         )
     }
+}
+
+/** The proposal he opened, over whatever screen he opened it from */
+@Composable
+fun ActiveDecisionSheet(model: TodayViewModel, state: TodayUiState, onOpenSession: (String) -> Unit) {
+    val decision = state.activeDecision ?: return
+    DecisionDetailSheet(
+        decision = decision,
+        isWorking = state.isWorking,
+        onDismiss = model::closeDecision,
+        onSaveEdit = { text, dueAt, clearDue -> model.saveDecisionEdit(decision, text, dueAt, clearDue) },
+        onRestyle = { model.restyleDecision(decision) },
+        onAskChatgpt = { text -> model.askChatgpt(decision, text) },
+        onApprove = { text, dueAt, clearDue -> model.approveDecision(decision, text, dueAt, clearDue) },
+        onReject = { model.rejectDecision(decision) },
+        onOpenSession = { sid ->
+            model.closeDecision()
+            onOpenSession(sid)
+        },
+        onOpenRelatedDecision = { id -> model.openDecision(id) },
+        onRefresh = { model.openDecision(decision.id) },
+    )
 }
 
 @Composable
@@ -891,7 +896,7 @@ private fun BriefingSection(
                         }
                         Column(Modifier.weight(1f)) {
                             Text(mail.subject, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(mail.fromAddr, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(mail.fromName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

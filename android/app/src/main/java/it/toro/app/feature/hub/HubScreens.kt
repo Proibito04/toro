@@ -19,18 +19,25 @@ import it.toro.app.ToroApi
 import it.toro.app.core.theme.ThemeMode
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.ui.*
+import it.toro.app.feature.email.EmailViewModel
+import it.toro.app.feature.email.EmailsScreen
 
 @Composable
 fun HubHostScreen(
     api: ToroApi,
     model: HubViewModel,
+    emails: EmailViewModel,
     initialSection: String?,
     onBack: () -> Unit,
     onOpenDecision: (String) -> Unit,
+    /** What happened to a proposal opened from here, and its acknowledgement */
+    decisionNotice: String?,
+    onDecisionNoticeShown: () -> Unit,
     onDisconnected: () -> Unit,
 ) {
     var section by rememberSaveable(initialSection) { mutableStateOf(initialSection) }
     val state by model.state.collectAsState()
+    val emailState by emails.state.collectAsState()
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(state.notice) {
@@ -39,9 +46,22 @@ fun HubHostScreen(
         model.dismissNotice()
     }
 
-    LaunchedEffect(state.createdDecisionId) {
-        val id = model.consumeCreatedDecision() ?: return@LaunchedEffect
-        onBack()
+    LaunchedEffect(emailState.notice) {
+        val msg = emailState.notice ?: return@LaunchedEffect
+        snackbar.showSnackbar(msg, duration = SnackbarDuration.Short)
+        emails.dismissNotice()
+    }
+
+    LaunchedEffect(decisionNotice) {
+        val msg = decisionNotice ?: return@LaunchedEffect
+        snackbar.showSnackbar(msg, duration = SnackbarDuration.Short)
+        onDecisionNoticeShown()
+    }
+
+    // The draft opens over the email, so closing it leads back there
+    LaunchedEffect(emailState.readyDraftId) {
+        val id = emailState.readyDraftId ?: return@LaunchedEffect
+        emails.draftShown()
         onOpenDecision(id)
     }
 
@@ -57,7 +77,7 @@ fun HubHostScreen(
         ) { shown ->
             val back = { if (initialSection == null) section = null else onBack() }
             when (shown) {
-                "emails" -> EmailsScreen(model, state, back)
+                "emails" -> EmailsScreen(emails, back)
                 "notes" -> NotesScreen(model, state, back)
                 "memories" -> MemoriesScreen(model, state, back)
                 "goals" -> GoalsScreen(model, state, back)

@@ -8,7 +8,7 @@ import type { ContextNotification } from "../src/services/chat-context.service.j
 import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailListenerService } from "../src/services/email-listener.service.js";
 import {
-  EmailService, type EmailTransportAdapter, type FetchedImapMessage, type SendEmailInput,
+  EmailService, type EmailTransportAdapter, type FetchedImapMessage, type ReadFlag, type SendEmailInput,
 } from "../src/services/email.service.js";
 import type { EmailHeaders } from "../src/services/email-headers.js";
 import { ImportanceRulesStore } from "../src/services/importance-rules.js";
@@ -37,6 +37,8 @@ export function emailFixture(env: Record<string, string> = {}) {
     INBOX: { uidValidity: "1", mails: [] }, Sent: { uidValidity: "1", mails: [] },
   };
   const sent: Array<SendEmailInput<unknown>> = [];
+  const flagged: Array<Pick<ReadFlag, "uid" | "isRead">> = [];
+  const server = { down: false };
   const transport: EmailTransportAdapter = {
     fetchMessages: async (_account, { mailbox }) => boxes[mailbox].mails,
     listMailboxes: async () => [{ path: "INBOX" }, { path: "Sent", specialUse: "\\Sent" }],
@@ -57,6 +59,13 @@ export function emailFixture(env: Record<string, string> = {}) {
       sent.push(input);
       return { messageId: `<toro-${sent.length}@example.test>`, accepted: [input.to] };
     },
+    setReadFlags: async (_account, flags) => {
+      if (server.down) throw new Error("no answer");
+      for (const { mailbox, uid, isRead } of flags) {
+        flagged.push({ uid, isRead });
+        for (const m of boxes[mailbox].mails) if (m.uid === uid) m.isRead = isRead;
+      }
+    },
     testConnection: async () => ({ imapOk: true, smtpOk: true, details: "ok" }),
   };
   const emails = new EmailService(database, approvals, logger, transport, { retentionDays: 90 });
@@ -66,13 +75,13 @@ export function emailFixture(env: Record<string, string> = {}) {
   });
 
   const calls: StructuredCompletionParams[] = [];
-  const answers = { sort: (_prompt: string): SortReply => sorted(), draft: () => "Ciao, martedì va bene.\n\nEdoardo" };
+  const answers = { sort: (_prompt: string): SortReply => sorted(), draft: () => "Ciao, martedì va bene.\n\nEdoardo", context: "" };
   const ai: AiProvider = {
     name: "fake",
     healthCheck: async () => ({ ok: true, details: "ok" }),
     completeStructured: async <T>(params: StructuredCompletionParams) => {
       calls.push(params);
-      return (params.schemaName === "email_sort" ? answers.sort(params.userPrompt) : { reply: answers.draft() }) as T;
+      return (params.schemaName === "email_sort" ? answers.sort(params.userPrompt) : { reply: answers.draft(), context: answers.context }) as T;
     },
   };
   const attention = new AttentionService(config, database, conversations, ai, logger);
@@ -108,7 +117,7 @@ export function emailFixture(env: Record<string, string> = {}) {
     }>;
 
   return {
-    database, config, logger, conversations, approvals, attention, emails, listener, ai, answers, calls, boxes, sent, pings, cards,
+    database, config, logger, conversations, approvals, attention, emails, listener, ai, answers, calls, boxes, sent, flagged, server, transport, pings, cards,
     clock, sender, outcomes, drafts,
     inbox: (input?: Parameters<typeof deliver>[1]) => deliver("INBOX", input),
     outbox: (input?: Parameters<typeof deliver>[1]) => deliver("Sent", { fromAddr: ME, toAddrs: "ada@friends.test", ...input }),
