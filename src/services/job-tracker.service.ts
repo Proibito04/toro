@@ -79,6 +79,8 @@ const ACTION_TYPE_LABEL: Record<string, string> = {
   send_telegram_message: "Telegram Reply",
   send_whatsapp_message: "WhatsApp Reply",
   send_email: "Send Email",
+  start_t3_thread: "Start T3",
+  continue_t3_thread: "Continue in T3",
   start_codex_session: "Run Codex",
   continue_codex_session: "Resume Codex",
   save_memory: "Save Memory",

@@ -6,9 +6,10 @@ import { Bot, InlineKeyboard, Keyboard } from "grammy";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { PendingActionRow, ReminderRow } from "../db/schema.js";
-import { actionVersion, type ActionCard, type ApprovalService } from "../services/approval.service.js";
+import { actionVersion, CODING_ACTIONS, isCodingAction, type ActionCard, type ApprovalService } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
 import type { CodexService } from "../services/codex.service.js";
+import type { T3Update } from "../services/t3/reports.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
@@ -46,6 +47,7 @@ import {
   replyTextOf,
   sessionOrigin,
   type CodexCompletion,
+  type CodexOrigin,
 } from "../services/codex-handoff.js";
 import { formatDuration } from "../utils/time.js";
 import { describeMonitoredChats } from "../services/triage-queue.js";
@@ -110,6 +112,10 @@ import {
 } from "./tool-status.js";
 
 const SHORT_LABEL: Record<string, string> = { telegram_user: "TG", whatsapp: "WA", email: "Email" };
+
+function agentOf(action: PendingActionRow): "T3" | "Codex" {
+  return action.actionType.endsWith("_t3_thread") ? "T3" : "Codex";
+}
 
 function readCodexDefaultConfig(): { model: string | null; reasoningEffort: string | null } {
   try {
@@ -1215,10 +1221,8 @@ export class TelegramBotService {
       lines.push("", quoteLines(reply.content));
     }
 
-    const isCodex = (a: PendingActionRow) =>
-      a.actionType === "start_codex_session" || a.actionType === "continue_codex_session";
-    const codex = notification.actions.filter(isCodex);
-    const info = notification.actions.filter((a) => !isCodex(a));
+    const codex = notification.actions.filter((a) => isCodingAction(a.actionType));
+    const info = notification.actions.filter((a) => !isCodingAction(a.actionType));
     if (info.length > 0) {
       lines.push("", "Proposed:");
       info.forEach((a, idx) => lines.push(`${idx + 1}. ${a.previewText}`));
@@ -1228,7 +1232,9 @@ export class TelegramBotService {
       const what =
         a.actionType === "continue_codex_session"
           ? `Codex can continue session \`${payload.sessionId ?? "?"}\``
-          : "Codex can work on it";
+          : a.actionType === "continue_t3_thread"
+            ? "T3 can continue its thread"
+            : `${agentOf(a)} can work on it`;
       lines.push(
         "",
         `**${what}${codex.length > 1 ? ` (${idx + 1})` : ""}:** ${payload.title ?? ""}`,
@@ -1241,7 +1247,7 @@ export class TelegramBotService {
     const kb = new InlineKeyboard();
     codex.forEach((a, idx) => {
       const n = codex.length > 1 ? ` ${idx + 1}` : "";
-      kb.text(`Start Codex${n}`, `cx_go:${approvalButton(a)}`).text(`Edit prompt${n}`, `cx_edit:${a.id}`).row();
+      kb.text(`Start ${agentOf(a)}${n}`, `cx_go:${approvalButton(a)}`).text(`Edit prompt${n}`, `cx_edit:${a.id}`).row();
     });
     if (notification.groupId && info.length > 0) {
       kb.text(codex.length > 0 ? "Save info" : "Approve", `grp_info:${notification.groupId}`);
@@ -1393,7 +1399,56 @@ export class TelegramBotService {
     }
   }
 
-  /** Approve a Codex proposal: start it, update the card (or post status), and offer the quick reply. */
+  /** Result or question of a T3 thread, in its project's topic and in the chat history the brain reads. */
+  async sendT3Update(u: T3Update): Promise<number | undefined> {
+    const ownerChatId = this.getOwnerChatId();
+    if (!this.bot || !ownerChatId) return undefined;
+    const project = u.projectSlug ? this.deps.codexService.getProjectBySlug(u.projectSlug) : null;
+    const what = u.kind === "needs_input" ? "needs your answer" : u.status === "completed" ? "finished" : u.status;
+    const body = u.text.length > 3000 ? `${u.text.slice(0, 3000)}…` : u.text;
+    const icon = u.kind === "needs_input" ? "❓" : u.status === "completed" ? "✅" : "⚠️";
+    const sent = await this.sendToTopic(
+      ownerChatId,
+      project ? { kind: "project", project } : { kind: "general" },
+      [
+        `${icon} **T3 ${what}** on ${u.projectSlug ?? "this computer"}: ${u.title}`,
+        body || "(no final message: open the thread in T3)",
+        ...(u.kind === "needs_input" ? ["_Answer here in chat or in T3._"] : []),
+      ].join("\n\n")
+    );
+
+    const externalId = project && this.deps.projectModeService
+      ? this.deps.projectModeService.conversationExternalId(ownerChatId, project.slug)
+      : String(ownerChatId);
+    const shownIn = this.deps.conversationService.getOrCreateConversation({
+      source: "telegram_bot", externalId, chatType: "bot", title: project ? `Project ${project.slug}` : "Toro Private Bot",
+    }).id;
+    for (const conversationId of new Set([shownIn, u.conversationId ?? shownIn])) {
+      if (!this.deps.conversationService.getConversationById(conversationId)) continue;
+      this.deps.conversationService.appendMessage({
+        conversationId,
+        role: "assistant",
+        senderName: "T3",
+        content: `[T3 ${what} | thread_id ${u.threadId} | ${u.title}]\n${body}`,
+      });
+    }
+    return sent.threadId;
+  }
+
+  /** The suggested answer to the person whose request T3 worked on. */
+  async sendT3ReplySuggestion(origin: CodexOrigin, action: PendingActionRow, topicId?: number): Promise<void> {
+    const ownerChatId = this.getOwnerChatId();
+    if (!this.bot || !ownerChatId) return;
+    const chat = this.deps.conversationService.getConversationById(origin.conversationId);
+    await this.sendReplySuggestion(
+      ownerChatId,
+      `**Suggested answer** for ${origin.requester ?? "them"} in "${chat?.title ?? "the chat"}":`,
+      action,
+      topicId
+    );
+  }
+
+  /** Approve a coding proposal: start it, update the card (or post status), and offer the quick reply. */
   private async startCodexProposal(
     chatId: number | string,
     actionId: string,
@@ -1413,9 +1468,10 @@ export class TelegramBotService {
       }
       return;
     }
+    const agent = agentOf(action);
     const res = await this.deps.approvalService.approveAction(actionId, version);
     if (!res.executed) {
-      const failText = `⚠️ **Could not start Codex:** ${res.error}`;
+      const failText = `⚠️ **Could not start ${agent}:** ${res.error}`;
       if (sourceCtx) {
         await this.updateCallbackMessageStatus(sourceCtx, failText);
       } else {
@@ -1424,21 +1480,24 @@ export class TelegramBotService {
       return;
     }
     const out = (res.result ?? {}) as { sessionId?: string; projectSlug?: string; title?: string; ackActionId?: string };
-    const kb = new InlineKeyboard().text("📊 Progress", "cx_jobs");
-    if (out.sessionId) kb.text("👁 Show session", `cx_show:${out.sessionId}`);
+    const onT3 = agent === "T3";
+    const kb = onT3 ? undefined : new InlineKeyboard().text("📊 Progress", "cx_jobs");
+    if (out.sessionId) kb?.text("👁 Show session", `cx_show:${out.sessionId}`);
     if (sourceCtx) {
       const footer = [
-        `🚀 **Codex started** on **${out.projectSlug ?? "project"}**${out.sessionId ? ` · \`${out.sessionId}\`` : ""}`,
-        "_Follow progress in ⚙️ Jobs or tap below._",
+        `🚀 **${agent} started** on **${out.projectSlug ?? "project"}**${out.sessionId ? ` · \`${out.sessionId}\`` : ""}`,
+        onT3 ? "_Follow it in T3. The result and any question arrive here._" : "_Follow progress in ⚙️ Jobs or tap below._",
       ].join("\n");
       await this.updateCallbackMessageStatus(sourceCtx, footer, kb);
     } else {
       await this.sendMarkdown(
         chatId,
         [
-          `🚀 **Codex is working** on ${out.projectSlug ?? "the project"}: ${out.title ?? ""}`,
+          `🚀 **${agent} is working** on ${out.projectSlug ?? "the project"}: ${out.title ?? ""}`,
           out.sessionId ? `Session \`${out.sessionId}\`.` : "",
-          "Follow it with /jobs or the buttons; when it is done you get the result and a suggested answer.",
+          onT3
+            ? "Follow it in T3; when it is done you get the result and a suggested answer here."
+            : "Follow it with /jobs or the buttons; when it is done you get the result and a suggested answer.",
         ]
           .filter(Boolean)
           .join("\n"),
@@ -1509,7 +1568,7 @@ export class TelegramBotService {
       if (!action || action.status !== "pending") {
         await this.sendMarkdown(
           chatId,
-          "That Codex proposal was already handled or has expired.",
+          "That proposal was already handled or has expired.",
           undefined,
           threadId
         );
@@ -1519,7 +1578,7 @@ export class TelegramBotService {
       const updated = this.deps.approvalService.updatePendingAction(
         action.id,
         { ...payload, prompt: text },
-        `Run Codex: ${String(payload.title ?? "")}\nPrompt: ${text}`,
+        `${formatActionTypeLabel(action.actionType)}: ${String(payload.title ?? "")}\nPrompt: ${text}`,
         pending.version
       );
       if (updated) await this.startCodexProposal(chatId, action.id, threadId, undefined, actionVersion(updated));
@@ -2975,7 +3034,7 @@ export class TelegramBotService {
             .join("\n");
           await this.updateCallbackMessageStatus(
             ctx,
-            results.length > 0 ? `✅ **Saved info** (Codex skipped):\n${summary}` : "ℹ️ **Already handled**"
+            results.length > 0 ? `✅ **Saved info** (coding work skipped):\n${summary}` : "ℹ️ **Already handled**"
           );
           return;
         }
@@ -2983,16 +3042,16 @@ export class TelegramBotService {
         if (prefix === "grp_codex" && arg1) {
           const results = await this.deps.approvalService.approveGroupByTypes(
             arg1,
-            ["start_codex_session", "continue_codex_session"],
+            CODING_ACTIONS,
             true
           );
-          await ctx.answerCallbackQuery({ text: results.length > 0 ? "🚀 Started Codex" : "Already handled" });
+          await ctx.answerCallbackQuery({ text: results.length > 0 ? "🚀 Started" : "Already handled" });
           const summary = results
             .map((r) => `- ${formatActionTypeLabel(r.action.actionType)}: ${r.executed ? "🚀 Started" : `⚠️ ${r.error}`}`)
             .join("\n");
           await this.updateCallbackMessageStatus(
             ctx,
-            results.length > 0 ? `🚀 **Codex launched:**\n${summary}` : "ℹ️ **Already handled**",
+            results.length > 0 ? `🚀 **Launched:**\n${summary}` : "ℹ️ **Already handled**",
             results.some((r) => r.executed) ? new InlineKeyboard().text("📊 Progress", "cx_jobs") : undefined
           );
           return;
@@ -3009,7 +3068,7 @@ export class TelegramBotService {
         }
 
         if (prefix === "cx_go" && arg1) {
-          await ctx.answerCallbackQuery({ text: "🚀 Starting Codex…" });
+          await ctx.answerCallbackQuery({ text: "🚀 Starting…" });
           await this.startCodexProposal(chatId, arg1, threadId, ctx, arg2);
           return;
         }
@@ -3029,9 +3088,9 @@ export class TelegramBotService {
             chatId,
             "codex_prompt",
             action.id,
-            "Send me the prompt for Codex: copy the one below, change it and send it. Codex starts with it right away.",
+            `Send me the prompt for ${agentOf(action)}: copy the one below, change it and send it. The work starts with it right away.`,
             prompt,
-            "Prompt for Codex",
+            `Prompt for ${agentOf(action)}`,
             threadId,
             actionVersion(action)
           );

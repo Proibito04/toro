@@ -48,8 +48,10 @@ export class T3EventWatcher {
     private readonly enabled: () => boolean = () => true
   ) {}
 
-  readonly track = (threadId: string, origin: string): void => {
-    this.database.db.insert(t3Threads).values({ threadId, origin }).onConflictDoNothing().run();
+  readonly track = (threadId: string, origin: string, takeOver = false): void => {
+    const insert = this.database.db.insert(t3Threads).values({ threadId, origin });
+    if (takeOver) insert.onConflictDoUpdate({ target: t3Threads.threadId, set: { origin } }).run();
+    else insert.onConflictDoNothing().run();
     this.pending.add(threadId);
   };
 

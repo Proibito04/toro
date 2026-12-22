@@ -55,6 +55,7 @@ const OVERRIDES: Record<string, [string, string]> = {
   propose_send_email: ["Drafting an email", "Drafted an email"],
   propose_send_telegram_message: ["Drafting a Telegram message", "Drafted a Telegram message"],
   propose_send_whatsapp_message: ["Drafting a WhatsApp message", "Drafted a WhatsApp message"],
+  propose_t3_thread: ["Preparing a T3 thread", "Prepared a T3 thread"],
   propose_codex_session: ["Preparing a Codex session", "Prepared a Codex session"],
   read_messages: ["Reading messages", "Read messages"],
   get_message_context: ["Loading message context", "Loaded message context"],
@@ -67,6 +68,7 @@ const WORDS: Record<string, string> = {
   whatsapp: "WhatsApp",
   telegram: "Telegram",
   codex: "Codex",
+  t3: "T3",
 };
 
 /** First keyword found in the tool name picks the icon. */
@@ -82,6 +84,7 @@ const ICONS: Array<[string, string]> = [
   ["contact", "👤"],
   ["goal", "🎯"],
   ["codex", "🤖"],
+  ["t3", "🤖"],
   ["link", "🔗"],
   ["project", "📁"],
   ["pending_action", "📝"],

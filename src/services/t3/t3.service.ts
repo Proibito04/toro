@@ -97,7 +97,20 @@ export class T3Service {
     readonly url: string
   ) {}
 
-  onThreadStarted?: (threadId: string, origin: string) => void;
+  /** Follows a thread so its result and questions reach Edoardo. `takeOver`: this request is the one to answer now. */
+  onThreadStarted?: (threadId: string, origin: string, takeOver?: boolean) => void;
+
+  /**
+   * Toro signed in to T3 at least once: coding work goes there. An expired or damaged sign-in still
+   * counts, so the launch fails and says why instead of quietly running somewhere else.
+   */
+  get inUse(): boolean {
+    try {
+      return this.auth.session() !== null;
+    } catch {
+      return true;
+    }
+  }
 
   async startThread(input: T3StartInput): Promise<T3Run> {
     const { projectSlug, worktree, title, message, clientRequestId, origin } = input;
@@ -131,10 +144,18 @@ export class T3Service {
     return run;
   }
 
-  async sendMessage(threadId: string, message: string, clientRequestId?: string): Promise<T3Run> {
-    return this.callRun("t3_thread_send", {
+  async sendMessage(
+    threadId: string,
+    message: string,
+    clientRequestId?: string,
+    origin?: string,
+    takeOver?: boolean
+  ): Promise<T3Run> {
+    const run = await this.callRun("t3_thread_send", {
       threadId, message, ...(clientRequestId === undefined ? {} : { clientRequestId }),
     });
+    if (origin) this.onThreadStarted?.(threadId, origin, takeOver);
+    return run;
   }
 
   async stopThread(threadId: string): Promise<T3Run> {
@@ -220,14 +241,27 @@ export class T3Service {
     return { threads: page.threads.map((t) => this.threadView(t, inT3)), total: page.total, nextCursor: page.nextCursor };
   }
 
+  /** Newest threads as prompt lines. Never throws: a prompt must not fail because T3 is down. */
+  async describeThreads(projectSlug?: string): Promise<string> {
+    try {
+      const { threads } = await this.listThreads({ projectSlug, limit: 8 });
+      return threads.map((t) =>
+        `- thread_id="${t.threadId}" project="${t.projectSlug ?? t.projectName ?? "none"}" status="${t.status}"${t.waitingForInput ? " WAITING FOR AN ANSWER" : ""} updated="${t.updatedAt}" title="${t.title}"`
+      ).join("\n") || "- (none yet)";
+    } catch (err) {
+      return `- (T3 is not reachable: ${err instanceof Error ? err.message : String(err)})`;
+    }
+  }
+
   /** One thread with its newest messages. */
-  async getThread(threadId: string, options: { limit?: number; before?: number } = {}): Promise<T3ThreadDetail> {
+  async getThread(threadId: string, options: { limit?: number; before?: number; maxChars?: number } = {}): Promise<T3ThreadDetail> {
     const [read, inT3] = await Promise.all([
       this.client.callTool<{ thread: RawThreadDetail; items: RawItem[]; earlierPosition?: number | null }>("t3_thread_read", {
         threadId,
         view: "messages",
         limit: options.limit ?? 20,
         ...(options.before === undefined ? {} : { beforePosition: options.before }),
+        ...(options.maxChars === undefined ? {} : { maxCharsPerItem: options.maxChars }),
       }),
       this.rawProjects(),
     ]);

@@ -10,6 +10,7 @@ import type { Logger } from "../utils/logger.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttachmentService } from "./attachment.service.js";
 import type { CodexService } from "./codex.service.js";
+import type { T3Service } from "./t3/t3.service.js";
 import type { ConversationService } from "./conversation.service.js";
 import type { MemoryService } from "./memory.service.js";
 
@@ -94,6 +95,8 @@ export class ProjectModeService {
       config: AppConfig;
       database: ToroDatabase;
       codexService: CodexService;
+      /** Coding work runs in T3 when Toro is signed in to it */
+      t3Service?: T3Service;
       conversationService: ConversationService;
       memoryService: MemoryService;
       approvalService: ApprovalService;
@@ -417,6 +420,10 @@ export class ProjectModeService {
       this.deps.memoryService.buildContextDigest(opts.query, project.id) || "(nothing saved yet)"
     );
 
+    if (this.deps.t3Service?.inUse) {
+      sections.push("", "=== T3 THREADS ON THIS PROJECT (newest first; read one with get_t3_thread) ===");
+      sections.push(await this.deps.t3Service.describeThreads(project.slug));
+    }
     const sessions = await this.deps.codexService.listSharedSessions({ projectSlug: project.slug, limit: 6 });
     sections.push("", "=== CODEX WORKERS ON THIS PROJECT (newest first) ===");
     if (sessions.length === 0) {

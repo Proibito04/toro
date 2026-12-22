@@ -72,11 +72,13 @@ When the daemon is unavailable, new jobs can use `codex exec`. Shared sessions r
 
 [T3 Code](https://github.com/pingdotgg/t3code) runs coding agents and has its own desktop app. Toro connects to the same T3 server, so a thread you start in the app appears in Toro. T3 is the only place that stores threads, messages and their status. Toro reads them live and keeps no copy.
 
-Toro launches T3 threads with **full access**. Use direct launch only for work the owner requested. For a recommendation, propose a thread and let the owner review the title, prompt, workspace and model before approving. Proposal content lives in memory for up to two hours. After a Toro restart, submit a fresh proposal. Approval records retain identifiers and links only. External clients can answer user questions. Permission prompts must be handled in T3.
+Toro launches T3 threads with **full access**. Use direct launch only for work the owner requested. For a recommendation, propose a thread and let the owner review the title, prompt, workspace and model before approving. The content of a `propose_t3_thread` proposal lives in memory for up to two hours. After a Toro restart, submit a fresh proposal. Approval records retain identifiers and links only. External clients can answer user questions. Permission prompts must be handled in T3.
 
 Launch and send return immediately with run information. Use the thread link and read the thread again for progress. Codex remains available separately.
 
-Toro logs input requests and completed runs for threads it started. It checks T3 directly on startup and waits for delegated work to settle before reporting completion. The `t3_threads` table holds only the thread ID, origin and last reported run ID. An unanswered question may appear in the logs again after a restart. Launching in a Toro project automatically links its folder to T3 if needed.
+Once Toro is signed in, the Telegram assistant and the proposals from linked chats run coding work in T3 and no longer start Codex workers. One request becomes one thread: its agent splits the work and integrates the parts. If the sign-in has expired or T3 is down, the launch fails and says why. Codex stays available through `/codex`, MCP and the API. Proposals from linked chats keep their prompt in Toro's database for a day, so you can edit it before starting.
+
+Results and questions of the threads Toro started or wrote to arrive in the project's Telegram topic, or in the general chat without a project. Answer a question there or in T3. When the work came from a chat message, Toro also suggests the reply. It checks T3 directly on startup and waits for delegated work to settle before reporting completion. The `t3_threads` table holds only the thread ID, origin and last reported run ID. An unanswered question may be sent again after a restart. Launching in a Toro project automatically links its folder to T3 if needed.
 
 On the machine that runs both Toro and T3, sign in as the OS user that runs them.
 

@@ -9,6 +9,7 @@ export type PendingActionType =
   | "create_reminder"
   | "create_goal"
   | "start_t3_thread"
+  | "continue_t3_thread"
   | "start_codex_session"
   | "continue_codex_session"
   | "send_email"
@@ -16,6 +17,20 @@ export type PendingActionType =
   | "send_whatsapp_message"
   | "external_mcp_tool"
   | "delete_calendar_event";
+
+/** Proposals that start coding work: Edoardo can edit the prompt, then an agent runs with it. */
+export const CODING_ACTIONS: PendingActionType[] = [
+  "start_t3_thread", "continue_t3_thread", "start_codex_session", "continue_codex_session",
+];
+
+export function isCodingAction(actionType: string): boolean {
+  return (CODING_ACTIONS as string[]).includes(actionType);
+}
+
+/** propose_t3_thread keeps its prompt in memory only; proposals from chats store it and can be edited. */
+export function hasStoredPrompt(row: Pick<PendingActionRow, "payloadJson">): boolean {
+  return typeof safeJsonParse<{ prompt?: unknown }>(row.payloadJson, {}).prompt === "string";
+}
 
 export type ActionHandler = (
   payload: Record<string, unknown>,
@@ -333,7 +348,7 @@ export class ApprovalService {
     const updated = this.database.sqlite.transaction(() => {
       const current = this.getAction(id);
       if (!current || current.status !== "pending" || current.expiresAt <= nowIso()) return null;
-      if (current.actionType === "start_t3_thread") return null;
+      if (current.actionType === "start_t3_thread" && !hasStoredPrompt(current)) return null;
       if (version && version !== actionVersion(current)) return null;
       this.database.sqlite
         .prepare(`UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ? AND status = 'pending'`)
@@ -459,7 +474,7 @@ export class ApprovalService {
       `);
       return items.map((item) => {
         const row = this.requirePendingAction(item);
-        if (item.edit && row.actionType === "start_t3_thread") throw new ReviewConflict();
+        if (item.edit && row.actionType === "start_t3_thread" && !hasStoredPrompt(row)) throw new ReviewConflict();
         if (groupId && row.groupId !== groupId) throw new ReviewConflict();
         const ts = nowIso();
         const status = decision === "approve" ? "approved" : "rejected";

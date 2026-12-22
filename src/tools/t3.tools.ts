@@ -32,7 +32,7 @@ export function buildT3Tools(t3: T3Service, approvals?: ApprovalService): ToolDe
       base_ref: identifier,
       start_from_origin: z.boolean().optional(),
       branch: identifier.optional(),
-    }).strict().optional().describe("Omit to use the checkout"),
+    }).strict().optional().describe('Omit to use the checkout. {"base_ref":"main"} = new git worktree from that branch'),
     client_request_id: requestId.describe("Unique launch ID. Reuse unchanged on retries."),
   };
 
@@ -78,7 +78,7 @@ export function buildT3Tools(t3: T3Service, approvals?: ApprovalService): ToolDe
       shape: { thread_id: identifier, message, client_request_id: requestId.optional() },
       execute: async (args, ctx) => {
         await checkThread(args.thread_id, ctx);
-        return t3.sendMessage(args.thread_id, args.message, args.client_request_id);
+        return t3.sendMessage(args.thread_id, args.message, args.client_request_id, ctx.conversationId ?? ctx.source);
       },
     }),
     defineTool({
@@ -107,7 +107,7 @@ export function buildT3Tools(t3: T3Service, approvals?: ApprovalService): ToolDe
       name: "answer_t3_question",
       category: "t3",
       kind: "safe_write",
-      description: "Answer a pending T3 user question by question ID. Cannot grant permissions.",
+      description: 'Answer a pending T3 user question: answers = {"<question id>": "<choice or text>"}. Cannot grant permissions.',
       shape: { thread_id: identifier, request_id: identifier, answers },
       execute: async (args, ctx) => {
         await checkThread(args.thread_id, ctx);
@@ -167,9 +167,10 @@ export function buildT3Tools(t3: T3Service, approvals?: ApprovalService): ToolDe
         thread_id: z.string().min(1).describe("threadId from list_t3_threads"),
         limit: z.number().int().min(1).max(100).optional().describe("Messages to return (default 20)"),
         before: z.number().int().min(0).optional().describe("earlierPosition of the previous page"),
+        max_chars: z.number().int().min(1).max(20_000).optional().describe("Characters per message; raise it when one comes back truncated"),
       },
       execute: async (args, ctx) => {
-        const thread = await t3.getThread(args.thread_id, { limit: args.limit, before: args.before });
+        const thread = await t3.getThread(args.thread_id, { limit: args.limit, before: args.before, maxChars: args.max_chars });
         if (ctx.projectScope && thread.projectSlug !== ctx.projectScope.slug) {
           throw new Error(`This T3 thread does not belong to project "${ctx.projectScope.slug}" (project mode is active)`);
         }

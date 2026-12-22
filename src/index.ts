@@ -45,6 +45,7 @@ import { NoteService } from "./services/note.service.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
 import { T3EventWatcher } from "./services/t3/events.js";
+import { createT3Reporter } from "./services/t3/reports.js";
 import { createT3Service } from "./services/t3/t3.service.js";
 import { NoteSyncService } from "./services/note-sync.service.js";
 import { DavStorageWatcher } from "./services/dav/storage-watcher.js";
@@ -187,8 +188,12 @@ async function main() {
     logger,
     reuploadRequest: () => whatsappService.mediaReuploadRequest(),
   });
+  // T3 Code runs the coding agents and owns their threads; Toro reads them live and follows the ones it started
+  const t3Service = createT3Service(config, codexService.projectService);
+  if (t3Service) triageService.setT3(t3Service);
   const projectModeService = new ProjectModeService({
     config,
+    t3Service,
     database,
     codexService,
     conversationService,
@@ -223,19 +228,6 @@ async function main() {
 
   // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
   const garminService = createGarminService(config, logger);
-  // T3 Code: runs the coding agents and owns their threads; Toro reads them live
-  const t3Service = createT3Service(config, codexService.projectService);
-  const t3Watcher = t3Service && new T3EventWatcher(
-    database,
-    t3Service.client,
-    (event) => logger.info(event, "T3 thread update"),
-    (err) => logger.warn({ err }, "Could not check T3 thread updates"),
-    () => {
-      const session = t3Service.auth.session();
-      return !!session && Date.parse(session.expiresAt) > Date.now();
-    }
-  );
-  if (t3Service && t3Watcher) t3Service.onThreadStarted = t3Watcher.track;
   // Telegram /status and /password
   const serviceStatus = new ServiceStatusService({
     config,
@@ -326,6 +318,24 @@ async function main() {
     emailPasswordLinks,
   });
   telegramBotServiceRef = telegramBotService;
+  const t3Watcher = t3Service && new T3EventWatcher(
+    database,
+    t3Service.client,
+    createT3Reporter({
+      t3: t3Service,
+      approvalService,
+      triageService,
+      logger,
+      notify: (update) => telegramBotService.sendT3Update(update),
+      suggestReply: (origin, action, topicId) => telegramBotService.sendT3ReplySuggestion(origin, action, topicId),
+    }),
+    (err) => logger.warn({ err }, "Could not check T3 thread updates"),
+    () => {
+      const session = t3Service.auth.session();
+      return !!session && Date.parse(session.expiresAt) > Date.now();
+    }
+  );
+  if (t3Service && t3Watcher) t3Service.onThreadStarted = t3Watcher.track;
   emailPasswordLinks.setOnSaved((saved) => {
     void telegramBotService.sendEmailPasswordSaved(saved).catch((err) => {
       logger.warn({ err }, "Could not confirm the new email password in Telegram");

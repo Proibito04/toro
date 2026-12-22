@@ -2,7 +2,7 @@ import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { PendingActionRow } from "../db/schema.js";
-import { actionVersion, ReviewConflict, type ReviewedAction } from "../services/approval.service.js";
+import { actionVersion, hasStoredPrompt, isCodingAction, ReviewConflict, type ReviewedAction } from "../services/approval.service.js";
 import { parseOrigin } from "../services/codex-handoff.js";
 import { platformOfSource } from "../services/link.service.js";
 import { outgoingChannel, outgoingPreview, recordDraftEdit, restyleDraft } from "../services/outgoing-draft.js";
@@ -37,9 +37,10 @@ function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function editableField(actionType: string) {
+function editableField(row: PendingActionRow) {
+  const { actionType } = row;
   if (outgoingChannel(actionType)) return "text";
-  if (actionType === "start_codex_session" || actionType === "continue_codex_session") return "prompt";
+  if (isCodingAction(actionType) && hasStoredPrompt(row)) return "prompt";
   if (actionType === "create_reminder") return "title";
 }
 
@@ -55,7 +56,7 @@ function attachmentList(payload: Payload) {
 export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
   const payload = safeJsonParse<Payload>(row.payloadJson, {});
   const result = safeJsonParse<Payload>(row.resultJson, {});
-  const field = editableField(row.actionType);
+  const field = editableField(row);
   const channel = outgoingChannel(row.actionType);
   const origin = parseOrigin(payload.origin);
   const link = channel && deps.approvalService.getReplyLink(row.id);
@@ -75,10 +76,12 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
   const attachments = attachmentList(payload);
   const text = field && readString(payload[field]);
   const title = readString(payload.title);
-  const sessionId = link?.sessionId ?? readString(payload.sessionId) ?? readString(result.sessionId);
+  const session = link?.sessionId ?? readString(payload.sessionId) ?? readString(result.sessionId);
+  // The app opens this as a Codex session; T3 threads are not one
+  const sessionId = session?.startsWith("cdx_") ? session : undefined;
 
   let previewText = row.previewText;
-  if (field === "prompt") previewText = title || "Istruzione per Codex";
+  if (field === "prompt") previewText = title || "Istruzione per l'agente";
   if (channel) previewText = channel === "email" ? String(payload.subject ?? "") : text ?? row.previewText;
   if (field === "title") previewText = [title, payload.notes].filter(Boolean).join("\n");
   if (row.actionType === "save_memory") previewText = [title, payload.content].filter(Boolean).join("\n");
@@ -112,7 +115,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
 async function prepareEdit(
   deps: ApiServerDeps, action: PendingActionRow, input: z.infer<typeof edit>
 ): Promise<ReviewedAction["edit"]> {
-  const field = editableField(action.actionType);
+  const field = editableField(action);
   const payload = safeJsonParse<Payload>(action.payloadJson, {});
   if (input.restyle) {
     if (input.text !== undefined || input.dueAt !== undefined || field !== "text" || !deps.messageHumanizer?.isEnabled()) {
@@ -136,11 +139,12 @@ async function prepareEdit(
     if (input.dueAt !== undefined) updated.dueAt = normalizeDueAt(input.dueAt);
     return { payload: updated, previewText: [text, updated.dueAt, payload.sourceLabel].filter(Boolean).join(" · ") };
   }
+  const agent = action.actionType.endsWith("_t3_thread") ? "T3" : "Codex";
   const target = payload.sessionId ?? payload.projectSlug ?? "host";
   const files = attachmentList(payload).map((file) => file.filename);
   return {
     payload: updated,
-    previewText: [`Codex · ${String(target)}`, text, ...files].join("\n"),
+    previewText: [`${agent} · ${String(target)}`, text, ...files].join("\n"),
   };
 }
 

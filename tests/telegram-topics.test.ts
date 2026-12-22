@@ -422,6 +422,30 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.brainCalls).toEqual([]);
   });
 
+  it("posts T3 results in the project's topic and keeps them in the history the assistant reads", async () => {
+    const s = setupBot();
+    await s.botService.start();
+    const project = s.codexService.registerProject({ slug: "shop", rootPath: s.shopRoot });
+    const { topic } = (await s.topicsService.ensureProjectTopic(s.bot.api, 42, project))!;
+    s.calls.length = 0;
+    const asked = s.conversationService.getOrCreateConversation({ source: "telegram_bot", externalId: "42", chatType: "bot", title: "Bot" });
+    const update = { threadId: "thr", title: "Login", projectSlug: "shop", conversationId: asked.id };
+    expect(await s.botService.sendT3Update({ ...update, kind: "run_settled", status: "completed", text: "Token fixed" })).toBe(topic.threadId);
+    await s.botService.sendT3Update({ ...update, kind: "needs_input", status: "waiting", text: "Which database?" });
+    const [done, question] = s.calls.filter(isSendCall);
+    expect(done.payload.message_thread_id).toBe(topic.threadId);
+    expect(callText(done)).toContain("Token fixed");
+    expect(callText(question)).toContain("needs your answer");
+    const projectChat = s.conversationService.getOrCreateConversation({
+      source: "telegram_bot", externalId: s.projectModeService.conversationExternalId(42, "shop"), chatType: "bot", title: "x",
+    });
+    for (const id of [asked.id, projectChat.id]) {
+      const history = s.conversationService.getMessages(id, 5).map((m) => m.content).join("\n");
+      expect(history).toContain("thread_id thr");
+      expect(history).toContain("Which database?");
+    }
+  });
+
   it("only lets the owner view shared turns and stop the specific active turn", async () => {
     const s = setupBot();
     await s.botService.start();

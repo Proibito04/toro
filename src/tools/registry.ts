@@ -138,6 +138,9 @@ export const PROJECT_MODE_EXCLUDED_TOOLS = new Set([
   "link_t3_project",
 ]);
 
+/** Once Toro uses T3, coding work started by the brain runs there and nowhere else. */
+const CODEX_WORK_TOOLS = new Set(["start_codex_session", "continue_codex_session", "propose_codex_session"]);
+
 const ATTACHMENTS_ARG = z
   .array(z.string())
   .optional()
@@ -232,6 +235,11 @@ export class ToolRegistry {
     return [...this.tools.values()];
   }
 
+  /** T3 when Toro uses it for coding work; undefined = Codex workers. */
+  get codingT3(): T3Service | undefined {
+    return this.services.t3Service?.inUse ? this.services.t3Service : undefined;
+  }
+
   listExternalTools(): ExternalMcpTool[] {
     return this.services.mcpHub?.listAggregatedTools() ?? [];
   }
@@ -254,6 +262,9 @@ export class ToolRegistry {
     }
     if (tool?.hideFromBrain && ctx.source === "brain") {
       return { ok: false, error: `"${name}" is only available over MCP and the API.` };
+    }
+    if (ctx.source === "brain" && CODEX_WORK_TOOLS.has(name) && this.codingT3) {
+      return { ok: false, error: `"${name}" is replaced by T3: use start_t3_thread, send_t3_message or propose_t3_thread.` };
     }
     if (tool?.brainOnly && ctx.source !== "brain") {
       return {
@@ -335,7 +346,9 @@ export class ToolRegistry {
 
   renderToolCatalogForPrompt(options?: { projectMode?: boolean }): string {
     const lines: string[] = [];
+    const onT3 = this.codingT3 !== undefined;
     for (const tool of this.listTools()) {
+      if (onT3 && CODEX_WORK_TOOLS.has(tool.name)) continue;
       if (options?.projectMode && PROJECT_MODE_EXCLUDED_TOOLS.has(tool.name)) continue;
       if (tool.hideFromBrain) continue;
       const params = Object.entries(tool.shape)

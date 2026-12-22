@@ -57,7 +57,7 @@ describe("T3 controls", () => {
     for (const fn of [mock.sendMessage, mock.stopThread, mock.listQuestions, mock.answerQuestion]) expect(fn).not.toHaveBeenCalled();
     mock.getThread.mockResolvedValue({ projectSlug: "local" });
     await call("send_t3_message", { thread_id: "t", message: "go", client_request_id: "again" });
-    expect(mock.sendMessage).toHaveBeenCalledWith("t", "go", "again");
+    expect(mock.sendMessage).toHaveBeenCalledWith("t", "go", "again", "chat");
   });
 
   it.each(["approve", "review", "reject", "restart", "failure"])("keeps proposals ephemeral through %s", async (mode) => {
