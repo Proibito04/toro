@@ -44,6 +44,7 @@ import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NoteService } from "./services/note.service.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
+import { T3EventWatcher } from "./services/t3/events.js";
 import { createT3Service } from "./services/t3/t3.service.js";
 import { NoteSyncService } from "./services/note-sync.service.js";
 import { DavStorageWatcher } from "./services/dav/storage-watcher.js";
@@ -224,6 +225,17 @@ async function main() {
   const garminService = createGarminService(config, logger);
   // T3 Code: runs the coding agents and owns their threads; Toro reads them live
   const t3Service = createT3Service(config, codexService.projectService);
+  const t3Watcher = t3Service && new T3EventWatcher(
+    database,
+    t3Service.client,
+    (event) => logger.info(event, "T3 thread update"),
+    (err) => logger.warn({ err }, "Could not check T3 thread updates"),
+    () => {
+      const session = t3Service.auth.session();
+      return !!session && Date.parse(session.expiresAt) > Date.now();
+    }
+  );
+  if (t3Service && t3Watcher) t3Service.onThreadStarted = t3Watcher.track;
   // Telegram /status and /password
   const serviceStatus = new ServiceStatusService({
     config,
@@ -415,6 +427,7 @@ async function main() {
     logger.error({ err }, "Failed starting WhatsApp client");
   });
 
+  t3Watcher?.start();
   scheduler.start();
   reminderTaskSync?.start();
   noteSync?.start();
@@ -439,6 +452,7 @@ async function main() {
     emailListener.stop();
     retentionService.stop();
     messageHumanizer.stop();
+    await t3Watcher?.stop();
     await mcpHub.stop();
     await whatsappService.stop();
     await telegramUserService.stop();

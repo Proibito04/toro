@@ -44,7 +44,8 @@ export class T3EventWatcher {
     private readonly database: ToroDatabase,
     private readonly client: Pick<T3Client, "callTool" | "pollEvents">,
     private readonly report: (event: T3Report) => void | Promise<void>,
-    private readonly onError: (error: unknown) => void = console.warn
+    private readonly onError: (error: unknown) => void = console.warn,
+    private readonly enabled: () => boolean = () => true
   ) {}
 
   readonly track = (threadId: string, origin: string): void => {
@@ -78,6 +79,11 @@ export class T3EventWatcher {
   }
 
   private async poll(): Promise<number> {
+    // A CLI sign-in can enable the watcher without restarting Toro.
+    if (!this.enabled()) {
+      this.cursors.clear();
+      return pollMs;
+    }
     let delay = pollMs;
     let sweep = Date.now() >= this.sweepAt;
     await Promise.all(feeds.map(async (name) => {
