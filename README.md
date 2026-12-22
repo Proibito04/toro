@@ -103,11 +103,15 @@ Enable only the integrations you want. Restart the server after changing `.env`.
 ## Development
 
 ```sh
-npm run typecheck
-npm test
+npm run check
 npm run build
 npm start
 ```
+
+`npm run check` runs `npm run typecheck` followed by `npm test`. On Raspberry Pi,
+the TypeScript scripts and one-shot Vitest runs use `flock` to take turns even
+when launched separately. Vitest runs one test file at a time. Watch mode
+does not hold the lock between edits.
 
 Stop the development server before starting the compiled server on the same port. For the optional live sync tests, point `TORO_TEST_CALDAV_URL` at a **disposable** Radicale instance. The tests create and remove collections. See the [integration test instructions](docs/integrations.md#calendar-integration-tests).
 

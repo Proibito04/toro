@@ -7,8 +7,9 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
-    "build": "tsc",
-    "typecheck": "tsc --noEmit",
+    "build": "node scripts/tsc.mjs",
+    "typecheck": "node scripts/tsc.mjs --noEmit",
+    "check": "npm run typecheck && npm test",
     "mcp": "tsx src/mcp-stdio.ts",
     "mcp:dist": "node dist/mcp-stdio.js",
     "cli": "tsx src/cli.ts",
