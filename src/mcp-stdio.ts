@@ -26,6 +26,7 @@ import { ChatgptRequestService } from "./services/chatgpt-request.service.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
+import { createT3Service } from "./services/t3/t3.service.js";
 import { attachmentDirectory, AttachmentService } from "./services/attachment.service.js";
 import { WhatsAppMediaService } from "./services/whatsapp-media.service.js";
 
@@ -108,6 +109,7 @@ async function main() {
     messageHumanizer,
     // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
     garminService: createGarminService(config, logger),
+    t3Service: createT3Service(config, codexService.projectService),
   });
 
   const mcpServer = createToroMcpServer({

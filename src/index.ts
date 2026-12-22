@@ -44,6 +44,7 @@ import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NoteService } from "./services/note.service.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
+import { createT3Service } from "./services/t3/t3.service.js";
 import { NoteSyncService } from "./services/note-sync.service.js";
 import { DavStorageWatcher } from "./services/dav/storage-watcher.js";
 import { createApiServer } from "./api/server.js";
@@ -221,6 +222,8 @@ async function main() {
 
   // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
   const garminService = createGarminService(config, logger);
+  // T3 Code: runs the coding agents and owns their threads; Toro reads them live
+  const t3Service = createT3Service(config, codexService.projectService);
   // Telegram /status and /password
   const serviceStatus = new ServiceStatusService({
     config,
@@ -232,6 +235,7 @@ async function main() {
     contactService,
     garminService,
     mcpHub,
+    t3Service,
   });
   const emailPasswordLinks = new EmailPasswordLinks(emailService, config.TORO_PRIVATE_URL);
 
@@ -259,6 +263,7 @@ async function main() {
     notebooks,
     messageHumanizer,
     garminService,
+    t3Service,
     openProjectTopic: (project) =>
       telegramBotServiceRef
         ? telegramBotServiceRef.openProjectTopicForOwner(project)
@@ -383,6 +388,7 @@ async function main() {
     noteService,
     notebooks,
     messageHumanizer,
+    t3Service,
     projectModeService,
     attachmentService,
     attentionService,
