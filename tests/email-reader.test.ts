@@ -92,6 +92,16 @@ describe("Android email list", () => {
     expect((await t.get("?q=Mine")).messages).toMatchObject([{ subject: "Mine to Ada", outgoing: true, to: "ada@friends.test" }]);
     expect((await t.get("?q=Mine&unread=true")).messages).toEqual([]);
   });
+
+  it("previews the words of an email, never a piece of a link", async () => {
+    const t = reader();
+    const link = `https://click.shop.test/${"x".repeat(400)}`;
+    t.inbox({ textBody: `[https://cdn.shop.test/logo.png]\n\nDecember fares\n\nBook now [${link}]\n\nSee you soon` });
+    t.inbox({ textBody: `Pay here ${"https://pay.shop.test/".padEnd(6000, "y")}` });
+    await t.sync();
+    expect((await t.get()).messages.map((m: { snippet: string }) => m.snippet).sort())
+      .toEqual(["December fares Book now See you soon", "Pay here"]);
+  });
 });
 
 describe("opening an email", () => {

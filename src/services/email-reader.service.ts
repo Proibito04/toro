@@ -201,14 +201,20 @@ function isOwn(from: string, own: ReadonlySet<string>): boolean {
 
 /** What the list needs: no body, and names already apart from addresses. */
 function summary(mail: Email, own: ReadonlySet<string>) {
-  const { id, accountSlug, subject, snippet, sentAt, isRead, isFlagged } = mail;
+  const { id, accountSlug, subject, sentAt, isRead, isFlagged } = mail;
   return {
     id, accountSlug, subject, sentAt, isRead, isFlagged,
-    snippet: readableEmail(snippet).body.replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim(),
+    snippet: preview(mail.textBody),
     fromName: displayName(mail.fromAddr),
     fromAddress: emailAddresses(mail.fromAddr)[0] ?? mail.fromAddr,
     to: mail.toAddrs.split(",").map((to) => displayName(to)).filter(Boolean).join(", "),
     // A note to himself arrives in the inbox like any other email
     outgoing: mail.mailbox !== "INBOX" && isOwn(mail.fromAddr, own),
   };
+}
+
+/** The first words he would read. Taken from the email itself: the stored snippet can end in the middle of a link. */
+function preview(textBody: string): string {
+  return readableEmail(textBody.slice(0, 5000)).body
+    .replace(/[[<]?https?:\/\/\S*/g, "").replace(/\s+/g, " ").trim().slice(0, 200);
 }

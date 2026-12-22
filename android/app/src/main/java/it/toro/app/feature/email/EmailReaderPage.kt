@@ -105,8 +105,8 @@ private fun Sender(email: OpenEmail) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(item.who, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // The address itself: a name can say anything
-                if (!item.outgoing) Text(
+                // The address itself: a name can say anything. Without a name it is already above
+                if (!item.outgoing && item.who != item.fromAddress) Text(
                     item.fromAddress,
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
@@ -166,7 +166,7 @@ private fun ContextCard(detail: EmailDetail, onOpenEmail: (String) -> Unit) {
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        Text(emailTime(earlier.sentAt), style = ToroMonoLabel, color = scheme.onSurfaceVariant)
+                        Text(formatTimestampCompact(earlier.sentAt), style = ToroMonoLabel, color = scheme.onSurfaceVariant)
                     }
                 }
             }
@@ -213,15 +213,24 @@ private fun ReplyBar(
 ) {
     val haptics = rememberToroHaptics()
     var reply by rememberSaveable(emailId) { mutableStateOf("") }
+    var submitted by rememberSaveable(emailId) { mutableStateOf(false) }
+    // His words are in the draft now: left here, they could be sent twice. If it failed, they stay
+    LaunchedEffect(draftId) {
+        if (draftId != null && submitted) {
+            reply = ""
+            submitted = false
+        }
+    }
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, ToroThemeTokens.colors.subtleBorder),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Every state is as tall as the text field, so the email above does not move
             when {
                 isDrafting -> Row(
-                    Modifier.fillMaxWidth().heightIn(min = 52.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -233,7 +242,7 @@ private fun ReplyBar(
                     onClick = { haptics.tap(); onOpenDraft(draftId) },
                     enabled = !isWorking,
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("emailOpenDraft"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("emailOpenDraft"),
                 ) {
                     Icon(Icons.Rounded.Drafts, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
@@ -250,7 +259,7 @@ private fun ReplyBar(
                         modifier = Modifier.weight(1f).testTag("emailReply"),
                     )
                     if (reply.isNotBlank()) FilledIconButton(
-                        onClick = { haptics.confirm(); onDraft(reply) },
+                        onClick = { haptics.confirm(); submitted = true; onDraft(reply) },
                         enabled = !isWorking,
                         modifier = Modifier.padding(bottom = 4.dp).size(48.dp),
                     ) {

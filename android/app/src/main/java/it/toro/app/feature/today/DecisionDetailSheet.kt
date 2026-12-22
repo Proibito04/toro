@@ -204,13 +204,7 @@ fun DecisionDetailSheet(
                         }
                         decision.originalMessage?.let { orig ->
                             Spacer(Modifier.height(10.dp))
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(orig, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(12.dp))
-                            }
+                            OriginalMessage(decision.id, orig)
                         }
                         if (!decision.context.isNullOrBlank()) {
                             Spacer(Modifier.height(6.dp))
@@ -218,7 +212,8 @@ fun DecisionDetailSheet(
                                 onClick = { showContext = !showContext },
                                 contentPadding = PaddingValues(horizontal = 4.dp),
                             ) {
-                                Text(if (showContext) "Nascondi contesto chat" else "Mostra contesto chat")
+                                val context = if (decision.actionType == "send_email") "contesto" else "contesto chat"
+                                Text(if (showContext) "Nascondi $context" else "Mostra $context")
                                 Icon(
                                     if (showContext) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                                     null,
@@ -410,6 +405,37 @@ fun DecisionDetailSheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+private const val FOLDED_LINES = 5
+
+/** Long enough that it would push the text he is about to send below the button that sends it */
+internal fun isLongMessage(text: String): Boolean = text.length > 320 || text.lineSequence().count() > 7
+
+/** The message he is answering. An email is folded to its first lines, a chat message is shown whole. */
+@Composable
+private fun OriginalMessage(decisionId: String, text: String) {
+    val long = remember(text) { isLongMessage(text) }
+    var expanded by rememberSaveable(decisionId) { mutableStateOf(false) }
+    val folded = long && !expanded
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = if (long) 0.dp else 12.dp)) {
+            Text(
+                // Folded, the empty lines would take the place of the words
+                if (folded) remember(text) { text.replace(Regex("\\n\\s*\\n"), "\n") } else text,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = if (folded) FOLDED_LINES else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (long) TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(horizontal = 0.dp)) {
+                Text(if (expanded) "Riduci messaggio" else "Mostra tutto il messaggio")
             }
         }
     }

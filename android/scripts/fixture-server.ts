@@ -13,7 +13,7 @@ import path from "node:path";
 import { createApiServer } from "../../src/api/server.js";
 import { loadConfig } from "../../src/config/env.js";
 import { createDatabase } from "../../src/db/client.js";
-import { codexRuns, codexSessions, emailCache, type CodexSessionRow } from "../../src/db/schema.js";
+import { codexRuns, codexSessions, type CodexSessionRow } from "../../src/db/schema.js";
 import type { AiProvider, StructuredCompletionParams } from "../../src/providers/ai-provider.js";
 import { ApprovalService } from "../../src/services/approval.service.js";
 import { AttachmentService } from "../../src/services/attachment.service.js";
@@ -22,7 +22,7 @@ import { BrainService } from "../../src/services/brain.service.js";
 import { ChatContextService } from "../../src/services/chat-context.service.js";
 import { CodexService, type CodexExecutionResult } from "../../src/services/codex.service.js";
 import { ConversationService } from "../../src/services/conversation.service.js";
-import { EmailService } from "../../src/services/email.service.js";
+import { EmailService, type EmailTransportAdapter, type FetchedImapMessage } from "../../src/services/email.service.js";
 import { ImportanceRulesStore } from "../../src/services/importance-rules.js";
 import { JobTrackerService } from "../../src/services/job-tracker.service.js";
 import { LinkService } from "../../src/services/link.service.js";
@@ -66,6 +66,86 @@ function initGitRepo(dir: string, files: Record<string, string>, dirtyFile?: [st
     fs.writeFileSync(path.join(dir, dirtyFile[0]), dirtyFile[1], "utf8");
   }
 }
+
+type FixtureMail = Partial<FetchedImapMessage> & Pick<FetchedImapMessage, "fromAddr" | "subject" | "textBody"> & { minutesAgo: number };
+
+/** Mailboxes in memory: what the app marks as read shows up here and in the log, as on a real server. */
+function fixtureMailboxes(accounts: Record<string, { address: string; inbox: FixtureMail[]; sent: FixtureMail[] }>) {
+  const boxes = new Map<string, FetchedImapMessage[]>();
+  for (const [slug, { address, inbox, sent }] of Object.entries(accounts)) {
+    const fill = (mailbox: string, mails: FixtureMail[]) => boxes.set(`${slug}/${mailbox}`, mails.map(({ minutesAgo, ...mail }, i) => ({
+      uid: 101 + i, messageId: `<${mailbox.toLowerCase()}-${101 + i}@${slug}.example.test>`, toAddrs: address,
+      sentAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(), isRead: mailbox !== "INBOX", isFlagged: false, headers: {}, ...mail,
+    })));
+    fill("INBOX", inbox);
+    fill("Sent", sent);
+  }
+  const box = (slug: string, mailbox: string) => boxes.get(`${slug}/${mailbox}`) ?? [];
+  const transport: EmailTransportAdapter = {
+    fetchMessages: async (account, { mailbox, limit }) => {
+      await new Promise((r) => setTimeout(r, 400));
+      return box(account.slug, mailbox).slice(-limit).map((mail) => ({ ...mail }));
+    },
+    listMailboxes: async () => [{ path: "INBOX" }, { path: "Sent", specialUse: "\\Sent" }],
+    setReadFlags: async (account, flags) => {
+      for (const { mailbox, uid, isRead } of flags) {
+        const mail = box(account.slug, mailbox).find((m) => m.uid === uid);
+        if (mail) mail.isRead = isRead;
+        console.log(`[fixture] ${account.slug}/${mailbox} uid=${uid} ${isRead ? "+" : "-"}\\Seen "${mail?.subject}"`);
+      }
+    },
+    sendMessage: async () => { throw new Error("The fixture never sends email"); },
+    testConnection: async () => ({ imapOk: true, smtpOk: true, details: "Simulated mailbox" }),
+  };
+  return transport;
+}
+
+const STUDIO = "edoardo@studio.example.test";
+const TRACKING = `https://click.offerte.example.test/ls/click?upn=${"u001.aZ3x9Kq".repeat(24)}`;
+const FIXTURE_MAIL = {
+  studio: {
+    address: STUDIO,
+    inbox: [
+      {
+        minutesAgo: 9 * 24 * 60, isRead: true, fromAddr: "Chiara Conti <chiara@aurora.example.test>", subject: "Prime idee per l'app mobile",
+        textBody: "Ciao Edoardo,\n\nti giro le prime idee per la palette. Che ne dici del verde scuro come sfondo?\n\nChiara",
+      },
+      {
+        minutesAgo: 26 * 60, isRead: true, fromAddr: "GitHub <noreply@github.example.test>", subject: "[toro-core] Release v2.4 checklist ready",
+        textBody: "Build #412 succeeded on branch main.\nAll 36 test files passed.\n\nView it on GitHub [https://github.example.test/toro-core/actions/runs/412]",
+      },
+      {
+        minutesAgo: 6 * 60, fromAddr: "Offerte Volo <newsletter@offerte.example.test>", subject: "Solo oggi: Torino–Lisbona da 29 € ✈️",
+        textBody: `[https://cdn.offerte.example.test/logo.png]\n\u200c\u00a0\u200c\u00a0\u200c\u00a0\n\nLe tariffe di dicembre\n\nPrenota ora [${TRACKING}]\n\n====================\n\nNon vuoi più riceverle? Annulla l'iscrizione\n[${TRACKING}&u=1]`,
+      },
+      {
+        minutesAgo: 4 * 60, fromAddr: "Chiara Conti <chiara@aurora.example.test>", subject: "Re: Approvazione palette e tipografia mobile",
+        textBody: [
+          "Ciao Edoardo,", "", "abbiamo visto l'anteprima con Bosco, Carta, Salvia e Ottone insieme a Manrope + Instrument Sans + DM Mono. Approvato al 100%!", "",
+          "Restano due cose:", "- ci confermi la consegna per venerdì 15 gennaio?", "- la demo è su https://aurora.example.test/demo, la password è quella solita.", "",
+          "A presto,", "Chiara", "", "Il giorno lun 21 dic 2026 alle ore 10:12 Edoardo <edoardo@studio.example.test> ha scritto:",
+          "> Ciao Chiara,", "> in allegato l'anteprima con i nuovi colori.", "> Edoardo",
+        ].join("\n"),
+      },
+      {
+        minutesAgo: 55, isFlagged: true, fromAddr: "amministrazione@fornitore.test", subject: "Fattura #2026-418 — Rinnovo infrastruttura cloud",
+        textBody: "Buongiorno Edoardo,\n\nin allegato trova la fattura #2026-418 per il mese corrente.\nScadenza prevista: 30 dicembre.\n\nCordiali saluti,\nAmministrazione",
+      },
+    ],
+    sent: [{
+      minutesAgo: 30 * 60, fromAddr: `Edoardo <${STUDIO}>`, toAddrs: "Chiara Conti <chiara@aurora.example.test>", subject: "Approvazione palette e tipografia mobile",
+      textBody: "Ciao Chiara,\nin allegato l'anteprima con i nuovi colori.\nEdoardo",
+    }],
+  },
+  polito: {
+    address: "edoardo@polito.example.test",
+    inbox: [{
+      minutesAgo: 3 * 24 * 60, isRead: true, fromAddr: "Segreteria Didattica <segreteria@polito.example.test>", subject: "Appelli della sessione invernale",
+      textBody: "Gentile studente,\n\ngli appelli della sessione invernale sono online. Le iscrizioni chiudono il 10 gennaio.\n\nSegreteria Didattica",
+    }],
+    sent: [],
+  },
+} satisfies Parameters<typeof fixtureMailboxes>[0];
 
 async function main() {
   const port = Number(process.env.TORO_FIXTURE_PORT ?? 3457);
@@ -120,6 +200,13 @@ async function main() {
     name: "fixture-ai",
     healthCheck: async () => ({ ok: true, details: "Mock AI provider ready" }),
     completeStructured: async (params: StructuredCompletionParams) => {
+      if (params.schemaName === "attention_reply_draft" && params.untrusted) {
+        await new Promise((r) => setTimeout(r, 2500)); // long enough to see the app wait
+        return {
+          reply: "Ciao Chiara,\n\ngrazie, ottima notizia! Confermo la consegna per venerdì 15 gennaio. Guardo la demo in giornata e ti scrivo se trovo qualcosa.\n\nEdoardo",
+          context: "Chiara Conti segue il progetto mobile per Aurora. Ha approvato palette e tipografia e aspetta la conferma della consegna per venerdì 15 gennaio.",
+        } as never;
+      }
       if (params.schemaName === "attention_reply_draft" || params.schemaName === "chat_reply") {
         return {
           reply: "Ciao! Ho verificato adesso — il fix sul redirect iOS è pronto, puoi riprovare tra due minuti.",
@@ -185,7 +272,7 @@ async function main() {
   const conversationService = new ConversationService(database);
   const memoryService = new MemoryService(database);
   const approvalService = new ApprovalService(database);
-  const emailService = new EmailService(database, approvalService, logger);
+  const emailService = new EmailService(database, approvalService, logger, fixtureMailboxes(FIXTURE_MAIL));
   const codexService = new CodexService(database, conversationService, config, logger, jobTracker);
   const attachmentService = new AttachmentService(attachmentsDir);
   const attentionService = new AttentionService(config, database, conversationService, aiProvider, logger);
@@ -574,67 +661,19 @@ async function main() {
     attentionService.snooze(commAlertId, new Date(Date.now() + 5 * 3600_000).toISOString());
   }
 
-  // Email account, cached emails, and an email approval proposal with attachment!
-  emailService.addAccount({
-    slug: "studio",
-    emailAddress: "edoardo@studio.example.test",
-    displayName: "Edoardo Studio",
-    imapHost: "imap.example.test",
-    smtpHost: "smtp.example.test",
-    username: "edoardo",
-    password: "fixture-password",
-  });
-  const acc = emailService.listAccounts()[0];
-  database.db.insert(emailCache).values([
-    {
-      id: newId("eml"),
-      accountId: acc.id,
-      mailbox: "INBOX",
-      uid: 101,
-      messageId: "<msg-101@example.test>",
-      fromAddr: "amministrazione@fornitore.test",
-      toAddrs: "edoardo@studio.example.test",
-      subject: "Fattura #2026-418 — Rinnovo infrastruttura cloud",
-      snippet: "In allegato la fattura mensile relativa ai nodi EU-Central.",
-      textBody: "Buongiorno Edoardo,\n\nin allegato trova la fattura #2026-418 per il mese corrente.\nScadenza prevista: 30 dicembre.\n\nCordiali saluti,\nAmministrazione",
-      sentAt: new Date(Date.now() - 55 * 60_000).toISOString(),
-      isRead: false,
-      isFlagged: true,
-      fetchedAt: nowIso(),
-    },
-    {
-      id: newId("eml"),
-      accountId: acc.id,
-      mailbox: "INBOX",
-      uid: 102,
-      messageId: "<msg-102@example.test>",
-      fromAddr: "chiara@aurora.example.test",
-      toAddrs: "edoardo@studio.example.test",
-      subject: "Approvazione palette e tipografia mobile",
-      snippet: "La combinazione Bosco, Carta e Ottone su AMOLED è splendida!",
-      textBody: "Ciao Edoardo,\n\nabbiamo visto l'anteprima con Bosco, Carta, Salvia e Ottone insieme a Manrope + Instrument Sans + DM Mono. Approvato al 100%!\n\nA presto,\nChiara",
-      sentAt: new Date(Date.now() - 4 * 3600_000).toISOString(),
-      isRead: false,
-      isFlagged: false,
-      fetchedAt: nowIso(),
-    },
-    {
-      id: newId("eml"),
-      accountId: acc.id,
-      mailbox: "INBOX",
-      uid: 103,
-      messageId: "<msg-103@example.test>",
-      fromAddr: "noreply@github.example.test",
-      toAddrs: "edoardo@studio.example.test",
-      subject: "[toro-core] Release v2.4 checklist ready",
-      snippet: "All 36 backend test suites passed on main.",
-      textBody: "Build #412 succeeded on branch main.\nAll 36 test files passed.",
-      sentAt: new Date(Date.now() - 26 * 3600_000).toISOString(),
-      isRead: true,
-      isFlagged: false,
-      fetchedAt: nowIso(),
-    },
-  ]).run();
+  // Two email accounts with their mailboxes, and an email approval proposal with attachment!
+  for (const [slug, { address }] of Object.entries(FIXTURE_MAIL)) {
+    emailService.addAccount({
+      slug,
+      emailAddress: address,
+      displayName: "Edoardo",
+      imapHost: "imap.example.test",
+      smtpHost: "smtp.example.test",
+      username: "edoardo",
+      password: "fixture-password",
+    });
+    for (const mailbox of ["INBOX", "Sent"]) await emailService.syncAccount(slug, { mailbox });
+  }
 
   emailService.proposeSendEmail({
     accountSlug: "studio",

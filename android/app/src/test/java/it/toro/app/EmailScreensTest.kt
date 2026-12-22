@@ -14,6 +14,7 @@ import it.toro.app.feature.email.initials
 import it.toro.app.feature.email.shortLink
 import it.toro.app.feature.email.who
 import it.toro.app.feature.email.withRead
+import it.toro.app.feature.today.isLongMessage
 import java.time.LocalDate
 import java.time.ZoneId
 import org.json.JSONArray
@@ -87,6 +88,13 @@ class EmailScreensTest {
             text.getLinkAnnotations(0, text.length).map { (it.item as LinkAnnotation.Url).url },
         )
         assertEquals("Niente link", emailText("Niente link", Color.Black).text)
+    }
+
+    @Test
+    fun foldsOnlyLongMessagesAboveADraft() {
+        assertFalse(isLongMessage("Ehi! Sei libero per pranzo giovedì verso l'una?"))
+        assertTrue(isLongMessage("Re: Offerta\n\nCiao,\n\nconfermi?\n\nA presto,\nChiara"))
+        assertTrue(isLongMessage("parola ".repeat(60)))
     }
 
     @Test

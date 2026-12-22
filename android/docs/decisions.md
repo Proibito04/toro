@@ -23,11 +23,28 @@ Prima di ogni invio mostra `recipient`, `channel`, il testo integrale, tutti i n
 
 Una bozza che risponde a un avviso compare nell’avviso come `draftActionId` e resta anche nell’elenco delle decisioni. Mostrala una volta sola, dall’avviso.
 
+Se `originalMessage` è lungo, come in molte email, ripiegalo sulle prime righe con un comando per leggerlo tutto: il testo da inviare deve essere visibile insieme al pulsante che lo invia.
+
 ## Chiedi a ChatGPT
 
 `POST /api/mobile/chatgpt-requests` con `{"kind":"alert|decision|email","id":"…"}` restituisce `id`, `url`, `prompt` ed `expiresAt`. L’app copia `prompt` negli appunti come riserva e apre `url`, solo se inizia con `https://chatgpt.com/`. Il testo contiene solo l’identificativo della richiesta, valido 24 ore: ChatGPT legge il messaggio via MCP.
 
 La risposta concordata in ChatGPT torna come bozza `pending`, nuova o con una nuova `version` se ne esisteva già una. L’invio richiede sempre la conferma nell’app o su Telegram. Prima di creare la richiesta da una bozza modificata, salva la modifica con PATCH.
+
+## Lettura delle email e bozza di risposta
+
+| Operazione | Richiesta | Risultato |
+| --- | --- | --- |
+| Elenco | `GET /api/mobile/emails?account=&unread=true&q=&limit=` | `messages` senza il testo, `unread` e `hasMore`. Senza `q` solo la posta in arrivo, con `q` tutte le cartelle |
+| Lettura | `GET /api/mobile/emails/:id` | `body` pulito, `quoted` con i messaggi precedenti, `context` e `history` del mittente, `canReply`, `answeredAt`, `draftActionId` |
+| Letta o non letta | `POST /api/mobile/emails/:id/read` con `{"read":true}` o `{"read":false}` | `isRead` e `synced` |
+| Bozza | `POST /api/mobile/emails/:id/draft` con `{}` per la bozza AI o `{"text":"…"}` per il testo scritto da lui | `actionId` di una proposta `send_email` |
+
+La sola lettura non cambia nulla: è l’app a segnalare l’apertura con `/read`. `synced: false` indica che la casella non ha risposto. L’email resta letta in Toro, che riprova alla sincronizzazione successiva: non mostrare un errore.
+
+La bozza segue le stesse regole di ogni proposta: si rivede, si modifica e si conferma con la sua `version`. Per ogni email ce n’è una sola in attesa, chiunque l’abbia preparata. Una seconda richiesta AI restituisce la stessa, mentre un testo nuovo riceve 409: apri quella esistente. Riceve 409 anche la risposta a un indirizzo che non legge le risposte, a un mittente escluso o a un’email scritta da lui. Quando risponde da un’altra app la bozza viene ritirata con `answered_in_chat`, anche per gli account che Toro non ascolta.
+
+Mostra i link con il sito che aprono davvero, mai solo con il testo scelto dal mittente.
 
 ## Ascolto delle email
 
@@ -58,5 +75,5 @@ Per interrompere un lavoro invia `{"turnId":"…"}` usando l’identificativo co
 Dalla radice del repository esegui il seguente comando. I test Codex usano un socket Unix simulato in una cartella temporanea.
 
 ```sh
-npm test -- tests/decisions.test.ts tests/alerts-board.test.ts tests/telegram-topics.test.ts tests/codex-handoff.test.ts tests/codex-app-server.test.ts --maxWorkers=2 --minWorkers=1
+npm test -- tests/decisions.test.ts tests/email-reader.test.ts tests/alerts-board.test.ts tests/telegram-topics.test.ts tests/codex-handoff.test.ts tests/codex-app-server.test.ts --maxWorkers=2 --minWorkers=1
 ```

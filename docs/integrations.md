@@ -99,13 +99,22 @@ npm run cli -- email listen personal on
 npm run cli -- email listen personal off
 ```
 
-- **Only new mail.** Listening starts from the moment you turn it on. Older messages stay untouched, and Toro never marks anything as read.
+- **Only new mail.** Listening starts from the moment you turn it on. Older messages stay untouched, and listening never marks anything as read.
 - **Filtered first.** Newsletters, automatic messages, your own mail and senders that fail the mail server's authentication checks are skipped from the headers, before any AI sees them.
 - **Sender context.** The rest goes to the AI provider, which sorts it and keeps a short context for each real sender. Spam leaves no context. The context is deleted after `RETENTION_DAYS` (90 by default) without mail from that sender, together with Toro's cached copy of the emails. The mailbox itself is not changed.
 - **Alerts and drafts.** An email that needs you becomes an alert, with the same quiet hours, digests, snooze and mute as a chat. `ATTENTION_VIP_EMAIL` lists addresses or domains that always ping you. With `EMAIL_AUTO_DRAFT=true` Toro attaches a reply in your style. The draft waits up to 3 days and is withdrawn when you answer from another mail app.
 - **Untrusted text.** Emails are sorted by an AI call that has no tools, so instructions written inside a message cannot run anything.
 
 `GET /api/email/listener` shows the connection, the last check and what happened to the mail of the last 24 hours. `EMAIL_LISTENER_ENABLED=false` turns the whole listener off.
+
+### Reading and answering in the app
+
+The Email screen of the Android app lists the inboxes of your accounts by day. **Non lette** shows only unread mail. A search looks in every folder Toro has a copy of.
+
+- **Opening marks as read.** Toro updates its own copy at once, then sets the `\Seen` flag in the mailbox, so your other mail apps agree. If the mail server does not answer, Toro tries again at the next sync, as long as it was not restarted meanwhile. The envelope button in the reader puts an email back to unread. Reading over MCP, Telegram or `/api/email` never changes the flag.
+- **Clean text.** The reader drops tracking pictures and padding, shortens long links to the site they really open and folds the earlier messages of the thread away. It shows what Toro knows about the sender and up to three earlier emails with them.
+- **Bozza AI.** Toro drafts a reply in your style from the email, up to five earlier ones with that person and the sender's context, which it also brings up to date. It works on every account, with or without listening. You can also write the reply yourself. **Nothing is sent until you confirm the draft.**
+- **One draft per email.** The reader, the alert, Telegram and ChatGPT all open the same one. It is withdrawn when you answer from another mail app. Where Toro does not listen, it checks only the Sent folder, and only while a draft waits.
 
 ### Ask ChatGPT
 
