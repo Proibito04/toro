@@ -26,6 +26,7 @@ import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { NoteService } from "../services/note.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import type { T3Service } from "../services/t3/t3.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
@@ -37,6 +38,7 @@ import { withoutMediaKeys } from "../services/whatsapp-media.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
 import { registerEmailPasswordRoutes } from "./email-password.routes.js";
 import { registerNoteRoutes } from "./notes.routes.js";
+import { registerT3Routes } from "./t3.routes.js";
 import { registerDecisionRoutes } from "./decisions.routes.js";
 import { registerMobileRoutes } from "./mobile.routes.js";
 import type { Logger } from "../utils/logger.js";
@@ -68,6 +70,8 @@ export interface ApiServerDeps {
   noteService?: NoteService;
   notebooks?: NotebookCatalog;
   messageHumanizer?: MessageHumanizerService;
+  /** Absent = no /api/t3 routes */
+  t3Service?: T3Service;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -100,7 +104,8 @@ function extractRequestApiKey(req: FastifyRequest): string | null {
 }
 
 export function createApiServer(deps: ApiServerDeps): FastifyInstance {
-  const app = Fastify({ logger: false });
+  // T3 thread ids can pass Fastify's default of 100 characters
+  const app = Fastify({ logger: false, routerOptions: { maxParamLength: 500 } });
 
   // Register OAuth 2.1 Authorization Server endpoints & discovery metadata
   if (deps.oauthService && deps.oauthService.isEnabled()) {
@@ -883,6 +888,9 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   app.post<{ Params: { id: string } }>("/api/codex/sessions/:id/cancel", async (req) => ({
     cancelled: await deps.codexService.cancelSession(req.params.id),
   }));
+
+  // ---- T3 Code ----
+  if (deps.t3Service) registerT3Routes(app, deps.t3Service);
 
   // ---- Pending Actions / Permissions ----
   app.get("/api/actions/pending", async () => deps.approvalService.listPendingActions());

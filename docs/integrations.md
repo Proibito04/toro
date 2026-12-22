@@ -2,7 +2,7 @@
 
 Start with the [local API](../README.md#quick-start). Run all commands from the repository root and restart Toro after changing [`.env`](../.env.example). The CLI, server and stdio process all resolve relative paths from their working directory.
 
-[Messaging](#messaging) · [Projects](#projects-and-codex) · [Email](#email) · [Writing style](#writing-style) · [CalDAV and CardDAV](#calendars-and-contacts) · [Garmin](#garmin-connect) · [MCP](#mcp-clients-and-servers)
+[Messaging](#messaging) · [Projects](#projects-and-codex) · [T3 Code](#t3-code) · [Email](#email) · [Writing style](#writing-style) · [CalDAV and CardDAV](#calendars-and-contacts) · [Garmin](#garmin-connect) · [MCP](#mcp-clients-and-servers)
 
 ## Messaging
 
@@ -37,7 +37,7 @@ When Telegram topics are available, `/topics` shows the general chat, reminders,
 
 ### Service status
 
-`/status` in the Telegram bot tries every service and lists what needs attention first: the Codex login, your Telegram and WhatsApp sessions, each email account (reading and sending), CalDAV and CardDAV, Garmin, the public address and the MCP servers. It logs in to each mail server but sends nothing.
+`/status` in the Telegram bot tries every service and lists what needs attention first: the Codex login, T3 Code, your Telegram and WhatsApp sessions, each email account (reading and sending), CalDAV and CardDAV, Garmin, the public address and the MCP servers. It logs in to each mail server but sends nothing.
 
 ## Projects and Codex
 
@@ -67,6 +67,35 @@ Project discovery searches `~/projects` by default. Set `TORO_PROJECTS_DIRS` to 
 Run Toro and the Codex host under the same OS user with the same `CODEX_HOME` and project paths. Toro checks `$CODEX_HOME/app-server-control/app-server-control.sock`, defaulting to `~/.codex` for the home directory. Override `CODEX_APP_SERVER_SOCKET` with an absolute socket path or set it to `off`.
 
 When the daemon is unavailable, new jobs can use `codex exec`. Shared sessions require the daemon to continue. With the daemon running, use `npm run cli -- codex share <session-id>` to create an interactive fork of a saved inactive worker. Omit the ID to process all eligible workers. Existing prompts are kept without rerunning them.
+
+## T3 Code
+
+[T3 Code](https://github.com/pingdotgg/t3code) runs coding agents and has its own desktop app. Toro connects to the same T3 server, so a thread you start in the app appears in Toro. T3 is the only place that stores threads, messages and their status. Toro reads them live and keeps no copy.
+
+For now Toro only reads threads and adds projects. New coding work from Toro still runs in Codex, as described above.
+
+On the machine that runs both Toro and T3, sign in as the OS user that runs them.
+
+```sh
+npm run cli -- t3 connect
+npm run cli -- t3 projects
+npm run cli -- t3 link toro
+npm run cli -- t3 threads
+```
+
+- **Sign-in.** `t3 connect` asks the local `t3` command for a one-time pairing code (set `T3_BIN` if it is not on the `PATH`), or takes one with `--code`. The sign-in is stored in `~/.config/toro/t3/session.json`, readable only by that user. It has T3's **Full access** level, the only one that can add projects. That level can also change T3 settings and use source control, so protect the file like a password. T3 ends it after 30 days. `/status` asks you to renew it from five days before, and running `t3 connect` again renews it. `t3 disconnect` ends it in T3 too.
+- **Projects.** Toro and T3 projects are the same project when they use the same folder. `t3 link <slug>` adds a Toro project's folder to T3. It starts no agent and changes no files.
+- **Address.** `T3_URL` defaults to `http://127.0.0.1:3773`. Another machine needs `https://`, because the sign-in is sent with every request. Set `off` to remove the T3 tools and routes.
+
+| MCP tool | REST route |
+| --- | --- |
+| `list_t3_projects` | `GET /api/t3/projects` |
+| `link_t3_project` | `POST /api/t3/projects/:slug/link` |
+| `list_t3_threads` | `GET /api/t3/threads?projectSlug=&status=running,waiting&title=&limit=&cursor=` |
+| `get_t3_thread` | `GET /api/t3/threads/:id?limit=&before=` |
+| | `GET /api/t3/status` |
+
+Encode the thread ID in the URL, because T3 IDs can contain `:`. In project mode, the Telegram assistant sees only the active project's threads.
 
 ## Email
 

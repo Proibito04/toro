@@ -74,7 +74,7 @@ describe("service status", () => {
     });
     const { html } = buildServiceStatusView(await status.check(), { timeZone: "Europe/Rome" });
     expect(html).toContain("&lt;401&gt;");
-    expect(html).toContain("Not in use: Telegram chats, Garmin");
+    expect(html).toContain("Not in use: T3 Code, Telegram chats, Garmin");
   });
 
   it("says so when everything works, and shares one check between taps", async () => {

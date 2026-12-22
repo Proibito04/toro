@@ -85,6 +85,7 @@ Enable only the integrations you want. Restart the server after changing `.env`.
 
 - [Telegram and WhatsApp](docs/integrations.md#messaging) can flag direct questions, group mentions and VIP messages. The private control bot and your personal Telegram session have separate logins.
 - [Projects and Codex](docs/integrations.md#projects-and-codex) link chats to local repositories and let you continue coding sessions from Telegram.
+- [T3 Code](docs/integrations.md#t3-code) shows the coding threads of your T3 server, including those started in its desktop app.
 - [Email](docs/integrations.md#email) supports multiple IMAP and SMTP accounts, searchable messages and drafts with attachments. Toro can [listen to new mail](docs/integrations.md#listening-to-new-mail) on the accounts you choose, flag what matters and prepare replies.
 - [Ask ChatGPT](docs/integrations.md#ask-chatgpt) opens a ready ChatGPT chat from an alert, a draft or an email, and brings the reply back as a draft to approve.
 - [Calendars and contacts](docs/integrations.md#calendars-and-contacts) sync tasks and notes through CalDAV and match senders to CardDAV contacts.

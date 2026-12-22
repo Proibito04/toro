@@ -8,7 +8,7 @@ export type McpExtraContent =
 
 export interface ToolDefinition {
   name: string;
-  category: "conversations" | "second_brain" | "notes" | "email" | "codex" | "calendar" | "contacts" | "garmin";
+  category: "conversations" | "second_brain" | "notes" | "email" | "codex" | "t3" | "calendar" | "contacts" | "garmin";
   kind: "read" | "safe_write" | "permission_required" | "async_task";
   description: string;
   shape: ZodRawShape;

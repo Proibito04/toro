@@ -7,6 +7,7 @@ import type { CalendarService } from "./calendar.service.js";
 import type { ContactService } from "./contact.service.js";
 import type { EmailService } from "./email.service.js";
 import type { GarminService } from "./garmin/garmin.service.js";
+import type { T3Service } from "./t3/t3.service.js";
 import type { TelegramUserService } from "./telegram-user.service.js";
 import type { WhatsAppService } from "./whatsapp.service.js";
 
@@ -30,11 +31,14 @@ export interface ServiceStatusDeps {
   contactService?: ContactService;
   garminService?: GarminService;
   mcpHub?: McpHubService;
+  t3Service?: T3Service;
   /** Replaced in tests */
   codexLoggedIn?: () => Promise<boolean>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
+
+const T3_RENEW_DAYS = 5;
 
 type Result = Pick<ServiceCheck, "state" | "detail" | "passwordAccountId">;
 
@@ -60,6 +64,7 @@ export class ServiceStatusService {
     const { config, calendarService, contactService, garminService, mcpHub } = this.deps;
     const checks = [
       this.run("AI (Codex)", "core", () => this.checkCodex()),
+      this.run("T3 Code", "core", () => this.checkT3()),
       this.run("Telegram chats", "core", async () => {
         if (!this.deps.telegramUserService.getSessionString()) return off();
         return (await this.deps.telegramUserService.checkConnection())
@@ -120,6 +125,17 @@ export class ServiceStatusService {
     const loggedIn = this.deps.codexLoggedIn ?? (() =>
       promisify(execFile)(this.deps.config.CODEX_BIN, ["login", "status"], { timeout: 10_000 }).then(() => true, () => false));
     return (await loggedIn()) ? ok("Logged in") : down("Not logged in. On the server run: codex login");
+  }
+
+  private async checkT3(): Promise<Result> {
+    const status = await this.deps.t3Service?.status();
+    if (!status) return off();
+    const daysLeft = Math.floor((Date.parse(status.expiresAt!) - Date.now()) / 86_400_000);
+    // T3 cannot renew a sign-in by itself: it ends after 30 days
+    if (daysLeft < T3_RENEW_DAYS) {
+      return down(`Sign-in ends in ${daysLeft} day${daysLeft === 1 ? "" : "s"}. Renew it: npm run cli -- t3 connect`);
+    }
+    return ok(`${status.version}, ${status.projectCount} project${status.projectCount === 1 ? "" : "s"}, signed in for ${daysLeft} days`);
   }
 
   private async checkEmail(slug: string, accountId: string): Promise<Result> {

@@ -1,10 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
-import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync,
-} from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { EmailAccountRow } from "../db/schema.js";
+import { readPrivateFile, writePrivateFile } from "../utils/private-file.js";
 
 /** Only this marker is stored in email_accounts for a file-backed login. */
 export const EMAIL_SECRET_FILE = "toro:email-secret:v1";
@@ -28,19 +26,9 @@ export function emailPassword(account: EmailAccountRow): string {
   if (account.password !== EMAIL_SECRET_FILE) return account.password;
   const file = emailSecretPath(account);
   try {
-    const dir = lstatSync(dirname(file));
-    const uid = process.getuid?.();
-    if (!dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077)) throw new Error();
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o077)) throw new Error();
-      const password = readFileSync(fd, "utf8");
-      if (!password || /[\r\n\0]/.test(password)) throw new Error();
-      return password;
-    } finally {
-      closeSync(fd);
-    }
+    const password = readPrivateFile(file);
+    if (!password || /[\r\n\0]/.test(password)) throw new Error();
+    return password;
   } catch {
     throw new Error("External email credential missing or unsafe");
   }
@@ -48,14 +36,6 @@ export function emailPassword(account: EmailAccountRow): string {
 
 /** Replaces the password of a file-backed account in one step: readers see the old one or the new one. */
 export function writeEmailSecret(account: EmailAccountRow, password: string): void {
-  const file = emailSecretPath(account);
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${randomUUID()}`;
-  try {
-    writeFileSync(temp, password, { mode: 0o600, flag: "wx" });
-    renameSync(temp, file);
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  writePrivateFile(emailSecretPath(account), password);
   if (emailPassword(account) !== password) throw new Error("External email credential could not be saved");
 }
