@@ -559,3 +559,9 @@ export type TelegramTopicRow = typeof telegramTopics.$inferSelect;
 export type StyleProfileRow = typeof styleProfiles.$inferSelect;
 export type StyleExampleRow = typeof styleExamples.$inferSelect;
 export type StyleCorrectionRow = typeof styleCorrections.$inferSelect;
+
+export const t3Threads = sqliteTable("t3_threads", {
+  threadId: text("thread_id").primaryKey(),
+  origin: text("origin").notNull(),
+  lastReportedRunId: text("last_reported_run_id"),
+});

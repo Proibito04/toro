@@ -80,7 +80,7 @@ export class T3Client {
   }
 
   async pollEvents(name: T3EventName, cursor: string | null): Promise<T3EventPage> {
-    throw new Error("not implemented");
+    return (await this.request("events/poll", { name, arguments: {}, cursor }, name)) as unknown as T3EventPage;
   }
 
   private async request(method: string, params: Json, target: string): Promise<Json> {
