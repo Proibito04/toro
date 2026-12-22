@@ -100,27 +100,67 @@ export class T3Service {
   onThreadStarted?: (threadId: string, origin: string) => void;
 
   async startThread(input: T3StartInput): Promise<T3Run> {
-    throw new Error("not implemented");
+    const { projectSlug, worktree, title, message, clientRequestId, origin } = input;
+    const instanceId = input.providerInstanceId?.trim();
+    const model = input.model?.trim();
+    if (!clientRequestId.trim() || clientRequestId.trim().length > 256) {
+      throw invalid("clientRequestId must contain 1 to 256 characters");
+    }
+    if (!title.trim() || !message.trim()) throw invalid("Title and message are required");
+    if (input.model !== undefined || input.providerInstanceId !== undefined) {
+      if (!instanceId || !model) throw invalid("Provide providerInstanceId and model together");
+    }
+    if (worktree && (!projectSlug || !worktree.baseRef.trim())) throw invalid("A worktree requires a project and baseRef");
+
+    const target = projectSlug === undefined
+      ? { scratch: true }
+      : {
+          projectId: (await this.linkProject(projectSlug)).t3ProjectId,
+          workspaceStrategy: worktree ? { ...worktree, type: "worktree" } : { type: "root" },
+        };
+    const run = await this.callRun("t3_thread_launch", {
+      ...target,
+      title: title.trim(),
+      message,
+      clientRequestId: clientRequestId.trim(),
+      // External MCP clients cannot approve permission prompts.
+      runtimeMode: "full-access",
+      ...(model ? { modelSelection: { instanceId, model } } : {}),
+    });
+    this.onThreadStarted?.(run.threadId, origin);
+    return run;
   }
 
   async sendMessage(threadId: string, message: string, clientRequestId?: string): Promise<T3Run> {
-    throw new Error("not implemented");
+    return this.callRun("t3_thread_send", {
+      threadId, message, ...(clientRequestId === undefined ? {} : { clientRequestId }),
+    });
   }
 
   async stopThread(threadId: string): Promise<T3Run> {
-    throw new Error("not implemented");
+    return this.callRun("t3_thread_interrupt", { threadId, stop: true });
   }
 
   async listQuestions(threadId: string): Promise<T3QuestionRequest[]> {
-    throw new Error("not implemented");
+    const { requestIds } = await this.client.callTool<{ requestIds: string[] }>("t3_pending_request", {
+      threadId, action: "list",
+    });
+    return Promise.all(requestIds.map((requestId) =>
+      this.client.callTool<T3QuestionRequest>("t3_pending_request", { threadId, requestId, action: "read" })
+    ));
   }
 
   async answerQuestion(threadId: string, requestId: string, answers: Record<string, unknown>): Promise<unknown> {
-    throw new Error("not implemented");
+    return this.client.callTool("t3_pending_request", { threadId, requestId, action: "respond", answers });
   }
 
   async listModels(search?: string): Promise<unknown> {
-    throw new Error("not implemented");
+    return this.client.callTool("orchestrator_capabilities", search?.trim() ? { search: search.trim() } : {});
+  }
+
+  private async callRun(tool: string, args: Record<string, unknown>): Promise<T3Run> {
+    const { threadId, link, runId, status } = await this.client.callTool<T3Run>(tool, args);
+    return { threadId, ...(link === undefined ? {} : { link }), runId, status };
   }
 
   /** Tries T3 for real. Null = Toro never signed in, so T3 is not in use. */
@@ -252,6 +292,10 @@ export class T3Service {
     }
     return all;
   }
+}
+
+function invalid(message: string) {
+  return Object.assign(new Error(message), { statusCode: 400 });
 }
 
 function sameFolder(a: string, b: string): boolean {
