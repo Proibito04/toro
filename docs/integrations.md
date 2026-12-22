@@ -76,6 +76,8 @@ Toro launches T3 threads with **full access**. Use direct launch only for work t
 
 Launch and send return immediately with run information. Use the thread link and read the thread again for progress. Codex remains available separately.
 
+Toro logs input requests and completed runs for threads it started. It checks T3 directly on startup and waits for delegated work to settle before reporting completion. The `t3_threads` table holds only the thread ID, origin and last reported run ID. An unanswered question may appear in the logs again after a restart. Launching in a Toro project automatically links its folder to T3 if needed.
+
 On the machine that runs both Toro and T3, sign in as the OS user that runs them.
 
 ```sh
