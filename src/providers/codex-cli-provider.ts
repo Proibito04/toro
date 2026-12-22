@@ -10,15 +10,22 @@ import type { AiProvider, StructuredCompletionParams } from "./ai-provider.js";
 
 const execFileAsync = promisify(execFile);
 
-/** Everything that lets the model act: turned off when it reads text written by strangers. */
-const TOOL_FEATURES = [
-  "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use",
-  "in_app_browser", "multi_agent", "hooks", "image_generation", "view_image",
+/**
+ * Always off: a completion only returns JSON, Toro does the acting. With `apps` on, Codex reaches the
+ * ChatGPT connectors (Toro's own MCP server among them) and does the job itself inside the call,
+ * skipping approvals and running into the timeout.
+ */
+const ACTING_FEATURES = [
+  "apps", "plugins", "browser_use", "browser_use_external", "computer_use", "in_app_browser", "multi_agent",
+  "hooks", "image_generation", "goals", "sleep_tool",
 ];
+
+/** Also off when the model reads text written by strangers. Project mode needs them to read the code. */
+const LOCAL_FEATURES = ["shell_tool", "unified_exec", "view_image"];
 
 export class CodexCliProvider implements AiProvider {
   readonly name = "codex-cli-subscription";
-  private toollessArgs: Promise<string[]> | null = null;
+  private knownFeatures: Promise<Set<string>> | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -79,7 +86,7 @@ export class CodexCliProvider implements AiProvider {
       if (this.config.CODEX_BRAIN_REASONING_EFFORT) {
         args.push("-c", `model_reasoning_effort=${this.config.CODEX_BRAIN_REASONING_EFFORT}`);
       }
-      if (params.untrusted) args.push(...(await this.withoutTools()));
+      args.push(...(await this.toolLimits(params.untrusted ?? false)));
       args.push("-");
 
       const combinedPrompt = [
@@ -143,26 +150,31 @@ export class CodexCliProvider implements AiProvider {
   }
 
   /**
-   * Flags that leave Codex with no tools. It refuses flags it does not know, so only features this
-   * version has are listed. Fails closed: without a way to turn the shell off, nothing runs.
+   * Flags that keep Codex from acting on its own. It refuses flags it does not know, so only features
+   * this version has are listed. Fails closed: untrusted text never runs with a shell.
    */
-  private withoutTools(): Promise<string[]> {
-    this.toollessArgs ??= execFileAsync(this.config.CODEX_BIN, ["features", "list"], { timeout: 15_000 })
-      .then(({ stdout }) => {
-        const known = new Set(stdout.split("\n").map((line) => line.trim().split(/\s+/)[0]));
-        if (!known.has("shell_tool")) throw new Error("shell_tool is not a known feature");
-        return [
-          "--ignore-user-config",
-          ...TOOL_FEATURES.filter((name) => known.has(name)).flatMap((name) => ["--disable", name]),
-        ];
-      })
+  private async toolLimits(untrusted: boolean): Promise<string[]> {
+    const known = await this.listFeatures();
+    if (untrusted && !known.has("shell_tool")) {
+      throw new Error("This Codex version cannot run without tools, so it does not read emails (update it).");
+    }
+    const off = untrusted ? [...ACTING_FEATURES, ...LOCAL_FEATURES] : ACTING_FEATURES;
+    return [
+      ...(untrusted ? ["--ignore-user-config"] : []),
+      "-c",
+      "agents.enabled=false",
+      ...off.filter((name) => known.has(name)).flatMap((name) => ["--disable", name]),
+    ];
+  }
+
+  private listFeatures(): Promise<Set<string>> {
+    this.knownFeatures ??= execFileAsync(this.config.CODEX_BIN, ["features", "list"], { timeout: 15_000 })
+      .then(({ stdout }) => new Set(stdout.split("\n").map((line) => line.trim().split(/\s+/)[0]).filter(Boolean)))
       .catch((err) => {
-        this.toollessArgs = null;
-        throw new Error(
-          `This Codex version cannot run without tools, so it does not read emails (update it): ${err instanceof Error ? err.message : String(err)}`
-        );
+        this.knownFeatures = null;
+        throw new Error(`Could not list the Codex features: ${err instanceof Error ? err.message : String(err)}`);
       });
-    return this.toollessArgs;
+    return this.knownFeatures;
   }
 
   private spawnCodex(

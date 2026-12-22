@@ -38,6 +38,10 @@ export interface BrainProjectMode {
   buildContext: (args: { conversationId: string; query: string }) => Promise<string>;
 }
 
+/** The tools exist only as text in the prompt: Toro runs them after the step returns. */
+const TOOL_CALLING_NOTE =
+  "You cannot run these yourself: list them in `tool_calls` and return right away. Toro runs them and calls you again with the results.";
+
 /** How the brain should format `reply`: it is sent to Telegram as a rich message (GitHub-flavoured Markdown). */
 const REPLY_FORMATTING_RULES = [
   "=== REPLY FORMATTING (Telegram rich message) ===",
@@ -466,6 +470,7 @@ export class BrainService {
       REPLY_FORMATTING_RULES,
       "",
       "=== AVAILABLE TOOLS ===",
+      TOOL_CALLING_NOTE,
       this.toolRegistry.renderToolCatalogForPrompt({ projectMode: true }),
     ].join("\n");
   }
@@ -521,6 +526,7 @@ export class BrainService {
       REPLY_FORMATTING_RULES,
       "",
       "=== AVAILABLE TOOLS ===",
+      TOOL_CALLING_NOTE,
       this.toolRegistry.renderToolCatalogForPrompt(),
     ].join("\n");
   }

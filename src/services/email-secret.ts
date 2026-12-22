@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { EmailAccountRow } from "../db/schema.js";
@@ -42,4 +44,18 @@ export function emailPassword(account: EmailAccountRow): string {
   } catch {
     throw new Error("External email credential missing or unsafe");
   }
+}
+
+/** Replaces the password of a file-backed account in one step: readers see the old one or the new one. */
+export function writeEmailSecret(account: EmailAccountRow, password: string): void {
+  const file = emailSecretPath(account);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}`;
+  try {
+    writeFileSync(temp, password, { mode: 0o600, flag: "wx" });
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  if (emailPassword(account) !== password) throw new Error("External email credential could not be saved");
 }

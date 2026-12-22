@@ -17,6 +17,7 @@ import type { ConversationService, ConversationSource } from "../services/conver
 import type { EmailService } from "../services/email.service.js";
 import type { ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { EmailListenerService } from "../services/email-listener.service.js";
+import type { EmailPasswordLinks } from "../services/email-password-links.js";
 import { TRACKED_SOURCES } from "../services/link.service.js";
 import { EMAIL_BODY_LIMIT, emailAttachmentsSchema } from "../services/email-attachments.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
@@ -34,6 +35,7 @@ import type { JobTrackerService } from "../services/job-tracker.service.js";
 import { createToroMcpServer } from "../mcp/server.js";
 import { withoutMediaKeys } from "../services/whatsapp-media.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
+import { registerEmailPasswordRoutes } from "./email-password.routes.js";
 import { registerNoteRoutes } from "./notes.routes.js";
 import { registerDecisionRoutes } from "./decisions.routes.js";
 import { registerMobileRoutes } from "./mobile.routes.js";
@@ -49,6 +51,8 @@ export interface ApiServerDeps {
   emailService: EmailService;
   /** Daemon only: reads new mail of the accounts turned on */
   emailListener?: EmailListenerService;
+  /** Absent = no page to set an email password */
+  emailPasswordLinks?: EmailPasswordLinks;
   chatgptRequests?: ChatgptRequestService;
   codexService: CodexService;
   brainService: BrainService;
@@ -103,6 +107,8 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     registerOAuthRoutes(app, deps.oauthService, deps.config);
   }
 
+  if (deps.emailPasswordLinks) registerEmailPasswordRoutes(app, deps.emailPasswordLinks);
+
   // CORS headers + Bearer auth: the static TORO_API_KEY everywhere, OAuth 2.1 access tokens on /mcp only
   app.addHook("onRequest", async (req, reply) => {
     reply.header("Access-Control-Allow-Origin", "*");
@@ -127,6 +133,8 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       pathOnly === "/health" ||
       pathOnly === "/openapi.json" ||
       pathOnly.startsWith("/.well-known/") ||
+      // Its one-time link is the authorization
+      pathOnly.startsWith("/email-password/") ||
       pathOnly.startsWith("/oauth/");
 
     if (isPublic) return;

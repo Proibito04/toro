@@ -125,6 +125,11 @@ export class TelegramUserService {
     return this.connected && this.client !== null;
   }
 
+  /** Asks Telegram itself: `isConnected` stays true after the session is revoked. */
+  async checkConnection(): Promise<boolean> {
+    return this.client !== null && this.connected && (await this.client.isUserAuthorized());
+  }
+
   getSessionString(): string | null {
     return (
       this.config.TELEGRAM_SESSION_STRING ||

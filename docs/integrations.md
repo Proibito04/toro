@@ -35,6 +35,10 @@ Toro does not download WhatsApp files when they arrive. For each photo, video, v
 
 When Telegram topics are available, `/topics` shows the general chat, reminders, alerts, jobs and project conversations. Use `/clear` to clear the current topic's assistant context. The messages in Telegram remain in place.
 
+### Service status
+
+`/status` in the Telegram bot tries every service and lists what needs attention first: the Codex login, your Telegram and WhatsApp sessions, each email account (reading and sending), CalDAV and CardDAV, Garmin, the public address and the MCP servers. It logs in to each mail server but sends nothing.
+
 ## Projects and Codex
 
 Install the Codex CLI and authenticate it as the OS user that runs Toro. Chat, triage and coding jobs use Codex. The availability check at `/health` runs `codex --version`, so it cannot verify your login.
@@ -78,6 +82,12 @@ npm run cli -- email add --slug personal --email me@example.com \
 unset mail_password
 npm run cli -- email test personal
 ```
+
+### Changing a password
+
+When a mail password changes or expires, send `/password` to the Telegram bot, or tap **New password** in `/status`. The bot answers with a one-time link to a page on `TORO_PRIVATE_URL`, an HTTPS address that only your own devices reach, for example over Tailscale. Toro tries the password on the mail servers and stores it only if a server accepts it. The link works for one account, lasts 15 minutes and allows five tries. The password never goes through the Telegram chat.
+
+Without that address, run `npm run cli -- email password <slug>` on the server. It asks for the password without showing it.
 
 ### Listening to new mail
 

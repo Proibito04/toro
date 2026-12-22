@@ -9,6 +9,7 @@ import { createLogger } from "../src/utils/logger.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ApprovalService } from "../src/services/approval.service.js";
+import { EmailPasswordLinks } from "../src/services/email-password-links.js";
 import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
 import { AttachmentService } from "../src/services/attachment.service.js";
@@ -386,6 +387,40 @@ describe("TelegramBotService subtopics integration", () => {
       otherRoot,
     };
   }
+
+  it("shows the service status and hands out the password page, never asking for it in the chat", async () => {
+    const s = setupBot();
+    s.emailService.addAccount({
+      slug: "uni", emailAddress: "me@uni.test", imapHost: "i.test", smtpHost: "s.test", username: "me", password: "old",
+    });
+    const id = s.emailService.listAccounts()[0].id;
+    const deps = (s.botService as unknown as { deps: Record<string, unknown> }).deps;
+    deps.serviceStatus = { check: async () => [
+      { name: "uni", group: "email", state: "down", detail: "Cannot send: password refused", passwordAccountId: id },
+    ] };
+    deps.emailPasswordLinks = new EmailPasswordLinks(s.emailService, "https://toro.test");
+    await s.botService.start();
+    await flushAsync();
+    s.calls.length = 0;
+    const from = { id: 42, is_bot: false, first_name: "Test" };
+    const chat = { id: 42, type: "private" as const, first_name: "Test" };
+    await s.bot.handleUpdate({ update_id: 1, message: {
+      message_id: 1, date: 1, chat, from, text: "/status", entities: [{ type: "bot_command", offset: 0, length: 7 }],
+    } });
+    await flushAsync();
+    const edit = s.calls.find((c) => c.method === "editMessageText")!;
+    expect(JSON.stringify(edit.payload)).toContain("Cannot send: password refused");
+    expect(JSON.stringify(edit.payload.reply_markup)).toContain(`st:pw:${id}`);
+
+    s.calls.length = 0;
+    await s.bot.handleUpdate({ update_id: 2, callback_query: {
+      id: "cb", from, chat_instance: "x", data: `st:pw:${id}`, message: { message_id: 5, date: 1, chat, text: "x" },
+    } } as never);
+    const sent = s.calls.filter(isSendCall);
+    expect(sent).toHaveLength(1);
+    expect(JSON.stringify(sent[0].payload.reply_markup)).toMatch(/https:\/\/toro\.test\/email-password\/[\w-]{43}"/);
+    expect(s.brainCalls).toEqual([]);
+  });
 
   it("only lets the owner view shared turns and stop the specific active turn", async () => {
     const s = setupBot();
