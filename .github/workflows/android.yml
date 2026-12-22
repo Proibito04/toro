@@ -82,16 +82,19 @@ jobs:
           NOTES="Automated release build from commit \`${SHORT_SHA}\` (workflow run #${GITHUB_RUN_NUMBER})."
           APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${APK_PATH}#toro-release.apk" --clobber
-            gh release edit "$TAG" \
-              --title "$TITLE" \
-              --notes "$NOTES"
-          else
-            gh release create "$TAG" \
-              "${APK_PATH}#toro-release.apk" \
-              --title "$TITLE" \
-              --notes "$NOTES" \
-              --target "$GITHUB_SHA" \
-              --prerelease
+          # A release keeps the commit and date of its first publication. Move the
+          # tag and publish again, so the page shows this build. The tag moves
+          # first: if that fails, the previous release is still there.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f sha="$GITHUB_SHA" -F force=true --silent
           fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes
+          fi
+          gh release create "$TAG" \
+            "${APK_PATH}#toro-release.apk" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --target "$GITHUB_SHA" \
+            --latest
