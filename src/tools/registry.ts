@@ -2050,8 +2050,8 @@ export class ToolRegistry {
         },
       }),
 
-      // ===================== T3 CODE (read-only for now: Codex tools below still start the work) =====================
-      ...(this.services.t3Service ? buildT3Tools(this.services.t3Service) : []),
+      // ===================== T3 CODE =====================
+      ...(this.services.t3Service ? buildT3Tools(this.services.t3Service, approvalService) : []),
 
       // ===================== CODEX PROJECTS & COMPUTER =====================
       defineTool({

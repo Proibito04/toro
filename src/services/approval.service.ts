@@ -8,6 +8,7 @@ export type PendingActionType =
   | "save_memory"
   | "create_reminder"
   | "create_goal"
+  | "start_t3_thread"
   | "start_codex_session"
   | "continue_codex_session"
   | "send_email"
@@ -256,6 +257,21 @@ export class ApprovalService {
     this.handlers.set(actionType, handler);
   }
 
+  // T3 owns the prompt. A restart invalidates outstanding proposals.
+  private readonly t3Proposals = new Map<string, { previewText: string; run: ActionHandler }>();
+
+  proposeT3Thread(input: CreatePendingActionInput & { actionType: "start_t3_thread" }, run: ActionHandler) {
+    const row = this.createPendingAction({ ...input, previewText: "T3 proposal unavailable. Please propose again." });
+    this.t3Proposals.set(row.id, { previewText: input.previewText, run });
+    setTimeout(() => this.t3Proposals.delete(row.id), Math.max(0, Date.parse(row.expiresAt) - Date.now())).unref();
+    return this.withPreview(row);
+  }
+
+  private withPreview(row: PendingActionRow) {
+    const proposal = this.t3Proposals.get(row.id);
+    return proposal && row.status === "pending" ? { ...row, previewText: proposal.previewText } : row;
+  }
+
   createPendingAction(input: CreatePendingActionInput): PendingActionRow {
     const ts = nowIso();
     const ttlMs = (input.ttlMinutes ?? 120) * 60_000;
@@ -317,6 +333,7 @@ export class ApprovalService {
     const updated = this.database.sqlite.transaction(() => {
       const current = this.getAction(id);
       if (!current || current.status !== "pending" || current.expiresAt <= nowIso()) return null;
+      if (current.actionType === "start_t3_thread") return null;
       if (version && version !== actionVersion(current)) return null;
       this.database.sqlite
         .prepare(`UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ? AND status = 'pending'`)
@@ -328,7 +345,8 @@ export class ApprovalService {
   }
 
   getAction(id: string): PendingActionRow | null {
-    return this.database.db.select().from(pendingActions).where(eq(pendingActions.id, id)).get() ?? null;
+    const row = this.database.db.select().from(pendingActions).where(eq(pendingActions.id, id)).get();
+    return row ? this.withPreview(row) : null;
   }
 
   getAlertDraft(messageId: string): PendingActionRow | null {
@@ -391,7 +409,7 @@ export class ApprovalService {
       .where(eq(pendingActions.status, "pending"))
       .orderBy(desc(pendingActions.createdAt))
       .limit(limit)
-      .all();
+      .all().map((row) => this.withPreview(row));
   }
 
   listGroupActions(groupId: string): PendingActionRow[] {
@@ -399,7 +417,7 @@ export class ApprovalService {
       .select()
       .from(pendingActions)
       .where(eq(pendingActions.groupId, groupId))
-      .all();
+      .all().map((row) => this.withPreview(row));
   }
 
   expireStaleActions(referenceIso: string = nowIso()): number {
@@ -436,23 +454,27 @@ export class ApprovalService {
     const claimed = this.database.sqlite.transaction(() => {
       if (!items.length || new Set(items.map((item) => item.id)).size !== items.length) throw new ReviewConflict();
       const stmt = this.database.sqlite.prepare(`
-        UPDATE pending_actions SET status = ?, resolved_at = ?, payload_json = ?, preview_text = ?
+        UPDATE pending_actions SET status = ?, resolved_at = ?, payload_json = ?, preview_text = COALESCE(?, preview_text)
         WHERE id = ? AND status = 'pending' AND expires_at > ?
       `);
       return items.map((item) => {
         const row = this.requirePendingAction(item);
+        if (item.edit && row.actionType === "start_t3_thread") throw new ReviewConflict();
         if (groupId && row.groupId !== groupId) throw new ReviewConflict();
         const ts = nowIso();
         const status = decision === "approve" ? "approved" : "rejected";
         const updated = stmt.run(status, ts,
           item.edit ? JSON.stringify(item.edit.payload) : row.payloadJson,
-          item.edit?.previewText ?? row.previewText, item.id, ts);
+          item.edit?.previewText ?? null, item.id, ts);
         if (updated.changes !== 1) throw new ReviewConflict();
         return this.getAction(item.id)!;
       });
     }).immediate();
     this.emitChange();
-    if (decision === "reject") return claimed;
+    if (decision === "reject") {
+      for (const row of claimed) this.t3Proposals.delete(row.id);
+      return claimed;
+    }
     const resolved: PendingActionRow[] = [];
     for (const action of claimed) resolved.push((await this.executeClaimedAction(action)).action);
     return resolved;
@@ -481,9 +503,11 @@ export class ApprovalService {
 
   private async executeClaimedAction(action: PendingActionRow): Promise<ActionResolutionResult> {
     const { id } = action;
-    const handler = this.handlers.get(action.actionType as PendingActionType);
+    const proposal = this.t3Proposals.get(id);
+    this.t3Proposals.delete(id);
+    const handler = proposal?.run ?? this.handlers.get(action.actionType as PendingActionType);
     if (!handler) {
-      const errMsg = `No handler registered for action type: ${action.actionType}`;
+      const errMsg = action.actionType === "start_t3_thread" ? "T3 proposal expired. Please propose again." : `No handler registered for action type: ${action.actionType}`;
       this.database.db
         .update(pendingActions)
         .set({ status: "failed", resultJson: JSON.stringify({ error: errMsg }) })
@@ -523,7 +547,10 @@ export class ApprovalService {
         `UPDATE pending_actions SET status = 'rejected', resolved_at = ? WHERE id = ? AND status = 'pending'`
       )
       .run(ts, id);
-    if (res.changes > 0) this.emitChange();
+    if (res.changes > 0) {
+      this.t3Proposals.delete(id);
+      this.emitChange();
+    }
     return this.getAction(id);
   }
 
