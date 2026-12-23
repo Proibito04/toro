@@ -433,7 +433,9 @@ class ToroApi(private val vault: ToroVault) {
             }
             val chain = captured?.takeIf { it.isNotEmpty() } ?: return@runCatching null
             val leaf = chain.first()
-            val anchor = chain.last()
+            // He compares the fingerprint of the server's certificate. Its issuer is pinned in its place,
+            // so renewals keep working, only if it really signed that certificate.
+            val anchor = chain.last().takeIf { chainLeadsTo(it, chain, "GENERIC") } ?: leaf
             val fmt = SimpleDateFormat("d MMM yyyy", Locale.ITALY)
             UntrustedCertInfo(
                 host = host,
@@ -460,8 +462,28 @@ class ToroApi(private val vault: ToroVault) {
 }
 
 /**
+ * True when [chain] is valid with [anchor] as the only trusted certificate: signatures, dates and CA
+ * constraints. A server can send any certificate it likes, so finding the anchor in the chain proves nothing.
+ */
+internal fun chainLeadsTo(anchor: X509Certificate, chain: Array<out X509Certificate>, authType: String?): Boolean =
+    runCatching {
+        val leaf = chain.first()
+        leaf.checkValidity()
+        if (leaf == anchor) return@runCatching // the handshake proves that the server holds its key
+        val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setCertificateEntry("pin", anchor)
+        }
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            .apply { init(store) }
+            .trustManagers.filterIsInstance<X509TrustManager>().first()
+            .checkServerTrusted(chain, authType)
+    }.isSuccess
+
+/**
  * Delegates to Android's platform TrustManager (System + User-installed CAs via network_security_config)
  * and additionally allows an explicit user-approved SHA-256 certificate pin for a single self-hosted host.
+ * The name in the server's certificate is then checked by OkHttp, as for any other server.
  */
 internal class ToroPinnedTrustManager(
     private val delegate: X509TrustManager,
@@ -501,16 +523,13 @@ internal class ToroPinnedTrustManager(
                     chain.toList()
                 }
         } catch (e: CertificateException) {
-            if (matchesPinned(chain, host)) chain.toList() else throw e
+            if (matchesPinned(chain, authType, host)) chain.toList() else throw e
         }
     }
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-        try {
-            delegate.checkServerTrusted(chain, authType)
-        } catch (e: CertificateException) {
-            if (!matchesPinned(chain, host = null)) throw e
-        }
+        // The host is unknown here, and a pin is only good for its own host
+        delegate.checkServerTrusted(chain, authType)
     }
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
@@ -519,7 +538,7 @@ internal class ToroPinnedTrustManager(
             else delegate.checkServerTrusted(chain, authType)
         } catch (e: CertificateException) {
             val peerHost = (socket as? SSLSocket)?.handshakeSession?.peerHost ?: socket?.inetAddress?.hostName
-            if (!matchesPinned(chain, peerHost)) throw e
+            if (!matchesPinned(chain, authType, peerHost)) throw e
         }
     }
 
@@ -529,19 +548,17 @@ internal class ToroPinnedTrustManager(
             else delegate.checkServerTrusted(chain, authType)
         } catch (e: CertificateException) {
             val peerHost = engine?.handshakeSession?.peerHost ?: engine?.peerHost
-            if (!matchesPinned(chain, peerHost)) throw e
+            if (!matchesPinned(chain, authType, peerHost)) throw e
         }
     }
 
-    private fun matchesPinned(chain: Array<out X509Certificate>?, host: String?): Boolean {
+    private fun matchesPinned(chain: Array<out X509Certificate>?, authType: String?, host: String?): Boolean {
         if (chain.isNullOrEmpty()) return false
         val (pinnedHost, pinnedSha) = pinnedProvider()
-        if (pinnedHost.isBlank() || pinnedSha.isBlank()) return false
-        if (!host.isNullOrBlank() && !host.equals(pinnedHost, ignoreCase = true)) return false
-        return chain.any { cert ->
-            runCatching {
-                ToroApi.sha256Fingerprint(cert.encoded).equals(pinnedSha, ignoreCase = true)
-            }.getOrDefault(false)
-        }
+        if (pinnedHost.isBlank() || pinnedSha.isBlank() || !pinnedHost.equals(host, ignoreCase = true)) return false
+        val pinned = chain.firstOrNull { cert ->
+            runCatching { ToroApi.sha256Fingerprint(cert.encoded) }.getOrNull().equals(pinnedSha, ignoreCase = true)
+        } ?: return false
+        return chainLeadsTo(pinned, chain, authType)
     }
 }
