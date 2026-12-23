@@ -41,7 +41,7 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
   const approvals = new BillApprovals(database, store, approvalService, () => active);
   const queuePath = config.resolvedDbPath === ":memory:" ? ":memory:" : join(dirname(config.resolvedDbPath), "automation-queue.db");
   if (queuePath === config.resolvedDbPath && queuePath !== ":memory:") throw new Error("Choose a separate Toro database name");
-  const queue = new LitequeQueue(queuePath);
+  const queue = new LitequeQueue(queuePath, (stage, code) => logger.warn({ stage, code }, "Automation queue error"));
   let fixture: { close(): Promise<void> } | undefined;
   let logins: LoginBroker | undefined;
   if (config.TORO_AUTOMATION_BROWSER) {

@@ -6,11 +6,11 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 
 - [x] M0 Audit, pin compatible libraries, verify native SQLite, cross-process queue and clock, freeze contracts
 - [x] M1 Trusted registry, migrations, revisions, logical runs, attempts and outbox
-- [ ] M2 Liteque delivery, fencing, retries, cancellation and restart
+- [x] M2 Liteque delivery, fencing, retries, cancellation and restart
 - [x] M3 Calendar, example and transactional mail intake
 - [ ] M4 Optional Pi browser, fixture, preflight and private Android login
-- [ ] M5 Invoice validation, deduplication, archive and approval reconciliation
-- [ ] M6 Telegram, REST, MCP and jobs
+- [x] M5 Invoice validation, deduplication, archive and approval reconciliation
+- [x] M6 Telegram, REST, MCP and jobs
 - [ ] M7 Integrated tests, operator guide, Android build and smoke instructions
 - [x] M8 Accounting design only in docs/accounting-design.md
 
@@ -57,3 +57,5 @@ The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own s
 - Approval ledger now checks copies across revisions and preserves already claimed deliveries through cancellation. Owner-only archive/import handles, backlog coalescing and linked bills through REST passed 174 tests plus typecheck. Seven crash/workflow tests passed, including a real subprocess killed after mocked acceptance. A second copy stayed in review with no further send.
 - B5/C4/D3 `7b1363a` plus normalized taps passed all 28 real browser/fixture tests. An early delegated probe outside the final code removed the desktop X0 filesystem socket. The lead confirmed the missing path, informed the owner, left the session running and reviewed the replacement before testing. The committed launcher explicitly names only high displays, skips existing sockets and locks, uses private Xauthority and verifies the child PID. Never use Xvfb with automatic display selection and disabled local transport on this host.
 - Local preflight via npm run automations:preflight, with Xvfb temporarily unpacked outside the checkout. Ubuntu 26.04 x64 Linux 7.0.0-48, Node 22.23.1, Chromium 161.0.8219.4. Available memory 10,062 MiB, disk 8,920 MiB. Open 623 ms, first frame 847 ms, close 88 ms, peak summed RSS 1,227 MiB (includes double-counted shared memory), 0 leftover processes, PID namespace and seccomp verified. Browser tests took 42.71 s. Physical ARM64 pending.
+- Runtime `5ac6600` typecheck and build passed. D1 review follow-up `ce4d19d` passed 101 dispatch, queue, schedule and crash tests plus typecheck. Late checkpoint failures become uncertain. Queue error reporting now reaches the daemon. A handler with external effects must still own its own durable idempotency record, as billing does.
+- Real HTTPS/WSS, temporary certificate, actual kiosk, queue and durable store passed in 8.15 s on x64. A heartbeat completed while the bill waited. MFA disconnect and a new grant resumed the same browser session. Both views stopped before the one invoice download. Only a separate Telegram decision could send. This test simulates the Android protocol.
