@@ -4,6 +4,7 @@ import { startDisplay, VIEW, type Display } from "./display.js";
 import { BrowserError, type BrowserErrorCode } from "./errors.js";
 import { browserGroup, killGroup } from "./processes.js";
 import { openProfile } from "./profile.js";
+import { chromiumEnvironment } from "./sandbox.js";
 
 const PROVIDER = "fixture";
 const ACCOUNT = "DEMO-001";
@@ -69,7 +70,7 @@ export async function openSession(
     const context = await chromium.launchPersistentContext(profile.data, {
       headless: false,
       chromiumSandbox: true,
-      env: display.env,
+      env: chromiumEnvironment(display.env),
       viewport: null,
       acceptDownloads: false,
       serviceWorkers: "block",
