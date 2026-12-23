@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { connect } from "node:net";
@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { BrowserError } from "./errors.js";
 import { terminate } from "./processes.js";
 
-/** Frames and tap coordinates both use these pixels, with 0,0 at the top left. */
+/** Frame size in pixels. Viewer taps are normalized to the frame. */
 export const VIEW = { width: 540, height: 960, fps: 5, maxFrameBytes: 1024 * 1024 } as const;
 
 export interface Display {
@@ -56,7 +56,7 @@ export async function startDisplay(dir: string): Promise<Display> {
   for (const name of ["PATH", "LD_LIBRARY_PATH", "TZ"]) if (process.env[name]) env[name] = process.env[name];
 
   const deadline = Date.now() + 10_000;
-  for (let display = 100; Date.now() < deadline; display++) {
+  for (let display = randomInt(100, 1000); Date.now() < deadline && display < 4096; display++) {
     if (existsSync(`/tmp/.X${display}-lock`) || existsSync(socketPath(display))) continue;
     // Always name the display and keep the local transport. With -displayfd and -nolisten local, Xvfb skips its lock
     // and in-use checks and replaces the socket of a running desktop.
@@ -67,7 +67,7 @@ export async function startDisplay(dir: string): Promise<Display> {
     server.once("exit", () => { running = false; });
     server.once("error", () => { running = false; });
     while (running && Date.now() < deadline) {
-      if (owner(display) === server.pid && await accepts(socketPath(display))) {
+      if (server.pid && owner(display) === server.pid && await accepts(socketPath(display))) {
         const own = { ...env, DISPLAY: `:${display}` };
         return { env: own, capture: (send) => capture(own, send), stop: () => terminate(server, "SIGTERM") };
       }

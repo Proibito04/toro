@@ -1,6 +1,6 @@
 import { newId } from "../utils/ids.js";
 import { occurrences } from "./calendar.js";
-import type { Automation, Controls, Definition, Registry, RunStore } from "./contracts.js";
+import type { Automation, Controls, Definition, Registry, Run, RunStore } from "./contracts.js";
 
 /** Transport-independent commands. Only the owner adapters receive mutation rights. */
 export class AutomationControls implements Controls {
@@ -8,6 +8,7 @@ export class AutomationControls implements Controls {
     private readonly store: RunStore,
     private readonly registry: Registry,
     private readonly clock: () => Date = () => new Date(),
+    private readonly cancelRun: (id: string) => Run = id => store.cancel(id),
   ) {}
 
   list() { return this.store.list(); }
@@ -54,7 +55,7 @@ export class AutomationControls implements Controls {
     return this.store.admit(id, revision, newId(preview ? "preview" : "manual"), { preview });
   }
 
-  cancel(runId: string) { return this.store.cancel(runId); }
+  cancel(runId: string) { return this.cancelRun(runId); }
   retry(runId: string) {
     const run = this.store.run(runId);
     if (run.status !== "failed" && run.status !== "review") throw new Error("Run cannot be safely retried");

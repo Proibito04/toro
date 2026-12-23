@@ -1,3 +1,4 @@
+import { BrowserError } from "../browser/errors.js";
 import { MailRefused } from "../../services/email.service.js";
 import { z } from "zod";
 import type { ToroDatabase } from "../../db/client.js";
@@ -58,6 +59,9 @@ export function createBillHandler(deps: BillDependencies): Handler {
     } catch (error) {
       assertActive(ctx);
       if (error instanceof MailRefused) return review(error.code);
+      if (error instanceof BrowserError && !["portal_unavailable", "browser_busy", "browser_closed", "browser_unavailable"].includes(error.code)) {
+        return review(error.code);
+      }
       return { status: "transient", result: `${source}_unavailable` };
     }
   }

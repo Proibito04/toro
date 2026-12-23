@@ -43,6 +43,7 @@ export async function openSession(
 ): Promise<PortalSession> {
   if (parameters.provider !== PROVIDER || parameters.account !== ACCOUNT) throw new BrowserError("unsupported_provider");
   const { origin, host } = reviewedOrigin(fixtureOrigin);
+  if (process.getuid?.() === 0) throw new BrowserError("sandbox_blocked");
   const checkAbort = () => { if (signal.aborted) throw new BrowserError("aborted"); };
   checkAbort();
 
@@ -291,8 +292,9 @@ export class PortalSession implements BrowserSession {
     const { mouse, keyboard } = this.page;
     switch (event.type) {
       case "tap":
-        if (!(event.x >= 0 && event.x < VIEW.width && event.y >= 0 && event.y < VIEW.height)) break;
-        return mouse.click(event.x, event.y);
+        if (!(event.x >= 0 && event.x <= 1 && event.y >= 0 && event.y <= 1)) break;
+        return mouse.click(Math.min(VIEW.width - 1, event.x * VIEW.width),
+          Math.min(VIEW.height - 1, event.y * VIEW.height));
       case "scroll":
         if (!Number.isFinite(event.dy)) break;
         return mouse.wheel(0, Math.max(-VIEW.height, Math.min(VIEW.height, event.dy)));

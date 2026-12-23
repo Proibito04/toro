@@ -99,7 +99,7 @@ describeLive("browser limits", () => {
     await sleep(500);
     const before = picture;
     for (const [index, row] of rows.entries()) {
-      await session.input({ type: "tap", x: 270, y: index * 100 + 50 });
+      await session.input({ type: "tap", x: 0.5, y: (index * 100 + 50) / 960 });
       await sleep(900);
       expect(picture.equals(before), row).toBe(true);
     }

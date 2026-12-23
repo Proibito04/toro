@@ -32,7 +32,7 @@ describeLive("browser login", () => {
     expect(frames[0].subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
     expect(await session.check()).toBe("signed_in");
     // The owner's own tap on the link is not the reviewed download.
-    await session.input({ type: "tap", x: 100, y: 158 });
+    await session.input({ type: "tap", x: 100 / 540, y: 158 / 960 });
     await sleep(300);
     expect(hits).not.toContain("GET /invoice.pdf");
 
@@ -89,7 +89,7 @@ describeLive("browser login", () => {
 
     // Not awaited one by one, as when a phone sends quickly.
     await Promise.all([
-      session.input({ type: "tap", x: 270, y: 160 }),
+      session.input({ type: "tap", x: 0.5, y: 160 / 960 }),
       ...[..."perché 🙂"].map((text) => session.input({ type: "text", text })),
       session.input({ type: "key", key: "Backspace" }),
       session.input({ type: "key", key: "Enter" }),

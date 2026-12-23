@@ -126,5 +126,6 @@ export async function preflight(root: string): Promise<Preflight> {
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const report = await preflight(process.argv[2] ?? os.tmpdir());
   console.log(JSON.stringify(report, null, 2));
-  if (!report.supported || !report.browser.ok) process.exitCode = 1;
+  if (!report.supported || !report.browser.ok || !report.browser.sandbox.pidNamespace ||
+      !report.browser.sandbox.seccomp || report.browser.leftoverProcesses) process.exitCode = 1;
 }

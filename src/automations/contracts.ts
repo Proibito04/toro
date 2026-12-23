@@ -123,6 +123,7 @@ export interface Portal {
   close(): Promise<void>;
 }
 export interface LoginInfo { runId: string; provider: string; origin: string; maskedAccount: string; job: string }
+/** Taps use normalized coordinates in [0,1] measured from the top left of the frame. */
 export type ViewerInput =
   | { type: "tap"; x: number; y: number }
   | { type: "scroll"; dy: number }

@@ -1,3 +1,4 @@
+import { createAutomationRuntime } from "./automations/runtime.js";
 import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
@@ -245,7 +246,16 @@ async function main() {
   });
   const emailPasswordLinks = new EmailPasswordLinks(emailService, config.TORO_PRIVATE_URL);
 
+  const automations = config.TORO_AUTOMATIONS_ENABLED
+    ? await createAutomationRuntime({ config, database, approvalService, emailService, logger }, jobTracker)
+        .catch(() => {
+          logger.error("Automations disabled. Check private directory permissions and queue storage.");
+          return undefined;
+        })
+    : undefined;
+
   const toolRegistry = new ToolRegistry({
+    automations: automations?.controls,
     conversationService,
     memoryService,
     emailService,
@@ -293,6 +303,7 @@ async function main() {
   const topicsService = new TelegramTopicsService(database, logger);
 
   const telegramBotService = new TelegramBotService({
+    automations: automations?.controls,
     config,
     database,
     logger,
@@ -385,7 +396,7 @@ async function main() {
         firebase.setup.app,
         new FirebaseClient(firebase.setup),
         new PushDeviceStore(database),
-        { attentionService, approvalService, reminders: reminderService },
+        { attentionService, approvalService, reminders: reminderService, logins: automations?.logins },
         logger
       )
     : undefined;
@@ -401,6 +412,8 @@ async function main() {
   );
 
   const apiServer = createApiServer({
+    automations: automations?.controls,
+    logins: automations?.logins,
     config,
     database,
     logger,
@@ -435,6 +448,7 @@ async function main() {
     pushService,
   });
 
+  automations?.register(apiServer, id => telegramBotService.sendBillApproval(id));
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
   logger.info(
     { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
@@ -456,6 +470,7 @@ async function main() {
   t3Watcher?.start();
   pushService?.start();
   scheduler.start();
+  automations?.start();
   reminderTaskSync?.start();
   noteSync?.start();
   // Monitored chats: resume windows left open by a restart, adopt messages queued by other processes
@@ -466,7 +481,10 @@ async function main() {
   retentionService.start();
   messageHumanizer.start();
 
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
     senderContacts?.stop();
     logger.info("Shutting down Toro...");
     pushService?.stop();
@@ -480,6 +498,7 @@ async function main() {
     emailListener.stop();
     retentionService.stop();
     messageHumanizer.stop();
+    await automations?.stop();
     await t3Watcher?.stop();
     await mcpHub.stop();
     await whatsappService.stop();
