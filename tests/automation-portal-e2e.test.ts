@@ -10,6 +10,7 @@ import { WebSocket } from "ws";
 import { expect, test, vi } from "vitest";
 import { createAutomationRuntime } from "../src/automations/runtime.js";
 import { PortalSession } from "../src/automations/browser/session.js";
+import * as browser from "../src/automations/browser/index.js";
 import { FIXTURE_LOGIN } from "../src/automations/browser/index.js";
 import { createDatabase } from "../src/db/client.js";
 import { ApprovalService } from "../src/services/approval.service.js";
@@ -20,7 +21,16 @@ import { createLogger } from "../src/utils/logger.js";
 import { closers, describeLive, root } from "./automation-browser-live.js";
 
 describeLive("daemon handoff to a private Android-protocol viewer", () => {
-  test("MFA reconnect preserves one session, frees the worker and never approves delivery", async () => {
+  test.each([false, true])("MFA reconnect preserves one session and never approves delivery (temporary 503: %s)", async transient => {
+    const serve = browser.startFixture;
+    let requests = 0;
+    vi.spyOn(browser, "startFixture").mockImplementation(pdf => serve(pdf, (req, res) => {
+      if (req.url !== "/invoice.pdf") return false;
+      requests++;
+      if (!transient || requests > 1) return false;
+      res.writeHead(503).end();
+      return true;
+    }));
     const key = join(root, "key.pem");
     const cert = join(root, "cert.pem");
     execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -105,13 +115,24 @@ describeLive("daemon handoff to a private Android-protocol viewer", () => {
     second.send(JSON.stringify({ type: "text", text: FIXTURE_LOGIN.code }));
     second.send(JSON.stringify({ type: "key", key: "Enter" }));
     expect((await closed)[0]).toBe(1000);
+    if (transient) {
+      await vi.waitFor(() => expect(controls.inspect(draft.id).last).toMatchObject({
+        status: "queued", result: "portal_unavailable",
+      }), 10_000);
+      expect(requests).toBe(1);
+      expect(runtime.logins!.list()).toEqual([]);
+      // Advance the persisted retry deadline without changing the browser clock.
+      database.sqlite.prepare("UPDATE automation_dispatches SET available_at = ? WHERE run_id = ?")
+        .run(new Date().toISOString(), run.id);
+    }
     await vi.waitFor(() => expect(card).toHaveBeenCalledTimes(1), 10000);
     expect(runtime.logins!.list()).toEqual([]);
-    expect(controls.inspect(draft.id).last).toMatchObject({ id: run.id, attempts: 2, status: "waiting_for_approval" });
-    expect(steps).toEqual(["viewer_stopped", "viewer_stopped", "download"]);
+    expect(controls.inspect(draft.id).last).toMatchObject({ id: run.id, attempts: transient ? 3 : 2, status: "waiting_for_approval" });
+    expect(steps).toEqual(["viewer_stopped", "viewer_stopped", "download", ...(transient ? ["download"] : [])]);
     expect(launches).toHaveBeenCalledOnce();
-    expect(downloads).toHaveBeenCalledOnce();
-    expect(downloads.mock.instances[0]).toBe(launches.mock.instances[0]);
+    expect(requests).toBe(transient ? 2 : 1);
+    expect(downloads).toHaveBeenCalledTimes(requests);
+    for (const session of downloads.mock.instances) expect(session).toBe(launches.mock.instances[0]);
     expect(approvalService.listPendingActions()).toHaveLength(1);
     expect(send).not.toHaveBeenCalled();
   });

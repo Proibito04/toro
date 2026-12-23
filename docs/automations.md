@@ -89,6 +89,9 @@ For email intake replace the manual trigger with `{"kind":"email","account":"hom
 For a local fallback, from a private shell running as the service user, provide a PDF on stdin to a reviewed, enabled live bill revision. Include the optional run ID to resume that specific login wait. Without it Toro queues a new run. The same document checks, deduplication and separate approval still apply.
 
 ```sh
+# New run
+npm run automations:import -- "$automation_id" "$revision" < "$local_pdf"
+# Or resume an existing login wait
 npm run automations:import -- "$automation_id" "$revision" "$waiting_run_id" < "$local_pdf"
 ```
 
@@ -113,7 +116,7 @@ This procedure has **not been run on a physical Raspberry Pi**. Use an isolated 
 4. Disconnect the laptop. From the phone save a **new live revision of the fixture only**, inspect and activate it, then use **Run now**. Tap **Accedi** on the generic **Accesso richiesto** notification or open the pending sign-in list. Verify the provider, job and masked account in Toro. The test portal has a random loopback origin on the Pi. Use the synthetic user and password `demo`. Switch apps and come back for MFA, then enter `000000`. The synthetic user `altro` must block the download. Cancel that request before retrying.
 5. Check that the notification disappears and the same run reaches `waiting_for_approval`. Confirm one PDF in the private archive. Check another heartbeat can complete during a login wait. Reject the bill in Telegram if using the configured bot, or cancel the pending run through REST. Confirm no WhatsApp send. Repeat with a delayed tap after browser expiry and a service restart. Record the observed results and verify that Chromium, FFmpeg and Xvfb exit after the run. Turn both switches off afterwards.
 
-The app streams the dedicated display over WSS. Typed credentials reach the Pi, so trust the Pi, its service user and private TLS endpoint. A browser profile may retain sign-in state. The grant lasts 60 seconds, is single use and bound to the device, run and browser. Reconnecting requests a fresh grant. A display closes after ten idle minutes or thirty minutes total. The pending request outlives that display. The broker checks the signed-in account on the Pi and stops input and frames before scripted retrieval. Cancelling login moves the run to review. After a restart a session-only login can be required again.
+The app streams the dedicated display over WSS. Typed credentials reach the Pi, so trust the Pi, its service user and private TLS endpoint. A browser profile may retain sign-in state. The grant lasts 60 seconds, is single use and bound to the device, run and browser. Reconnecting requests a fresh grant. A display closes after ten idle minutes or thirty minutes total. The pending request outlives that display. The broker checks the signed-in account on the Pi and stops input and frames before scripted retrieval. Cancelling login moves the run to review. After sign-in a temporary provider outage can keep the same private session available for automatic retries for up to ten minutes. Each retry rechecks the account. A longer outage or restart may require another sign-in. Other portal runs wait for the display to close. Non-browser jobs continue.
 
 ## Registering another trusted handler
 

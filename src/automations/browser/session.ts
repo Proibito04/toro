@@ -109,6 +109,7 @@ export class PortalSession implements BrowserSession {
   private queued = 0;
   /** True while automation, not the owner, controls the page. */
   private scripted = false;
+  private interruptedNavigation = false;
   private closed?: Promise<void>;
 
   constructor(
@@ -167,11 +168,22 @@ export class PortalSession implements BrowserSession {
   /** Asks the portal with this browser's cookies and leaves the owner's page alone. */
   check(): Promise<"signed_in" | "login" | "mismatch"> {
     return this.run("portal_unavailable", async () => {
+      // A broken connection can leave Chromium on its own error page. Only the worker's
+      // interrupted account navigation may reopen the reviewed origin, never a viewer action.
+      if (this.interruptedNavigation) {
+        await this.home();
+        this.interruptedNavigation = false;
+      }
       const response = await this.context.request.get(`${this.origin}/session`, { maxRedirects: 0, timeout: 10_000 });
-      if (response.status() === 401) return "login";
-      if (response.status() >= 500) throw new BrowserError("portal_unavailable");
-      const body = response.status() === 200 ? await response.json().catch(() => null) : null;
-      return body?.account === ACCOUNT && this.onOrigin() ? "signed_in" : "mismatch";
+      try {
+        if (response.status() === 401) return "login";
+        if (response.status() >= 500 || response.status() === 429) throw new BrowserError("portal_unavailable");
+        const body = response.status() === 200 ? await response.json().catch(() => null) : null;
+        return body?.account === ACCOUNT && this.onOrigin() ? "signed_in" : "mismatch";
+      } finally {
+        // This read-only check can run hundreds of times during MFA.
+        await response.dispose();
+      }
     });
   }
 
@@ -203,8 +215,13 @@ export class PortalSession implements BrowserSession {
 
   private async fetchInvoice(): Promise<Buffer> {
     const account = `${this.origin}/account`;
-    await this.page.goto(account, { waitUntil: "domcontentloaded", timeout: 15_000 })
-      .catch((error) => { throw new BrowserError(navigationFailure(error)); });
+    const page = await this.page.goto(account, { waitUntil: "domcontentloaded", timeout: 15_000 })
+      .catch((error) => {
+        const code = navigationFailure(error);
+        this.interruptedNavigation = code === "portal_unavailable";
+        throw new BrowserError(code);
+      });
+    if (!page || page.status() >= 500 || page.status() === 429) throw new BrowserError("portal_unavailable");
     const state = await this.check();
     if (state !== "signed_in") throw new BrowserError(state === "login" ? "login_required" : "account_mismatch");
 
@@ -220,7 +237,11 @@ export class PortalSession implements BrowserSession {
 
     // Reading inside the page keeps the bill off the disk and allows a size limit while it arrives.
     const encoded = await within(60_000, this.page.evaluate(async ({ url, max }) => {
-      const response = await fetch(url, { redirect: "manual" });
+      const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(55_000) });
+      if (response.status >= 500 || response.status === 429) {
+        await response.body?.cancel();
+        return false;
+      }
       if (response.status !== 200 || !response.body || response.headers.get("content-type") !== "application/pdf") return null;
       const reader = response.body.getReader();
       const chunks: Uint8Array<ArrayBuffer>[] = [];
@@ -237,6 +258,7 @@ export class PortalSession implements BrowserSession {
       const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
       return (bytes as unknown as { toBase64(): string }).toBase64();
     }, { url: target, max: MAX_PDF_BYTES }));
+    if (encoded === false) throw new BrowserError("portal_unavailable");
     const pdf = Buffer.from(encoded ?? "", "base64");
     if (pdf.subarray(0, 5).toString("latin1") !== "%PDF-") throw new BrowserError("download_rejected");
     return pdf;

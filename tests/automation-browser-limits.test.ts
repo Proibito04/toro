@@ -73,6 +73,25 @@ describeLive("browser limits", () => {
     expect(await session.download(never)).toEqual(PDF);
   });
 
+  test("an interrupted account navigation rechecks the reviewed origin with the same signed-in profile", async () => {
+    let disconnected = false;
+    const session = await open(await portal((request, response) => {
+      if (!disconnected || request.url !== "/account") return false;
+      response.destroy();
+      return true;
+    }));
+    await signIn(session);
+    disconnected = true;
+    await expect(session.download(never)).rejects.toThrow(/^portal_unavailable$/);
+    expect(hits).not.toContain("GET /invoice.pdf");
+    disconnected = false;
+    // Chromium may still be committing its error page. Use the broker's three probes at one-second intervals.
+    await vi.waitFor(async () => expect(await session.check()).toBe("signed_in"), { interval: 1000, timeout: 2900 });
+    expect(await session.download(never)).toEqual(PDF);
+    expect(hits.filter(hit => hit === "POST /mfa")).toHaveLength(1);
+    expect(hits.filter(hit => hit === "GET /invoice.pdf")).toHaveLength(1);
+  });
+
   test("gives the owner no way out of the page", async () => {
     const other = await neighbour();
     // Invisible rows on a plain page, so that any window left open over it changes the picture.
