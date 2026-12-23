@@ -25,6 +25,7 @@ import type { Logger } from "../utils/logger.js";
  *   GET   /api/automations/runs/:runId         run and attempt history
  *   POST  /api/automations/runs/:runId/cancel
  *   POST  /api/automations/runs/:runId/retry    the review + automationId
+ *   POST  /api/automations/runs/:runId/reconcile  owner-checked WhatsApp decision (registerReconciliation)
  *
  * /api/automations/logins and /api/automations/viewer belong to the sign-in broker.
  */

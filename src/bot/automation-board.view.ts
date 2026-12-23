@@ -25,7 +25,7 @@ const RUN_STATUS: Record<RunStatus, { label: string; hint?: string }> = {
   waiting_for_login: { label: "🔑 Waiting for sign-in", hint: "Open the Toro app on Android to sign in. The run then continues by itself." },
   waiting_for_approval: { label: "✋ Waiting for approval", hint: "Decide on its card. /pending shows it again." },
   review: { label: "🔎 Needs review", hint: "Check the reason first, then retry." },
-  uncertain: { label: "⚠️ Outcome unknown", hint: "It may have gone through. Check the chat or the provider yourself: it cannot be retried." },
+  uncertain: { label: "⚠️ Outcome unknown", hint: "It may have gone through and cannot be retried. Check the chat or provider. For a bill, record the verified outcome via the owner API." },
   failed: { label: "❌ Failed", hint: "Nothing more happens until you retry." },
   cancelled: { label: "⏹ Cancelled" },
   succeeded: { label: "✅ Done" },

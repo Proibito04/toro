@@ -103,7 +103,7 @@ function setup(options: { key?: string; oauthService?: OAuthService } = { key: K
     config, aiProvider, toolRegistry, conversationService, memoryService, emailService, codexService, approvalService, logger
   );
   const deps: ApiServerDeps = {
-    ...services, config, logger, aiProvider, brainService, toolRegistry, automations, oauthService: options.oauthService,
+    ...services, database, config, logger, aiProvider, brainService, toolRegistry, automations, oauthService: options.oauthService,
   };
   const app = createApiServer(deps);
   cleanup.push(() => database.close(), () => app.close());
@@ -139,7 +139,7 @@ describe("/api/automations access", () => {
       expect((await s.get("", headers)).statusCode).toBe(403);
       expect((await s.get(`/${id}`, headers)).statusCode).toBe(403);
     }
-    for (const path of ["", `/${id}/pause`, `/${id}/resume`, `/${id}/preview`, `/${id}/run`, `/${id}/retire`, "/runs/run_1/cancel", "/runs/run_1/retry"]) {
+    for (const path of ["", `/${id}/pause`, `/${id}/resume`, `/${id}/preview`, `/${id}/run`, `/${id}/retire`, "/runs/run_1/cancel", "/runs/run_1/retry", "/runs/run_1/reconcile"]) {
       expect((await s.send(path)).statusCode).toBe(403);
     }
     expect((await s.send(`/${id}`, {}, "PATCH")).statusCode).toBe(403);
@@ -157,6 +157,18 @@ describe("/api/automations access", () => {
     expect((await s.get("", { authorization: "Bearer oauth" })).statusCode).toBe(403);
     // The router decodes paths
     expect((await s.app.inject({ method: "GET", url: `/api/%61utomations?api_key=${KEY}` })).statusCode).toBe(401);
+  });
+
+  it("only exposes delivery reconciliation to the owner, with no tool shortcut", async () => {
+    const s = setup();
+    const path = "/runs/run_1/reconcile";
+    const payload = { decision: "sent", checkedWhatsApp: true };
+    const request = { method: "POST" as const, url: "/api/automations" + path, payload };
+    expect((await s.app.inject(request)).statusCode).toBe(401);
+    expect((await s.app.inject({ ...request, url: request.url + "?api_key=" + KEY })).statusCode).toBe(401);
+    expect((await s.send(path, { ...payload, checkedWhatsApp: false })).statusCode).toBe(400);
+    expect((await s.send(path, payload)).json()).toEqual({ error: "Run not found." });
+    s.automations.expectNoEffects();
   });
 
   it("leaves the sign-in broker's paths alone", async () => {
@@ -362,7 +374,7 @@ describe("automation tools for AI clients", () => {
   it("has no tool that activates, runs, cancels or retries, also through REST", async () => {
     const s = setup();
     const { id } = s.automations.seed();
-    for (const verb of ["resume", "activate", "run", "cancel", "retry", "update", "pause", "retire", "approve"]) {
+    for (const verb of ["resume", "activate", "run", "cancel", "retry", "reconcile", "update", "pause", "retire", "approve"]) {
       const res = await s.app.inject({ method: "POST", url: `/api/tools/${verb}_automation`, payload: { automation_id: id }, headers: owner });
       expect(res.statusCode).toBe(400);
     }

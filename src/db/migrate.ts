@@ -5,6 +5,7 @@ import { billingSql } from "./automation-billing.js";
 import { approvalSql } from "./automation-approvals.js";
 import { mailSql } from "./automation-mail.js";
 import { loginSql } from "./automation-login.js";
+import { reconciliationSql } from "./automation-reconciliation.js";
 
 const BOOTSTRAP_SQL = `
 CREATE TABLE IF NOT EXISTS t3_threads (
@@ -682,6 +683,7 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
     sqlite.exec(loginSql);
     sqlite.exec(billingSql);
     sqlite.exec(approvalSql);
+    sqlite.exec(reconciliationSql);
   }).immediate();
 }
 

@@ -37,6 +37,7 @@ import type { OAuthService } from "../services/oauth.service.js";
 import type { JobTrackerService } from "../services/job-tracker.service.js";
 import { createToroMcpServer } from "../mcp/server.js";
 import { withoutMediaKeys } from "../services/whatsapp-media.js";
+import { registerReconciliation } from "../automations/reconciliation.js";
 import { registerAutomationRoutes } from "./automations.routes.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
 import { registerEmailPasswordRoutes } from "./email-password.routes.js";
@@ -934,6 +935,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   // ---- Automations ----
   if (deps.automations) {
     registerAutomationRoutes(app, deps.automations, { requireOwner, logger: deps.logger });
+    if (deps.database) registerReconciliation(app, deps.database, requireOwner);
   }
 
   // ---- Pending Actions / Permissions ----

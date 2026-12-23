@@ -58,6 +58,7 @@ Owner REST requests use `Authorization: Bearer <TORO_API_KEY>` over private HTTP
 | GET `/:id/history` or `/runs/:runId` | Most recent 20 runs or one run with all its attempts |
 | POST `/runs/:runId/cancel` | Cancel pending work |
 | POST `/runs/:runId/retry` | The current review plus `automationId`. Retry after fixing a failure or review condition |
+| POST `/runs/:runId/reconcile` | Only for a bill with uncertain delivery. See recovery below |
 
 Use a new UUID in the optional `Idempotency-Key` header for each manual run or preview and reuse it for transport retries. A stale revision or schedule requires a fresh inspection. The MCP tools `list_automations`, `get_automation` and `propose_automation` expose redacted summaries and disabled preview proposals. They cannot approve a bill or activate a configuration. Subprocesses no longer inherit Toro's owner credentials. Give each external MCP service only its own required environment settings.
 
@@ -129,6 +130,8 @@ Add an audited TypeScript `Handler` with a stable name, version, strict Zod sche
 | Failed | Check the attempt history, fix the cause, then use an explicit retry where allowed. A preview is a separate run. |
 | Uncertain | Inspect WhatsApp and the recipient conversation manually. Never retry a possible send or create a second proposal to test it. |
 | Rejected or expired | Leave the recorded decision in place. Sign-in is never approval. |
+
+When WhatsApp delivery is uncertain, first check the recipient conversation yourself. Allow time for delayed delivery. Leave it unresolved if there is any doubt. With conclusive evidence, the owner can POST `{"checkedWhatsApp":true,"decision":"sent"}` or `{"checkedWhatsApp":true,"decision":"not_sent"}` to `/api/automations/runs/:runId/reconcile`. This writes a one-time audit entry and never sends or queues anything. A confirmed send remains deduplicated. A confirmed non-send cancels the original run. Any further attempt needs another run and a fresh Telegram approval. Toro cannot detect a message that arrives after this decision. Uncertainty unrelated to a bill has no automatic recovery.
 
 ## Disable, back up and roll back
 
