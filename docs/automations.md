@@ -42,6 +42,40 @@ Inspect the next three UTC instants and preview the job. The only output is a lo
 
 The default policy admits only the oldest missed instant once after downtime, then schedules the next future one. The `skip` policy discards occurrences more than 30 seconds late. A resume starts from the next future occurrence. A fixed local time in a spring gap moves to the next valid instant. A repeated fixed time runs once in autumn.
 
+## Start from new mail
+
+The `mail` trigger starts a run for each new inbox email that passes its filter. `account` is a Toro mailbox slug. The server email listener must be enabled and the mailbox monitored with `npm run cli -- email listen home on`. Otherwise activation is blocked with a warning. Of the installed handlers only `heartbeat` accepts it so far. Bills keep the stricter `email` trigger described below.
+
+```json
+{
+  "name": "Receipts",
+  "handler": "heartbeat",
+  "version": 1,
+  "trigger": {
+    "kind": "mail",
+    "account": "home",
+    "filter": {
+      "and": [
+        { "field": "from", "op": "is", "value": "@shop.example" },
+        { "or": [
+          { "field": "subject", "op": "is", "value": "Your receipt" },
+          { "field": "subject", "op": "contains", "value": "invoice" }
+        ] }
+      ]
+    }
+  }
+}
+```
+
+- `field` is `from`, `to`, `cc`, `subject` or `body`.
+- `op` is `is`, `is_not`, `contains`, `not_contains`, `starts_with` or `ends_with`. Case and repeated spaces do not matter.
+- A filter is one condition, or an `and` or `or` group of up to 20 items. An item can be another group, but that one holds only conditions. Without a filter every new email matches.
+- `from`, `to` and `cc` compare addresses and ignore display names, which anyone can choose. With `is` and `is_not` write a full address or `@domain`. With several recipients one match is enough, and the negative forms require that none match.
+- `body` is the text of the email, including any quoted replies.
+- Like every setting, a value cannot be a URL or a path.
+
+An email that fails its sender check, or names several senders, is stored as a run in review instead of starting. In live mode you can retry it after checking the email.
+
 ## Register another trusted handler
 
 Implement [Handler](../src/automations/contracts.ts) in reviewed TypeScript. Use a stable name, a positive version, a strict Zod schema and an explicit set of triggers. Add one entry to [the installed handlers](../src/automations/handlers.ts). The daemon binds the implementation at startup and stdio receives the same schema with execution disabled. The [heartbeat](../src/automations/registry.ts) is a minimal example.

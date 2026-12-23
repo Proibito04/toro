@@ -1,9 +1,13 @@
 import type { ZodTypeAny } from "zod";
+import type { MailFilter } from "./mail-filter.js";
 
 export type Trigger =
   | { kind: "manual" }
   | { kind: "cron"; expression: string; timezone: string; misfire: "once" | "skip" }
-  | { kind: "email"; account: string; provider: string };
+  /** An invoice from an audited provider. */
+  | { kind: "email"; account: string; provider: string }
+  /** Any new inbox email that passes the owner's filter. */
+  | { kind: "mail"; account: string; filter?: MailFilter };
 
 export interface Definition {
   name: string;

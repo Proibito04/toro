@@ -334,7 +334,7 @@ describe("automation tools for AI clients", () => {
     const paths = Object.keys(spec.paths).filter((path) => path.includes("automation"));
     expect(paths.sort()).toEqual(names.map((name) => `/api/tools/${name}`));
     const schema = spec.paths["/api/tools/propose_automation"].post.requestBody.content["application/json"].schema;
-    expect(schema.properties.trigger.anyOf).toHaveLength(3);
+    expect(schema.properties.trigger.anyOf).toHaveLength(4);
     expect(schema.properties.mode.enum).toEqual(["preview"]);
     // Without the service there are no tools
     expect(new ToolRegistry({ ...s, automations: undefined }).listTools().some((tool) => tool.name.includes("automation"))).toBe(false);

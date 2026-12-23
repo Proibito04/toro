@@ -83,6 +83,7 @@ export interface FetchedImapMessage {
   messageId?: string;
   fromAddr: string;
   toAddrs: string;
+  ccAddrs?: string;
   subject: string;
   textBody: string;
   sentAt: string;
@@ -300,6 +301,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       messageId: msg.envelope?.messageId && clean(msg.envelope.messageId),
       fromAddr: clean(addresses(msg.envelope?.from)),
       toAddrs: clean(addresses(msg.envelope?.to)),
+      ...(msg.envelope?.cc?.length ? { ccAddrs: clean(addresses(msg.envelope.cc)) } : {}),
       subject: clean(msg.envelope?.subject ?? "(no subject)"),
       textBody: clean(textBody).slice(0, 50_000),
       sentAt: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : nowIso(),

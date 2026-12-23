@@ -3,10 +3,11 @@ import { eq } from "drizzle-orm";
 import { automationMail } from "../db/automation-mail.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { EmailAccountRow } from "../db/schema.js";
-import { emailAddresses } from "../services/email-headers.js";
+import { emailAddresses, senderCheckFailed } from "../services/email-headers.js";
 import { MailRefused, type EmailService, type FetchedImapMessage, type IntakeMail } from "../services/email.service.js";
 import { newId, nowIso } from "../utils/ids.js";
 import type { Automation, Execution, RunStore } from "./contracts.js";
+import { matchesMail } from "./mail-filter.js";
 
 /** The only audited sender so far. A real provider needs its own reviewed entry, receiving server included. */
 const PROVIDER = { name: "fixture", sender: "invoices@provider.example", receiver: "mx.example.test" };
@@ -40,7 +41,7 @@ function mailboxKey(account: EmailAccountRow): string {
 
 const isPdf = (content: Buffer) => content.subarray(0, 5).toString("latin1") === "%PDF-";
 
-/** Starts bill automations from new inbox mail, and later reads the PDF of that same email. */
+/** Starts automations from new inbox mail, and later reads the PDF of the email behind a bill. */
 export class AutomationMail {
   private detach: (() => void) | null = null;
 
@@ -67,18 +68,35 @@ export class AutomationMail {
   }
 
   warning(config: Automation): string | undefined {
-    if (config.trigger.kind !== "email" || config.retired) return;
-    const account = this.accountOf(config);
+    const { kind } = config.trigger;
+    if ((kind !== "email" && kind !== "mail") || config.retired) return;
+    const account = this.watchedAccount(config);
     if (!account?.enabled || !this.email.isListening(account.id)) {
-      return "Check the provider and enable listening on the configured mailbox before activation.";
+      return `${kind === "email" ? "Check the provider and enable" : "Enable"} listening on the configured mailbox before activation.`;
     }
+  }
+
+  private watchedAccount(config: Automation): EmailAccountRow | null {
+    return config.trigger.kind === "mail" ? this.email.getAccountBySlug(config.trigger.account) : this.accountOf(config);
+  }
+
+  private startedBy({ trigger }: Automation, mail: FetchedImapMessage): boolean {
+    if (trigger.kind === "mail") return matchesMail(mail, trigger.filter);
+    return emailAddresses(mail.fromAddr).includes(PROVIDER.sender);
+  }
+
+  /** Why the owner must look before this email starts anything. Bills need proof of the sender, the rest no sign of forgery. */
+  private reviewReason({ trigger }: Automation, mail: FetchedImapMessage): string | undefined {
+    if (trigger.kind === "mail") {
+      return emailAddresses(mail.fromAddr).length !== 1 || senderCheckFailed(mail.headers ?? {}) ? "unverified_sender" : undefined;
+    }
+    return !isVerified(mail) ? "unverified_sender" : !mail.messageId ? "unidentified_mail" : undefined;
   }
 
   /** Runs inside the intake transaction: the email, its reference and the runs are saved together or not at all. */
   private capture({ account, uidValidity, mail }: IntakeMail): void {
-    if (!emailAddresses(mail.fromAddr).includes(PROVIDER.sender)) return;
-    const watching = this.store.list()
-      .filter((config) => config.enabled && !config.retired && this.accountOf(config)?.id === account.id);
+    const watching = this.store.list().filter((config) => config.enabled && !config.retired
+      && this.watchedAccount(config)?.id === account.id && this.startedBy(config, mail));
     if (watching.length === 0) return;
 
     const id = newId("mailref");
@@ -88,10 +106,9 @@ export class AutomationMail {
     }).onConflictDoNothing().run();
     if (changes === 0) return;
 
-    const review = !isVerified(mail) ? "unverified_sender" : !mail.messageId ? "unidentified_mail" : undefined;
     for (const config of watching) {
       // The store derives preview mode from the revision. Only a manual preview can bypass pause.
-      this.store.admit(config.id, config.revision, EVENT + id, { review });
+      this.store.admit(config.id, config.revision, EVENT + id, { review: this.reviewReason(config, mail) });
     }
   }
 

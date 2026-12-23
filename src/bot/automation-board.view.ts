@@ -1,5 +1,6 @@
 import { InlineKeyboard } from "grammy";
 import type { Automation, Definition, Run, RunStatus } from "../automations/contracts.js";
+import { describeMailFilter } from "../automations/mail-filter.js";
 import { escapeRichHtml as esc } from "./rich.js";
 
 /** The `/automations` messages. Every value comes from saved data, so everything is escaped here. */
@@ -75,6 +76,9 @@ function modeLabel(mode: Definition["mode"]): string {
 function triggerLabel({ trigger }: Definition): string {
   if (trigger.kind === "manual") return "Only when you start it";
   if (trigger.kind === "email") return `New email from ${trigger.provider} in ${trigger.account}`;
+  if (trigger.kind === "mail") {
+    return `${trigger.filter ? "New" : "Every new"} email in ${trigger.account}${trigger.filter ? ` where ${describeMailFilter(trigger.filter)}` : ""}`;
+  }
   return `${trigger.expression} (${trigger.timezone}), ${
     trigger.misfire === "once" ? "one catch-up run after downtime" : "missed runs are skipped"}`;
 }
@@ -251,6 +255,19 @@ const EXAMPLES: Definition[] = [
     parameters: {},
   },
   {
+    name: "Mail check", handler: "heartbeat", version: 1, mode: "preview",
+    trigger: {
+      kind: "mail", account: "MAILBOX",
+      filter: {
+        and: [
+          { field: "from", op: "is", value: "someone@example.com" },
+          { or: [{ field: "subject", op: "is", value: "Invoice" }, { field: "subject", op: "contains", value: "receipt" }] },
+        ],
+      },
+    },
+    parameters: {},
+  },
+  {
     name: "Electricity bill", handler: "bill", version: 1, mode: "preview",
     trigger: { kind: "manual" },
     parameters: { provider: "PROVIDER", account: "ACCOUNT", recipient: "WHATSAPP_CONTACT_ID", shareBps: 5000 },
@@ -261,6 +278,7 @@ export function renderNewHelp(): string {
   return [
     "<h3>➕ New automation</h3>",
     "<p>Copy one, change it and send it back as JSON. It is saved paused.</p>",
+    "<p>A mail filter looks at from, to, cc, subject or body with is, is_not, contains, not_contains, starts_with or ends_with. Combine conditions with and / or.</p>",
     ...EXAMPLES.map((def) => `<pre>${esc(definitionJson(def))}</pre>`),
   ].join("\n");
 }

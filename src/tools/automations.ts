@@ -1,5 +1,6 @@
 import { z, ZodError } from "zod";
 import type { Automation, Controls, Run } from "../automations/contracts.js";
+import { mailFilter, mailFilterFields } from "../automations/mail-filter.js";
 import { automationName, settingsIssue } from "../automations/registry.js";
 import type { PendingActionRow } from "../db/schema.js";
 import { defineTool, type ToolDefinition } from "./define.js";
@@ -30,6 +31,11 @@ const trigger = z.union([
     account: z.string().trim().min(1).max(200),
     provider: z.string().trim().min(1).max(200),
   }).strict(),
+  z.object({
+    kind: z.enum(["mail"]),
+    account: z.string().trim().min(1).max(200),
+    filter: mailFilter.optional(),
+  }).strict(),
 ]);
 
 const definitionShape = {
@@ -38,7 +44,8 @@ const definitionShape = {
   version: z.number().int().min(1).describe("Handler version"),
   parameters: parameters.describe("Handler settings (object). Never credentials, scripts or commands"),
   trigger: trigger.describe(
-    '{"kind":"manual"} or {"kind":"cron","expression":"0 9 * * 1","timezone":"Europe/Rome","misfire":"once"|"skip"} or {"kind":"email","account":"<account slug>","provider":"<provider>"}'
+    '{"kind":"manual"} or {"kind":"cron","expression":"0 9 * * 1","timezone":"Europe/Rome","misfire":"once"|"skip"} or {"kind":"email","account":"<account slug>","provider":"<provider>"} for bills, or {"kind":"mail","account":"<account slug>","filter":<filter>} for any new email. ' +
+    'A filter is {"field":"from"|"to"|"cc"|"subject"|"body","op":"is"|"is_not"|"contains"|"not_contains"|"starts_with"|"ends_with","value":"<text>"}, or {"and":[…]} or {"or":[…]} of those, with at most one more and/or group inside. Without a filter every new email matches'
   ),
 };
 
@@ -95,9 +102,10 @@ function diagnostic(value: string | null): string | null {
   return /^(?!.*\d{4})[a-z][a-z0-9_.:-]{0,63}$/i.test(value) ? value : "hidden";
 }
 
-/** For AI clients: no parameter values, full account names or event keys. */
+/** For AI clients: no parameter or filter values, full account names or event keys. */
 export function automationSummary(config: Automation) {
   const { trigger: source } = config;
+  const account = "account" in source ? `${source.account.slice(0, 1)}***` : undefined;
   return {
     id: config.id,
     name: config.name,
@@ -109,8 +117,10 @@ export function automationSummary(config: Automation) {
     retired: config.retired,
     nextAt: config.nextAt,
     trigger: source.kind === "email"
-      ? { kind: source.kind, provider: source.provider, account: `${source.account.slice(0, 1)}***` }
-      : source,
+      ? { kind: source.kind, provider: source.provider, account }
+      : source.kind === "mail"
+        ? { kind: source.kind, account, filterFields: mailFilterFields(source.filter) }
+        : source,
     parameterNames: Object.keys(config.parameters),
   };
 }

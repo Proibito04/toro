@@ -73,7 +73,7 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
     onError: (stage, code) => logger.warn({ stage, code }, "Automation dispatch failed"),
   });
   const controls = new AutomationControls(store, registry, undefined, runId => dispatcher.cancel(runId),
-    configRow => configRow.trigger.kind === "email" && !configRow.retired && !config.EMAIL_LISTENER_ENABLED
+    configRow => ["email", "mail"].includes(configRow.trigger.kind) && !configRow.retired && !config.EMAIL_LISTENER_ENABLED
       ? "The email listener is disabled on this server." : mail.warning(configRow));
   let timer: NodeJS.Timeout | undefined;
   let lastWarning = -Infinity;

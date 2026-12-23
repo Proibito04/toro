@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Definition, Handler, Registry } from "./contracts.js";
+import { mailFilter } from "./mail-filter.js";
 
 const identifier = z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/);
 
@@ -70,6 +71,8 @@ export const automationName = z.string().trim().min(1).max(80).refine(
   "Use letters, numbers, spaces and _ . , ( ) ' : / -, not a path or link",
 );
 
+const mailbox = z.string().regex(/^[a-zA-Z0-9._-]{1,80}$/);
+
 const definition = z.object({
   name: automationName,
   handler: identifier,
@@ -80,9 +83,10 @@ const definition = z.object({
     z.object({ kind: z.literal("manual") }).strict(),
     z.object({
       kind: z.literal("email"),
-      account: z.string().regex(/^[a-zA-Z0-9._-]{1,80}$/),
+      account: mailbox,
       provider: identifier,
     }).strict(),
+    z.object({ kind: z.literal("mail"), account: mailbox, filter: mailFilter.optional() }).strict(),
     z.object({
       kind: z.literal("cron"),
       expression: z.string().trim().min(1).max(128),
@@ -117,7 +121,11 @@ export class HandlerRegistry implements Registry {
   validate(input: unknown): Definition {
     checkSettings(input);
     const parsed = definition.safeParse(input);
-    if (!parsed.success) throw new Error("Invalid automation definition");
+    if (!parsed.success) {
+      // Where to look, without repeating the value
+      const at = parsed.error.issues[0]?.path.join(".");
+      throw new Error(`Invalid automation definition${at ? `: check ${at}` : ""}`);
+    }
     const def = parsed.data;
     const handler = this.get(def.handler, def.version);
     if (!handler.triggers.includes(def.trigger.kind)) throw new Error("Unsupported automation trigger");
@@ -140,7 +148,7 @@ export const heartbeat: Handler = {
   name: "heartbeat",
   version: 1,
   schema: z.object({}).strict(),
-  triggers: ["cron", "manual"],
+  triggers: ["cron", "manual", "mail"],
   async execute(ctx) {
     ctx.guard();
     ctx.checkpoint("heartbeat");
