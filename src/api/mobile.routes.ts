@@ -59,6 +59,12 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
   registerNotificationRoutes(app, deps);
 
   // ---- Real-time SSE event stream for native Android updates ----
+  // Fastify waits for hijacked HTTP responses on close. A connected phone must
+  // not prevent the daemon from draining its queue and releasing the database.
+  const streams = new Set<() => void>();
+  app.addHook("preClose", async () => {
+    for (const end of streams) end();
+  });
   app.get("/api/mobile/events", async (req, reply) => {
     reply.hijack();
     const res = reply.raw;
@@ -102,7 +108,10 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
     }, 25_000);
     heartbeat.unref?.();
 
+    const end = () => res.end();
+    streams.add(end);
     const cleanup = () => {
+      streams.delete(end);
       clearInterval(heartbeat);
       for (const u of unsubs.splice(0)) u();
     };

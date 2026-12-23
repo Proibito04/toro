@@ -38,7 +38,7 @@ function server(deps: ApiServerDeps) {
   const get = (url: string) => app.inject({ method: "GET", url: "/api/mobile/" + url });
   const post = (url: string, payload: Record<string, unknown> = {}) =>
     app.inject({ method: "POST", url: url === "chat" ? "/api/chat" : "/api/mobile/" + url, payload });
-  return { get, post };
+  return { app, get, post };
 }
 
 function fixture() {
@@ -423,4 +423,16 @@ describe("Android reminders and overview", () => {
     const links = (await get("links")).json();
     expect(Array.isArray(links)).toBe(true);
   });
+});
+
+it("drains mobile event streams during daemon shutdown", async () => {
+  const { app } = fixture();
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  const response = await fetch(base + "/api/mobile/events", { signal: AbortSignal.timeout(5000) });
+  const reader = response.body!.getReader();
+  try {
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("event: connected");
+    await app.close();
+    expect((await reader.read()).done).toBe(true);
+  } finally { await reader.cancel(); }
 });

@@ -25,3 +25,9 @@ test("unsafe parameters fail even for a permissive schema", () => {
     { password: "example" }, { fn: () => 1 }, { value: Infinity }, JSON.parse('{"__proto__":{}}'),
   ]) expect(() => handlers.validate({ ...base, parameters })).toThrow();
 });
+
+test("owner credentials stay out of child processes", async () => {
+  const { childEnvironment } = await import("../src/utils/child-env.js");
+  expect(childEnvironment({ TORO_API_KEY: "private", TORO_OAUTH_PASSWORD: "test", PATH: "/test" }))
+    .toEqual({ PATH: "/test" });
+});

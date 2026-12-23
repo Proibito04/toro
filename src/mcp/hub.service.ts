@@ -1,3 +1,4 @@
+import { childEnvironment } from "../utils/child-env.js";
 import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -95,10 +96,7 @@ function defaultTransportFactory(
     throw new Error(`External MCP server "${name}" uses stdio transport but has no "command"`);
   }
 
-  const mergedEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === "string") mergedEnv[k] = v;
-  }
+  const mergedEnv = childEnvironment();
   Object.assign(mergedEnv, cfg.env);
 
   const transport = new StdioClientTransport({

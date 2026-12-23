@@ -1,0 +1,64 @@
+import { newId } from "../utils/ids.js";
+import { occurrences } from "./calendar.js";
+import type { Automation, Controls, Definition, Registry, RunStore } from "./contracts.js";
+
+/** Transport-independent commands. Only the owner adapters receive mutation rights. */
+export class AutomationControls implements Controls {
+  constructor(
+    private readonly store: RunStore,
+    private readonly registry: Registry,
+    private readonly clock: () => Date = () => new Date(),
+  ) {}
+
+  list() { return this.store.list(); }
+  history(id: string) { return this.store.history(id); }
+  inspect(id: string) {
+    const config = this.store.get(id);
+    return {
+      config,
+      next: config.retired ? [] : occurrences(config.trigger, this.clock()),
+      last: this.store.history(id, 1)[0] ?? null,
+    };
+  }
+
+  private next(def: Definition) {
+    return occurrences(def.trigger, this.clock())[0] ?? null;
+  }
+
+  create(input: unknown) {
+    const def = this.registry.validate(input);
+    return this.store.create(def, this.next(def));
+  }
+
+  update(id: string, revision: number, input: unknown) {
+    const def = this.registry.validate(input);
+    return this.store.update(id, revision, def, this.next(def));
+  }
+
+  change(id: string, revision: number, state: "pause" | "resume" | "retire") {
+    const config = this.store.get(id);
+    if (state !== "resume") return this.store.setState(id, revision, state);
+    this.validateSaved(config);
+    return this.store.setState(id, revision, state, this.next(config));
+  }
+
+  private validateSaved(config: Automation) {
+    const { name, handler, version, parameters, trigger, mode } = config;
+    this.registry.validate({ name, handler, version, parameters, trigger, mode });
+  }
+
+  submit(id: string, revision: number, preview: boolean) {
+    const config = this.store.get(id);
+    this.validateSaved(config);
+    if (!preview && config.mode !== "live") throw new Error("Use preview or review a live revision first");
+    return this.store.admit(id, revision, newId(preview ? "preview" : "manual"), { preview });
+  }
+
+  cancel(runId: string) { return this.store.cancel(runId); }
+  retry(runId: string) {
+    const run = this.store.run(runId);
+    if (run.status !== "failed" && run.status !== "review") throw new Error("Run cannot be safely retried");
+    this.validateSaved(this.store.get(run.automationId));
+    return this.store.retry(runId);
+  }
+}

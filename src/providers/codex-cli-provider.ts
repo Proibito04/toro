@@ -1,3 +1,4 @@
+import { childEnvironment } from "../utils/child-env.js";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -35,7 +36,7 @@ export class CodexCliProvider implements AiProvider {
   async healthCheck(): Promise<{ ok: boolean; details: string }> {
     try {
       const { stdout } = await execFileAsync(this.config.CODEX_BIN, ["--version"], {
-        timeout: 5000,
+        timeout: 5000, env: childEnvironment(),
       });
       const ver = stdout.trim() || "codex CLI available";
       const modelInfo = this.config.CODEX_BRAIN_MODEL || "codex-default";
@@ -168,7 +169,7 @@ export class CodexCliProvider implements AiProvider {
   }
 
   private listFeatures(): Promise<Set<string>> {
-    this.knownFeatures ??= execFileAsync(this.config.CODEX_BIN, ["features", "list"], { timeout: 15_000 })
+    this.knownFeatures ??= execFileAsync(this.config.CODEX_BIN, ["features", "list"], { timeout: 15_000, env: childEnvironment() })
       .then(({ stdout }) => new Set(stdout.split("\n").map((line) => line.trim().split(/\s+/)[0]).filter(Boolean)))
       .catch((err) => {
         this.knownFeatures = null;
@@ -197,7 +198,7 @@ export class CodexCliProvider implements AiProvider {
     return new Promise((resolve, reject) => {
       const child = spawn(this.config.CODEX_BIN, args, {
         cwd,
-        env: process.env,
+        env: childEnvironment(),
         stdio: ["pipe", "pipe", "pipe"],
       });
 

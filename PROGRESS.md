@@ -44,3 +44,5 @@ Lead runs Astra 6.3 ultra in the existing session and owns contracts, dependency
 The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own separate failure boundaries. The same applies to the browser session, login broker and phone. No agent shares a test database or browser profile.
 
 - Lead foundation check passed 35 targeted tests plus typecheck. Three Node processes upgraded the same synthetic legacy reminders database concurrently. Generic login notifications coalesced and were removed after resolution. Browser host probe launched sandboxed pinned Chromium 161.0.8219.4 on x64. Full kiosk and session checks remain separate.
+- Foundation full check passed 392 tests, 5 optional Radicale checks skipped. B3 integrated as `3ba53a9`. All 40 calendar and registry tests and typecheck passed. Rome fixed times run once on the repeated hour, missing fixed times move to the next valid instant. The skip policy tolerates 30 seconds for ordinary poll latency.
+- 23 targeted tests and typecheck passed for child environment isolation and closing mobile SSE connections during shutdown.
