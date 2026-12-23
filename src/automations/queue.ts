@@ -53,7 +53,9 @@ export class LitequeQueue implements DeliveryQueue {
   }
 
   async enqueue({ runId, dispatchId }: Dispatch): Promise<void> {
-    await this.queue.enqueue({ runId, dispatchId });
+    // Coalesce repeated handovers while the original is pending. The run store
+    // remains authoritative after Liteque removes a successful delivery.
+    await this.queue.enqueue({ runId, dispatchId }, { idempotencyKey: dispatchId });
   }
 
   start(consume: (item: Dispatch, signal: AbortSignal) => Promise<void>): void {

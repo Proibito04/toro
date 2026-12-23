@@ -72,6 +72,17 @@ describe("LitequeQueue", () => {
     expect(row).toMatchObject({ status: "pending", maxNumRuns: 1 });
   });
 
+  it("coalesces duplicate handovers until the transport row is acknowledged", async () => {
+    const q = queue();
+    await q.enqueue(dispatch(1));
+    await q.enqueue(dispatch(1));
+    expect(rows()).toHaveLength(1);
+    q.start(async () => {});
+    await vi.waitFor(() => expect(rows()).toHaveLength(0));
+    await q.enqueue(dispatch(1));
+    expect(rows()).toHaveLength(1);
+  });
+
   it("delivers one dispatch at a time and forgets it afterwards", async () => {
     const q = queue();
     for (const n of [1, 2, 3]) await q.enqueue(dispatch(n));
