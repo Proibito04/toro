@@ -42,6 +42,12 @@ Inspect the next three UTC instants and preview the job. The only output is a lo
 
 The default policy admits only the oldest missed instant once after downtime, then schedules the next future one. The `skip` policy discards occurrences more than 30 seconds late. A resume starts from the next future occurrence. A fixed local time in a spring gap moves to the next valid instant. A repeated fixed time runs once in autumn.
 
+## Register another trusted handler
+
+Implement [Handler](../src/automations/contracts.ts) in reviewed TypeScript. Use a stable name, a positive version, a strict Zod schema and an explicit set of triggers. Add one entry to [the installed handlers](../src/automations/handlers.ts). The daemon binds the implementation at startup and stdio receives the same schema with execution disabled. The [heartbeat](../src/automations/registry.ts) is a minimal example.
+
+Keep previews free of external effects. Honour the abort signal and check the claim after I/O and before each effect. Give any external effect its own durable idempotency record and recovery procedure. Add tests for cancellation and duplicate delivery. Deploy new handler code through the normal release process. The owner can then create multiple configurations with no code changes. Keep previous versions available while any saved revisions still need them.
+
 ## Manage a job
 
 In the configured owner's private Telegram chat use `/automations`, **New**, then paste the definition. Alternatively send `/automations create {JSON}` or `/automations update ID REVISION {JSON}`. An update replaces the full definition, cancels work tied to the old revision and pauses the new revision. Review the settings and next three times before activating. Live runs and retirement also need a second tap. Confirmations expire after ten minutes. Inspect durable history here even after a restart. The five-field calendar has minute precision and coalesces occurrences if a scheduled run is already queued.

@@ -1,9 +1,26 @@
 import { expect, test } from "vitest";
 import { z } from "zod";
 import { HandlerRegistry, heartbeat } from "../src/automations/registry.js";
+import { installedRegistry } from "../src/automations/handlers.js";
 
 const registry = new HandlerRegistry([heartbeat]);
 const base = { name: "Daily check", handler: "heartbeat", trigger: { kind: "cron", expression: "0 9 * * *" } };
+
+test("the shared handler list validates stdio proposals without granting execution", async () => {
+  const client = installedRegistry();
+  for (const input of [
+    base,
+    {
+      name: "Example", handler: "bill", trigger: { kind: "manual" },
+      parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+    },
+  ]) {
+    const saved = client.validate(input);
+    expect(saved.mode).toBe("preview");
+    const handler = client.get(saved.handler, saved.version);
+    await expect(handler.execute({} as never)).rejects.toThrow("Only the daemon");
+  }
+});
 
 test("only known handlers with a stable version and valid schema can be saved", () => {
   expect(registry.validate(base)).toMatchObject({

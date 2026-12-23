@@ -9,11 +9,11 @@ import type { JobTrackerService } from "../services/job-tracker.service.js";
 import type { Logger } from "../utils/logger.js";
 import { AutomationStore } from "./store.js";
 import { AutomationControls } from "./controls.js";
-import { HandlerRegistry, heartbeat } from "./registry.js";
+import { installedRegistry } from "./handlers.js";
 import { tickCalendar } from "./calendar.js";
 import { AutomationMail } from "./mail.js";
 import { BillApprovals } from "./approvals.js";
-import { createBillHandler, fixturePdf } from "./billing/index.js";
+import { fixturePdf } from "./billing/index.js";
 import { LocalImports } from "./imports.js";
 import { checkDirectory } from "./private-files.js";
 import { LoginBroker } from "./login/index.js";
@@ -63,11 +63,12 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
       logger.warn("Portal unavailable. Check private HTTPS, the owner key and browser preflight.");
     }
   }
-  const bill = createBillHandler({
-    database, archiveRoot: join(root, "archive"), portal: logins, approvals,
-    attachment: async ctx => imports.read(ctx) ?? mail.attachment(ctx),
+  const registry = installedRegistry({
+    bill: {
+      database, archiveRoot: join(root, "archive"), portal: logins, approvals,
+      attachment: async ctx => imports.read(ctx) ?? mail.attachment(ctx),
+    },
   });
-  const registry = new HandlerRegistry([heartbeat, bill]);
   const dispatcher = new Dispatcher(store, registry, queue, jobs, {
     onError: (stage, code) => logger.warn({ stage, code }, "Automation dispatch failed"),
   });
