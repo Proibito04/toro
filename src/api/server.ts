@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { Controls } from "../automations/contracts.js";
 import type { AppConfig } from "../config/env.js";
 import type { AiProvider } from "../providers/ai-provider.js";
 import type { ApprovalService } from "../services/approval.service.js";
@@ -29,12 +30,14 @@ import type { MessageHumanizerService } from "../services/style/message-humanize
 import type { T3Service } from "../services/t3/t3.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
+import { isAutomationAction } from "../tools/automations.js";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.js";
 import type { McpHubService } from "../mcp/hub.service.js";
 import type { OAuthService } from "../services/oauth.service.js";
 import type { JobTrackerService } from "../services/job-tracker.service.js";
 import { createToroMcpServer } from "../mcp/server.js";
 import { withoutMediaKeys } from "../services/whatsapp-media.js";
+import { registerAutomationRoutes } from "./automations.routes.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
 import { registerEmailPasswordRoutes } from "./email-password.routes.js";
 import { registerNoteRoutes } from "./notes.routes.js";
@@ -72,6 +75,8 @@ export interface ApiServerDeps {
   messageHumanizer?: MessageHumanizerService;
   /** Absent = no /api/t3 routes */
   t3Service?: T3Service;
+  /** Absent = no /api/automations routes */
+  automations?: Controls;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -81,7 +86,8 @@ function safeTokenEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function extractRequestApiKey(req: FastifyRequest): string | null {
+/** Query strings end up in logs and history, so owner-only routes accept the key in a header alone. */
+function headerApiKey(req: FastifyRequest): string | null {
   const auth = req.headers.authorization;
   if (typeof auth === "string" && auth.trim()) {
     const trimmed = auth.trim();
@@ -95,6 +101,12 @@ function extractRequestApiKey(req: FastifyRequest): string | null {
   if (typeof xApiKey === "string" && xApiKey.trim()) {
     return xApiKey.trim();
   }
+  return null;
+}
+
+function extractRequestApiKey(req: FastifyRequest): string | null {
+  const fromHeader = headerApiKey(req);
+  if (fromHeader) return fromHeader;
 
   const q = req.query as Record<string, unknown> | undefined;
   if (q && typeof q.api_key === "string" && q.api_key.trim()) {
@@ -166,6 +178,30 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     if (!validApiKey && pathOnly !== "/mcp") {
       return reply.code(403).send({ error: "OAuth access tokens only work on /mcp. Use the API key here." });
     }
+  });
+
+  /**
+   * Automations can spend, send and sign in: only the owner's key in a header will do, and
+   * without a configured key nobody can, unlike the rest of the API.
+   */
+  const requireOwner = async (req: FastifyRequest, reply: FastifyReply) => {
+    const expected = deps.config.TORO_API_KEY;
+    if (!expected) {
+      return reply.code(403).send({ error: "Set TORO_API_KEY in .env to manage automations." });
+    }
+    const provided = headerApiKey(req);
+    if (!provided || !safeTokenEqual(provided, expected)) {
+      return reply.code(401).send({ error: "Send the API key in the Authorization or X-API-Key header." });
+    }
+  };
+
+  // The same goes for decisions on what an automation proposes, whichever route takes them
+  app.addHook("preHandler", async (req, reply) => {
+    const route = req.routeOptions.url ?? "";
+    if (req.method === "GET" || req.method === "HEAD" || !/^\/api\/(actions|mobile\/decisions)\//.test(route)) return;
+    const { id, groupId } = req.params as { id?: string; groupId?: string };
+    const rows = groupId ? deps.approvalService.listGroupActions(groupId) : id ? [deps.approvalService.getAction(id)] : [];
+    if (rows.some(isAutomationAction)) return requireOwner(req, reply);
   });
 
   app.setErrorHandler((err: unknown, _req, reply) => {
@@ -891,6 +927,11 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
 
   // ---- T3 Code ----
   if (deps.t3Service) registerT3Routes(app, deps.t3Service, deps.approvalService);
+
+  // ---- Automations ----
+  if (deps.automations) {
+    registerAutomationRoutes(app, deps.automations, { requireOwner, logger: deps.logger });
+  }
 
   // ---- Pending Actions / Permissions ----
   app.get("/api/actions/pending", async () => deps.approvalService.listPendingActions());
