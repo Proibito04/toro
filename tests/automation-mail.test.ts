@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Automation, Execution, RunStore } from "../src/automations/contracts.js";
+import { AutomationStore } from "../src/automations/store.js";
 import { AutomationMail } from "../src/automations/mail.js";
 import { mailSql } from "../src/db/automation-mail.js";
 import { MailRefused, type OriginalMail } from "../src/services/email.service.js";
@@ -31,7 +32,8 @@ function fixture(...automations: Automation[]) {
     list: () => automations,
     admit: (id: string, revision: number, eventKey: string, options: { preview?: boolean; review?: string } = {}) => {
       if (fail.on === id) throw new Error("store refused");
-      sqlite.prepare("INSERT INTO fake_runs VALUES (?, ?, ?, ?, ?)").run(id, revision, eventKey, options.preview ? 1 : 0, options.review ?? null);
+      const preview = options.preview || automations.find(config => config.id === id)?.mode === "preview";
+      sqlite.prepare("INSERT INTO fake_runs VALUES (?, ?, ?, ?, ?)").run(id, revision, eventKey, preview ? 1 : 0, options.review ?? null);
     },
   } as unknown as RunStore;
   const mail = new AutomationMail(t.database, store, t.emails);
@@ -185,6 +187,27 @@ describe("mail capture", () => {
     t.invoice();
     await t.check();
     expect(t.runs().map(({ id, preview }) => ({ id, preview }))).toEqual([{ id: "preview", preview: 1 }, { id: "live", preview: 0 }]);
+  });
+
+  it("holds a triggered preview on pause while a manual preview remains available", async () => {
+    const t = emailFixture();
+    open.push(t.database);
+    const store = new AutomationStore(t.database);
+    const mail = new AutomationMail(t.database, store, t.emails);
+    const draft = store.create(automation({ mode: "preview" }), null);
+    await t.listen();
+    mail.start();
+    store.setState(draft.id, 1, "resume");
+    t.inbox({ fromAddr: SENDER, headers: { authenticationResults: VERIFIED } });
+    await t.check();
+    const [triggered] = store.history(draft.id);
+    expect(triggered).toMatchObject({ preview: true, status: "queued" });
+    store.setState(draft.id, 1, "pause");
+    const manual = store.admit(draft.id, 1, "manual", { preview: true });
+    expect(store.due(5).map(item => item.runId)).toEqual([manual.id]);
+    store.setState(draft.id, 1, "resume");
+    expect(store.due(5).map(item => item.runId)).toContain(triggered.id);
+    mail.stop();
   });
 
   it("stops and starts again without counting twice", async () => {

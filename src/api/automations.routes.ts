@@ -172,7 +172,8 @@ export function registerAutomationRoutes(
     // A send may have gone out: only Edoardo can tell, by looking at the chat
     if (run.status === "uncertain") conflict("The outcome is uncertain, so it cannot be retried. Check the chat first.");
     if (run.revision !== config.revision) conflict("This run used an older configuration. Start a new run instead.");
-    if (!run.preview && !config.enabled) conflict("This automation is not active. Review and resume it first.");
+    if (run.preview) conflict("Start a fresh preview instead of retrying.");
+    if (!config.enabled) conflict("This automation is not active. Review and resume it first.");
     reply.code(202);
     return ownerRun(controls.retry(run.id));
   });

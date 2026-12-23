@@ -90,7 +90,8 @@ export class AutomationMail {
 
     const review = !isVerified(mail) ? "unverified_sender" : !mail.messageId ? "unidentified_mail" : undefined;
     for (const config of watching) {
-      this.store.admit(config.id, config.revision, EVENT + id, { preview: config.mode === "preview", review });
+      // The store derives preview mode from the revision. Only a manual preview can bypass pause.
+      this.store.admit(config.id, config.revision, EVENT + id, { review });
     }
   }
 

@@ -281,6 +281,8 @@ describe("managing automations over REST", () => {
     const failed = s.automations.seedRun(id, "failed", { revision: 2 });
     const uncertain = s.automations.seedRun(id, "uncertain", { revision: 2 });
     const older = s.automations.seedRun(id, "failed", { revision: 1 });
+    const preview = s.automations.seedRun(id, "failed", { revision: 2, preview: true });
+    expect((await s.send(`/runs/${preview.id}/retry`, review)).statusCode).toBe(409);
     expect((await s.send(`/runs/${uncertain.id}/retry`, review)).json().error).toMatch(/uncertain/);
     expect((await s.send(`/runs/${older.id}/retry`, review)).statusCode).toBe(409);
     expect((await s.send(`/runs/${failed.id}/retry`, { ...review, next: [] })).statusCode).toBe(409);
@@ -289,7 +291,7 @@ describe("managing automations over REST", () => {
     expect((await s.send(`/runs/${failed.id}/retry`, review)).statusCode).toBe(202);
     expect((await s.send("/runs/run_99/cancel")).statusCode).toBe(404);
     expect((await s.send(`/runs/${failed.id}/cancel`)).json()).toMatchObject({ status: "cancelled" });
-    expect((await s.get(`/${id}/history`)).json()).toHaveLength(3);
+    expect((await s.get(`/${id}/history`)).json()).toHaveLength(4);
   });
 
   it("pauses and retires the current revision, then refuses to touch a retired one", async () => {

@@ -67,6 +67,7 @@ export class AutomationControls implements Controls {
   cancel(runId: string) { return this.cancelRun(runId); }
   retry(runId: string) {
     const run = this.store.run(runId);
+    if (run.preview) throw new Error("Start a fresh preview");
     if (run.status !== "failed" && run.status !== "review") throw new Error("Run cannot be safely retried");
     this.validateSaved(this.store.get(run.automationId));
     return this.store.retry(runId);
