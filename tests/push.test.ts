@@ -123,7 +123,6 @@ describe("What the phone shows", () => {
     const { id } = f.alert("Anna");
     f.dueReminder("Chiama il dentista");
     f.propose();
-    vi.useRealTimers();
     const { items } = (await app.inject({ method: "GET", url: "/api/mobile/notifications" })).json();
     expect(items).toMatchObject([
       { key: `alert:${id}`, kind: "alert", id, title: "Anna · WhatsApp", body: "Chiede se ci sei" },
