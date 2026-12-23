@@ -830,7 +830,12 @@ export class EmailService {
             receivedAt: mail.receivedAt ?? mail.sentAt, createdAt: ts, updatedAt: ts,
           }).onConflictDoNothing().run().changes;
           queued += added;
-          if (added === 0 || mailbox !== "INBOX") continue;
+          if (mailbox !== "INBOX") continue;
+          // email_cache predates UIDVALIDITY. After a rebuild a newly arrived message
+          // can reuse a cached UID and its old intake row. The automation reference
+          // is unique by mailbox generation, so capture that new identity as well.
+          if (!added && (!state.inbox || state.inbox.uidValidity !== cursor.uidValidity ||
+              mail.uid <= state.inbox.lastUid || row.messageId === mail.messageId)) continue;
           for (const listener of this.intakeListeners) listener({ account: acct, uidValidity: cursor.uidValidity, mail });
         }
       }

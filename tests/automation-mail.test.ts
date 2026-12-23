@@ -121,6 +121,23 @@ describe("mail capture", () => {
     expect(t.refs()).toMatchObject([{ uid_validity: "2", uid: 1, message_id: "<new@mail.test>" }]);
   });
 
+  it("captures a new bill even if the previous UID generation already had an intake row", async () => {
+    const t = fixture(automation());
+    await t.listen();
+    t.invoice({ messageId: "<prior@mail.test>" });
+    await t.check();
+    t.boxes.INBOX = { uidValidity: "2", mails: [] };
+    await t.check();
+    t.invoice({ messageId: "<fresh@mail.test>" });
+    await t.check();
+    await t.check();
+    expect(t.refs()).toMatchObject([
+      { uid_validity: "1", uid: 1, message_id: "<prior@mail.test>" },
+      { uid_validity: "2", uid: 1, message_id: "<fresh@mail.test>" },
+    ]);
+    expect(t.runs()).toHaveLength(2);
+  });
+
   it("ignores history, sent mail and other senders", async () => {
     const t = fixture(automation());
     t.invoice();

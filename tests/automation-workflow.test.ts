@@ -65,3 +65,47 @@ test("two mail events and a portal copy share one archive and one Telegram appro
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a replacement recipient requires a fresh decision while the archive stays unique", async () => {
+  const root = mkdtempSync(join(tmpdir(), "toro-revision-"));
+  const db = createDatabase(join(root, "toro.db"));
+  const store = new AutomationStore(db);
+  const service = new ApprovalService(db);
+  const approvals = new BillApprovals(db, store, service, () => true);
+  const send = vi.fn(async () => ({ ok: true }));
+  service.registerHandler("send_whatsapp_message", send);
+  const archiveRoot = join(root, "archive");
+  const handler = createBillHandler({ database: db, archiveRoot, approvals, attachment: async () => fixturePdf() });
+  const controls = new AutomationControls(store, new HandlerRegistry([handler]));
+  const definition = {
+    name: "Test", handler: "bill", mode: "live", trigger: { kind: "manual" },
+    parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+  };
+  const submit = async (id: string, revision: number) => {
+    controls.change(id, revision, "resume");
+    const run = controls.submit(id, revision, false);
+    const claim = store.claim(store.due(1)[0]!, 60_000)!;
+    store.finish(claim, await handler.execute({
+      ...claim, signal: new AbortController().signal, guard: () => expect(store.owns(claim)).toBe(true),
+      checkpoint: step => store.checkpoint(claim, step),
+    }));
+    expect(store.run(run.id).status).toBe("waiting_for_approval");
+    return service.listPendingActions()[0]!;
+  };
+  try {
+    const { id } = controls.create(definition);
+    const first = await submit(id, 1);
+    const recipient = "390000000002@s.whatsapp.net";
+    const next = controls.update(id, 1, { ...definition, parameters: { ...definition.parameters, recipient } });
+    expect(next.enabled).toBe(false);
+    expect((await service.approveBill(first.id, actionVersion(first))).executed).toBe(false);
+    const second = await submit(id, next.revision);
+    expect(second.id).not.toBe(first.id);
+    expect(approvals.state(first.id)).toBe("withdrawn");
+    expect(service.listPendingActions()).toHaveLength(1);
+    expect(readdirSync(archiveRoot)).toHaveLength(1);
+    expect(send).not.toHaveBeenCalled();
+    await service.approveBill(second.id, actionVersion(second));
+    expect(send.mock.calls).toMatchObject([[{ jid: recipient }, { id: second.id }]]);
+  } finally { db.close(); rmSync(root, { force: true, recursive: true }); }
+});
