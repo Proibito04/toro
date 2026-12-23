@@ -137,6 +137,12 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp-sse:4.12.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
+    implementation("com.google.firebase:firebase-messaging:25.0.2")
+    constraints {
+        implementation("androidx.fragment:fragment:1.8.5") {
+            because("Firebase brings in 1.1.0, which breaks the notification permission request")
+        }
+    }
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")

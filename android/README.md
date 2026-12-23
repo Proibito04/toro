@@ -75,7 +75,14 @@ Avvia un'istanza temporanea su `http://127.0.0.1:3457` (da emulatore: `http://10
 1. Assicurati che `TORO_API_KEY` sia impostata in `.env` sul server Toro.
 2. Esponi Toro solo sulla tua rete privata (es. Tailscale / WireGuard / LAN privata).
 3. Apri **Toro** sul telefono, inserisci l'URL privato del server e la chiave Bearer: le credenziali vengono cifrate tramite **Android Keystore (AES-256-GCM)**.
-4. Nota push a schermo spento: con l'app aperta Toro riceve eventi in tempo reale via SSE (`GET /api/mobile/events`). In background usa `WorkManager` a basso consumo rispettando `ATTENTION_QUIET_HOURS`. Per notifiche push istantanee a schermo spento senza polling, è possibile collegare in futuro un relay FCM opaco; nel frattempo il bot Telegram resta pienamente compatibile in parallelo e sincronizzato via optimistic locking (`version`).
+4. Per le notifiche istantanee a schermo spento collega il tuo progetto Firebase al server: [guida](../docs/integrations.md#android-notifications). L'APK non contiene nulla di Firebase, l'app riceve la configurazione da Toro.
+
+## Notifiche
+
+- `GET /api/mobile/notifications` elenca tutto ciò che deve comparire tra le notifiche. L'app mostra una volta ogni `key` nuova con `ring: true` e toglie quelle non più in elenco, quindi un elemento gestito altrove sparisce anche dal telefono.
+- Quando l'elenco cambia, il server invia un messaggio FCM senza contenuto (`type: sync`). Ha priorità alta solo se c'è una novità (`news: 1`). `ToroMessagingService` rilegge l'elenco dalla rete privata.
+- `ToroSyncWorker` ripete il controllo ogni 15 minuti. È la riserva se un push si perde e l'unico controllo se Firebase non è configurato.
+- Con l'app aperta gli aggiornamenti arrivano via SSE (`GET /api/mobile/events`).
 
 ## Documentazione
 

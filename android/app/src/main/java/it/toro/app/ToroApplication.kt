@@ -8,10 +8,14 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import it.toro.app.core.network.ToroEventStream
 import it.toro.app.core.notifications.ToroNotifications
+import it.toro.app.core.notifications.ToroPush
 import it.toro.app.core.theme.ThemeMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 class ToroApplication : Application() {
@@ -22,6 +26,8 @@ class ToroApplication : Application() {
         private set
     lateinit var eventStream: ToroEventStream
         private set
+
+    val wantsPush: Boolean get() = api.isConfigured.value && api.notificationsEnabled.value
 
     override fun onCreate() {
         super.onCreate()
@@ -45,10 +51,21 @@ class ToroApplication : Application() {
 
         ToroNotifications.ensureChannels(this)
         ToroNotifications.scheduleBackgroundSync(this)
+        ToroPush.init(this, api)
+        // Server connected or removed, notifications turned on or off
+        appScope.launch {
+            combine(api.isConfigured, api.notificationsEnabled) { configured, enabled -> configured && enabled }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { on ->
+                    if (on) ToroPush.register(this@ToroApplication, api) else ToroPush.unregister(api)
+                }
+        }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 if (api.isConfigured.value) eventStream.start()
+                if (wantsPush) appScope.launch { ToroPush.register(this@ToroApplication, api) }
             }
 
             override fun onStop(owner: LifecycleOwner) {

@@ -24,6 +24,8 @@ import { McpHubService } from "./mcp/hub.service.js";
 import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { FirebaseClient, loadFirebaseSetup } from "./services/firebase.js";
+import { PushDeviceStore, pushToPhones } from "./services/push.service.js";
 import { createT3Service } from "./services/t3/t3.service.js";
 import { T3_PAIRING_SCOPES } from "./services/t3/auth.js";
 import { T3Error } from "./services/t3/client.js";
@@ -457,6 +459,28 @@ async function main() {
       return;
     }
 
+    if (group === "push" && cmd === "test") {
+      const firebase = loadFirebaseSetup(config.resolvedFirebaseDir);
+      if ("problem" in firebase) {
+        console.error(`Push is off: ${firebase.problem}`);
+        process.exitCode = 1;
+        return;
+      }
+      const devices = new PushDeviceStore(database);
+      if (!devices.list().length) {
+        console.error("Firebase is set up, but no phone is registered yet. Restart Toro, then open the Android app once.");
+        process.exitCode = 1;
+        return;
+      }
+      const { sent, errors } = await pushToPhones(new FirebaseClient(firebase.setup), devices, {
+        data: { type: "test" }, urgent: true, collapseKey: "test",
+      });
+      console.log(`Test notification sent to ${sent} phone(s).`);
+      for (const err of errors) console.error(err instanceof Error ? err.message : err);
+      if (!sent) process.exitCode = 1;
+      return;
+    }
+
     if (group === "oauth" && cmd === "clients") {
       const oauth = new OAuthService(database, config, logger);
       const list = oauth.listClients();
@@ -805,6 +829,7 @@ async function main() {
         "  email add --slug ... --email ... --imap-host ... --smtp-host ... --pass ...",
         "  email test <slug>                               Test IMAP & SMTP connectivity",
         "  email password <slug>                           Set a new password (asked, checked, then saved)",
+        "  push test                                       Send a test notification to the Android app",
         "  caldav status                                   Check Radicale (calendars, task lists, address books)",
         "  contacts import <file.vcf> [--book <slug>]      Import a contacts export (e.g. Google Contacts vCard)",
         "  contacts search <text>                          Find contacts by name, email or phone",

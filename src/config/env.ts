@@ -90,6 +90,10 @@ const envSchema = z.object({
   // Local digest times (comma-separated HH:MM in TZ) for a single calm check-in when items are waiting; empty or "off" disables
   ATTENTION_DIGEST_HOURS: z.string().default("13:00,19:00"),
 
+  // Folder with the two Firebase files that turn on instant notifications in the Android app
+  // (service account key + google-services.json); without them the app checks every 15 minutes
+  TORO_FIREBASE_DIR: z.string().default("./data/firebase"),
+
   // Email listener (email-listener.service.ts). It reads only the accounts you turn on with
   // `npm run cli -- email listen <slug>` or in the Android app; false stops it for all of them
   EMAIL_LISTENER_ENABLED: boolString.default(true),
@@ -159,6 +163,7 @@ export type AppConfig = z.infer<typeof envSchema> & {
   resolvedWhatsAppAuthDir: string;
   resolvedMcpServersPath: string;
   resolvedStyleImportsDir: string;
+  resolvedFirebaseDir: string;
   resolvedStyleSelfNames: string[];
   resolvedProjectsDirs: string[];
   /** Origin of the T3 server, or null when off */
@@ -230,6 +235,7 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
   const resolvedWhatsAppAuthDir = path.resolve(process.cwd(), parsed.WHATSAPP_AUTH_DIR);
   const resolvedMcpServersPath = path.resolve(process.cwd(), parsed.TORO_MCP_SERVERS_PATH);
   const resolvedStyleImportsDir = path.resolve(process.cwd(), parsed.STYLE_IMPORTS_DIR);
+  const resolvedFirebaseDir = path.resolve(process.cwd(), parsed.TORO_FIREBASE_DIR);
   const resolvedStyleSelfNames = parsed.STYLE_SELF_NAMES.split(",")
     .map((v) => v.trim())
     .filter(Boolean);
@@ -274,6 +280,7 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     resolvedWhatsAppAuthDir,
     resolvedMcpServersPath,
     resolvedStyleImportsDir,
+    resolvedFirebaseDir,
     resolvedStyleSelfNames,
     resolvedProjectsDirs,
     resolvedT3Url: parseT3Url(parsed.T3_URL),

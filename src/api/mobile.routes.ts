@@ -14,6 +14,7 @@ import { describeMonitoredChats, TriageQueueStore } from "../services/triage-que
 import { registerAlertRoutes } from "./mobile-alerts.routes.js";
 import { registerChatRoutes } from "./mobile-chat.routes.js";
 import { registerEmailRoutes } from "./mobile-emails.routes.js";
+import { registerNotificationRoutes } from "./mobile-notifications.routes.js";
 import { registerMobileReminderRoutes } from "./mobile-reminders.routes.js";
 import { attachmentScope, mobileError, MobileReceipts, requireProject, requireService } from "./mobile-support.js";
 import type { ApiServerDeps } from "./server.js";
@@ -55,6 +56,7 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
   registerAlertRoutes(app, deps);
   registerEmailRoutes(app, deps);
   registerMobileReminderRoutes(app, deps, receipts);
+  registerNotificationRoutes(app, deps);
 
   // ---- Real-time SSE event stream for native Android updates ----
   app.get("/api/mobile/events", async (req, reply) => {

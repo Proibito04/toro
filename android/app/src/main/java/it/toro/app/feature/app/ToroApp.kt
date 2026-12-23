@@ -43,8 +43,7 @@ import it.toro.app.feature.today.TodayScreen
 import it.toro.app.feature.today.TodayViewModel
 import it.toro.app.core.notifications.ToroNotifications
 import it.toro.app.widget.ToroRemindersWidget
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 
 data class DeepLinkTarget(val kind: String, val id: String)
 
@@ -177,10 +176,12 @@ private fun ToroMainShell(
     // An item handled elsewhere (reply from the phone, Telegram, Toro withdrew the draft) loses its notification
     LaunchedEffect(todayState.syncedAt) {
         if (todayState.syncedAt > 0L) {
-            val decisions = todayState.decisions
-            val waitingAlertIds = todayState.alerts.waiting.map { it.id }
-            withContext(Dispatchers.IO) {
-                ToroNotifications.clearHandled(appContext, api, decisions, waitingAlertIds)
+            try {
+                ToroNotifications.sync(appContext, api)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Offline: the next refresh or the background check catches up
             }
         }
     }
@@ -206,6 +207,7 @@ private fun ToroMainShell(
         val target = pendingDeepLink ?: return@LaunchedEffect
         hubOpen = false
         when (target.kind) {
+            "today" -> selectedTab = 0
             "decision" -> {
                 selectedTab = 0
                 if (target.id.isNotBlank()) todayVm.openDecision(target.id)

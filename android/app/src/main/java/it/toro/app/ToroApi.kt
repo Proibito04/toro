@@ -287,7 +287,8 @@ class ToroApi(private val vault: ToroVault) {
         healthJson
     }
 
-    suspend fun get(path: String): String = request("GET", path, null)
+    /** [timeoutMs] limits the whole call; 0 keeps the normal limits. */
+    suspend fun get(path: String, timeoutMs: Long = 0): String = request("GET", path, null, timeoutMs)
 
     suspend fun post(path: String, body: JSONObject = JSONObject()): String =
         request("POST", path, body.toString())
@@ -310,10 +311,11 @@ class ToroApi(private val vault: ToroVault) {
         }
     }
 
-    private suspend fun request(method: String, path: String, jsonBody: String?): String =
+    private suspend fun request(method: String, path: String, jsonBody: String?, timeoutMs: Long = 0): String =
         withContext(Dispatchers.IO) {
-            val req = buildRequest(method, path, jsonBody)
-            client.newCall(req).execute().use { resp ->
+            val call = client.newCall(buildRequest(method, path, jsonBody))
+            call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+            call.execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw ApiException(resp.code, parseErrorMessage(text, resp.code))
@@ -350,15 +352,24 @@ class ToroApi(private val vault: ToroVault) {
         vault.writeBlob(key, value)
     }
 
-    fun getLastNotifiedId(channel: String): String = vault.getPref("notif_last_$channel")
+    /** Keys of the items this phone already notified and Toro still lists. */
+    fun getShownNotifications(): Set<String> =
+        vault.getPref(KEY_NOTIFS_SHOWN).split('\n').filterTo(mutableSetOf(), String::isNotEmpty)
 
-    fun setLastNotifiedId(channel: String, value: String) = vault.setPref("notif_last_$channel", value)
+    fun setShownNotifications(keys: Set<String>) = vault.setPref(KEY_NOTIFS_SHOWN, keys.joinToString("\n"))
+
+    /** Firebase settings received from Toro (JSON), empty when push is off. */
+    fun getPushConfig(): String = vault.getPref(KEY_PUSH_CONFIG)
+
+    fun setPushConfig(value: String) = vault.setPref(KEY_PUSH_CONFIG, value)
 
     companion object {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_API_TOKEN = "api_token"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_NOTIFS_ENABLED = "notifs_enabled"
+        private const val KEY_NOTIFS_SHOWN = "notifs_shown"
+        private const val KEY_PUSH_CONFIG = "push_config"
         private const val KEY_PINNED_CERT_HOST = "pinned_cert_host"
         private const val KEY_PINNED_CERT_SHA256 = "pinned_cert_sha256"
 

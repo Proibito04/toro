@@ -37,6 +37,8 @@ import { WhatsAppMediaService } from "./services/whatsapp-media.service.js";
 import { ProjectModeService } from "./services/project-mode.service.js";
 import { TelegramTopicsService } from "./services/telegram-topics.service.js";
 import { JobTrackerService } from "./services/job-tracker.service.js";
+import { FirebaseClient, loadFirebaseSetup } from "./services/firebase.js";
+import { PushDeviceStore, PushService } from "./services/push.service.js";
 import { SchedulerService } from "./services/scheduler.service.js";
 import { createPersonalDataServices } from "./services/personal-data.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
@@ -375,6 +377,19 @@ async function main() {
     );
   });
 
+  // Instant notifications in the Android app, once its Firebase project is set up
+  const firebase = loadFirebaseSetup(config.resolvedFirebaseDir);
+  if ("problem" in firebase) logger.info(`Push notifications to the Android app are off: ${firebase.problem}`);
+  const pushService = "setup" in firebase
+    ? new PushService(
+        firebase.setup.app,
+        new FirebaseClient(firebase.setup),
+        new PushDeviceStore(database),
+        { attentionService, approvalService, reminders: reminderService },
+        logger
+      )
+    : undefined;
+
   const scheduler = new SchedulerService(
     config,
     memoryService,
@@ -417,6 +432,7 @@ async function main() {
     triageService,
     importanceRules,
     linkService,
+    pushService,
   });
 
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
@@ -438,6 +454,7 @@ async function main() {
   });
 
   t3Watcher?.start();
+  pushService?.start();
   scheduler.start();
   reminderTaskSync?.start();
   noteSync?.start();
@@ -452,6 +469,7 @@ async function main() {
   const shutdown = async () => {
     senderContacts?.stop();
     logger.info("Shutting down Toro...");
+    pushService?.stop();
     scheduler.stop();
     reminderTaskSync?.stop();
     noteSync?.stop();

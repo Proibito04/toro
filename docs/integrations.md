@@ -204,6 +204,25 @@ The MCP tool `propose_send_email` and `POST /api/tools/propose_send_email` alway
 
 Both interfaces accept up to 10 files totaling 15 MiB before Base64 encoding. Omit the data URL prefix. You can also pass an absolute path inside the attachments directory next to the database, or an object with `path` and `filename` to rename the attachment for the recipient. Toro snapshots the bytes in SQLite until the action reaches a final state.
 
+## Android notifications
+
+The app shows a notification for every urgent alert, every reminder that comes due and every proposal waiting for you. It removes the notification once you handle the item anywhere: in the chat, on Telegram or in the app. Alerts and proposals wait until `ATTENTION_QUIET_HOURS` end. Reminders ring at the time you chose.
+
+Without Firebase the app checks Toro about every 15 minutes, and Android delays that check further while the screen is off. With a Firebase project of your own, Toro wakes the phone within seconds. Google only receives an empty wake-up message. The app then reads the content from Toro over your private network.
+
+Set it up once, on the free plan:
+
+1. Create a project in the [Firebase console](https://console.firebase.google.com). Google Analytics is not needed.
+2. Add an Android app with the package name `it.toro.app` and download `google-services.json`. Skip the remaining steps of the wizard.
+3. In **Project settings → Service accounts**, choose **Generate new private key** and download the file.
+4. Put both files in `data/firebase/` on the server, or in the folder set by `TORO_FIREBASE_DIR`. The file names do not matter. Keep the private key private: `chmod 600 data/firebase/*`.
+5. Restart Toro and open the Android app once, so it registers the phone.
+6. Run `npm run cli -- push test`. The phone shows "Notifiche istantanee attive".
+
+If the phone receives the push but cannot reach Toro, for example because the VPN is off, it shows "Novità su Toro" and catches up when the connection returns. On Samsung phones, keep Toro and the VPN app out of **Deep sleeping apps** in the battery settings.
+
+A message still reaches you only after Toro has collected the chat for `ATTENTION_BURST_MS` (5 minutes by default), on Telegram as in the app. Lower it to be told sooner, at the cost of more AI checks.
+
 ## Writing style
 
 Set `STYLE_SELF_NAMES` to your own display names in exported chats. Some assistant prompts and default sender names are personalized for Edoardo. Changing this setting only affects matching during import.

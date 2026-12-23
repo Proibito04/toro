@@ -18,6 +18,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import it.toro.app.ToroApi
+import it.toro.app.core.notifications.ToroPush
 import it.toro.app.core.theme.ThemeMode
 import it.toro.app.core.theme.ToroMonoBody
 import it.toro.app.core.theme.ToroMonoLabel
@@ -477,6 +478,7 @@ internal fun RulesSystemScreen(
     LaunchedEffect(Unit) { model.loadRulesAndSystem() }
     val themeMode by api.themeMode.collectAsState()
     val notifsEnabled by api.notificationsEnabled.collectAsState()
+    val pushActive by ToroPush.active.collectAsState()
     var rulesDraft by rememberSaveable(state.importanceRules) { mutableStateOf(state.importanceRules) }
     var confirmDisconnect by rememberSaveable { mutableStateOf(false) }
     val ext = ToroThemeTokens.colors
@@ -499,7 +501,12 @@ internal fun RulesSystemScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Notifiche in background", style = MaterialTheme.typography.titleSmall)
-                            Text("Controllo periodico a basso consumo con rispetto delle fasce di silenzio. Senza push FCM, Telegram resta attivo in parallelo.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                if (pushActive) "Istantanee, anche a schermo spento. Rispettano le fasce di silenzio."
+                                else "Controllo ogni 15 minuti circa. Per riceverle subito configura Firebase sul server Toro.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                         Switch(checked = notifsEnabled, onCheckedChange = api::setNotificationsEnabled)
                     }

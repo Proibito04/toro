@@ -79,6 +79,22 @@ data class DecisionAttachment(
     }
 }
 
+internal fun decisionLabel(actionType: String, phase: String?): String = when (actionType) {
+    "start_codex_session" -> "Avvia Codex"
+    "continue_codex_session" -> "Continua Codex"
+    "start_t3_thread" -> "Avvia T3"
+    "continue_t3_thread" -> "Continua T3"
+    "send_whatsapp_message" -> if (phase == "ack") "Primo riscontro WhatsApp" else "Risposta WhatsApp"
+    "send_telegram_message" -> if (phase == "ack") "Primo riscontro Telegram" else "Risposta Telegram"
+    "send_email" -> "Invia Email"
+    "create_reminder" -> "Nuovo promemoria"
+    "save_memory" -> "Salva memoria"
+    "create_goal" -> "Nuovo obiettivo"
+    "external_mcp_tool" -> "Strumento MCP"
+    "delete_calendar_event" -> "Elimina evento"
+    else -> actionType
+}
+
 @Immutable
 data class DecisionItem(
     val id: String,
@@ -124,20 +140,7 @@ data class DecisionItem(
     val isReminder: Boolean get() = actionType == "create_reminder"
     val isEditableText: Boolean get() = isCodex || isOutgoing || isReminder
 
-    val typeLabel: String
-        get() = when (actionType) {
-            "start_codex_session" -> "Avvia Codex"
-            "continue_codex_session" -> "Continua Codex"
-            "send_whatsapp_message" -> if (phase == "ack") "Primo riscontro WhatsApp" else "Risposta WhatsApp"
-            "send_telegram_message" -> if (phase == "ack") "Primo riscontro Telegram" else "Risposta Telegram"
-            "send_email" -> "Invia Email"
-            "create_reminder" -> "Nuovo promemoria"
-            "save_memory" -> "Salva memoria"
-            "create_goal" -> "Nuovo obiettivo"
-            "external_mcp_tool" -> "Strumento MCP"
-            "delete_calendar_event" -> "Elimina evento"
-            else -> actionType
-        }
+    val typeLabel: String get() = decisionLabel(actionType, phase)
 
     companion object {
         fun read(o: JSONObject) = DecisionItem(
@@ -278,6 +281,33 @@ data class ExcludedChat(
             id = o.str("id"),
             title = o.str("title"),
             source = o.str("source"),
+        )
+    }
+}
+
+/** An entry of the notification shade, as listed by Toro. */
+data class PhoneNotification(
+    val key: String,
+    val kind: String,
+    val id: String,
+    val ring: Boolean,
+    val title: String,
+    val body: String,
+) {
+    companion object {
+        fun read(o: JSONObject) = PhoneNotification(
+            key = o.str("key"),
+            kind = o.str("kind"),
+            id = o.str("id"),
+            ring = o.optBoolean("ring", false),
+            title = o.str("title").ifEmpty { decisionLabel(o.str("actionType"), o.optStr("phase")) },
+            body = o.str("body").ifEmpty {
+                when (o.str("kind")) {
+                    "alert" -> "Messaggio urgente in attesa di risposta"
+                    "reminder" -> "Promemoria in scadenza"
+                    else -> ""
+                }
+            },
         )
     }
 }
