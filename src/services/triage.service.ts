@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { childEnvironment } from "../utils/child-env.js";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/env.js";
 import { reminderInputFromPayload, reminderSourceOfConversation } from "./reminder.service.js";
@@ -156,7 +157,7 @@ const triageSchema = (agent: typeof T3_AGENT | typeof CODEX_AGENT): Record<strin
 
 /** Where a new worktree of this checkout starts from. */
 async function currentBranch(rootPath: string): Promise<string> {
-  const { stdout } = await promisify(execFile)("git", ["-C", rootPath, "rev-parse", "--abbrev-ref", "HEAD"], { timeout: 10_000 });
+  const { stdout } = await promisify(execFile)("git", ["-C", rootPath, "rev-parse", "--abbrev-ref", "HEAD"], { env: childEnvironment(), timeout: 10_000 });
   return stdout.trim();
 }
 

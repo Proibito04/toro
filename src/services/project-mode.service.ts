@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { childEnvironment } from "../utils/child-env.js";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -272,7 +273,7 @@ export class ProjectModeService {
     log: string;
   } | null> {
     const git = async (args: string[]) => {
-      const { stdout } = await execFileAsync("git", args, { cwd: rootPath, timeout: 5000 });
+      const { stdout } = await execFileAsync("git", args, { cwd: rootPath, env: childEnvironment(), timeout: 5000 });
       return stdout.trim();
     };
     try {

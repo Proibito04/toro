@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { childEnvironment } from "../utils/child-env.js";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/env.js";
 import type { McpHubService } from "../mcp/hub.service.js";
@@ -123,7 +124,7 @@ export class ServiceStatusService {
     const health = await this.deps.aiProvider.healthCheck();
     if (!health.ok) return down(health.details);
     const loggedIn = this.deps.codexLoggedIn ?? (() =>
-      promisify(execFile)(this.deps.config.CODEX_BIN, ["login", "status"], { timeout: 10_000 }).then(() => true, () => false));
+      promisify(execFile)(this.deps.config.CODEX_BIN, ["login", "status"], { env: childEnvironment(), timeout: 10_000 }).then(() => true, () => false));
     return (await loggedIn()) ? ok("Logged in") : down("Not logged in. On the server run: codex login");
   }
 

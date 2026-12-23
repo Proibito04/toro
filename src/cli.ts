@@ -23,6 +23,7 @@ import { OAuthService } from "./services/oauth.service.js";
 import { McpHubService } from "./mcp/hub.service.js";
 import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { childEnvironment } from "./utils/child-env.js";
 import { promisify } from "node:util";
 import { FirebaseClient, loadFirebaseSetup } from "./services/firebase.js";
 import { PushDeviceStore, pushToPhones } from "./services/push.service.js";
@@ -59,7 +60,7 @@ function hasFlag(args: string[], name: string): boolean {
 async function createT3PairingCode(bin: string): Promise<string> {
   const args = ["auth", "pairing", "create", ...T3_PAIRING_SCOPES.flatMap((s) => ["--scope", s]), "--ttl", "5m", "--label", "Toro", "--json"];
   try {
-    const { stdout } = await promisify(execFile)(bin, args, { timeout: 30_000 });
+    const { stdout } = await promisify(execFile)(bin, args, { env: childEnvironment(), timeout: 30_000 });
     return (JSON.parse(stdout.slice(stdout.indexOf("{"))) as { credential: string }).credential;
   } catch (err) {
     const reason = (err as { code?: string }).code === "ENOENT" ? `"${bin}" was not found (set T3_BIN)` : `"${bin} auth pairing create" failed`;
