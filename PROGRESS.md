@@ -1,6 +1,6 @@
 # Toro automations
 
-Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No deployment, live sign-in, sending or payments. The daemon, browser and new configurations stay off by default. Configuration mode defaults to preview.
+Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No deployment, live sign-in, sending or payments. The automation runner, browser and new configurations stay off by default. Configuration mode defaults to preview.
 
 ## Milestones
 
@@ -8,10 +8,10 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 - [x] M1 Trusted registry, migrations, revisions, logical runs, attempts and outbox
 - [x] M2 Liteque delivery, fencing, retries, cancellation and restart
 - [x] M3 Calendar, example and transactional mail intake
-- [ ] M4 Optional Pi browser, fixture, preflight and private Android login
+- [x] M4 Optional Pi browser, fixture, preflight and private Android login verified on x64 and an emulator. Physical Pi acceptance remains open.
 - [x] M5 Invoice validation, deduplication, archive and approval reconciliation
 - [x] M6 Telegram, REST, MCP and jobs
-- [ ] M7 Integrated tests, operator guide, Android build and smoke instructions
+- [x] M7 Integrated tests, operator guide, Android build and smoke instructions
 - [x] M8 Accounting design only in docs/accounting-design.md
 
 ## Evidence
@@ -22,7 +22,7 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 
 ## Work allocation
 
-Lead runs Astra 6.3 ultra in the existing session and owns contracts, dependency files, migration order, startup, registration, integration reviews and tests. T3 isolated worktrees requested on Opus 5.6 xhigh, with Astra 6.3 xhigh as fallback. A1/A5 dependency and test audit, A2/A3 storage and trust audit, A4/A6 viewer and Android audit. B8/D6 Android sign-in and tests.
+Lead runs Astra 6.3 ultra in the existing session and owns contracts, dependency files, migration order, startup, registration, integration reviews and tests. T3 reported all 22 delegated assignments complete on Opus 5.6 xhigh in isolated worktrees. No fallback was needed. A1/A5 covered dependencies and tests, A2/A3 storage and trust, A4/A6 viewer and Android. B8/D6 implemented Android sign-in and tests.
 
 ## Parallel implementation
 
@@ -76,10 +76,11 @@ The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own s
 | Area | Changed files and directories |
 | --- | --- |
 | M0 | `package.json`, `bun.lock`, `.env.example`, `src/config/env.ts`, `src/automations/contracts.ts` |
-| M1 | `src/db/automation-*.ts`, `src/db/migrate.ts`, `src/db/schema.ts`, `src/automations/registry.ts`, `controls.ts` and `store.ts` |
+| M1 | `src/db/automation-*.ts`, `src/db/migrate.ts`, `src/db/schema.ts`, `src/automations/handlers.ts`, `registry.ts`, `controls.ts` and `store.ts` |
 | M2 | `src/automations/queue.ts`, `dispatcher.ts`, `runtime.ts`, `client.ts`, `src/index.ts`, `src/mcp-stdio.ts`, `src/services/job-tracker.service.ts` |
 | M3 | `src/automations/calendar.ts`, `mail.ts`, `src/services/email.service.ts` |
 | M4 | `src/automations/browser/`, `login/`, `imports.ts`, `import-cli.ts`, `private-files.ts`, `src/api/mobile*.ts`, `src/services/phone-notifications.ts` and `push.service.ts` |
+| M4.1 | 21 paths in `android/` including `app/build.gradle.kts`, `MainActivity.kt`, `ToroApi.kt`, `core/network/`, `core/notifications/`, models, app navigation, the Today list, `feature/login/`, `LoginFlowTest.kt`, `LoginEndpointTest.kt`, `LoginViewModelTest.kt`, `PinnedCertificateTest.kt` and `docs/login.md` |
 | M5 | `src/automations/billing/`, `approvals.ts`, `reconciliation.ts`, `src/services/approval.service.ts` and `src/bot/bill-card.ts` |
 | M6 | `src/bot/automation-board*.ts`, `telegram.bot.ts`, `src/api/{automations.routes,decisions.routes,server}.ts`, `src/tools/{automations,registry}.ts` |
 | Trust boundaries | `src/utils/child-env.ts`, `src/cli.ts`, `src/mcp/hub.service.ts`, `src/providers/codex-cli-provider.ts` and the service call sites for brain, ChatGPT, Codex, project mode, status and triage |
@@ -93,3 +94,41 @@ Use `git diff --name-status 0d496ed HEAD` for the individual paths. The lead ret
 `git archive 7b63105` into an empty temporary directory without an environment file. Bun 1.5.0 installed 349 packages with `bun install --frozen-lockfile`. `npm run check` passed typecheck and 1,242 tests in 86.51 seconds of Vitest time. Five optional Radicale checks were skipped on this run. `npm run build` passed. The compiled preflight on Ubuntu 26.04 x64 with Node 22.23.1 and Chromium 161.0.8219.4 passed PID namespace and seccomp checks. It recorded 9,324 MiB available RAM and 7,703 MiB free disk, 593 ms launch, 849 ms to first frame, 58 ms close, 1,212 MiB peak summed RSS and zero leftover processes.
 - Full checkout acceptance after the server fixes used `VITEST_MAX_FORKS=3 VITEST_MIN_FORKS=1 npm run check` with the temporary Xvfb tools and a disposable Radicale 3.9.4 loopback endpoint. All 88 suites and **1,247 tests passed**, with no skips, in 97.50 seconds of Vitest time. Typecheck and `npm run build` passed. A disposable API 35 x86_64 emulator booted with its own ADB server and no personal device.
 - Android baseline on this workstation before sign-in integration. The system Java 21 was runtime-only. Using the full local JDK 21.0.13.1+2 and SDK 35, Gradle built debug and instrumentation APKs. 32 JVM tests and the five existing ChatFlowTest cases passed in a fresh Android 15 API 35 x86_64 emulator. The chat tests took 19.496 seconds. Separate ADB port and temporary home, no physical devices.
+
+## Android integration and workstation checks
+
+- B8/D6 `858806c` scoped certificate trust to the configured host and validated its chain. The integrated app then passed 36 JVM tests. `f217023` added the generic notification, verified request details, private viewer, app switching and automatic resumption. It passed 70 JVM tests, assembled debug and minified APKs and passed lint with warnings. MockWebServer, okhttp-tls and UI Automator are test-only dependencies.
+- The worker reported briefly copying the owner's ADB private key into its scratch space before deleting the copy and switching to a disposable key. It reported the original unchanged. The owner was informed. The lead found no remaining ADB key files in the checked temporary directories or Android worker checkout before starting the isolated reruns. The lead used separate homes, private ADB ports, temporary keys, explicit emulator serials and no USB device.
+- The first integrated 16-test emulator run had one failure in a pinch assertion. The test assumed the portrait image occupied the full screen width. The revised test compares the same off-centre tap before and after the pinch, and keeps the checks on header clipping and centre accuracy. Accessibility clicks focus the view without sending a tap. TalkBack cannot read the contents of the image.
+- A separate temporary harness connected the actual debug APK on Android 15 to the compiled daemon, isolated SQLite database and sandboxed Chromium through private HTTPS/WSS. The app opened the generic notification, showed the verified request, entered only fixture data, switched apps for MFA and returned. Two grants and two connections resumed the same run in two attempts. One PDF and one pending EUR 41.70 proposal remained. The notification disappeared and the test cancelled the run without sending. The first successful app test took 19.06 seconds. No real messaging accounts, external provider or Firebase delivery were used.
+- `0f4b428` and `b2227b1` addressed the fixture's changing port on restart. The broker supplies the current reviewed address and checks the launched session against it. The Android app checks the address again on every grant and requires another review if it has changed. Typecheck, 129 focused broker and live Chromium tests, and the server build passed.
+
+## Server verification after the Android changes
+
+An empty directory created from `git archive b2227b1` had no environment file. Bun 1.5.0 installed 349 packages with `bun install --frozen-lockfile`. With three Vitest forks, temporary Xvfb tools and disposable loopback Radicale 3.9.4, `npm run check` passed typecheck and all **1,248 tests across 88 suites** with zero skips in 109.48 seconds of Vitest time. `npm run build` succeeded. The compiled preflight reported these measurements on Ubuntu 26.04 x64 with kernel 7.0.0-48, Node 22.23.1 and Chromium 161.0.8219.4.
+
+| Check | Workstation result |
+| --- | --- |
+| Available RAM and free disk at preflight | 22,234 MiB and 13,769 MiB |
+| Chromium sandbox | PID namespace and seccomp verified |
+| Launch, first frame and close | 798 ms, 661 ms, 95 ms |
+| Peak summed RSS | 1,155 MiB, includes shared pages counted in multiple processes |
+| Leftover processes | 0 |
+
+No physical ARM64 measurements were taken. See [the standalone Pi smoke procedure](docs/automations.md#optional-pi-kiosk-and-android-smoke-test) before enabling the browser on a Pi.
+
+## Final integration
+
+- The isolated emulator initially went offline during startup before the test APK ran. The temporary harness now waits for Android package management and input to be ready on the intended serial. The corrected pinch test passed by itself in 11.074 seconds and in the full suite.
+- `f88e0e4` added an explicit expiry check for pinned certificate issuers and a regression assertion. A coordinate-free click focuses the page for keyboard navigation. The physical tap path calls the Android click API directly.
+- Android with JDK 21.0.13.1+2 and SDK 35 passed all **72 JVM tests**, zero skipped. Debug and instrumentation APKs assembled. The debug APK has SHA-256 `9133795188f1e236e5214843d9e2ee421d512e4c9df54939144cd104e6de647e`. All **16 instrumented tests** passed in 95.274 seconds on a disposable Android 15 API 35 x86_64 emulator, five for chat and eleven for sign-in. A separate sign-in with the rebuilt app, HTTPS/WSS, compiled daemon and real Chromium passed again in 27.283 seconds.
+- `1df729d` put registration in one list for daemon and stdio, without binding execution in clients. All nine focused registry, daemon, runtime and real portal tests passed. `npm run build` passed. The [operator guide](docs/automations.md) includes the registration path, safe activation, fixture steps, failure recovery, backup and rollback.
+- The final clean archive of `1df729d` passed `bun install --frozen-lockfile` (349 packages), `npm run check` (typecheck and **1,249 tests in 88 suites, no skips**, 115.11 seconds of Vitest time) and `npm run build`. The same disposable Radicale and Xvfb setup was used. The compiled Chromium 161.0.8219.4 preflight on Ubuntu 26.04 x64 with Node 22.23.1 recorded 18,026 MiB available RAM, 13,432 MiB free disk, 1,034 ms launch, 857 ms to first frame, 81 ms close, 1,153 MiB peak summed RSS, both sandbox checks passed and zero leftover processes.
+- Final Android lint reported 0 errors and 59 warnings across the app. The minified benchmark APK built. The final emulator-to-daemon sign-in test after handler registration took 22.914 seconds. Two grants and two WSS connections, one archived PDF, one pending approval, notification dismissed, cancellation without sending and daemon exit 0. No temporary ADB key files were found in the checked paths after the emulators stopped.
+
+## Before live use
+
+- Both switches remain off. No live account was accessed and no changes were deployed. Real messaging, Firebase wake-up delivery, a physical phone, vendor keyboards, other Android versions and the disconnected-laptop ARM64 Pi test remain unverified. Only the test login page was used. TalkBack cannot read the streamed pixels.
+- Confirm the Pi distribution, run the preflight as the service user and complete the [phone-only fixture test](docs/automations.md#optional-pi-kiosk-and-android-smoke-test). Configure owner authentication, the private HTTPS/WSS origin and certificate, and a private storage directory. Pair the app again if its saved certificate no longer validates the server. Entering credentials requires trust in the Pi.
+- A real provider needs authorization, approved account and sender evidence, sanitized invoice and portal fixtures, a reviewed adapter, a chosen contact ID and an explicit allocation rule. The example contact, account and 50% share are synthetic. Test preview first and require separate Telegram review for a send.
+- During the delegated display probe the filesystem socket `/tmp/.X11-unix/X0` disappeared. It was still absent at handoff. The existing session was left running. If new X11 clients cannot connect, a normal logout and login at a convenient time should recreate it.
