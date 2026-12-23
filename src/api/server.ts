@@ -132,7 +132,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     reply.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
     reply.header(
       "Access-Control-Allow-Headers",
-      "Content-Type, Authorization, X-API-Key, Accept, Mcp-Session-Id, Last-Event-ID"
+      "Content-Type, Authorization, X-API-Key, Idempotency-Key, Accept, Mcp-Session-Id, Last-Event-ID"
     );
     reply.header("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
     if (req.method === "OPTIONS") {

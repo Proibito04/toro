@@ -22,6 +22,7 @@ import type { Logger } from "../utils/logger.js";
  *   POST  /api/automations/:id/resume           the review
  *   POST  /api/automations/:id/preview          { revision }
  *   POST  /api/automations/:id/run              the review; live and enabled only
+ *   GET   /api/automations/runs/:runId         run and attempt history
  *   POST  /api/automations/runs/:runId/cancel
  *   POST  /api/automations/runs/:runId/retry    the review + automationId
  *
@@ -132,11 +133,17 @@ export function registerAutomationRoutes(
     return controls.change(config.id, config.revision, "resume");
   });
 
+  const submit = (req: FastifyRequest, config: Automation, preview: boolean) => {
+    const key = z.string().uuid().optional().parse(req.headers["idempotency-key"]);
+    return ownerRun(key ? controls.submit(config.id, config.revision, preview, key.toLowerCase())
+      : controls.submit(config.id, config.revision, preview));
+  };
+
   app.post<Item>(`${base}/:id/preview`, guarded, async (req, reply) => {
     const body = revised.parse(req.body);
     const { config } = current(req.params.id, body.revision);
     reply.code(202);
-    return ownerRun(controls.submit(config.id, config.revision, true));
+    return submit(req, config, true);
   });
 
   app.post<Item>(`${base}/:id/run`, guarded, async (req, reply) => {
@@ -144,7 +151,13 @@ export function registerAutomationRoutes(
     if (config.mode !== "live") conflict("This automation is in preview mode. Use preview, or review and activate it as live.");
     if (!config.enabled) conflict("This automation is not active. Review and resume it first.");
     reply.code(202);
-    return ownerRun(controls.submit(config.id, config.revision, false));
+    return submit(req, config, false);
+  });
+
+  app.get<RunItem>(`${base}/runs/:runId`, guarded, async req => {
+    const details = controls.inspectRun?.(idOf(req.params.runId));
+    if (!details) throw new AutomationError(404, "Run not found.");
+    return { run: ownerRun(details.run), attempts: details.attempts };
   });
 
   app.post<RunItem>(`${base}/runs/:runId/cancel`, guarded, async (req) => ownerRun(controls.cancel(idOf(req.params.runId))));
@@ -153,8 +166,8 @@ export function registerAutomationRoutes(
     const { automationId: owner, ...seen } = review.extend({ automationId }).parse(req.body);
     const runId = idOf(req.params.runId);
     const config = reviewed(owner, seen);
-    const run = controls.history(config.id).find((item) => item.id === runId);
-    if (!run) throw new AutomationError(404, "Run not found in this automation's recent history.");
+    const run = controls.inspectRun?.(runId).run ?? controls.history(config.id).find((item) => item.id === runId);
+    if (run?.automationId !== config.id) throw new AutomationError(404, "Run not found in this automation.");
     // A send may have gone out: only Edoardo can tell, by looking at the chat
     if (run.status === "uncertain") conflict("The outcome is uncertain, so it cannot be retried. Check the chat first.");
     if (run.revision !== config.revision) conflict("This run used an older configuration. Start a new run instead.");

@@ -31,6 +31,7 @@ interface PendingInput {
 }
 interface Confirmation {
   kind: ConfirmKind;
+  next: string[];
   id: string;
   revision: number;
   chatId: number | string;
@@ -280,8 +281,9 @@ export class AutomationBoardController {
       if (entry.id === id || entry.expiresAt < now) this.confirmations.delete(token);
     }
     const token = randomBytes(9).toString("base64url");
-    this.confirmations.set(token, { kind, id, revision, ...card, expiresAt: now + CONFIRM_TTL_MS });
-    return renderConfirm(kind, this.deps.controls.inspect(id), this.deps.timeZone, token);
+    const details = this.deps.controls.inspect(id);
+    this.confirmations.set(token, { kind, id, revision, next: details.next, ...card, expiresAt: now + CONFIRM_TTL_MS });
+    return renderConfirm(kind, details, this.deps.timeZone, token);
   }
 
   private confirmed(token: string, card: { chatId: number | string; messageId: number }): { view: AutomationView; toast: string } {
@@ -291,7 +293,10 @@ export class AutomationBoardController {
       throw new StaleControl("This confirmation was used or has expired. Review it again.");
     }
     const { kind, id, revision } = entry;
-    this.current(id, revision);
+    const config = this.current(id, revision);
+    if (kind === "resume" && (config.enabled || JSON.stringify(entry.next) !== JSON.stringify(this.deps.controls.inspect(id).next))) {
+      throw new StaleControl("Review the current schedule again.");
+    }
     if (kind === "run") this.deps.controls.submit(id, revision, false);
     else this.deps.controls.change(id, revision, kind);
     return { view: this.details(id), toast: { resume: "✅ Active", run: "⚡ Started", retire: "🗄 Retired" }[kind] };

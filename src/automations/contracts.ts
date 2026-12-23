@@ -35,6 +35,13 @@ export interface Run {
   createdAt: string;
   updatedAt: string;
 }
+export interface Attempt {
+  number: number;
+  startedAt: string;
+  finishedAt: string | null;
+  outcome: string | null;
+  result: string | null;
+}
 export interface Dispatch { runId: string; dispatchId: string }
 export interface Claim { config: Automation; run: Run; token: string }
 export interface Outcome {
@@ -67,6 +74,7 @@ export interface RunStore {
   setState(id: string, revision: number, state: "pause" | "resume" | "retire", nextAt?: string | null): Automation;
   history(id: string, limit?: number): Run[];
   run(id: string): Run;
+  attempts?(runId: string): Attempt[];
   admit(id: string, revision: number, eventKey: string, options?: { preview?: boolean; review?: string }): Run;
   advance(id: string, revision: number, due: string, nextAt: string | null, skip: boolean): Run | null;
   cancel(runId: string): Run;
@@ -92,7 +100,8 @@ export interface Controls {
   create(input: unknown): Automation;
   update(id: string, revision: number, input: unknown): Automation;
   change(id: string, revision: number, state: "pause" | "resume" | "retire"): Automation;
-  submit(id: string, revision: number, preview: boolean): Run;
+  submit(id: string, revision: number, preview: boolean, requestId?: string): Run;
+  inspectRun?(runId: string): { run: Run; attempts: Attempt[] };
   history(id: string): Run[];
   cancel(runId: string): Run;
   retry(runId: string): Run;

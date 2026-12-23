@@ -83,16 +83,18 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
         // client disconnected
       }
     };
+    const pending = () => deps.approvalService.listPendingActions(200).filter(row => row.requestedBy !== "automation").length;
     sendEvent("connected", {
       activeJobs: deps.jobTracker?.listActive().length ?? 0,
-      pendingDecisions: deps.approvalService.listPendingActions(200).length,
+      pendingDecisions: pending(),
     });
 
     const unsubs: Array<() => void> = [];
+    if (deps.logins) unsubs.push(deps.logins.onChange(() => sendEvent("logins")));
     if (deps.jobTracker) {
       unsubs.push(deps.jobTracker.onChange(() => sendEvent("jobs", { activeJobs: deps.jobTracker!.listActive().length })));
     }
-    unsubs.push(deps.approvalService.onChange(() => sendEvent("decisions", { pending: deps.approvalService.listPendingActions(200).length })));
+    unsubs.push(deps.approvalService.onChange(() => sendEvent("decisions", { pending: pending() })));
     if (deps.attentionService) {
       unsubs.push(deps.attentionService.onChange((ev) => sendEvent("alerts", { kind: ev.kind, itemId: ev.itemId ?? null })));
     }

@@ -13,6 +13,9 @@ export class AutomationControls implements Controls {
 
   list() { return this.store.list(); }
   history(id: string) { return this.store.history(id); }
+  inspectRun(runId: string) {
+    return { run: this.store.run(runId), attempts: this.store.attempts?.(runId) ?? [] };
+  }
   inspect(id: string) {
     const config = this.store.get(id);
     return {
@@ -48,11 +51,13 @@ export class AutomationControls implements Controls {
     this.registry.validate({ name, handler, version, parameters, trigger, mode });
   }
 
-  submit(id: string, revision: number, preview: boolean) {
+  submit(id: string, revision: number, preview: boolean, requestId?: string) {
     const config = this.store.get(id);
     this.validateSaved(config);
     if (!preview && config.mode !== "live") throw new Error("Use preview or review a live revision first");
-    return this.store.admit(id, revision, newId(preview ? "preview" : "manual"), { preview });
+    const kind = preview ? "preview" : "manual";
+    const event = requestId ? `${kind}:${revision}:${requestId}` : newId(kind);
+    return this.store.admit(id, revision, event, { preview });
   }
 
   cancel(runId: string) { return this.cancelRun(runId); }

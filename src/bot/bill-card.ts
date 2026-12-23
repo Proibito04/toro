@@ -1,22 +1,11 @@
 import { InlineKeyboard } from "grammy";
 import type { PendingActionRow } from "../db/schema.js";
-import { actionVersion, type ActionResolutionResult, type ApprovalService } from "../services/approval.service.js";
+import { actionVersion, type ApprovalService } from "../services/approval.service.js";
 import { safeJsonParse } from "../utils/ids.js";
 import { formatInstant } from "./automation-board.view.js";
 import { escapeRichHtml as esc } from "./rich.js";
 
-/**
- * The part of ApprovalService that knows about bill shares. Optional here, so the bot also works
- * with a service without it: then no proposal is a bill.
- */
-export interface BillApprovals {
-  isBill(id: string): boolean;
-  approveBill(id: string, version: string): Promise<ActionResolutionResult>;
-}
-
-export function billApprovals(service: ApprovalService): Partial<BillApprovals> {
-  return service as ApprovalService & Partial<BillApprovals>;
-}
+export type BillApprovals = Pick<ApprovalService, "isBill" | "approveBill">;
 
 /** Buttons that decide or rewrite a proposal without the rules for bills, and where its id is. */
 const GENERIC_CONTROLS: Record<string, "action" | "group" | "nested"> = {
@@ -31,7 +20,7 @@ const GENERIC_CONTROLS: Record<string, "action" | "group" | "nested"> = {
 export function billBehindButton(service: ApprovalService, data: string): string | null {
   const [prefix = "", first = "", second = ""] = data.split(":");
   const where = GENERIC_CONTROLS[prefix];
-  const isBill = (id: string) => billApprovals(service).isBill?.(id) ?? false;
+  const isBill = (id: string) => service.isBill(id);
   if (!where) return null;
   if (where === "group") return service.listGroupActions(first).find((row) => isBill(row.id))?.id ?? null;
   const id = where === "action" ? first : second;

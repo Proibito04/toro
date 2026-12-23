@@ -88,7 +88,7 @@ import { ReminderBoardController } from "./reminder-board.js";
 import { AlertsBoardController } from "./alerts-board.js";
 import type { Controls } from "../automations/contracts.js";
 import { AutomationBoardController } from "./automation-board.js";
-import { billApprovals, billBehindButton, billVersionMatches, isOpenBill, renderBillCard } from "./bill-card.js";
+import { billBehindButton, billVersionMatches, isOpenBill, renderBillCard } from "./bill-card.js";
 import {
   MediaGroupCollector,
   PendingAttachmentBuffer,
@@ -1354,7 +1354,7 @@ export class TelegramBotService {
   // ===================== BILL SHARES =====================
 
   private isBill(id: string): boolean {
-    return billApprovals(this.deps.approvalService).isBill?.(id) ?? false;
+    return this.deps.approvalService.isBill(id);
   }
 
   /**
@@ -1369,12 +1369,17 @@ export class TelegramBotService {
     if (!this.bot || !owner) throw new Error("A bill card needs the Telegram bot and TELEGRAM_OWNER_CHAT_ID.");
     const { html, keyboard } = renderBillCard(action, { timeZone: this.deps.config.TZ, controls: true });
     const { messageId } = await this.sendHtmlToFixedTopic(owner, "general", html, keyboard);
-    if (messageId !== null) this.trackCard(owner, [messageId], [id], "delete");
+    if (messageId === null) throw new Error("Telegram did not return a bill card");
+    this.trackCard(owner, [messageId], [id], "delete");
   }
 
   /** The same card where Edoardo asked for it (/pending, ⚙️ Jobs, or an older button). */
   private async sendBillCard(chatId: number | string, action: PendingActionRow, threadId?: number): Promise<void> {
     const controls = String(chatId) === this.deps.config.TELEGRAM_OWNER_CHAT_ID;
+    if (!controls) {
+      await this.sendMarkdown(chatId, "To review bills, set TELEGRAM_OWNER_CHAT_ID and restart Toro.", undefined, threadId);
+      return;
+    }
     const { html, keyboard } = renderBillCard(action, { timeZone: this.deps.config.TZ, controls });
     const messageId = await this.sendRichHtml(chatId, html, keyboard, threadId);
     if (messageId !== null && isOpenBill(action)) this.trackCard(chatId, [messageId], [action.id], "delete");
@@ -1415,15 +1420,13 @@ export class TelegramBotService {
           await toast("❌ Rejected");
         } else if (verb === "ok") {
           await toast("📤 Sending…");
-          const approve = billApprovals(approvals).approveBill;
-          if (!approve) throw new Error("Bill approval is not available.");
           untrack();
-          const res = await approve.call(approvals, action.id, version);
+          const res = await approvals.approveBill(action.id, version);
           if (!res.executed) note = res.error;
         }
-      } catch (err) {
-        note = err instanceof Error ? err.message : String(err);
-        this.deps.logger.warn({ err, actionId: action.id }, "Bill decision failed");
+      } catch {
+        note = "Decision unavailable. Check the bill status before continuing.";
+        this.deps.logger.warn({ actionId: action.id }, "Bill decision failed");
       }
     }
     const current = approvals.getAction(action.id) ?? action;
@@ -4185,7 +4188,8 @@ export class TelegramBotService {
           nextCheckAt: m.next_check_at,
         }));
     }
-    const pendingActions = this.deps.approvalService.listPendingActions(20);
+    const pendingActions = this.deps.approvalService.listPendingActions(20)
+      .filter(row => !this.isBill(row.id) || String(chatId) === this.deps.config.TELEGRAM_OWNER_CHAT_ID);
     const activeProjectSlug =
       chatId !== undefined
         ? (this.resolveContextScope(chatId, threadId).project?.slug ?? null)

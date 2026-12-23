@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { ToroDatabase } from "../db/client.js";
 import { newId } from "../utils/ids.js";
-import type { Automation, Claim, Definition, Dispatch, Outcome, Run, RunStatus, RunStore } from "./contracts.js";
+import type { Attempt, Automation, Claim, Definition, Dispatch, Outcome, Run, RunStatus, RunStore } from "./contracts.js";
 
 /** Automatic retries after transient failures and crashes together; a manual retry starts a new budget. */
 export const MAX_RETRIES = 4;
@@ -134,6 +134,11 @@ export class AutomationStore implements RunStore {
     this.get(id);
     return (this.prepare(`${RUN_SQL} WHERE automation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
       .all(id, limit) as RunRecord[]).map(toRun);
+  }
+
+  attempts(runId: string): Attempt[] {
+    return this.prepare(`SELECT number, started_at AS startedAt, finished_at AS finishedAt, outcome, result
+      FROM automation_attempts WHERE run_id = ? ORDER BY number`).all(runId) as Attempt[];
   }
 
   run(id: string): Run {
