@@ -69,3 +69,25 @@ The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own s
 - D5 follow-up `1abe2e9` plus lead integration passed 144 tests and typecheck. The authenticated owner records a checked WhatsApp outcome with an append-only audit record. Competing processes, a locked database, rollback, stale approvals and duplicate mail are covered. Reconciliation never starts a delivery.
 - Preview semantics passed 143 integration tests. Pause holds previews triggered by email. The owner can still request an explicit preview. The API and Telegram both require a new preview instead of retrying an earlier preview.
 - D5 follow-up `7aa8982`, HTTP error classification and connection recovery passed 132 browser and broker tests. A real Chromium session with a session-only cookie, TLS/WSS, an MFA app switch and a temporary invoice HTTP 503 completed in 9.31 seconds with one launch, one successful PDF response and one pending approval. The test advanced the stored retry deadline. A separate interrupted account request recovered the reviewed origin without a second MFA. The ten-minute retry window is bounded.
+- Used a temporary Radicale 3.9.4 installation with a fresh collections folder and random loopback port. All 20 tests across notes, personal data and calendar migration passed, including the five previously skipped integration checks. No user calendar or address book was accessed.
+
+## Handoff map
+
+| Area | Changed files and directories |
+| --- | --- |
+| M0 | `package.json`, `bun.lock`, `.env.example`, `src/config/env.ts`, `src/automations/contracts.ts` |
+| M1 | `src/db/automation-*.ts`, `src/db/migrate.ts`, `src/db/schema.ts`, `src/automations/registry.ts`, `controls.ts` and `store.ts` |
+| M2 | `src/automations/queue.ts`, `dispatcher.ts`, `runtime.ts`, `client.ts`, `src/index.ts`, `src/mcp-stdio.ts`, `src/services/job-tracker.service.ts` |
+| M3 | `src/automations/calendar.ts`, `mail.ts`, `src/services/email.service.ts` |
+| M4 | `src/automations/browser/`, `login/`, `imports.ts`, `import-cli.ts`, `private-files.ts`, `src/api/mobile*.ts`, `src/services/phone-notifications.ts` and `push.service.ts` |
+| M5 | `src/automations/billing/`, `approvals.ts`, `reconciliation.ts`, `src/services/approval.service.ts` and `src/bot/bill-card.ts` |
+| M6 | `src/bot/automation-board*.ts`, `telegram.bot.ts`, `src/api/{automations.routes,decisions.routes,server}.ts`, `src/tools/{automations,registry}.ts` |
+| Trust boundaries | `src/utils/child-env.ts`, `src/cli.ts`, `src/mcp/hub.service.ts`, `src/providers/codex-cli-provider.ts` and the service call sites for brain, ChatGPT, Codex, project mode, status and triage |
+| M7 | `tests/automation-*.ts`, `tests/fixtures/automation-*.ts`, `tests/mobile-api.test.ts`, `tests/push.test.ts`, `README.md`, `docs/automations.md` and this checklist |
+| M8 | `docs/accounting-design.md` only |
+
+Use `git diff --name-status 0d496ed HEAD` for the individual paths. The lead retained the existing runtime model settings. The development session exposed Astra 6.3 ultra for the lead. The requested Max label was unavailable. Wave D included an independent review of the integrated server, an intake-to-approval harness and separate follow-ups for dispatcher failures, credential isolation, session reuse and owner reconciliation.
+
+## Clean server acceptance
+
+`git archive 7b63105` into an empty temporary directory without an environment file. Bun 1.5.0 installed 349 packages with `bun install --frozen-lockfile`. `npm run check` passed typecheck and 1,242 tests in 86.51 seconds of Vitest time. Five optional Radicale checks were skipped on this run. `npm run build` passed. The compiled preflight on Ubuntu 26.04 x64 with Node 22.23.1 and Chromium 161.0.8219.4 passed PID namespace and seccomp checks. It recorded 9,324 MiB available RAM and 7,703 MiB free disk, 593 ms launch, 849 ms to first frame, 58 ms close, 1,212 MiB peak summed RSS and zero leftover processes.
