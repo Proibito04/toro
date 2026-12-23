@@ -1,3 +1,4 @@
+import { checkDirectory, readDocument } from "../private-files.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -44,7 +45,12 @@ export class InvoiceArchive {
       const same = row.contentHash === contentHash
         && (Object.keys(invoice) as Array<keyof Invoice>).every((key) => row[key] === invoice[key]);
       if (others.length > 0 || (row.archivedAt && !same)) return "conflict";
-      if (row.proposedAt && row.runId !== runId) return "duplicate";
+      if (row.proposedAt && row.runId !== runId) {
+        // The approval ledger decides if the reviewed recipient or allocation has changed,
+        // or a previous attempt is uncertain. Without a ledger, fail closed as a duplicate.
+        const linked = sqlite.prepare("SELECT 1 FROM automation_bill_approvals WHERE invoice_id = ?").get(row.id);
+        return linked ? { id: row.id } : "duplicate";
+      }
       // Not archived yet: a portal may print the same bill with other bytes on every download.
       // Not proposed yet: the other run stopped early, and finds a duplicate if it ever resumes.
       db.update(invoices).set({ ...invoice, year, contentHash, runId }).where(eq(invoices.id, row.id)).run();
@@ -56,9 +62,11 @@ export class InvoiceArchive {
   store(id: string, bytes: Buffer): void {
     if (!this.read(id, sha256(bytes))) {
       fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
+      checkDirectory(this.root);
       const target = this.file(id);
       const partial = `${target}.part`;
-      const fd = fs.openSync(partial, "w", 0o600);
+      fs.rmSync(partial, { force: true });
+      const fd = fs.openSync(partial, "wx", 0o600);
       try {
         fs.writeFileSync(fd, bytes);
         fs.fsyncSync(fd);
@@ -87,8 +95,8 @@ export class InvoiceArchive {
       ctx.guard();
       const outcome = bridge.propose(ctx, id, invoice, shareCents);
       if (outcome.status === "waiting_for_approval") {
-        this.database.db.update(invoices).set({ proposedAt: nowIso() })
-          .where(and(eq(invoices.id, id), isNull(invoices.proposedAt))).run();
+        this.database.db.update(invoices).set({ proposedAt: nowIso(), runId: ctx.run.id })
+          .where(eq(invoices.id, id)).run();
       }
       return outcome;
     }).immediate();
@@ -96,12 +104,14 @@ export class InvoiceArchive {
 
   /** Only generated IDs reach the file name, never text from a document or an email. */
   private file(id: string): string {
+    if (!/^inv_[a-f0-9]{12}$/.test(id)) throw new Error("Invalid invoice reference");
     return path.join(this.root, `${id}.pdf`);
   }
 
   private read(id: string, contentHash: string): Buffer | null {
     try {
-      const bytes = fs.readFileSync(this.file(id));
+      checkDirectory(this.root);
+      const bytes = readDocument(this.file(id), 10 * 1024 * 1024);
       return sha256(bytes) === contentHash ? bytes : null;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;

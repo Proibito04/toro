@@ -185,7 +185,10 @@ export class AutomationStore implements RunStore {
       if (next && next <= instant) throw new Error(`The occurrence after ${instant} cannot be ${next}`);
       if (config.revision !== revision || !config.enabled || config.nextAt !== instant) return null;
       this.prepare(`UPDATE automations SET next_at = ?, updated_at = ? WHERE id = ?`).run(next, this.iso(), id);
-      return skip ? null : this.admit(id, revision, `cron:${instant}`);
+      // Coalesce a backlog while the worker is busy. Keep the oldest missed occurrence.
+      const queued = this.prepare(`SELECT 1 FROM automation_runs WHERE automation_id = ?
+        AND status = 'queued' AND event_key LIKE 'cron:%' LIMIT 1`).get(id);
+      return skip || queued ? null : this.admit(id, revision, `cron:${instant}`);
     });
   }
 
@@ -193,6 +196,7 @@ export class AutomationStore implements RunStore {
   cancel(runId: string): Run {
     return this.write(() => {
       const { status, result } = this.run(runId);
+      if (status === "waiting_for_approval" && this.transmissionStarted(runId)) return this.run(runId);
       if (ACTIVE.includes(status)) this.settle(runId, "cancelled", "cancelled");
       else if (status === "review") this.settle(runId, "cancelled", result);
       return this.run(runId);
@@ -363,7 +367,15 @@ export class AutomationStore implements RunStore {
     const active = this.prepare(`
       SELECT id FROM automation_runs WHERE automation_id = ? AND status IN (SELECT value FROM json_each(?))
     `).pluck().all(id, JSON.stringify(ACTIVE)) as string[];
-    for (const runId of active) this.settle(runId, "cancelled", reason, { attempt: reason });
+    for (const runId of active) {
+      if (!this.transmissionStarted(runId)) this.settle(runId, "cancelled", reason, { attempt: reason });
+    }
+  }
+
+  /** After handoff only the transport or restart reconciliation can say how it ended. */
+  private transmissionStarted(runId: string): boolean {
+    return !!this.prepare(`SELECT 1 FROM automation_bill_approvals l LEFT JOIN pending_actions a ON a.id = l.action_id
+      WHERE l.run_id = ? AND l.outcome IS NULL AND (a.id IS NULL OR a.status IN ('approved','executed','failed'))`).get(runId);
   }
 
   private insertRevision(id: string, revision: number, def: Definition): void {

@@ -1,3 +1,4 @@
+import { checkDirectory, readDocument } from "./private-files.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -109,7 +110,8 @@ export class LocalImports {
     const value = this.database.getSetting(PREFIX + ctx.run.id);
     if (value === null) return null;
     const staged = JSON.parse(value) as Staged;
-    const bytes = fs.readFileSync(this.file(staged.id));
+    checkDirectory(this.directory);
+    const bytes = readDocument(this.file(staged.id), MAX_IMPORT_BYTES);
     if (sha256(bytes) !== staged.sha256) throw new Error("The imported document has changed");
     return bytes;
   }
@@ -169,11 +171,13 @@ export class LocalImports {
   }
 
   private file(id: string): string {
+    if (!FILE.test(`${id}.pdf`)) throw new Error("Invalid document reference");
     return path.join(this.directory, `${id}.pdf`);
   }
 
   private files(): string[] {
     try {
+      checkDirectory(this.directory);
       return fs.readdirSync(this.directory).filter((name) => FILE.test(name));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
@@ -183,10 +187,7 @@ export class LocalImports {
 
   private prepareDirectory(): void {
     fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const stat = fs.lstatSync(this.directory);
-    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
-      throw new Error(`Only the user running Toro may have access to ${this.directory}`);
-    }
+    checkDirectory(this.directory);
   }
 
   /** A new file survives a power cut only once its folder is synced. */

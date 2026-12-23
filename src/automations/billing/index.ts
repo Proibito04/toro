@@ -97,8 +97,12 @@ export function createBillHandler(deps: BillDependencies): Handler {
     ctx.checkpoint("archive");
     ctx.guard();
     try {
-      archive.store(claim.id, bytes);
+      deps.database.sqlite.transaction(() => {
+        ctx.guard();
+        archive.store(claim.id, bytes);
+      }).immediate();
     } catch {
+      assertActive(ctx);
       return { status: "transient", result: "archive_failed" };
     }
     ctx.checkpoint("propose");

@@ -20,7 +20,7 @@ export const automationInvoices = sqliteTable(
     totalCents: integer("total_cents").notNull(),
     /** SHA-256 of the PDF. Once archived, the same bill with another hash is a conflict, never an update. */
     contentHash: text("content_hash").notNull(),
-    /** The run handling this bill. Another run can take over only while proposedAt is null. */
+    /** The run handling this bill. A replacement proposal takes over only through the approval ledger. */
     runId: text("run_id").notNull(),
     createdAt: text("created_at").notNull(),
     /** Set once the file is safely on disk */

@@ -376,7 +376,8 @@ describe("decisions on what an automation proposes", () => {
     s.approvalService.registerHandler("send_whatsapp_message", execute);
     const input = { actionType: "send_whatsapp_message" as const, previewText: `EUR 41.70 to ${RECIPIENT}` };
     const { groupId, actions } = s.approvalService.createActionBatch([
-      { ...input, payload: { jid: RECIPIENT, text: "Bill" }, requestedBy: "automation" as never },
+      { ...input, payload: { jid: RECIPIENT, text: "Bill" }, requestedBy: "automation",
+        bill: { invoiceId: "inv_1", runId: "run_1", automationId: "auto_1", revision: 1 } },
     ]);
     const ordinary = s.approvalService.createPendingAction({ ...input, payload: { jid: RECIPIENT, text: "Hi" } });
     return { execute, groupId, bill: actions[0], ordinary };
@@ -412,6 +413,7 @@ describe("decisions on what an automation proposes", () => {
     const own = propose(keyed);
     expect((await post(keyed, `/api/actions/${own.bill.id}/approve?api_key=${KEY}`)).statusCode).toBe(401);
     expect((await post(keyed, `/api/actions/${own.bill.id}/approve`, owner)).statusCode).toBe(200);
-    expect(own.execute).toHaveBeenCalledOnce();
+    expect(own.execute).not.toHaveBeenCalled();
+    expect(keyed.approvalService.getAction(own.bill.id)?.status).toBe("pending");
   });
 });
