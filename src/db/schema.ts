@@ -565,11 +565,8 @@ export const t3Threads = sqliteTable("t3_threads", {
   origin: text("origin").notNull(),
   lastReportedRunId: text("last_reported_run_id"),
 });
-
 export * from "./automation-store.js";
-
 export * from "./automation-billing.js";
-
 export * from "./automation-approvals.js";
-
 export * from "./automation-mail.js";
+export * from "./automation-login.js";

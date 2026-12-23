@@ -53,3 +53,4 @@ The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own s
 - B7/C6 `bd19091` plus lead migration and controls passed 102 targeted tests and typecheck. The real queue, parser, archive and approval service combined two simulated mail copies and one portal copy into one proposal, with one mocked delivery on concurrent confirmations.
 - B4 `f420ed4` plus lead migration, review mapping and minute-resolution Croner policy passed typecheck and 226 tests for mail, IMAP, schedules and billing. Sender evidence is specific to the synthetic provider. An existing limitation is that reused UIDs after a UID validity reset may already exist in email intake.
 - C2/D4 `c4181be` passed 82 Telegram, billing and workflow tests. The earlier dashboard timing failure did not recur.
+- C8/D6 `9f19bdc` passed 99 broker, viewer, push and workflow tests plus typecheck using simulated browser sessions. Added a second preview barrier at the browser broker.

@@ -1,13 +1,10 @@
 import type Database from "better-sqlite3";
 import { categoryKey, selectCategories } from "../services/categories.js";
-
 import { storeSql } from "./automation-store.js";
-
 import { billingSql } from "./automation-billing.js";
-
 import { approvalSql } from "./automation-approvals.js";
-
 import { mailSql } from "./automation-mail.js";
+import { loginSql } from "./automation-login.js";
 
 const BOOTSTRAP_SQL = `
 CREATE TABLE IF NOT EXISTS t3_threads (
@@ -680,10 +677,11 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   sqlite.transaction(() => {
     migrateColumns(sqlite);
     // Automation state belongs to Toro. Liteque migrates only its own file.
-    sqlite.exec(mailSql);
-    sqlite.exec(approvalSql);
-    sqlite.exec(billingSql);
     sqlite.exec(storeSql);
+    sqlite.exec(mailSql);
+    sqlite.exec(loginSql);
+    sqlite.exec(billingSql);
+    sqlite.exec(approvalSql);
   }).immediate();
 }
 

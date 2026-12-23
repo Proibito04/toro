@@ -86,7 +86,8 @@ const emptyBody = z.object({}).strict();
 const billOf = (config: Automation) => config.parameters as unknown as BillParameters;
 
 /** An edited, paused or retired automation must not act, not even to sign in. */
-const isActive = ({ run, config }: Job) => config.enabled && !config.retired && config.revision === run.revision;
+const isActive = ({ run, config }: Job) => config.enabled && !config.retired && config.revision === run.revision &&
+  !run.preview && config.mode === "live" && config.handler === "bill";
 const isWaiting = (job: Job) => job.run.status === "waiting_for_login" && isActive(job);
 
 /** Enough to recognize the account, never all of it. */
@@ -167,6 +168,7 @@ export class LoginBroker implements Portal {
    * The run comes here again after the sign-in and finds the same browser.
    */
   async open(ctx: Execution): Promise<Buffer | "waiting_for_login"> {
+    if (!isActive(ctx)) throw new LoginError(409, "automation_inactive");
     this.start();
     const held = await this.exclusive(() => this.acquire(ctx), ctx.signal);
     if (!held) return "waiting_for_login";
