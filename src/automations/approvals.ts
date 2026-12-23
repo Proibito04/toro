@@ -94,7 +94,7 @@ export class BillApprovals implements ApprovalBridge {
       ctx.guard();
       return this.proposeOnce(ctx, invoiceId, invoice, shareCents);
     }).immediate();
-    if (card) this.announce(card);
+    if (card && !this.database.sqlite.inTransaction) this.announce(card);
     return outcome;
   }
 
@@ -180,6 +180,7 @@ export class BillApprovals implements ApprovalBridge {
     const { status, result } = OUTCOMES[outcome];
     const told = this.store.resolve(link.runId, "waiting_for_approval", status, result);
     if (!told && !close && ACTIVE.includes(this.store.run(link.runId).status)) return;
+    this.announced.delete(link.actionId);
     this.database.db.update(automationBillApprovals).set({ outcome, settledAt: nowIso() })
       .where(eq(automationBillApprovals.actionId, link.actionId)).run();
   }

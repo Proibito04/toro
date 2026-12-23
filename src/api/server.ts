@@ -198,7 +198,10 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   // The same goes for decisions on what an automation proposes, whichever route takes them
   app.addHook("preHandler", async (req, reply) => {
     const route = req.routeOptions.url ?? "";
-    if (req.method === "GET" || req.method === "HEAD" || !/^\/api\/(actions|mobile\/decisions)\//.test(route)) return;
+    if (route === "/api/jobs/:id/cancel" && deps.jobTracker?.getJob((req.params as { id: string }).id)?.kind === "automation") {
+      return requireOwner(req, reply);
+    }
+    if (!/^\/api\/(actions|mobile\/decisions)\//.test(route)) return;
     const { id, groupId } = req.params as { id?: string; groupId?: string };
     const rows = groupId ? deps.approvalService.listGroupActions(groupId) : id ? [deps.approvalService.getAction(id)] : [];
     if (rows.some(isAutomationAction)) return requireOwner(req, reply);
@@ -934,7 +937,11 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   }
 
   // ---- Pending Actions / Permissions ----
-  app.get("/api/actions/pending", async () => deps.approvalService.listPendingActions());
+  app.get("/api/actions/pending", async (req) => {
+    const key = headerApiKey(req);
+    const owner = key && deps.config.TORO_API_KEY && safeTokenEqual(key, deps.config.TORO_API_KEY);
+    return deps.approvalService.listPendingActions().filter(row => owner || !isAutomationAction(row));
+  });
 
   app.post<{ Params: { id: string } }>("/api/actions/:id/approve", async (req) =>
     deps.approvalService.approveAction(req.params.id)

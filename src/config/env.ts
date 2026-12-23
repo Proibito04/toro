@@ -25,7 +25,7 @@ const envSchema = z.object({
   // The runner and the local interactive fixture are independent opt-ins.
   TORO_AUTOMATIONS_ENABLED: boolString.default(false),
   TORO_AUTOMATION_BROWSER: boolString.default(false),
-  TORO_AUTOMATION_DIR: z.string().default(path.join(os.homedir(), ".local/share/toro/automations")),
+  TORO_AUTOMATION_DIR: emptyToUndefined(z.string().default(path.join(os.homedir(), ".local/share/toro/automations"))),
   TORO_MCP_SERVERS_PATH: z.string().default("./mcp-servers.json"),
   TORO_PUBLIC_URL: emptyToUndefined(z.string().optional()),
   // HTTPS address only your own devices reach (VPN, Tailscale); the email password page opens here

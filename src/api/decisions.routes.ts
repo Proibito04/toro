@@ -56,7 +56,8 @@ function attachmentList(payload: Payload) {
 export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
   const payload = safeJsonParse<Payload>(row.payloadJson, {});
   const result = safeJsonParse<Payload>(row.resultJson, {});
-  const field = editableField(row);
+  const bill = deps.approvalService.isBill(row.id);
+  const field = bill ? undefined : editableField(row);
   const channel = outgoingChannel(row.actionType);
   const origin = parseOrigin(payload.origin);
   const link = channel && deps.approvalService.getReplyLink(row.id);
@@ -104,7 +105,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
     priority: source && mentionsMe(source) ? "urgent" : "normal",
     recipient, subject: readString(payload.subject), accountSlug: readString(payload.accountSlug),
     previewText, text, originalText: readString(payload.originalText), dueAt: readString(payload.dueAt),
-    canRestyle: Boolean(channel && deps.messageHumanizer?.isEnabled()), attachments, sessionId,
+    canRestyle: Boolean(!bill && channel && deps.messageHumanizer?.isEnabled()), attachments, sessionId,
     phase: link?.phase, proposalId: link?.proposalId,
     ...(field === "prompt" ? deps.approvalService.getReplyIds(row.id) : {}),
   };
@@ -115,6 +116,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
 async function prepareEdit(
   deps: ApiServerDeps, action: PendingActionRow, input: z.infer<typeof edit>
 ): Promise<ReviewedAction["edit"]> {
+  if (deps.approvalService.isBill(action.id)) throw new ReviewConflict();
   const field = editableField(action);
   const payload = safeJsonParse<Payload>(action.payloadJson, {});
   if (input.restyle) {
@@ -152,7 +154,7 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
   const actions = deps.approvalService;
   const base = "/api/mobile/decisions";
   const present = (row: PendingActionRow) => mobileDecision(deps, row);
-  app.get(base, async () => actions.listPendingActions(200).map(present));
+  app.get(base, async () => actions.listPendingActions(200).filter(row => row.requestedBy !== "automation").map(present));
   app.get<Item>(base + "/:id", async (req) => {
     actions.expireStaleActions();
     const row = actions.getAction(req.params.id);

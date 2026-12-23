@@ -577,7 +577,7 @@ export class BrainService {
       limit: 15,
     });
     const sessions = this.codexService.listSessions({ limit: 8 });
-    const pending = this.approvalService.listPendingActions(10);
+    const pending = this.approvalService.listPendingActions(10).filter(row => row.requestedBy !== "automation");
     const digest = this.memoryService.buildContextDigest(currentMessage);
     const openLinkRequests = this.linkService?.listOpenRequests(conversationId) ?? [];
 

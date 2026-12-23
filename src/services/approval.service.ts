@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, lte } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
-import { approvalSql, automationBillApprovals } from "../db/automation-approvals.js";
+import { automationBillApprovals } from "../db/automation-approvals.js";
 import { pendingActions, type PendingActionRow } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 
@@ -157,8 +157,6 @@ export class ApprovalService {
   private billGate: BillGate | null = null;
 
   constructor(private readonly database: ToroDatabase) {
-    // Every process that can approve must recognise bills, also with automations off
-    database.sqlite.exec(approvalSql);
     database.sqlite.exec(`
       CREATE TABLE IF NOT EXISTS codex_reply_links (
         action_id TEXT PRIMARY KEY REFERENCES pending_actions(id) ON DELETE CASCADE,
@@ -694,7 +692,8 @@ export class ApprovalService {
       this.emitChange();
       return { action: this.getAction(id)!, executed: true, result };
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = uncertain.uncertain ? "Delivery uncertain. Check WhatsApp before taking further action."
+        : err instanceof Error ? err.message : String(err);
       this.database.db
         .update(pendingActions)
         .set({ status: "failed", resultJson: JSON.stringify({ error: errMsg, ...uncertain }) })

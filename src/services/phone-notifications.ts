@@ -47,6 +47,8 @@ export function listPhoneItems({ attentionService, approvalService, reminders, l
   const drafts = new Set(alerts.map(({ item }) => approvalService.openAlertDraft(item.messageId)?.id));
   const seen = new Set<string>();
   for (const { id, groupId } of approvalService.listPendingActions(200)) {
+    // A bill is reviewed in Telegram. Never put billing details on the lock screen.
+    if (approvalService.isBill(id)) continue;
     // Proposals made together ring once
     const key = `decision:${groupId ?? id}`;
     if (drafts.has(id) || seen.has(key)) continue;

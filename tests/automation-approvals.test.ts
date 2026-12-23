@@ -285,7 +285,7 @@ describe("a bill that may have been sent", () => {
     const t = start();
     const id = t.waiting();
     t.send.mockRejectedValue(new Error("Timed out"));
-    expect(await t.confirm(id)).toMatchObject({ executed: false, uncertain: true, error: "Timed out" });
+    expect(await t.confirm(id)).toMatchObject({ executed: false, uncertain: true, error: expect.stringMatching(/^Delivery uncertain/) });
     expect(t.bills.state(id)).toBe("uncertain");
     expect(t.store.run("run_1")).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
 
