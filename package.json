@@ -13,13 +13,12 @@
     "mcp": "tsx src/mcp-stdio.ts",
     "mcp:dist": "node dist/mcp-stdio.js",
     "cli": "tsx src/cli.ts",
+    "automations:preflight": "node --import tsx src/automations/browser/preflight.ts",
     "calendar:migrate": "node --import tsx src/migrate-calendar.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
-  "trustedDependencies": [
-    "better-sqlite3"
-  ],
+  "trustedDependencies": [],
   "dependencies": {
     "@garmin/fitsdk": "21.223.0",
     "@modelcontextprotocol/sdk": "^1.12.0",

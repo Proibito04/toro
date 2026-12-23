@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { listPhoneItems, type PhoneItem } from "../services/phone-notifications.js";
+import { listPhoneItems, type PhoneItem, type PhoneItemSources } from "../services/phone-notifications.js";
 import type { PushService } from "../services/push.service.js";
 import { mobileDecision } from "./decisions.routes.js";
 import { requireService } from "./mobile-support.js";
@@ -10,6 +10,7 @@ declare module "./server.js" {
   interface ApiServerDeps {
     /** Absent = Firebase is not set up: the app checks every 15 minutes instead */
     pushService?: PushService;
+    logins?: PhoneItemSources["logins"];
   }
 }
 
@@ -18,6 +19,7 @@ const clip = (text: string) => text.length > 300 ? `${text.slice(0, 299)}…` : 
 
 /** What the notification says. The app writes the title of a proposal from its type. */
 function describe(deps: ApiServerDeps, { kind, id }: PhoneItem) {
+  if (kind === "login") return { title: "Accesso richiesto", body: "Apri Toro per continuare." };
   if (kind === "alert") {
     const entry = requireService(deps.attentionService).getBoardEntry(id);
     return entry && {
@@ -42,6 +44,7 @@ export function registerNotificationRoutes(app: FastifyInstance, deps: ApiServer
       attentionService: requireService(deps.attentionService),
       approvalService: deps.approvalService,
       reminders: deps.memoryService.reminders,
+      logins: deps.logins,
     }).flatMap((item) => {
       const text = describe(deps, item);
       return text ? [{ ...item, ...text }] : [];

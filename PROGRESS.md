@@ -12,7 +12,7 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 - [ ] M5 Invoice validation, deduplication, archive and approval reconciliation
 - [ ] M6 Telegram, REST, MCP and jobs
 - [ ] M7 Integrated tests, operator guide, Android build and smoke instructions
-- [ ] M8 Accounting design only
+- [x] M8 Accounting design only in docs/accounting-design.md
 
 ## Evidence
 
@@ -23,3 +23,24 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 ## Work allocation
 
 Lead runs Astra 6.3 ultra in the existing session and owns contracts, dependency files, migration order, startup, registration, integration reviews and tests. T3 isolated worktrees requested on Opus 5.6 xhigh, with Astra 6.3 xhigh as fallback. A1/A5 dependency and test audit, A2/A3 storage and trust audit, A4/A6 viewer and Android audit. B8/D6 Android sign-in and tests.
+
+## Parallel implementation
+
+| Assignment | Ownership |
+| --- | --- |
+| B1 | SQLite store, outbox, fenced attempts |
+| B2/C1 | Liteque adapter, dispatcher, live jobs |
+| B3 | Croner and daylight-saving tests |
+| B4 | Transactional mail intake and authenticated re-fetch |
+| B5/C4/D3 | Sandboxed kiosk, preflight and local portal |
+| B6/C5 | PDF, allocation, archive and billing handler |
+| B7/C6 | Approval guards and reconciliation |
+| B8/D6 | Android login, reconnect and UI tests |
+| C2/D4 | Telegram management and bill cards |
+| C3/D2 | Owner API and constrained MCP |
+| C8/D6 | Durable requests, WSS and browser-session ownership |
+| Lead | Registry, controls, migration serialization, push, daemon and MCP wiring, crash/acceptance tests, operator guide and M8 |
+
+The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own separate failure boundaries. The same applies to the browser session, login broker and phone. No agent shares a test database or browser profile.
+
+- Lead foundation check passed 35 targeted tests plus typecheck. Three Node processes upgraded the same synthetic legacy reminders database concurrently. Generic login notifications coalesced and were removed after resolution. Browser host probe launched sandboxed pinned Chromium 161.0.8219.4 on x64. Full kiosk and session checks remain separate.

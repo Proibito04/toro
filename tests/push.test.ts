@@ -115,6 +115,30 @@ describe("What the phone shows", () => {
     expect(listPhoneItems(f)).toMatchObject([{ kind: "reminder", ring: false }]);
   });
 
+  it("wakes once for login, omits private fields and removes resolved requests", async () => {
+    const f = fixture();
+    const app = Fastify();
+    cleanup.push(() => app.close());
+    let pending = [{ runId: "run_1", origin: "private", maskedAccount: "hidden" }];
+    const logins = { list: () => pending, onChange: () => () => {} };
+    registerNotificationRoutes(app, { ...f.deps, logins });
+    const push = new PushService(APP, { send: f.send }, f.devices, { ...f, logins }, createLogger("silent"));
+    f.devices.add("test");
+    const list = async () => (await app.inject({ method: "GET", url: "/api/mobile/notifications" })).json().items;
+    expect(await list()).toEqual([{
+      key: "login:run_1", id: "run_1", kind: "login", ring: true,
+      title: "Accesso richiesto", body: "Apri Toro per continuare.",
+    }]);
+    await push.check();
+    await push.check();
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.send.mock.calls[0][1].data).toEqual({ type: "sync", news: "1" });
+    pending = [];
+    await push.check();
+    expect(f.send.mock.calls[1][1].data).toEqual({ type: "sync" });
+    expect(await list()).toEqual([]);
+  });
+
   it("gives the app the text of each notification", async () => {
     const f = fixture();
     const app = Fastify();

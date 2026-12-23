@@ -647,25 +647,32 @@ function migrateRemindersTable(sqlite: Database.Database): void {
     "source_conversation_id", "notified_at", "created_at", "updated_at",
     ...wanted.filter((c) => names.has(c)),
   ].join(", ");
-  sqlite.exec("PRAGMA foreign_keys = OFF");
-  try {
-    sqlite.transaction(() => {
-      sqlite.exec(`CREATE TABLE reminders_rebuild (${REMINDERS_COLUMNS_SQL})`);
-      sqlite.exec(`INSERT INTO reminders_rebuild (${shared}) SELECT ${shared} FROM reminders`);
-      sqlite.exec(`DROP TABLE reminders`);
-      sqlite.exec(`ALTER TABLE reminders_rebuild RENAME TO reminders`);
-      sqlite.exec(`CREATE INDEX IF NOT EXISTS reminders_status_due_idx ON reminders (status, due_at)`);
-      // Completed TODOs keep their completion time
-      sqlite.exec(`UPDATE reminders SET completed_at = updated_at WHERE status = 'done' AND completed_at IS NULL`);
-    })();
-  } finally {
-    sqlite.exec("PRAGMA foreign_keys = ON");
-  }
+  sqlite.exec(`CREATE TABLE reminders_rebuild (${REMINDERS_COLUMNS_SQL})`);
+  sqlite.exec(`INSERT INTO reminders_rebuild (${shared}) SELECT ${shared} FROM reminders`);
+  sqlite.exec(`DROP TABLE reminders`);
+  sqlite.exec(`ALTER TABLE reminders_rebuild RENAME TO reminders`);
+  sqlite.exec(`CREATE INDEX IF NOT EXISTS reminders_status_due_idx ON reminders (status, due_at)`);
+  // Completed TODOs keep their completion time
+  sqlite.exec(`UPDATE reminders SET completed_at = updated_at WHERE status = 'done' AND completed_at IS NULL`);
 }
 
 export function bootstrapDatabase(sqlite: Database.Database): void {
-  sqlite.exec(BOOTSTRAP_SQL);
-  migrateRemindersTable(sqlite);
+  // The daemon, CLI and stdio MCP can open the same older database concurrently.
+  // Read column lists only after reserving the write lock. The legacy reminders
+  // rebuild needs foreign keys off before BEGIN, on this connection alone.
+  sqlite.exec("PRAGMA foreign_keys = OFF");
+  try {
+    sqlite.transaction(() => {
+      sqlite.exec(BOOTSTRAP_SQL);
+      migrateRemindersTable(sqlite);
+    }).immediate();
+  } finally {
+    sqlite.exec("PRAGMA foreign_keys = ON");
+  }
+  sqlite.transaction(() => migrateColumns(sqlite)).immediate();
+}
+
+function migrateColumns(sqlite: Database.Database): void {
   sqlite.function("category_key", { deterministic: true }, categoryKey);
 
   // Upgrade local aliases once, including completed items, with no change to dates or status.
