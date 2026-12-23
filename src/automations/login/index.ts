@@ -7,6 +7,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
 import { automationLogins, type AutomationLoginRow } from "../../db/automation-login.js";
 import type { ToroDatabase } from "../../db/client.js";
+import { BrowserError } from "../browser/errors.js";
 import type {
   Automation, BillParameters, BrowserFactory, BrowserSession, Execution, LoginInfo, Portal, Run, RunStore,
 } from "../contracts.js";
@@ -20,7 +21,7 @@ const VIEWER_PATH = "/api/automations/viewer";
 const IDLE_MS = 10 * 60_000;
 /** ...and never longer than this for one sign-in */
 const SIGN_IN_MS = 30 * 60_000;
-/** A signed-in browser waits this long for the worker */
+/** A signed-in browser waits this long for the worker, counted from the sign-in and including automatic retries */
 const READY_MS = 10 * 60_000;
 const GRANT_MS = 60_000;
 /** The worker needs a moment to store that the run waits */
@@ -56,8 +57,11 @@ interface Held {
   session: BrowserSession;
   /** Aborted once the browser is closed, whatever became of the worker that asked for it */
   control: AbortController;
-  /** waiting = the owner may act; verified = the worker may take it; working = the worker has it */
-  phase: "waiting" | "verified" | "working";
+  /**
+   * waiting = the owner may act; verified = the worker may take it; working = the worker has it;
+   * kept = signed in, but an outage cut the download short and the run's next attempt may take it
+   */
+  phase: "waiting" | "verified" | "working" | "kept";
   signIn: SignIn;
   /** The run was seen waiting, so the worker has let go of it */
   parked: boolean;
@@ -165,13 +169,15 @@ export class LoginBroker implements Portal {
 
   /**
    * Downloads the document, or leaves the browser on the sign-in page and gives the worker back.
-   * The run comes here again after the sign-in and finds the same browser.
+   * The run comes here again after the sign-in and finds the same browser, also when it retries
+   * by itself because the portal was briefly unavailable.
    */
   async open(ctx: Execution): Promise<Buffer | "waiting_for_login"> {
     if (!isActive(ctx)) throw new LoginError(409, "automation_inactive");
     this.start();
     const held = await this.exclusive(() => this.acquire(ctx), ctx.signal);
     if (!held) return "waiting_for_login";
+    let kept = false;
     try {
       ctx.checkpoint("portal_download");
       ctx.guard();
@@ -179,8 +185,11 @@ export class LoginBroker implements Portal {
       ctx.guard();
       this.forget(ctx.run.id);
       return document;
+    } catch (error) {
+      kept = this.keep(held, ctx, error);
+      throw error;
     } finally {
-      await this.release(held, VIEWER_CLOSE.superseded);
+      if (!kept) await this.release(held, VIEWER_CLOSE.superseded);
     }
   }
 
@@ -279,26 +288,59 @@ export class LoginBroker implements Portal {
       this.save(runId, "deferred", "");
       return null;
     }
+    const before = this.held?.phase;
+    const verified = before === "verified" || before === "kept";
+    // The upkeep may not have looked yet
+    if (this.held && verified && Date.now() >= this.held.until) {
+      await this.release(this.held, VIEWER_CLOSE.expired);
+      return this.acquire(ctx);
+    }
     const held = this.held ?? await this.launch(runId, ctx.config, "working", ctx.signal);
     held.phase = "working";
     held.grant = null;
     try {
       held.viewer?.close(...VIEWER_CLOSE.superseded);
       await this.drain(held, ctx.signal);
-      const signIn = await this.check(held, ctx.signal);
+      const signIn = await this.ask(held, ctx.signal);
       ctx.guard();
-      if (this.held !== held || !signIn) throw new LoginError(503, "browser_unavailable");
-      if (signIn === "signed_in") return held;
-
-      ctx.checkpoint("waiting_for_login");
-      this.save(runId, "waiting", held.session.origin);
-      const now = Date.now();
-      Object.assign(held, { phase: "waiting", signIn, parked: false, openedAt: now, until: now + IDLE_MS } satisfies Partial<Held>);
-      return null;
+      if (this.held !== held) throw new LoginError(503, "browser_unavailable");
+      if (signIn === "signed_in") {
+        // Only a new sign-in starts the time, never a retry
+        if (!before || before === "waiting") held.until = Date.now() + READY_MS;
+        return held;
+      }
+      if (before !== "kept") {
+        ctx.checkpoint("waiting_for_login");
+        this.save(runId, "waiting", held.session.origin);
+        const now = Date.now();
+        Object.assign(held, { phase: "waiting", signIn, parked: false, openedAt: now, until: now + IDLE_MS } satisfies Partial<Held>);
+        return null;
+      }
     } catch (error) {
-      await this.release(held, VIEWER_CLOSE.browser);
+      if (!verified || !this.keep(held, ctx, error)) await this.release(held, VIEWER_CLOSE.browser);
       throw error;
     }
+    // A browser is kept only for its sign-in. Without it, its page may be an error the owner cannot leave
+    await this.release(held, VIEWER_CLOSE.superseded);
+    return this.acquire(ctx);
+  }
+
+  /**
+   * After a brief outage of the portal the browser stays for the run's automatic retry: closing it
+   * can end the session and cost the owner another MFA. False = close it. The upkeep closes a kept
+   * browser once its time is up or its run is no longer queued, for example after the last retry.
+   */
+  private keep(held: Held, ctx: Execution, error: unknown): boolean {
+    if (!(error instanceof BrowserError) || error.code !== "portal_unavailable") return false;
+    try {
+      ctx.signal.throwIfAborted();
+      ctx.guard();
+    } catch {
+      return false;
+    }
+    if (this.stopped || this.held !== held) return false;
+    held.phase = "kept";
+    return !this.ended(held);
   }
 
   private async launch(runId: string, config: Automation, phase: Held["phase"], signal?: AbortSignal): Promise<Held> {
@@ -350,15 +392,20 @@ export class LoginBroker implements Portal {
     if (held.viewer) await within(held.viewer.halt(), DRAIN_LIMIT_MS, signal);
   }
 
-  /** Null = the page does not answer. A page that is just loading gets two more chances. */
-  private async check(held: Held, signal?: AbortSignal): Promise<SignIn | null> {
+  /** Null = the page does not answer. */
+  private async check(held: Held): Promise<SignIn | null> {
+    return this.ask(held).catch(() => null);
+  }
+
+  /** A page that is just loading gets two more chances. */
+  private async ask(held: Held, signal?: AbortSignal): Promise<SignIn> {
     for (let attempt = 1; ; attempt++) {
       held.checkedAt = Date.now();
       try {
         return await within(held.session.check(), CHECK_LIMIT_MS, signal);
       } catch (error) {
         signal?.throwIfAborted();
-        if (attempt === 3 || error instanceof LoginError || this.held !== held) return null;
+        if (attempt === 3 || error instanceof LoginError || this.held !== held) throw error;
         await within(new Promise<void>((resolve) => setTimeout(resolve, 1_000)), CHECK_LIMIT_MS, signal);
       }
     }
@@ -507,7 +554,7 @@ export class LoginBroker implements Portal {
     const job = this.job(held.runId);
     if (!job || !isActive(job)) return VIEWER_CLOSE.notWaiting;
     const { status } = job.run;
-    if (held.phase === "verified") {
+    if (held.phase === "verified" || held.phase === "kept") {
       if (status !== "queued" && status !== "running") return VIEWER_CLOSE.notWaiting;
     } else if (status === "waiting_for_login") {
       held.parked = true;
