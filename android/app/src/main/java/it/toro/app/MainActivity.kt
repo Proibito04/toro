@@ -58,7 +58,11 @@ class MainActivity : ComponentActivity() {
                     pendingShare = pendingShare.value,
                     onClearShare = { pendingShare.value = null },
                     pendingDeepLink = pendingDeepLink.value,
-                    onClearDeepLink = { pendingDeepLink.value = null },
+                    onClearDeepLink = {
+                        pendingDeepLink.value = null
+                        // Turning the phone starts the activity again with the same intent
+                        intent?.removeExtra(ToroNotifications.EXTRA_DEEP_LINK_KIND)
+                    },
                     onReady = { firstScreenReady = true },
                 )
             }

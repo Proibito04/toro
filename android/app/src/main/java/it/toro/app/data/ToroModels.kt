@@ -295,20 +295,26 @@ data class PhoneNotification(
     val body: String,
 ) {
     companion object {
-        fun read(o: JSONObject) = PhoneNotification(
-            key = o.str("key"),
-            kind = o.str("kind"),
-            id = o.str("id"),
-            ring = o.optBoolean("ring", false),
-            title = o.str("title").ifEmpty { decisionLabel(o.str("actionType"), o.optStr("phase")) },
-            body = o.str("body").ifEmpty {
-                when (o.str("kind")) {
-                    "alert" -> "Messaggio urgente in attesa di risposta"
-                    "reminder" -> "Promemoria in scadenza"
-                    else -> ""
-                }
-            },
-        )
+        fun read(o: JSONObject): PhoneNotification {
+            // The lock screen shows this one: which site and account it is about stays inside Toro
+            val login = o.str("kind") == "login"
+            return PhoneNotification(
+                key = o.str("key"),
+                kind = o.str("kind"),
+                id = o.str("id"),
+                ring = o.optBoolean("ring", false),
+                title = if (login) "Accesso richiesto"
+                else o.str("title").ifEmpty { decisionLabel(o.str("actionType"), o.optStr("phase")) },
+                body = if (login) "Un lavoro aspetta che tu acceda. Apri Toro per continuare."
+                else o.str("body").ifEmpty {
+                    when (o.str("kind")) {
+                        "alert" -> "Messaggio urgente in attesa di risposta"
+                        "reminder" -> "Promemoria in scadenza"
+                        else -> ""
+                    }
+                },
+            )
+        }
     }
 }
 

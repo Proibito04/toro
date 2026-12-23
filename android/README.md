@@ -84,7 +84,12 @@ Avvia un'istanza temporanea su `http://127.0.0.1:3457` (da emulatore: `http://10
 - `ToroSyncWorker` ripete il controllo ogni 15 minuti. È la riserva se un push si perde e l'unico controllo se Firebase non è configurato.
 - Con l'app aperta gli aggiornamenti arrivano via SSE (`GET /api/mobile/events`).
 
+## Accesso ai siti dal telefono
+
+Quando un lavoro automatico si ferma su una pagina di accesso, la notifica *Accesso richiesto* apre la richiesta in Toro e **Oggi** la elenca tra gli *Accessi richiesti*. *Accedi* mostra la pagina aperta nel browser del server: [come funziona e cosa si aspetta dal server](docs/login.md).
+
 ## Documentazione
 
 - [Parità funzionale Telegram → Android](docs/parity.md)
 - [Contratto API decisioni e concorrenza](docs/decisions.md)
+- [Accesso ai siti dal telefono](docs/login.md)

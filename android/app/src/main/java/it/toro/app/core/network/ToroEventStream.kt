@@ -23,6 +23,7 @@ enum class LiveTopic {
     Jobs,
     Decisions,
     Alerts,
+    Logins,
     Reminders;
 
     companion object {
@@ -31,6 +32,7 @@ enum class LiveTopic {
             "jobs" -> Jobs
             "decisions" -> Decisions
             "alerts" -> Alerts
+            "logins" -> Logins
             "reminders" -> Reminders
             else -> null
         }

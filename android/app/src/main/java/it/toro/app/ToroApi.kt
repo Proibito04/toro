@@ -20,6 +20,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -358,6 +359,13 @@ class ToroApi(private val vault: ToroVault) {
 
     fun setShownNotifications(keys: Set<String>) = vault.setPref(KEY_NOTIFS_SHOWN, keys.joinToString("\n"))
 
+    /** Names this installation to Toro when it opens a sign-in page. Random, and gone with the app. */
+    fun deviceId(): String = synchronized(this) {
+        vault.getPref(KEY_DEVICE_ID).ifEmpty {
+            UUID.randomUUID().toString().also { vault.setPref(KEY_DEVICE_ID, it) }
+        }
+    }
+
     /** Firebase settings received from Toro (JSON), empty when push is off. */
     fun getPushConfig(): String = vault.getPref(KEY_PUSH_CONFIG)
 
@@ -370,6 +378,7 @@ class ToroApi(private val vault: ToroVault) {
         private const val KEY_NOTIFS_ENABLED = "notifs_enabled"
         private const val KEY_NOTIFS_SHOWN = "notifs_shown"
         private const val KEY_PUSH_CONFIG = "push_config"
+        private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_PINNED_CERT_HOST = "pinned_cert_host"
         private const val KEY_PINNED_CERT_SHA256 = "pinned_cert_sha256"
 
@@ -447,7 +456,7 @@ class ToroApi(private val vault: ToroVault) {
             )
         }.getOrNull()
 
-        private fun parseErrorMessage(body: String, status: Int): String {
+        internal fun parseErrorMessage(body: String, status: Int): String {
             val parsed = runCatching { JSONObject(body).optStr("error") }.getOrNull()
             return parsed ?: when (status) {
                 401 -> "Autenticazione non valida. Controlla il token Bearer."

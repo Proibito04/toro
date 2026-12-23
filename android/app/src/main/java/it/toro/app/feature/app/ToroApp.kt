@@ -36,6 +36,8 @@ import it.toro.app.data.workItems
 import it.toro.app.feature.email.EmailViewModel
 import it.toro.app.feature.hub.HubHostScreen
 import it.toro.app.feature.hub.HubViewModel
+import it.toro.app.feature.login.LoginScreen
+import it.toro.app.feature.login.LoginViewModel
 import it.toro.app.feature.onboarding.ConnectScreen
 import it.toro.app.feature.projects.ProjectsScreen
 import it.toro.app.feature.projects.ProjectsViewModel
@@ -47,6 +49,9 @@ import it.toro.app.widget.ToroRemindersWidget
 import kotlinx.coroutines.CancellationException
 
 data class DeepLinkTarget(val kind: String, val id: String)
+
+/** What fills the screen, from the main tabs to the pages that cover them */
+private enum class Page { Tabs, Hub, Login }
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -111,6 +116,7 @@ private fun ToroMainShell(
                 ReminderViewModel::class.java -> ReminderViewModel(api) as T
                 HubViewModel::class.java -> HubViewModel(api) as T
                 EmailViewModel::class.java -> EmailViewModel(api) as T
+                LoginViewModel::class.java -> LoginViewModel(api) as T
                 else -> error("Unknown ViewModel: $modelClass")
             }
         }
@@ -122,10 +128,12 @@ private fun ToroMainShell(
     val reminderVm: ReminderViewModel = viewModel(factory = factory)
     val hubVm: HubViewModel = viewModel(factory = factory)
     val emailVm: EmailViewModel = viewModel(factory = factory)
+    val loginVm: LoginViewModel = viewModel(factory = factory)
 
     val todayState by todayVm.state.collectAsState()
     val projectsState by projectsVm.state.collectAsState()
     val reminderState by reminderVm.state.collectAsState()
+    val loginState by loginVm.state.collectAsState()
     val connectionState by eventStream.connectionState.collectAsState()
     val appContext = LocalContext.current.applicationContext
 
@@ -167,12 +175,25 @@ private fun ToroMainShell(
                     todayVm.refresh()
                     if (event.topic == LiveTopic.Decisions) emailVm.onDecisionsChanged()
                 }
+                LiveTopic.Logins -> {
+                    loginVm.refresh()
+                    todayVm.refresh() // and with it the notification
+                }
                 LiveTopic.Reminders -> {
                     reminderVm.refresh()
                     todayVm.refresh()
                     ToroRemindersWidget.requestUpdate(appContext, fetchRemote = true)
                 }
             }
+        }
+    }
+
+    // Sign-in requests come and go with the rest of Today
+    LaunchedEffect(loginVm, todayState.syncedAt) { loginVm.refresh() }
+    LaunchedEffect(loginVm) {
+        loginVm.handled.collect { key ->
+            ToroNotifications.dismiss(appContext, key)
+            todayVm.refresh()
         }
     }
 
@@ -208,6 +229,7 @@ private fun ToroMainShell(
     // Handle notification & widget deep links
     LaunchedEffect(pendingDeepLink) {
         val target = pendingDeepLink ?: return@LaunchedEffect
+        if (target.kind != "login") loginVm.leave()
         hubOpen = false
         openedFromProject = false
         when (target.kind) {
@@ -219,6 +241,11 @@ private fun ToroMainShell(
             "alert" -> {
                 selectedTab = 0
                 if (target.id.isNotBlank()) todayVm.openAlert(target.id)
+            }
+            // Any app can send this link, so it only shows the request: "Accedi" is his
+            "login" -> {
+                selectedTab = 0
+                if (target.id.isNotBlank()) loginVm.open(target.id)
             }
             "session" -> {
                 selectedTab = 2
@@ -248,7 +275,8 @@ private fun ToroMainShell(
     }
 
     // The bar stays in place on the main tabs, also behind the keyboard, and leaves only full-screen details
-    val inNestedView = hubOpen ||
+    val loginOpen = loginState.open != null
+    val inNestedView = hubOpen || loginOpen ||
         (selectedTab == 2 && projectsState.isNested) ||
         (selectedTab == 3 && reminderState.detail != null)
     val dockInset = DockHeight + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -268,10 +296,11 @@ private fun ToroMainShell(
         if (reminderState.filter.isDone) 0 else reminderState.items.count { it.isOpen }
     }
 
-    val tabs = remember(todayState.badgeCount, todayState.urgentCount, projectsState.sessions, projectsState.t3Threads, openRemindersCount) {
+    val todayCount = todayState.badgeCount + loginState.items.size
+    val tabs = remember(todayCount, todayState.urgentCount, projectsState.sessions, projectsState.t3Threads, openRemindersCount) {
         val openWork = workItems(projectsState.t3Threads, projectsState.sessions).count { it.phase.isOpen }
         listOf(
-            DockTab("today", "Oggi", Icons.Rounded.WbSunny, badgeCount = todayState.badgeCount, badgeUrgent = todayState.urgentCount > 0, badgeDescription = "${todayState.badgeCount} in attesa"),
+            DockTab("today", "Oggi", Icons.Rounded.WbSunny, badgeCount = todayCount, badgeUrgent = todayState.urgentCount > 0, badgeDescription = "$todayCount in attesa"),
             DockTab("chat", "Chat", Icons.AutoMirrored.Rounded.Chat),
             DockTab("projects", "Progetti", Icons.Rounded.FolderCopy, badgeCount = openWork, badgeUrgent = openWork > 0, badgeDescription = "$openWork in corso"),
             DockTab("reminders", "Promemoria", Icons.Rounded.TaskAlt, badgeCount = openRemindersCount, badgeDescription = "$openRemindersCount aperti"),
@@ -281,11 +310,12 @@ private fun ToroMainShell(
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         if (!firstScreenReady) return@Box
         AnimatedContent(
-            targetState = hubOpen,
-            transitionSpec = { ToroMotion.push(forward = targetState) },
-            label = "hub",
-        ) { showHub ->
-            if (showHub) HubHostScreen(
+            targetState = if (loginOpen) Page.Login else if (hubOpen) Page.Hub else Page.Tabs,
+            transitionSpec = { ToroMotion.push(forward = targetState > initialState) },
+            label = "page",
+        ) { page ->
+            if (page == Page.Login) LoginScreen(loginVm, onDone = loginVm::leave)
+            else if (page == Page.Hub) HubHostScreen(
                 api = api,
                 model = hubVm,
                 emails = emailVm,
@@ -330,6 +360,8 @@ private fun ToroMainShell(
                             hubInitialSection = section
                             hubOpen = true
                         },
+                        logins = loginState.items,
+                        onOpenLogin = loginVm::open,
                         bottomInset = dockInset,
                     )
                     1 -> ChatPage(
@@ -384,7 +416,7 @@ private fun ToroMainShell(
         }
 
         LaunchedEffect(hubOpen) { if (!hubOpen) emailVm.close() }
-        if (hubOpen || selectedTab == 2) {
+        if (!loginOpen && (hubOpen || selectedTab == 2)) {
             // Today shows its own sheets; over the emails and a project only the proposal opened from there
             OpenChatgptEffect(todayState.chatgptLink, todayVm::chatgptOpened)
             ActiveDecisionSheet(todayVm, todayState) { sessionId ->
