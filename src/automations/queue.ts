@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { buildDBClient, Runner, SqliteQueue } from "liteque";
 import type { DeliveryQueue, Dispatch } from "./contracts.js";
+import { errorCode, notify, type ErrorListener } from "./dispatcher.js";
 
 const QUEUE_NAME = "automation-dispatch";
 const POLL_MS = 250;
@@ -11,6 +12,8 @@ const DELIVERY_TIMEOUT_SECS = 3600;
 const DRAIN_MS = 10_000;
 const ABORT_MS = 10_000;
 
+type Stage = "dequeue" | "ack";
+
 /**
  * Liteque ends its polling loop on a storage error, and a failed acknowledgment becomes an unhandled rejection.
  * Neither may take Toro down: an unacknowledged delivery only comes back as a duplicate.
@@ -18,14 +21,27 @@ const ABORT_MS = 10_000;
 class DispatchQueue extends SqliteQueue<Dispatch> {
   /** Liteque's stop() still dequeues one more job when it arrives while another one is running. */
   closed = false;
+  onError?: ErrorListener<Stage>;
+  /** The error every poll has met since the last one that worked. */
+  private outage?: string;
 
   override async attemptDequeue(options: { timeoutSecs: number }) {
     if (this.closed) return null;
-    return super.attemptDequeue(options).catch(() => null);
+    try {
+      const job = await super.attemptDequeue(options);
+      this.outage = undefined;
+      return job;
+    } catch (error) {
+      // Reported once per outage: polling repeats it four times a second.
+      const code = errorCode(error);
+      if (code !== this.outage) notify(this.onError, "dequeue", code);
+      this.outage = code;
+      return null;
+    }
   }
 
   override async finalize(...args: Parameters<SqliteQueue<Dispatch>["finalize"]>) {
-    await super.finalize(...args).catch(() => undefined);
+    await super.finalize(...args).catch((error) => notify(this.onError, "ack", errorCode(error)));
   }
 }
 
@@ -41,7 +57,8 @@ export class LitequeQueue implements DeliveryQueue {
   private loop?: Promise<void>;
   private stopped?: Promise<void>;
 
-  constructor(file: string) {
+  /** `onError` hears about storage errors the queue survives: a poll or an acknowledgment that failed. */
+  constructor(file: string, onError?: ErrorListener<Stage>) {
     mkdirSync(dirname(file), { recursive: true });
     this.db = buildDBClient(file, { runMigrations: true });
     // Toro records a dispatch as delivered after enqueue returns, so the row must survive a power cut.
@@ -50,6 +67,7 @@ export class LitequeQueue implements DeliveryQueue {
       defaultJobArgs: { numRetries: 0 },
       keepFailedJobs: false,
     });
+    this.queue.onError = onError;
   }
 
   async enqueue({ runId, dispatchId }: Dispatch): Promise<void> {

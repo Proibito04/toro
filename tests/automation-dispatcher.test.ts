@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type {
@@ -8,6 +9,8 @@ import type {
 } from "../src/automations/contracts.js";
 import { Dispatcher, type DispatcherOptions } from "../src/automations/dispatcher.js";
 import { LitequeQueue } from "../src/automations/queue.js";
+import { AutomationStore } from "../src/automations/store.js";
+import { createDatabase } from "../src/db/client.js";
 import { JobTrackerService, formatJobsReport } from "../src/services/job-tracker.service.js";
 
 const TIMING = { tickMs: 1_000, timeoutMs: 60_000, graceMs: 5_000, leaseMs: 90_000, ownershipMs: 1_000 };
@@ -113,6 +116,8 @@ class FakeQueue implements DeliveryQueue {
 }
 
 const ok: Outcome = { status: "succeeded", result: "done" };
+const PRIVATE = "Mario Rossi IT60X0542811101000000123456";
+const busy = () => Object.assign(new Error(PRIVATE), { code: "SQLITE_BUSY" });
 /** Ends only when its signal aborts, as well-behaved I/O does. */
 const untilAborted = (signal: AbortSignal) =>
   new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
@@ -424,6 +429,315 @@ describe("Dispatcher", () => {
       rmSync(dir, { recursive: true, force: true });
       vi.useFakeTimers();
     }
+  });
+
+  describe("a checkpoint after an effect", () => {
+    let effects: number;
+    /** Ends the run early while its effect is in flight. */
+    const interruptions: Record<string, () => Promise<void>> = {
+      timeout: () => advance(TIMING.timeoutMs),
+      shutdown: async () => {
+        const stopped = dispatcher.stop();
+        await advance(0);
+        await stopped;
+      },
+    };
+    const restart = () => {
+      queue = new FakeQueue();
+      dispatcher = build();
+      dispatcher.start();
+    };
+    /** Performs its effect once per run that does not remember it. The effect ends during the abort. */
+    const send = async ({ run, signal, guard, checkpoint }: Execution): Promise<Outcome> => {
+      if (run.step === "sent") return ok;
+      guard();
+      await untilAborted(signal).catch(() => undefined);
+      effects++;
+      checkpoint("sent");
+      guard();
+      return ok;
+    };
+
+    beforeEach(() => { effects = 0; });
+
+    it.each(["timeout", "shutdown"])("is stored during the grace after a %s, so the retry does not repeat it", async (code) => {
+      execute.mockImplementation(send);
+      await running();
+      await interruptions[code]();
+      expect(store.run("run-1")).toMatchObject({ status: "queued", step: "sent", result: code });
+      if (code === "shutdown") restart();
+      await advance(BACKOFF_MS + TIMING.tickMs);
+      expect(store.run("run-1")).toMatchObject({ status: "succeeded", attempts: 2 });
+      expect(effects).toBe(1);
+      expect(errors).toEqual([]);
+    });
+
+    it.each(["timeout", "shutdown"])("leaves the run uncertain when it cannot be stored after a %s", async (code) => {
+      execute.mockImplementation(send);
+      vi.spyOn(store, "checkpoint").mockImplementation(() => { throw busy(); });
+      await running();
+      await interruptions[code]();
+      expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed", step: "" });
+      if (code === "shutdown") restart();
+      await advance(TIMING.leaseMs * 2);
+      expect(effects).toBe(1);
+      expect(errors).toEqual(["checkpoint:SQLITE_BUSY"]);
+    });
+
+    it.each(["checkpoint", "owns"] as const)("leaves the run uncertain when %s fails without an abort", async (method) => {
+      execute.mockImplementation(async ({ guard, checkpoint }) => {
+        guard();
+        effects++;
+        vi.spyOn(store, method).mockImplementationOnce(() => { throw busy(); });
+        checkpoint("sent");
+        return ok;
+      });
+      await running();
+      expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed" });
+      await advance(TIMING.leaseMs * 2);
+      expect(effects).toBe(1);
+      expect(errors).toEqual(["checkpoint:SQLITE_BUSY"]);
+    });
+
+    it.each(["transient", "waiting_for_login", "waiting_for_approval", "review", "failed"] as const)(
+      "that failed is not hidden by a handler that returns %s", async (status) => {
+        vi.spyOn(store, "checkpoint").mockImplementation(() => { throw busy(); });
+        execute.mockImplementation(async ({ checkpoint }) => {
+          try { checkpoint("sent"); } catch { /* swallowed */ }
+          return { status, result: "offline" };
+        });
+        await running();
+        expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed" });
+      });
+
+    it("that failed does not matter once the run succeeded or a later one was stored", async () => {
+      vi.spyOn(store, "checkpoint").mockImplementationOnce(() => { throw busy(); }).mockImplementationOnce(() => { throw busy(); });
+      execute.mockImplementation(async ({ run, checkpoint }) => {
+        expect(() => checkpoint("sent")).toThrow();
+        if (run.id === "run-1") return ok;
+        checkpoint("sent");
+        return { status: "waiting_for_login", result: "login_required" };
+      });
+      store.admit("run-1");
+      store.admit("run-2");
+      dispatcher.start();
+      await advance(0);
+      expect(store.run("run-1").status).toBe("succeeded");
+      expect(store.run("run-2")).toMatchObject({ status: "waiting_for_login", step: "sent" });
+    });
+
+    it("that failed is recorded even when the handler outlives the shutdown", async () => {
+      vi.spyOn(store, "checkpoint").mockImplementation(() => { throw busy(); });
+      execute.mockImplementation(async ({ checkpoint }) => {
+        try { checkpoint("sent"); } catch { /* still closing its browser */ }
+        return new Promise(() => {});
+      });
+      await running();
+      const stopped = dispatcher.stop();
+      await advance(TIMING.graceMs);
+      await stopped;
+      expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed" });
+    });
+
+    it("is refused once the claim is lost, even after an abort", async () => {
+      let refused: unknown;
+      execute.mockImplementation(async ({ signal, checkpoint }) => {
+        await untilAborted(signal).catch(() => undefined);
+        store.cancel("run-1");
+        try { checkpoint("sent"); } catch (error) { refused = error; }
+        throw refused;
+      });
+      await running();
+      await advance(TIMING.timeoutMs);
+      expect(refused).toMatchObject({ name: "InterruptedError" });
+      expect(store.run("run-1")).toMatchObject({ status: "cancelled", step: "" });
+      expect(errors).toEqual([]);
+    });
+
+    it("never relaxes guard, which still refuses new effects after the abort", async () => {
+      let refused: unknown;
+      execute.mockImplementation(async ({ signal, guard, checkpoint }) => {
+        await untilAborted(signal).catch(() => undefined);
+        checkpoint("sent");
+        try { guard(); } catch (error) { refused = error; }
+        return ok;
+      });
+      await running();
+      await advance(TIMING.timeoutMs);
+      expect(refused).toMatchObject({ code: "timeout" });
+      expect(store.run("run-1")).toMatchObject({ status: "succeeded", step: "sent" });
+    });
+
+    describe("when the uncertain outcome cannot be stored either", () => {
+      let finish: ReturnType<typeof vi.spyOn>;
+      beforeEach(() => {
+        vi.spyOn(store, "checkpoint").mockImplementation(() => { throw busy(); });
+        finish = vi.spyOn(store, "finish").mockImplementation(() => { throw busy(); });
+        execute.mockImplementation(async ({ guard, checkpoint }) => {
+          guard();
+          effects++;
+          checkpoint("sent");
+          return ok;
+        });
+      });
+
+      it("records it as soon as the store works again", async () => {
+        await running();
+        expect(store.run("run-1").status).toBe("running");
+        finish.mockRestore();
+        await advance(TIMING.tickMs);
+        expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed", attempts: 1 });
+      });
+
+      it("does not execute the run again after its lease expired", async () => {
+        await running();
+        await advance(TIMING.leaseMs - TIMING.tickMs);
+        const owns = vi.spyOn(store, "owns").mockReturnValue(false);
+        await advance(TIMING.tickMs);
+        owns.mockRestore();
+        finish.mockRestore();
+        await advance(BACKOFF_MS + TIMING.leaseMs);
+        expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed" });
+        expect(effects).toBe(1);
+        expect(jobs.listActive()).toEqual([]);
+      });
+
+      it("tries once more on shutdown", async () => {
+        await running();
+        finish.mockRestore();
+        await dispatcher.stop();
+        expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed" });
+      });
+    });
+
+    it("ends uncertain when another connection really locks the database", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "toro-dispatcher-"));
+      const file = join(dir, "toro.db");
+      const database = createDatabase(file);
+      const other = new Database(file);
+      try {
+        database.sqlite.pragma("busy_timeout = 0");
+        const real = new AutomationStore(database);
+        const { name, handler, version, parameters, trigger, mode } = config;
+        const draft = real.create({ name, handler, version, parameters, trigger, mode }, null);
+        real.setState(draft.id, draft.revision, "resume");
+        const { id } = real.admit(draft.id, draft.revision, "event-1");
+        execute.mockImplementation(async ({ guard, checkpoint }) => {
+          guard();
+          effects++;
+          other.exec("BEGIN IMMEDIATE");
+          checkpoint("sent");
+          return ok;
+        });
+        store = real as unknown as FakeStore;
+        dispatcher = build();
+        dispatcher.start();
+        await advance(0);
+        // The tick that handed the run over cannot write either.
+        expect(errors).toEqual(["checkpoint:SQLITE_BUSY", "finish:SQLITE_BUSY", "tick:SQLITE_BUSY"]);
+        expect(real.run(id).status).toBe("running");
+        other.exec("ROLLBACK");
+        await advance(TIMING.tickMs);
+        expect(real.run(id)).toMatchObject({ status: "uncertain", result: "checkpoint_failed", step: "", attempts: 1 });
+        await advance(TIMING.leaseMs * 2);
+        expect(effects).toBe(1);
+        await dispatcher.stop();
+      } finally {
+        other.close();
+        database.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("diagnostic codes", () => {
+    const visible = () => JSON.stringify([[...store.runs.values()], jobs.listActive(), jobs.listRecent(), errors]);
+
+    it.each([
+      "heartbeat", "retrieve", "portal_download", "waiting_for_browser", "step:2", "login_required",
+      "earlier_delivery_uncertain", "preview_ok", "missing_total", "a".repeat(64),
+    ])("keeps %s", async (code) => {
+      execute.mockImplementation(async ({ checkpoint }) => {
+        checkpoint(code);
+        return { status: "succeeded", result: code };
+      });
+      await running();
+      expect(store.run("run-1")).toMatchObject({ status: "succeeded", step: code, result: code });
+      expect(errors).toEqual([]);
+    });
+
+    it.each([PRIVATE, "", "mario@example.com", "sent_to_393331234567", "due\nEUR 83", "a".repeat(65), undefined, 7])(
+      "refuses the step %j and leaves the run uncertain", async (step) => {
+        execute.mockImplementation(async ({ checkpoint }) => {
+          checkpoint(step as string);
+          return ok;
+        });
+        await running();
+        expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed", step: "" });
+        expect(errors).toEqual(["checkpoint:invalid_step"]);
+        expect(visible()).not.toContain("Mario");
+      });
+
+    it.each([PRIVATE, "", "a".repeat(65), undefined, { text: PRIVATE }])(
+      "keeps the status but not the result %j", async (result) => {
+        execute.mockResolvedValue({ status: "failed", result: result as string });
+        await running();
+        expect(store.run("run-1")).toMatchObject({ status: "failed", result: "invalid_result" });
+        expect(jobs.listRecent()).toMatchObject([{ status: "failed", error: "invalid_result" }]);
+        expect(errors).toEqual(["execute:invalid_result"]);
+        expect(visible()).not.toContain("Mario");
+      });
+
+    it.each([undefined, null, "succeeded", {}, { status: "running", result: "done" }, { status: "queued", result: "done" },
+      { status: "toString", result: "done" }, { status: PRIVATE, result: "done" }])(
+      "treats the outcome %j as uncertain", async (outcome) => {
+        execute.mockResolvedValue(outcome as unknown as Outcome);
+        await running();
+        expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "invalid_outcome" });
+        await advance(TIMING.leaseMs * 2);
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(errors).toEqual(["execute:invalid_outcome"]);
+        expect(visible()).not.toContain("Mario");
+      });
+
+    it("does not show an unsafe step stored earlier, but still gives it to the handler", async () => {
+      execute.mockImplementation(({ signal }) => untilAborted(signal));
+      store.admit("run-1");
+      store.run("run-1").step = PRIVATE;
+      dispatcher.start();
+      await advance(0);
+      expect(execute.mock.calls[0][0].run.step).toBe(PRIVATE);
+      expect(jobs.listActive()).toMatchObject([{ phase: "Starting" }]);
+    });
+
+    it.each([
+      [Object.assign(new TypeError(PRIVATE), { code: PRIVATE }), "TypeError"],
+      [Object.assign(new Error(PRIVATE), { name: PRIVATE }), "unknown"],
+      [Object.assign(new Error(PRIVATE), { code: 23505 }), "Error"],
+      [{ code: { text: PRIVATE }, name: [PRIVATE] }, "unknown"],
+      [PRIVATE, "unknown"],
+      [undefined, "unknown"],
+    ])("reports a thrown value by its code or class only (%#)", async (thrown, code) => {
+      execute.mockRejectedValueOnce(thrown);
+      await running();
+      expect(errors).toEqual([`execute:${code}`]);
+      expect(store.run("run-1").result).toBe("handler_error");
+      expect(visible()).not.toContain("Mario");
+    });
+  });
+
+  it("finishes a run even if the error listener throws", async () => {
+    dispatcher = build({ onError: () => { throw new Error("logger closed"); } });
+    execute.mockRejectedValueOnce(new Error("offline"));
+    await running();
+    expect(store.run("run-1")).toMatchObject({ status: "queued", result: "handler_error" });
+    expect(jobs.listActive()).toEqual([]);
+  });
+
+  it("leaves nothing running when a finished handler still uses its guard", async () => {
+    const { guard } = await running();
+    expect(() => guard()).toThrow("ownership_lost");
+    expect(vi.getTimerCount()).toBe(1); // the tick
   });
 
   it("rejects a lease that could expire during execution", () => {
