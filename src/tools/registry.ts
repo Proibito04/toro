@@ -37,6 +37,7 @@ import {
   zodShapeToJsonSchema,
 } from "../mcp/json-schema-to-zod.js";
 import { defineTool, type ToolDefinition } from "./define.js";
+import { buildAutomationTools, isAutomationAction, withoutAutomationDetails } from "./automations.js";
 import { buildPersonalDataTools } from "./personal-data.tools.js";
 import { buildReminderTools } from "./reminder.tools.js";
 import { buildNoteTools } from "./note.tools.js";
@@ -46,6 +47,7 @@ import { buildT3Tools } from "./t3.tools.js";
 import { buildMessageTools } from "./messages.tools.js";
 import { buildStyleTools } from "./style.tools.js";
 import { buildWhatsAppMediaTools } from "./whatsapp-media.tools.js";
+import type { Controls } from "../automations/contracts.js";
 import type { CalendarService } from "../services/calendar.service.js";
 import type { ContactService } from "../services/contact.service.js";
 import type { NoteService } from "../services/note.service.js";
@@ -96,6 +98,8 @@ export interface ToolServices {
   garminService?: GarminService;
   /** T3 Code, which runs the coding agents; absent = T3_URL is off */
   t3Service?: T3Service;
+  /** Saved automations: tools only read them and propose disabled previews; absent = no automation tools */
+  automations?: Controls;
   /** Outgoing personal-style humanizer middleware (sits in front of propose_send_*) */
   messageHumanizer?: MessageHumanizerService;
   openProjectTopic?: (project: ProjectRow) => Promise<{
@@ -623,6 +627,17 @@ export class ToolRegistry {
     const requireLinkService = (): LinkService => {
       if (!linkService) throw new Error("Chat/project linking is not configured in this server.");
       return linkService;
+    };
+
+    /** A model must not decide on an automation's effects, even when told that Edoardo agreed. */
+    const assertNotAutomation = ({ action_id, group_id }: { action_id?: string; group_id?: string }) => {
+      const rows = [
+        ...(group_id ? approvalService.listGroupActions(group_id) : []),
+        ...(action_id ? [approvalService.getAction(action_id)] : []),
+      ];
+      if (rows.some(isAutomationAction)) {
+        throw new Error("Edoardo decides on automation approvals himself, with the buttons in Telegram.");
+      }
     };
 
     const formatLinkOutcome = (outcome: LinkOutcome, ctx: ToolExecutionContext) => {
@@ -2361,7 +2376,7 @@ export class ToolRegistry {
         shape: {
           limit: z.number().int().min(1).max(50).optional(),
         },
-        execute: async (args) => approvalService.listPendingActions(args.limit ?? 20),
+        execute: async (args) => approvalService.listPendingActions(args.limit ?? 20).map(withoutAutomationDetails),
       }),
 
       defineTool({
@@ -2376,6 +2391,7 @@ export class ToolRegistry {
           group_id: z.string().optional().describe("Group ID (grp_...) to approve all actions in that batch"),
         },
         execute: async (args) => {
+          assertNotAutomation(args);
           if (args.group_id) {
             return approvalService.approveGroup(args.group_id);
           }
@@ -2398,6 +2414,7 @@ export class ToolRegistry {
           group_id: z.string().optional(),
         },
         execute: async (args) => {
+          assertNotAutomation(args);
           if (args.group_id) {
             return { rejectedCount: approvalService.rejectGroup(args.group_id) };
           }
@@ -2421,6 +2438,8 @@ export class ToolRegistry {
           return { cancelled: await codexService.cancelSession(args.session_id) };
         },
       }),
+
+      ...(this.services.automations ? buildAutomationTools(this.services.automations) : []),
 
       // ===================== CALENDAR, TASKS & CONTACTS (CalDAV / CardDAV) =====================
       ...buildPersonalDataTools({
