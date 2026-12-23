@@ -167,16 +167,30 @@ test("a restart keeps the request and nothing else", async () => {
   await f.broker.close();
   expect(f.browsers[0].closed).toBe(true);
 
-  const broker = f.restart();
+  f.database.sqlite.prepare("UPDATE automation_logins SET origin = ?").run("http://127.0.0.1:4567");
+  const origin = "https://portal.fixture.test";
+  const broker = f.restart(origin);
   const changed = vi.fn();
   broker.onChange(changed);
   await f.tick();
   await f.tick();
-  expect(broker.list().map((item) => item.runId)).toEqual(["a"]);
+  expect(broker.list()).toMatchObject([{ runId: "a", origin }]);
   expect(changed).toHaveBeenCalledTimes(1);
   expect(f.factory).toHaveBeenCalledTimes(1);
-  expect((await serve(f).grant("a")).json()).toHaveProperty("grant");
+  expect((await serve(f).grant("a")).json()).toMatchObject({ grant: expect.any(String), origin });
   expect(f.factory).toHaveBeenCalledTimes(2);
+});
+
+test("the broker refuses to show a browser running at a different origin from the request", async () => {
+  const f = fixture();
+  f.store.add("a");
+  await f.work("a");
+  await f.broker.close();
+  f.restart("https://different.fixture.test");
+  expect((await serve(f).grant("a")).statusCode).toBe(503);
+  await f.broker.close();
+  expect(f.browsers[1]).toMatchObject({ closed: true, views: 0, downloads: 0 });
+  expect(f.store.run("a").status).toBe("waiting_for_login");
 });
 
 test.each([

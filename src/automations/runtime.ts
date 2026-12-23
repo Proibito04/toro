@@ -56,7 +56,7 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
       const { startFixture, createBrowserFactory } = await import("./browser/index.js");
       const local = await startFixture(fixturePdf());
       fixture = local;
-      logins = new LoginBroker(database, store, createBrowserFactory(join(root, "profiles"), local.origin));
+      logins = new LoginBroker(database, store, createBrowserFactory(join(root, "profiles"), local.origin), local.origin);
     } catch {
       await fixture?.close();
       fixture = undefined;

@@ -49,7 +49,7 @@ export const VIEWER_CLOSE = {
 type CloseReason = readonly [number, string];
 
 type SignIn = Awaited<ReturnType<BrowserSession["check"]>>;
-type GrantResult = { grant: string; expiresAt: string } | { resumed: true };
+type GrantResult = { grant: string; expiresAt: string; origin: string } | { resumed: true };
 
 /** The one open browser and the run it belongs to. */
 interface Held {
@@ -146,7 +146,9 @@ export class LoginBroker implements Portal {
   constructor(
     private readonly database: ToroDatabase,
     private readonly store: RunStore,
-    private readonly factory: BrowserFactory
+    private readonly factory: BrowserFactory,
+    // The local fixture binds a new port after each restart. Never show the old one.
+    private readonly reviewedOrigin?: string
   ) {}
 
   /** Sign-ins the owner can act on now, oldest first. */
@@ -155,7 +157,7 @@ export class LoginBroker implements Portal {
       const job = state === "waiting" ? this.job(runId) : null;
       if (!job || !isWaiting(job)) return [];
       const { provider, account } = billOf(job.config);
-      return [{ runId, provider, origin, maskedAccount: maskAccount(account), job: job.config.name }];
+      return [{ runId, provider, origin: this.reviewedOrigin ?? origin, maskedAccount: maskAccount(account), job: job.config.name }];
     });
   }
 
@@ -355,6 +357,7 @@ export class LoginBroker implements Portal {
     const browser = Promise.resolve().then(() => this.factory(billOf(config), control.signal));
     try {
       const session = await within(browser, LAUNCH_LIMIT_MS, control.signal);
+      if (this.reviewedOrigin && session.origin !== this.reviewedOrigin) throw new LoginError(503, "unexpected_origin");
       const now = Date.now();
       this.held = {
         runId, session, control, phase, signIn: "login", parked: phase === "waiting",
@@ -470,7 +473,7 @@ export class LoginBroker implements Portal {
     const grant = randomBytes(32).toString("base64url");
     const expiresAt = Date.now() + GRANT_MS;
     held.grant = { hash: digest(grant), deviceId, expiresAt };
-    return { grant, expiresAt: new Date(expiresAt).toISOString() };
+    return { grant, expiresAt: new Date(expiresAt).toISOString(), origin: held.session.origin };
   }
 
   private requireWaiting(runId: string): void {

@@ -107,7 +107,7 @@ export interface Fixture {
   log: string[];
   /** What the next browsers show first; "login" when empty */
   first: FakeBrowser["state"][];
-  restart(): LoginBroker;
+  restart(reviewedOrigin?: string): LoginBroker;
   execution(runId: string, signal?: AbortSignal): Execution & { steps: string[] };
   /** The worker: runs open() and stores a wait like the dispatcher does */
   work(runId: string, signal?: AbortSignal): Promise<Buffer | "waiting_for_login">;
@@ -133,8 +133,8 @@ export function fixture(): Fixture {
     browsers.push(browser);
     return browser;
   });
-  const start = () => {
-    const broker = new LoginBroker(database, store as unknown as RunStore, factory);
+  const start = (reviewedOrigin?: string) => {
+    const broker = new LoginBroker(database, store as unknown as RunStore, factory, reviewedOrigin);
     later(() => broker.close());
     return broker;
   };
@@ -142,7 +142,7 @@ export function fixture(): Fixture {
   const self: Fixture = {
     database, store, browsers, factory, log, first,
     broker: start(),
-    restart: () => (self.broker = start()),
+    restart: (origin) => (self.broker = start(origin)),
     execution(runId, signal = new AbortController().signal) {
       const run = store.run(runId);
       const steps: string[] = [];
