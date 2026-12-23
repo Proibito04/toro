@@ -5,7 +5,7 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 ## Milestones
 
 - [x] M0 Audit, pin compatible libraries, verify native SQLite, cross-process queue and clock, freeze contracts
-- [ ] M1 Trusted registry, migrations, revisions, logical runs, attempts and outbox
+- [x] M1 Trusted registry, migrations, revisions, logical runs, attempts and outbox
 - [ ] M2 Liteque delivery, fencing, retries, cancellation and restart
 - [ ] M3 Calendar, example and transactional mail intake
 - [ ] M4 Optional Pi browser, fixture, preflight and private Android login
@@ -47,3 +47,5 @@ The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own s
 - Foundation full check passed 392 tests, 5 optional Radicale checks skipped. B3 integrated as `3ba53a9`. All 40 calendar and registry tests and typecheck passed. Rome fixed times run once on the repeated hour, missing fixed times move to the next valid instant. The skip policy tolerates 30 seconds for ordinary poll latency.
 - 23 targeted tests and typecheck passed for child environment isolation and closing mobile SSE connections during shutdown.
 - B2/C1 integrated as `4618212`. Typecheck and all 38 queue, dispatcher and live jobs tests passed. Added dispatch-ID coalescing for repeated handovers, then reran all 10 queue tests successfully, including SIGKILL and shutdown during a delivery. Integrated Toro-store crash verification still outstanding.
+- B1 `251d013` and lead migration wiring passed typecheck, the schedule restart test and 80 tests for store, concurrent migrations, calendar and crash recovery. Four SIGKILL points covered admission before enqueue, enqueue before acknowledgement, claimed work and a committed idempotent effect. The separate stdio test awaits client wiring.
+- C3/D2 `c775cde` passed 23 targeted REST, MCP and authorization tests. An intermediate frozen full run had one Telegram dashboard timing failure under heavy concurrent test load. Rerun pending.

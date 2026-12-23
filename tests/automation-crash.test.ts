@@ -1,0 +1,76 @@
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { expect, test, vi } from "vitest";
+import { createDatabase } from "../src/db/client.js";
+import { AutomationStore } from "../src/automations/store.js";
+import { LitequeQueue } from "../src/automations/queue.js";
+import { Dispatcher } from "../src/automations/dispatcher.js";
+import { HandlerRegistry, heartbeat } from "../src/automations/registry.js";
+
+const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
+const isolatedEnv = (root: string) => ({
+  PATH: process.env.PATH!, HOME: root, CODEX_HOME: root, CODEX_APP_SERVER_SOCKET: "off",
+  T3_URL: "off", TORO_DB_PATH: join(root, "toro.db"), TORO_AUTOMATIONS_ENABLED: "true",
+  TORO_AUTOMATION_DIR: join(root, "private"), WHATSAPP_ENABLED: "false",
+});
+
+async function killAt(root: string, point: string) {
+  const child = fork(resolve("tests/fixtures/automation-crash.ts"), [root, point], {
+    execArgv: ["--import", loader], env: isolatedEnv(root), cwd: root,
+  });
+  const exit = once(child, "exit");
+  try {
+    const [message] = await Promise.race([
+      once(child, "message", { signal: AbortSignal.timeout(10_000) }),
+      exit.then(() => { throw new Error("Child exited before crash barrier"); }),
+    ]);
+    expect(message.stage).toBe(point);
+    return message.id as string;
+  } finally {
+    child.kill("SIGKILL");
+    await exit;
+  }
+}
+
+test.each(["before_enqueue", "before_ack", "claimed", "effect_committed"])(
+  "survives SIGKILL at %s without losing work or repeating an effect", async point => {
+    const root = mkdtempSync(join(tmpdir(), "toro-crash-"));
+    try {
+      const id = await killAt(root, point);
+      const db = createDatabase(join(root, "toro.db"));
+      // Advance the persisted lease/backoff clock without sleeping through a production timeout.
+      let now = Date.now() + 300_000;
+      const store = new AutomationStore(db, () => now);
+      const queue = new LitequeQueue(join(root, "automation-queue.db"));
+      const registry = new HandlerRegistry([{
+        ...heartbeat, async execute(ctx) {
+          ctx.guard();
+          db.sqlite.prepare("INSERT OR IGNORE INTO effects VALUES (?)").run(ctx.run.id);
+          return { status: "succeeded", result: "effect_recorded" };
+        },
+      }]);
+      const dispatcher = new Dispatcher(store, registry, queue);
+      try {
+        dispatcher.start();
+        await vi.waitFor(async () => {
+          now += 60_000;
+          await dispatcher.tick();
+          expect(store.run(id).status).toBe("succeeded");
+        }, { interval: 100, timeout: 5000 });
+        const [config] = store.list();
+        expect(store.admit(config.id, config.revision, "event-1").id).toBe(id);
+        expect(store.history(config.id)).toHaveLength(1);
+        expect(store.due(10)).toEqual([]);
+        expect(db.sqlite.prepare("SELECT run_id FROM effects").pluck().all()).toEqual([id]);
+      } finally {
+        await dispatcher.stop();
+        db.close();
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 20_000
+);
