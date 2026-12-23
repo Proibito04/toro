@@ -9,6 +9,7 @@ export class AutomationControls implements Controls {
     private readonly registry: Registry,
     private readonly clock: () => Date = () => new Date(),
     private readonly cancelRun: (id: string) => Run = id => store.cancel(id),
+    private readonly warning?: (config: Automation) => string | undefined,
   ) {}
 
   list() { return this.store.list(); }
@@ -20,6 +21,7 @@ export class AutomationControls implements Controls {
     const config = this.store.get(id);
     return {
       config,
+      warning: this.warning?.(config),
       next: config.retired ? [] : occurrences(config.trigger, this.clock()),
       last: this.store.history(id, 1)[0] ?? null,
     };
@@ -43,6 +45,8 @@ export class AutomationControls implements Controls {
     const config = this.store.get(id);
     if (state !== "resume") return this.store.setState(id, revision, state);
     this.validateSaved(config);
+    const warning = this.warning?.(config);
+    if (warning) throw new Error(warning);
     return this.store.setState(id, revision, state, this.next(config));
   }
 

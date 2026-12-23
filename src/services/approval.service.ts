@@ -623,6 +623,14 @@ export class ApprovalService {
     return this.sending.has(id);
   }
 
+  /** Only called after disabling new bill claims. A lost acknowledgement is reconciled on the next boot. */
+  async drainBills(timeoutMs = 10_000): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline && [...this.sending].some(id => this.isBill(id))) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+
   /** The bill no longer matches its automation: take it out of the queue on every device. */
   withdrawBill(id: string): void {
     const res = this.database.sqlite.prepare(`

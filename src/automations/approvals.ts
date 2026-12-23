@@ -61,9 +61,12 @@ export class BillApprovals implements ApprovalBridge {
     private readonly database: ToroDatabase,
     private readonly store: RunStore,
     private readonly approvals: ApprovalService,
-    private readonly enabled: () => boolean
+    private readonly enabled: () => boolean,
+    private readonly transportReady: () => boolean = () => true,
   ) {
-    approvals.setBillGate((id) => this.refusal(id));
+    // Keep the card pending while offline. No delivery has been attempted yet.
+    approvals.setBillGate(id => this.refusal(id) ?? (this.transportReady() ? null :
+      "WhatsApp is unavailable. Reconnect and confirm again."));
     // Inside a transaction the change is not final yet, and whoever opened it follows up
     approvals.onChange(() => {
       if (!database.sqlite.inTransaction) this.reconcile();

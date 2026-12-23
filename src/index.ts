@@ -247,7 +247,9 @@ async function main() {
   const emailPasswordLinks = new EmailPasswordLinks(emailService, config.TORO_PRIVATE_URL);
 
   const automations = config.TORO_AUTOMATIONS_ENABLED
-    ? await createAutomationRuntime({ config, database, approvalService, emailService, logger }, jobTracker)
+    ? await createAutomationRuntime({
+        config, database, approvalService, emailService, logger, whatsAppReady: () => whatsappService.isConnected(),
+      }, jobTracker)
         .catch(() => {
           logger.error("Automations disabled. Check private directory permissions and queue storage.");
           return undefined;

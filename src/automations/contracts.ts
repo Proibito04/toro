@@ -96,7 +96,7 @@ export interface DeliveryQueue {
 }
 export interface Controls {
   list(): Automation[];
-  inspect(id: string): { config: Automation; next: string[]; last: Run | null };
+  inspect(id: string): { config: Automation; warning?: string; next: string[]; last: Run | null };
   create(input: unknown): Automation;
   update(id: string, revision: number, input: unknown): Automation;
   change(id: string, revision: number, state: "pause" | "resume" | "retire"): Automation;

@@ -64,6 +64,19 @@ describe("mail capture", () => {
     expect(t.outcomes()).toEqual(["done:newsletter"]);
   });
 
+  it("leaves an in-flight batch for the next process when shutting down", async () => {
+    const t = fixture(automation());
+    await t.listen();
+    const before = t.cursor();
+    t.invoice();
+    const checking = t.emails.collectNewMail("home");
+    t.emails.freezeIntake();
+    t.mail.stop();
+    expect((await checking).queued).toBe(0);
+    expect(t.cursor()).toEqual(before);
+    expect(t.runs()).toEqual([]);
+  });
+
   it("does not change how conversations are sorted", async () => {
     const outcomes = async (watching: boolean) => {
       const t = fixture(automation());

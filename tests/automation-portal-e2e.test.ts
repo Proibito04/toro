@@ -40,7 +40,7 @@ describeLive("daemon handoff to a private Android-protocol viewer", () => {
     const send = vi.fn();
     const card = vi.fn(async () => {});
     approvalService.registerHandler("send_whatsapp_message", send);
-    const runtime = await createAutomationRuntime({ database, approvalService, emailService, config, logger }, new JobTrackerService());
+    const runtime = await createAutomationRuntime({ database, approvalService, emailService, config, logger, whatsAppReady: () => false }, new JobTrackerService());
     closers.push(() => app.close(), () => runtime.stop(), () => vi.restoreAllMocks());
     const launches = vi.spyOn(PortalSession.prototype, "start");
     const input = vi.spyOn(PortalSession.prototype, "input");

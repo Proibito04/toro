@@ -10,6 +10,7 @@ export interface AutomationView {
 }
 export interface AutomationDetails {
   config: Automation;
+  warning?: string;
   next: string[];
   last: Run | null;
 }
@@ -175,6 +176,7 @@ export function renderDetails(
     `<h3>${esc(config.name)}</h3>`,
     `<p>${stateLabel(config)} · revision ${config.revision} · <code>${esc(config.id)}</code></p>`,
     configList(config),
+    details.warning ? `<p>⚠️ ${esc(details.warning)}</p>` : "",
     config.retired ? "" : nextList(details, timeZone),
     last ? `<h4>Last run</h4><p>${runLines(last, config, timeZone)}</p>` : "<p>It has not run yet.</p>"
   );
@@ -207,6 +209,7 @@ export function renderConfirm(kind: ConfirmKind, details: AutomationDetails, tim
   const { title, button } = CONFIRM[kind];
   const keyboard = new InlineKeyboard();
   const blocks = [`<h3>${title}</h3>`, `<p>Revision ${config.revision}</p>`, configList(config)];
+  if (details.warning) blocks.push(`<p>⚠️ ${esc(details.warning)}</p>`);
   if (kind === "retire") {
     blocks.push("<p>It stops for good, and its queued runs and open approvals can no longer act. The history stays.</p>");
   } else {
@@ -215,7 +218,7 @@ export function renderConfirm(kind: ConfirmKind, details: AutomationDetails, tim
       : "<p>🧪 <b>Preview</b>: it only reports what it would do.</p>");
     if (kind === "resume") blocks.push(nextList(details, timeZone));
   }
-  const dead = kind === "resume" && config.trigger.kind === "cron" && details.next.length === 0;
+  const dead = kind === "resume" && (details.warning || (config.trigger.kind === "cron" && details.next.length === 0));
   if (!dead) keyboard.text(`${button} revision ${config.revision}`, `au:ok:${token}:${config.id}`).row();
   keyboard.text("Cancel", `au:o:${config.id}`);
   return { html: blocks.filter(Boolean).join("\n"), keyboard };

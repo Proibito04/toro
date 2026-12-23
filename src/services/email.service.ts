@@ -654,6 +654,7 @@ interface ReadMark extends ReadFlag {
 
 export class EmailService {
   private readonly sentListeners = new Set<(mail: SentEmail) => void>();
+  private intakeFrozen = false;
   private readonly intakeListeners = new Set<(intake: IntakeMail) => void>();
   private readonly readMarks = new Map<string, ReadMark>();
   /** One connection per account at a time: "read" then "unread" must arrive in that order */
@@ -799,11 +800,17 @@ export class EmailService {
     return this.transport.watchMailbox(acct, "INBOX", onMail);
   }
 
+  /** Daemon shutdown only. Leave in-flight batches before the cursor for the next process. */
+  freezeIntake(): void {
+    this.intakeFrozen = true;
+  }
+
   /**
    * Queues the mail received and sent since the last check in `email_intake`. The emails and the new
    * position are saved together, so a crash neither loses an email nor reads one twice.
    */
   async collectNewMail(slug: string, limit = 25): Promise<{ queued: number; more: boolean }> {
+    if (this.intakeFrozen) return { queued: 0, more: false };
     const acct = this.getAccountBySlug(slug);
     if (!acct || !this.transport.fetchNewMail) throw new Error(`Cannot listen to email account: ${slug}`);
     const state = this.listenState(acct.id);
@@ -818,6 +825,7 @@ export class EmailService {
         return [];
       });
 
+    if (this.intakeFrozen) return { queued: 0, more: false };
     let queued = 0;
     const ts = nowIso();
     this.database.sqlite.transaction(() => {

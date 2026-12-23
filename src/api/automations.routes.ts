@@ -105,9 +105,9 @@ export function registerAutomationRoutes(
   });
 
   app.get<Item>(`${base}/:id`, guarded, async (req) => {
-    const { config, next, last } = load(req.params.id);
+    const { config, next, last, warning } = load(req.params.id);
     return {
-      automation: config,
+      automation: config, warning,
       last: last && ownerRun(last),
       review: { revision: config.revision, mode: config.mode, next } satisfies Review,
     };

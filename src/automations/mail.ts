@@ -66,6 +66,14 @@ export class AutomationMail {
     return this.email.getAccountBySlug(trigger.account);
   }
 
+  warning(config: Automation): string | undefined {
+    if (config.trigger.kind !== "email" || config.retired) return;
+    const account = this.accountOf(config);
+    if (!account?.enabled || !this.email.isListening(account.id)) {
+      return "Check the provider and enable listening on the configured mailbox before activation.";
+    }
+  }
+
   /** Runs inside the intake transaction: the email, its reference and the runs are saved together or not at all. */
   private capture({ account, uidValidity, mail }: IntakeMail): void {
     if (!emailAddresses(mail.fromAddr).includes(PROVIDER.sender)) return;

@@ -26,6 +26,7 @@ interface Dependencies {
   approvalService: ApprovalService;
   emailService: EmailService;
   logger: Logger;
+  whatsAppReady: () => boolean;
 }
 
 /** One daemon owns the runner, inbox hook, browser and effects. Stdio uses only the saved controls. */
@@ -38,7 +39,9 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
   checkDirectory(root);
   const mail = new AutomationMail(database, store, emailService);
   let active = false;
-  const approvals = new BillApprovals(database, store, approvalService, () => active);
+  let stopping = false;
+  const approvals = new BillApprovals(database, store, approvalService, () => active,
+    () => !stopping && deps.whatsAppReady());
   const queuePath = config.resolvedDbPath === ":memory:" ? ":memory:" : join(dirname(config.resolvedDbPath), "automation-queue.db");
   if (queuePath === config.resolvedDbPath && queuePath !== ":memory:") throw new Error("Choose a separate Toro database name");
   const queue = new LitequeQueue(queuePath, (stage, code) => logger.warn({ stage, code }, "Automation queue error"));
@@ -68,7 +71,9 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
   const dispatcher = new Dispatcher(store, registry, queue, jobs, {
     onError: (stage, code) => logger.warn({ stage, code }, "Automation dispatch failed"),
   });
-  const controls = new AutomationControls(store, registry, undefined, runId => dispatcher.cancel(runId));
+  const controls = new AutomationControls(store, registry, undefined, runId => dispatcher.cancel(runId),
+    configRow => configRow.trigger.kind === "email" && !configRow.retired && !config.EMAIL_LISTENER_ENABLED
+      ? "The email listener is disabled on this server." : mail.warning(configRow));
   let timer: NodeJS.Timeout | undefined;
   let lastWarning = -Infinity;
   let lastSweep = -Infinity;
@@ -113,12 +118,15 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
       timer.unref();
     },
     async stop() {
-      active = false;
+      // Block new transmissions now. The draining worker can still commit an approval for next boot.
+      stopping = true;
       clearInterval(timer);
+      emailService.freezeIntake();
       mail.stop();
       try {
-        await dispatcher.stop();
+        await Promise.all([dispatcher.stop(), approvalService.drainBills()]);
       } finally {
+        active = false;
         await logins?.close();
         await fixture?.close();
       }
