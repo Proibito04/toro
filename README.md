@@ -6,7 +6,7 @@ For example, someone reports a bug in a WhatsApp group linked to a project. Toro
 
 You can also use Toro with no messaging accounts at all. The REST API and Model Context Protocol (MCP) server share a local SQLite database. Try saving a note first.
 
-[Quick start](#quick-start) · [Interfaces](#interfaces) · [Integration guide](docs/integrations.md) · [Privacy and permissions](#privacy-and-permissions) · [Development](#development)
+[Quick start](#quick-start) · [Interfaces](#interfaces) · [Integration guide](docs/integrations.md) · [Automations](docs/automations.md) · [Privacy and permissions](#privacy-and-permissions) · [Development](#development)
 
 ## Quick start
 

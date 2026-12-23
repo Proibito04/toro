@@ -42,6 +42,82 @@ Inspect the next three UTC instants and preview the job. The only output is a lo
 
 The default policy admits only the oldest missed instant once after downtime, then schedules the next future one. The `skip` policy discards occurrences more than 30 seconds late. A resume starts from the next future occurrence. A fixed local time in a spring gap moves to the next valid instant. A repeated fixed time runs once in autumn.
 
+## Manage a job
+
+In the configured owner's private Telegram chat use `/automations`, **New**, then paste the definition. Alternatively send `/automations create {JSON}` or `/automations update ID REVISION {JSON}`. An update replaces the full definition, cancels work tied to the old revision and pauses the new revision. Review the settings and next three times before activating. Live runs and retirement also need a second tap. Confirmations expire after ten minutes. Inspect durable history here even after a restart. The five-field calendar has minute precision and coalesces occurrences if a scheduled run is already queued.
+
+Owner REST requests use `Authorization: Bearer <TORO_API_KEY>` over private HTTPS. Never put secrets in URLs. Use the prefix `/api/automations` with these routes. The two example definitions in this guide are complete REST bodies.
+
+| Request | Action or JSON body |
+| --- | --- |
+| GET or POST at the prefix | List configurations or save a disabled definition |
+| GET `/:id` | Read configuration, last result and `review` with revision, mode and the next three UTC occurrences |
+| PATCH `/:id` | `{"revision":1,"definition":{…}}` with the complete replacement |
+| POST `/:id/pause`, `/:id/retire` or `/:id/preview` | `{"revision":1}` |
+| POST `/:id/resume` or `/:id/run` | Return the exact `review` object after inspecting it. Run requires enabled live mode |
+| GET `/:id/history` or `/runs/:runId` | Most recent 20 runs or one run with all its attempts |
+| POST `/runs/:runId/cancel` | Cancel pending work |
+| POST `/runs/:runId/retry` | The current review plus `automationId`. Retry after fixing a failure or review condition |
+
+Use a new UUID in the optional `Idempotency-Key` header for each manual run or preview and reuse it for transport retries. A stale revision or schedule requires a fresh inspection. The MCP tools `list_automations`, `get_automation` and `propose_automation` expose redacted summaries and disabled preview proposals. They cannot approve a bill or activate a configuration. Subprocesses no longer inherit Toro's owner credentials. Give each external MCP service only its own required environment settings.
+
+## Try a synthetic bill
+
+Use a fresh development database and `WHATSAPP_ENABLED=false`. The ID below is synthetic. The 50% allocation is only a fixture. No configuration is installed automatically.
+
+```json
+{
+  "name": "Fixture bill",
+  "handler": "bill",
+  "version": 1,
+  "mode": "preview",
+  "trigger": { "kind": "manual" },
+  "parameters": {
+    "provider": "fixture",
+    "account": "DEMO-001",
+    "recipient": "390000000001@s.whatsapp.net",
+    "shareBps": 5000
+  }
+}
+```
+
+Preview reads a generated PDF, reports only a code and creates no archive or real action. The fixture totals EUR 83.41. The recipient share rounds down in integer cents to EUR 41.70. The owner keeps the remaining EUR 41.71. The Telegram review shows the exact draft, contact ID, period, share and total. Reject it in a smoke test. Never approve a fixture against a real transport. A review expires after 48 hours.
+
+For email intake replace the manual trigger with `{"kind":"email","account":"home","provider":"fixture"}`. The trigger account is a Toro mailbox slug with listening enabled. The parameter account is the expected customer ID on the bill. The synthetic sender is `invoices@provider.example`, vouched for by a topmost `mx.example.test` authentication result with a single matching DMARC pass. Those test domains are deliberately unusable as a live provider. Unverified mail needs review. Re-fetch checks the original mailbox, UID validity, UID and Message-ID, with a 15 MiB message limit and a 60-second timeout. PDFs are limited to 10 MiB and 20 pages. The reviewed PDF takes priority. The installation has no real provider API. The optional fixture portal runs only when no document was supplied.
+
+For a local fallback, from a private shell running as the service user, provide a PDF on stdin to a reviewed, enabled live bill revision. Include the optional run ID to resume that specific login wait. Without it Toro queues a new run. The same document checks, deduplication and separate approval still apply.
+
+```sh
+npm run automations:import -- "$automation_id" "$revision" "$waiting_run_id" < "$local_pdf"
+```
+
+## Optional Pi kiosk and Android smoke test
+
+This procedure has **not been run on a physical Raspberry Pi**. Use an isolated copy of Toro under the same non-root Linux user and systemd restrictions intended for operation. Keep the primary database, queue, browser data and test files separate from any live instance. The existing Toro service owns the runner, display, broker and private fixture. No desktop session or second service is required.
+
+1. Check 64-bit Linux, available RAM, disk and the [pinned Playwright browser requirements](https://playwright.dev/docs/browsers). On supported Debian or Ubuntu hosts install Chromium's system libraries with the pinned Playwright CLI's `install-deps chromium` as administrator, plus `xvfb`, `ffmpeg`, `util-linux` (flock) and `openssl`. As the service user run the following from the checkout. The folder must be outside the repository and owned by that user.
+
+   ```sh
+   umask 077
+   private="$HOME/.local/share/toro/automations"
+   mkdir -p "$private"
+   ./node_modules/.bin/playwright install chromium --no-shell
+   npm run automations:preflight -- "$private"
+   npm test -- --maxWorkers=1 tests/automation-browser tests/automation-portal-e2e
+   ```
+
+   Record the actual OS, architecture, Node and Chromium versions, available memory, disk, peak summed RSS, times, namespace and seccomp flags and leftover process count. Require support for the exact distribution and architecture, both sandbox checks, zero leftovers and no skipped browser tests. If any check fails leave the browser off. Never use `--no-sandbox`. A successful workstation check cannot validate a Pi.
+2. Keep Toro on loopback behind private HTTPS reachable from Android over the LAN or VPN. Set `TORO_PRIVATE_URL` to that HTTPS origin with no path. Preserve the Host and WebSocket upgrade, replace untrusted forwarding headers with the real private peer address in `X-Forwarded-For` and `https` in `X-Forwarded-Proto`. Deny public access, especially to `/api/automations/`. Do not log request headers, cookies, bodies, frames or viewer input. Do not publish a VNC or debugging port. Configure the [Android app](../android/README.md) with the same private origin, trusted certificate and owner key. Enable notifications. Firebase is optional and only wakes the phone. The existing polling fallback can take about 15 minutes.
+3. Enable `TORO_AUTOMATIONS_ENABLED=true` and `TORO_AUTOMATION_BROWSER=true` on this private copy. Keep WhatsApp off. Restart the test instance. Confirm the service user can write only its own data and profile folders. Preview the fixture job. For a test with no messaging accounts, manage the job from an authenticated REST client on the phone and cancel the run at the approval wait.
+4. Disconnect the laptop. From the phone save a **new live revision of the fixture only**, inspect and activate it, then use **Run now**. Tap **Accedi** on the generic **Accesso richiesto** notification or open the pending sign-in list. Verify the provider, job and masked account in Toro. The test portal has a random loopback origin on the Pi. Use the synthetic user and password `demo`. Switch apps and come back for MFA, then enter `000000`. The synthetic user `altro` must block the download. Cancel that request before retrying.
+5. Check that the notification disappears and the same run reaches `waiting_for_approval`. Confirm one PDF in the private archive. Check another heartbeat can complete during a login wait. Reject the bill in Telegram if using the configured bot, or cancel the pending run through REST. Confirm no WhatsApp send. Repeat with a delayed tap after browser expiry and a service restart. Record the observed results and verify that Chromium, FFmpeg and Xvfb exit after the run. Turn both switches off afterwards.
+
+The app streams the dedicated display over WSS. Typed credentials reach the Pi, so trust the Pi, its service user and private TLS endpoint. A browser profile may retain sign-in state. The grant lasts 60 seconds, is single use and bound to the device, run and browser. Reconnecting requests a fresh grant. A display closes after ten idle minutes or thirty minutes total. The pending request outlives that display. The broker checks the signed-in account on the Pi and stops input and frames before scripted retrieval. Cancelling login moves the run to review. After a restart a session-only login can be required again.
+
+## Registering another trusted handler
+
+Add an audited TypeScript `Handler` with a stable name, version, strict Zod schema and allowed triggers. Register it in `src/automations/runtime.ts` and expose its validation metadata in `src/automations/client.ts`. Preserve old versions for existing revisions. Return short result codes, guard every effect, honor the abort signal and checkpoint durable steps. A lease does not prove a remote operation failed. Use a permanent effect key or the approval ledger and reconcile uncertain delivery before taking any further action. A provider adapter must separately review trusted mailbox evidence, permitted requests, redirects, account checks and invoice fixtures.
+
 ## Recovery
 
 | State | Owner action |
