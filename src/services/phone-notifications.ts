@@ -8,7 +8,7 @@ const REMINDER_RING_MS = 12 * 60 * 60_000;
 export interface PhoneItem {
   /** Stable while the item waits: the phone shows each key once */
   key: string;
-  kind: "alert" | "decision" | "reminder" | "login";
+  kind: "alert" | "decision" | "reminder" | "login" | "run";
   id: string;
   /** False = keep the notification if the phone already shows it, but do not show a new one now */
   ring: boolean;
@@ -34,7 +34,7 @@ export interface PhoneItemSources {
  * reminders that came due, proposals waiting for Edoardo. An item he handled anywhere is no longer
  * listed, so its notification goes away. Both the app and the push service read this list.
  */
-export function listPhoneItems({ attentionService, approvalService, reminders, logins, now = Date.now }: PhoneItemSources): PhoneItem[] {
+export function listPhoneItems({ attentionService, approvalService, reminders, logins, supervision, now = Date.now }: PhoneItemSources): PhoneItem[] {
   const awake = !attentionService.isQuietHours();
   const alerts = attentionService.listBoardEntries({ includeSnoozed: false }).waiting
     .filter((entry) => entry.priority === "urgent");
@@ -63,5 +63,6 @@ export function listPhoneItems({ attentionService, approvalService, reminders, l
   const requests = logins?.list().map(({ runId }): PhoneItem => ({
     key: `login:${runId}`, kind: "login", id: runId, ring: awake,
   })) ?? [];
-  return [...requests, ...items];
+  const runs = supervision?.attention().map(({key,runId}):PhoneItem=>({key,kind:"run",id:runId,ring:awake})) ?? [];
+  return [...requests, ...runs, ...items];
 }

@@ -12,13 +12,11 @@ import it.toro.app.data.ViewerInput
 import java.io.IOException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import okio.ByteString
 
@@ -234,7 +232,7 @@ class LoginViewModel internal constructor(
                     ViewerEnd.Mismatch -> return fail(WRONG_ACCOUNT)
                     ViewerEnd.BrowserGone -> return fail(BROWSER_GONE)
                     ViewerEnd.Stopping -> return fail(STOPPING)
-                    ViewerEnd.LoginRequired, ViewerEnd.Lost -> Unit
+                    ViewerEnd.LoginRequired, ViewerEnd.Sensitive, ViewerEnd.Lost -> Unit
                 }
                 if (clock() - started >= STABLE_MS) failures = 0
                 LOST
@@ -254,31 +252,19 @@ class LoginViewModel internal constructor(
         }
     }
 
-    /** Shows the page until the connection ends, for whatever reason. */
-    private suspend fun show(runId: String, grant: LoginGrant.Viewer): ViewerEnd = coroutineScope {
+    private suspend fun show(runId: String, grant: LoginGrant.Viewer): ViewerEnd {
         val connection = endpoint.connect(runId, grant)
         try {
-            val pictures = launch {
-                connection.frames.filterNotNull().collect { picture ->
-                    // He can type only once he sees where he is typing
-                    if (viewer == null) {
-                        viewer = connection
-                        setStage(LoginStage.Live)
-                    }
-                    _frame.value = picture
+            return connection.play(FIRST_PICTURE_MS) { picture ->
+                // He can type only once he sees where he is typing
+                if (viewer == null) {
+                    viewer = connection
+                    setStage(LoginStage.Live)
                 }
+                _frame.value = picture
             }
-            val patience = launch {
-                delay(FIRST_PICTURE_MS)
-                if (viewer == null) connection.close()
-            }
-            val end = connection.end.await()
-            pictures.cancelAndJoin()
-            patience.cancel()
-            end
         } finally {
             viewer = null
-            connection.close()
         }
     }
 

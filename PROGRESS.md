@@ -1,6 +1,8 @@
 # Toro automations
 
-Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No deployment, live sign-in, sending or payments. The automation runner, browser and new configurations stay off by default. Configuration mode defaults to preview.
+M0–M7 started at `0d496ed` on `t3/develop`. M9–M12 started at `2f22268` on `main`. See the [integration map](#m9m12-baseline-and-integration-map) and [verification results](#integrated-verification-and-operating-limits). Development and synthetic data only. No deployment, live sign-in, sending or payments. The automation runner, browser and new configurations stay off by default. Configuration mode defaults to preview.
+
+This is a historical record of the milestone builds. The dashboard now uses a single secret key and defaults to 30-day sessions. For current setup and access limits, see the [desktop guide](docs/desktop.md).
 
 ## Milestones
 
@@ -13,18 +15,22 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 - [x] M6 Telegram, REST, MCP and jobs
 - [x] M7 Integrated tests, operator guide, Android build and smoke instructions
 - [x] M8 Accounting design only in docs/accounting-design.md
+- [x] [M9 Learning, recovery and session reuse](#m9-recovery-gate) on synthetic fixtures
+- [x] [M10 Supervision and control](#m10-integration-checks) on the development host and test client
+- [x] [M11 Browser tasks and exact approvals](#m11-integration-checks) against mock sites
+- [x] [M12 Desktop login](#m12-desktop-sign-in) against the shared kiosk
 
-## Proposed follow-up
+## Earlier proposal
 
-- [ ] [M4.2 Desktop sign-in from a private web page](docs/m4.2-accesso-desktop.md) — specification only. Implementation and acceptance tests are pending.
+- [x] [M4.2 desktop sign-in](docs/m4.2-accesso-desktop.md) is tracked under [M12](#m12-desktop-sign-in).
 
-## Evidence
+## M0–M7 evidence
 
 - Ubuntu 26.04 x86_64, Node 22.23.1. System Bun 1.3.14 rejected lockfile v2. Used a temporary Bun 1.5.0 installation. Original frozen install and `npm run check` passed (386 tests, 5 skipped).
 - Pinned better-sqlite3 13.2.0, Liteque 0.10.0 (private Zod 4 and Drizzle 0.45), Croner 11.2.0, Playwright 1.66.1, pdfjs-dist 6.5.438. Liteque 0.7.0 accepted 11.10.0 by manifest but failed dequeue with “Transaction function cannot return a promise”. 0.10.0 uses synchronous transactions and requires ^13.0.3. No forced peer resolution. A clean `bun install --frozen-lockfile` succeeded in a temporary directory. SQLite 3.54.1 opened. M0 npm run check passed (388 tests, 5 skipped), including native file-backed enqueue and independent Node runner process plus Rome clock. Contracts in src/automations/contracts.ts.
 - Physical ARM64 Pi, phone sign-in on a Pi and real provider validation remain unverified. No authorized real provider details supplied.
 
-## Work allocation
+## M0–M7 work allocation
 
 Lead runs Astra 6.3 ultra in the existing session and owns contracts, dependency files, migration order, startup, registration, integration reviews and tests. T3 reported all 22 delegated assignments complete on Opus 5.6 xhigh in isolated worktrees. No fallback was needed. A1/A5 covered dependencies and tests, A2/A3 storage and trust, A4/A6 viewer and Android. B8/D6 implemented Android sign-in and tests.
 
@@ -136,3 +142,179 @@ No physical ARM64 measurements were taken. See [the standalone Pi smoke procedur
 - Confirm the Pi distribution, run the preflight as the service user and complete the [phone-only fixture test](docs/automations.md#optional-pi-kiosk-and-android-smoke-test). Configure owner authentication, the private HTTPS/WSS origin and certificate, and a private storage directory. Pair the app again if its saved certificate no longer validates the server. Entering credentials requires trust in the Pi.
 - A real provider needs authorization, approved account and sender evidence, sanitized invoice and portal fixtures, a reviewed adapter, a chosen contact ID and an explicit allocation rule. The example contact, account and 50% share are synthetic. Test preview first and require separate Telegram review for a send.
 - During the delegated display probe the filesystem socket `/tmp/.X11-unix/X0` disappeared. It was still absent at handoff. The existing session was left running. If new X11 clients cannot connect, a normal logout and login at a convenient time should recreate it.
+
+## M9–M12 baseline and integration map
+
+- **Passed** on 2026-12-23. Baseline `2f22268` on `main` included M0–M7 and the filtered-mail trigger. M8 remained a design proposal. M12 covers the M4.2 proposal.
+- **Passed** from a disposable git archive with no project .env or data. Node 22.23.1, three forks, isolated HOME, existing private-display launcher. `npm run check` passed typecheck and 1,294 tests in 68.16 seconds with five optional DAV skips. `npm test -- tests/{notes,personal-data,calendar-migration}.test.ts` with temporary loopback Radicale 3.9.4 passed all 20 including the five skips. `npm run build` passed. No baseline failures.
+- Existing owners are `src/automations/browser/{session,profile,display,fixture}.ts` (single kiosk, lock, network and synthetic portal), `login/{index,access,viewer}.ts` (Android and verified resume), `billing/{index,parser,archive}.ts` (attachment, portal and trusted PDF), `store.ts`, `dispatcher.ts`, `queue.ts` (fencing and Liteque), `approvals.ts` and `src/services/approval.service.ts` (outbound decisions). The daemon registers through `runtime.ts`, `handlers.ts` and `src/index.ts`. General tools use `src/tools/registry.ts`, REST, MCP and stdio. The existing portal E2E and browser-live fixtures exercise private displays. No existing authorized provider API, M9 learner, supervision ledger, generic task worker or desktop login implementation was found.
+
+### Integration and ownership
+
+| Area | Changed files and responsibilities |
+| --- | --- |
+| Runner | `src/automations/{calendar,client,contracts,handlers,controls,dispatcher,queue,store,runtime}.ts`, `src/mcp-stdio.ts`, `src/db/migrate.ts`, `src/config/env.ts`, `.env.example` and `src/index.ts` integrate opt-in dispatch, hooks, authorization, grants, cancellation and migrations. |
+| M9 | `src/automations/{learning,navigation,browser}/` and `billing/index.ts` own semantic procedures, staged downloads, the local agent, linked MCP, budgets, teaching and account reset. [Version format and operator actions](docs/learning.md). |
+| M10 | `src/automations/supervision/`, mobile APIs, job tracker, phone notifications, push and Android's `feature/runs`, `feature/today`, `feature/login`, app, chat, data and network classes share the [activity view and control protocol](docs/supervision.md). |
+| M11 | `src/automations/{tasks,task-owner}/`, `navigation/{chat,procedures,semantic}.ts`, mobile chat, Telegram and tool registry connect [task execution](docs/tasks.md) to [owner decisions](docs/task-owner.md). |
+| M12 | `src/automations/login/` and `src/api/server.ts` handle browser ownership, private viewer upgrades and expiry. [Desktop walkthrough](docs/desktop.md). |
+| Verification | `tests/automation-*.test.ts` and their local harnesses. Android JVM and Compose tests under `android/app/src/{test,androidTest}/`. |
+
+**Rollout** follows the [isolated setup, flags and automatic migrations](docs/automations.md#rollout-and-migration). Back up the stopped private store with queue, profiles and archive together. Start with fixtures and enable each switch independently as its prerequisites are met. Follow the [owner walkthrough](docs/automations.md#owner-walkthrough). **Rollback** uses [the feature switches and preserved evidence](docs/automations.md#rollback). Reconcile outstanding effects before restoring any matching snapshot. Never requeue unknown external outcomes from an older database.
+
+## M9 recovery gate
+
+- **Passed** in an isolated copy. `npm test -- tests/automation-navigation*.test.ts` passed 25 tests. The first run rejected two extension examples that requested 201 model calls, above the 100-call extension bound. Corrected those examples to two calls and retained the bound. Covered both modes and each ceiling, 30/100/15 minutes and 10/40/6 minutes with simulated time, reopens, review calls, grant expiry, forbidden actions, wrong account, page changes, single ownership, loops, profile isolation, attachment/API/portal order and pending proposal only.
+- **Passed** for the configured local label ranker using an unseen Italian label through linked MCP SDK transports. The deterministic double separately checked filtered input and token accounting. This exercises an offline nearest-neighbour policy. No external model or provider was contacted.
+
+### M9 verified bill sequence
+
+- **PASS** in 13.312 s with `npm test -- tests/automation-milestones.test.ts`. Using the daemon registration, private owner requests, a file database, real Chromium, linked MCP SDK clients and a loopback-only history, one synthetic MFA sign-in led to a manual “Download PDF” recording. Approving v1 enabled the April bill after a March bill on a reordered list with zero navigation calls. The May link “Ritira copia fattura PDF” triggered one local model call and two MCP tool calls. The owner previewed and approved v2. The June bill replayed with zero calls. Four Chromium launches, four distinct downloads, four separate pending proposals, zero sends. A page-side OTP and instruction marker stayed out of the history and owner summary.
+- The first pass of the integration test requested a second sign-in. The fixture required an explicit server-side session registry for persistent cookies. The opt-in history portal now passes its private registry file, including across service restarts. The default portal retains its original session-only behavior.
+- **Passed** after broadening the test to exercise the actual calendar. The original handler accepted manual and email triggers only. A scheduled bill now requires the kiosk and learning. `npm test -- tests/automation-{private-surfaces,milestones,registry,calendar,runtime}.test.ts` passed 55/55 in 36.56 s, including the 11.595 s bill sequence. The owner started teaching manually. Two ticks at each simulated monthly occurrence admitted one queued run. Between April and May the test stopped the daemon, closed SQLite, reopened the same private store and started a new browser and portal. The original sign-in and active version survived. No second login and no sends. The [calendar instructions](docs/learning.md#schedule-a-replay) cover activation and overdue runs.
+- **Passed** with `npm test -- tests/automation-private-surfaces.test.ts -t "disabling learning"`. With M9 off, server and stdio both refused a new bill schedule. The old due date did not advance. An already queued occurrence ended in review without starting a login.
+
+### M9 acceptance evidence
+
+All rows below use disposable host databases, private displays and synthetic documents. Run `npm test -- tests/automation-{learning*,navigation*,milestones,profile-pilot,browser-limits,procedures-page,portal-e2e}.test.ts`. Additional approval, archive and queue cases run under `npm run check`.
+
+| Check | Result and evidence |
+| --- | --- |
+| Discover or demonstrate, then replay | **Passed** in learning-replay and milestones. Real Chromium, two methods of learning, one verified document for a changed month after a reorder and zero navigation calls on replay. |
+| Original fast paths | **Passed** in navigation-fast and learning-replay. Attachment, injected API and original adapter retained their order. The API is a test seam. There is no live API adapter. The disabled daemon registers none of the new pages. |
+| Local recovery | **Passed** in learning-repair. An approved alternate works after the primary label changes back. |
+| Assisted repair | **Passed** in milestones and learning-repair. Offline validation, explicit activation and local replay of v2. |
+| Ambiguous row or wrong bill | **Passed** in learning-repair. No duplicate-match click. Wrong account, number and incomplete PDF refused. |
+| Timeout or death | **Passed** in learning-recovery, billing and approvals. A staged download survives a database reopen. A lost response stops repetition. Archive and proposal deduplication are checked independently. |
+| Sign in once | **Passed** in learning-replay and milestones. Persistent synthetic access survived closing Chromium and restarting the test service. Physical reboot remains unverified. |
+| Expiry or false alarm | **Passed** in profile-pilot, login and browser limits. A server revoked a still-present cookie. Two queued runs shared one MFA prompt and resumed once each. One detected the duplicate. Outage and lock contention were separate from login. |
+| Reset and isolate accounts | **Passed** in profile-pilot and navigation-owner. Both approved procedures survived. Only A needed a new sign-in. B used a second test-only Playwright adapter. Production admission remains limited to DEMO-001. |
+| Mid-run login | **Passed** in learning-recovery, desktop-broker and portal-e2e. Capture and agent stop, same run resumes. The Android wire protocol was exercised on the host. |
+| Long productive runs | **Passed** in navigation with simulated elapsed time in both modes. |
+| Quotas and outage | **Passed** in navigation and private-surfaces. Limits persist across retries. A zero-model support limit stopped before dispatch. One extension resumed the same run. Duplicate extension failed. Interrupted read-only calls retain costs up to the last sample plus at most one second. Interrupted tools require reconciliation. |
+| Loop detection | **Passed** in navigation. Three unchanged failures stop. Verified progress clears the count. Unsafe ambiguity cannot be extended. |
+| Permission checks | **Passed** in navigation, learning-repair, procedures-page and browser-limits. Wrong account, injected text, old or expired references, unauthorized tools and redirects rejected. The MCP client is directly linked to a scoped server inside the daemon. |
+| Concurrent changes | **Passed** in learning and navigation. Only one candidate with a shared parent activates. Rollback and single-worker fencing checked. |
+| Separate approval | **Passed** in milestones, portal-e2e and existing bill approval tests. No browser path can approve a send. |
+| Host cleanup and regressions | **Passed** on the development host. See final preflight and regression counts below. Raspberry Pi measurements remain unverified. |
+
+The focused command `npm test -- tests/automation-{browser-limits,navigation*,profile-pilot}.test.ts` passed 46/46 in 30.49 s before adding the separate semantic model checks. It exercised exclusive owner input during scripted Chromium work, drainage on return, clearing a manual recording on handback or discard and preserving consumed budget after a killed worker.
+
+## M10 integration checks
+
+- **Passed** before full UI integration. `npm test -- tests/{automation-{navigation*,dispatcher,store,migration,queue,api,login,login-viewer},mobile-api,push,job-tracker}.test.ts` passed 298 checks across 12 suites, including simultaneous migrations, crash recovery and job controls.
+- **Passed** with the revised broker. The three navigation suites plus login, login-viewer, portal-e2e, runtime and daemon passed 115 checks. Two actual private Xvfb/Chromium runs confirmed login over the Android TLS/WSS protocol, unaffected heartbeat work, session retention through MFA reconnect, and one pending proposal without sending. One run also simulated a transient 503.
+- **Passed** Android baseline with isolated JDK 21, copied offline Gradle dependency cache and Android SDK 35. `./gradlew --no-daemon --offline testDebugUnitTest assembleDebug assembleDebugAndroidTest` passed all 72 JVM checks. A disposable API 35 x86_64 emulator on its own ADB server with a newly generated key passed all 16 instrumented tests in 34.457 seconds. Brief offline responses during emulator startup cleared before installation. The post-change run is recorded below.
+
+### M10 supervision gate
+
+- **PASS** `npm test -- tests/automation-supervision.test.ts`, 28/28 in 2.83 seconds with controlled sessions. Covered two queued tasks, popup ancestry, a responsive stalled worker, long sign-in, dropped updates and cursor recovery, simultaneous takeovers, wrong account after return, deadlines, lost worker vs lost browser, expired controller, stale revision, cancellation, redaction and ledger migration. This gate preceded enabling M11 in the isolated runtime.
+- **PASS** `npm test -- tests/automation-{task-owner*,store,dispatcher,desktop*,navigation*}.test.ts`, 307/307 in 69.70 seconds, including the private viewer over local HTTPS and WSS. `npm run typecheck` passed with task registration. Ordinary jobs retain their existing six-minute lease even when a longer browser timeout is configured.
+
+- **Passed** with `npm test -- tests/automation-activity-page.test.ts`. A separate real Chromium browser at a phone-sized viewport paired over private HTTPS, paused a queued run, reloaded and resumed the same ID. Disconnect revoked access. The M12 sign-in cookie did not authorize supervision.
+
+- **Passed** with `npm test -- tests/automation-{supervision*,milestones,activity-page,procedures-page}.test.ts`, 78/78 in 19.44 seconds. This includes the 75 supervision checks and three real browser flows. A private demonstration now displays an owner wait linked to the teaching page. Its own controls are exclusive, no model timer runs and generic takeover is unavailable while recording.
+
+| M10 release check | Evidence |
+| --- | --- |
+| Two jobs, one browser | **Passed** in supervision and tasks-payment. Two separate run IDs, a visible resource wait, and automatic continuation when the first owner lets go. |
+| Popup and tab selection | **Passed** in supervision with controlled sessions. The child keeps its parent identifier, and opening it does not create another job. |
+| Responsive stall | **Passed** in supervision. A heartbeat did not reset the progress clock. The deadline or loop produced one alert. A query change alone did not count. |
+| Long login | **Passed** in supervision and portal-e2e. Login remained an owner wait. Observers received no sensitive frame. A separate heartbeat job completed. |
+| Phone connection loss | **Passed** in supervision-access and the emulator offline test. Controls disabled while offline. The host protocol recovered missed revisions once, without resubmitting input. An old cursor triggered a fresh snapshot. |
+| Concurrent takeover | **Passed** in supervision, supervision-access and browser-limits. One owner gained control after agent input stopped. Return drained input, invalidated old references and required an account check. |
+| History and recovery | **Passed** in supervision. Existing runs remained available after migration. Orphan sessions closed, lost workers and browsers were distinct, and unknown outcomes had no retry control. |
+
+## M11 integration checks
+
+The task handler is registered only with the opt-in task, browser and supervision flags. The only configured providers are synthetic. Owner chat intake goes through the durable queue. General tools can propose tasks but cannot call the decision API. Existing bill, task, login and private-screen permissions remain separate.
+
+- **Passed** in an isolated daemon with `npm test -- tests/automation-{private-surfaces,navigation-semantic}.test.ts`, 10/10 in 24.54 s. Authenticated chat created the run once. The support request used a single private decision, verified its receipt, then offered only reviewed menu steps for reuse. A different invoice number on that route needed a fresh approval and zero navigation calls. The travel clarification retained its run ID. A separate invoice reached preview with two review calls and zero navigation calls. Keeping the draft ended the task without transmission.
+- **Passed** in the later first-visit limit test, 1/1 in 7.24 s. The owner could extend the same run once. The stored usage and the subsequent approval were independent.
+- **Passed** with `npm test -- tests/automation-private-surfaces.test.ts -t "keeps the chat run"` in 13.31 s and in the 55-test rerun above. One authenticated chat request, its clarification, journey selection, exact reservation decision, private checkout and verified ticket shared the same run ID. The local site observed zero reservations before authorization, zero payments until the simulated owner pressed Enter, one reservation and one mock payment at completion. The ticket reference matched the order.
+- **Failed on the first combined run**, 1,661 passed and 3 failed in 275.61 s, with typecheck and build passing. The failures were reviewer redaction, ordinary chat misclassified as travel, and competing payment attempts. All three reproduced in focused checks. Follow-up fixes address the parser, privacy filter and ownership race. See the combined rerun below. A concurrent duplicate label in supervision also failed one intermediate typecheck and was removed.
+- The configured runtime option `TORO_NAVIGATION_AGENT=local` uses compact local classifiers and deterministic field rules. The task reviewer compares redacted service, amount basis, line totals, period and opaque recipient. A separate test checks an unseen paraphrase and competing labels with the local ranker after the scripted planner abstains. Tests also inject deterministic failures. General-purpose language-model navigation, real providers and live issuance are unverified.
+
+### M11 first visits and hybrid acceptance
+
+Run `npm test -- tests/automation-{tasks*,task-owner*,private-surfaces,navigation-semantic}.test.ts`. All 58 task-engine checks passed in the isolated worker rerun. The owner-engine suite separately drove both requests through the real private API and demo pages. Tests use varied synthetic sites, routes, languages, record order and simulated acceptance only.
+
+| Scenario | Result and evidence |
+| --- | --- |
+| First visit | **Passed** in travel, support, owner-engine and private-surfaces. Generic chat intake, no saved path, different names, reordered results and fresh references. A recorded support route contains approved navigation labels only. |
+| Missing or conflicting travel details | **Passed** in travel. One clarification resolves the gaps, cancelled stays are excluded and corrections invalidate affected choices. |
+| Prior booking or ticket | **Passed** in travel and support. Exact known matches return existing tickets or case references without another submission. |
+| Login or payment | **Passed** in payment and task-owner. Only the owner used the protected simulation. No automatic final payment, credentials in model arguments or raw prompt in activity history. A payment with a missing ticket remained partial. |
+| Changed fare, destination, account or attachment | **Passed** in travel, support, decisions, task-owner and navigation-owner. The private endpoint rejects stale or altered hashes and revisions. Even a matching masked account suffix is insufficient. No generic approval, chat command or bulk operation can claim a task effect. |
+| Malicious email, site or planner | **Passed** in policy, support and travel. Approved origin and action rules reject redirection, unrelated data requests, duplicate controls and consequential clicks. |
+| Lost acknowledgment | **Passed** in decisions, payment and invoice. Read-only history resolves the first receipt or leaves the effect uncertain. No second charge, invoice or support submission. A checked manual receipt does not re-enable the duplicate key. |
+| Interruption | **Passed** in decisions, task-owner, supervision and private-surfaces. Pause during reconciliation, restart, dropped connection, cancellation and retirement preserve the relevant durable evidence. |
+| Unsupported portal | **Passed** in support. The failure is visible. An owner may help. An unverified page cannot satisfy the task. |
+| Regression | See combined server results below for existing reminders, mail, calendar, scheduling, login, learning, approvals and mocked message transport. |
+| Complete known invoice | **Passed** in invoice and private-surfaces. Two separate reviews, zero navigation model calls, no redundant question, one transmission only after the specific mock approval. A draft can end without sending. |
+| Two Rudys | **Passed** in invoice. A masked choice precedes data entry. Corrections renew affected reviews and invalidate the old decision. |
+| EUR 565 instead of EUR 560 | **Passed** in invoice. The trusted comparison blocks even a positive reviewer verdict. |
+| Changed controls or rules | **Passed** in invoice. Localized repair for a renamed field, explicit owner choice for a new fiscal field, permission before autosave, manual review for a missing reviewer. |
+| Duplicate, stale or interrupted drafts | **Passed** in invoice and decisions. Competing prompts, expired or rejected decisions, interrupted review and a lost acknowledgment cannot produce another transmission. |
+
+## M12 desktop sign-in
+
+- **PASS D01–D04** with `npm test -- tests/automation-desktop-e2e.test.ts`. On this x64 host, two real Chromium instances (owner PC and server kiosk) ran against the private local HTTPS/WSS proxy and fake portal. Password and MFA led to one server browser, one download, one archived PDF, one pending proposal and zero messages. The server continued when the PC closed. Only the newest of phone, PC or second tab could control the page. A dropped connection, expired web session and server restart did not prove success or authorize another download.
+- **PASS D05–D08** with `npm test -- tests/automation-desktop-{privacy,page}-e2e.test.ts`. Wrong account, confirmed cancellation, changed origin on a scripted portal, foreign site refusal, profile/log/DB privacy, desktop switch-off and phone login all exercised. The coordinate test checked multiple viewports, margins, text and keyboard filtering. No screen is streamed before a grant. Pairing is separate from task approval.
+- **PASS** original login compatibility and viewer/broker checks. `npm test -- tests/automation-{desktop*,login*,private-surfaces}.test.ts` was split across runs. The separate CLI in a temporary environment printed a one-use code and the private URL. Only a digest of the code was stored. A paired desktop cookie failed to authorize the general jobs, automation and decision APIs. Shutdown revoked it. On disable the general API returns 401 without a key, 404 with one.
+
+### M12 supplemental evidence
+
+Run `npm test -- tests/automation-{desktop*,login*,portal-e2e}.test.ts` with Playwright, Xvfb, openssl, flock and private temporary profiles. The host protocol client uses the Android headers. The owner PC is a separate disposable Chromium.
+
+| ID | Result and checks |
+| --- | --- |
+| D01 | **Passed** with local HTTPS/WSS, synthetic MFA, one server browser, one file, one pending approval, zero sends. |
+| D02 | **Passed** with a session-only cookie and the desktop closed immediately after verification. The server finished independently. |
+| D03 | **Passed** in the initial daemon run in 12.23 s. A later combined run timed out during controller switching. The follow-up checks wait for the fixture to apply the two keystrokes and focus the simulated second-factor field. See rerun evidence below. |
+| D04 | **Passed** with disconnect, session expiry and a service restart. Old sessions were refused. There was no false success. |
+| D05 | **Passed** with a real wrong-account and cancellation flow and a controlled address-change fixture. A reviewed address must match before any frame. |
+| D06 | **Passed** for foreign or missing origins, wrong run, expired or reused grants, simultaneous claims, a silent socket and revoked sessions. |
+| D07 | **Passed** with marker searches of the disposable web profile, storage, database and captured logs. Revoked credentials could not reopen the viewer. |
+| D08 | **Passed** on feature shutdown with a viewer open. The Android protocol remained available. |
+| Pairing and clocks | **Passed** for single-use two-minute CLI codes, concurrent redemption, 30-minute web session, 60-second grant, five-second WSS authentication, ten-minute inactivity and original 30-minute portal lifetime across device changes. |
+| Interaction | **Passed** for resize margins, first-frame gating, keyboard filtering, list refresh, tab loss, explicit cancellation, PC disconnect and continued Android operation. |
+
+The dashboard has since retired pairing codes. On Android, **Apri sul computer** shows the direct activity link. Open it on a trusted computer and sign in with `TORO_API_KEY` if prompted. The link carries no credentials. See the [desktop guide](docs/desktop.md).
+
+## Integrated verification and operating limits
+
+**Final result on 2026-12-23 — passed.** In a fresh private copy of the active worktree, `npm run check` passed typecheck and **1,702/1,702 tests in 120 files**, zero skips, Vitest duration 299.80 s. `npm run build` passed. Used Node 22.23.1, three Vitest forks, a private HOME and TMPDIR, local Radicale with `TORO_TEST_CALDAV_URL` on loopback, and the installed sandboxed Playwright browser. No project environment, personal profiles or live database were copied. The 66 automation files accounted for 1,309 passes. The other 393 included reminders, email, calendar, notes, messaging, chat and MCP regressions.
+
+| Final test group | Result |
+| --- | --- |
+| M9 learning and navigation | **Passed** 44 learning and 41 navigation tests. The scheduled daemon sequence finished in 12.30 s, the two profile tests in 28.62 s. |
+| M10 supervision and access | **Passed** 44 lifecycle and 31 access tests, plus separate browser and Android UI checks. |
+| M11 tasks and decisions | **Passed** 58 task engine and 80 owner tests. All 11 cross-feature private surface checks passed, including the 13.95 s chat-to-ticket run. |
+| M12 desktop | **Passed** 88 tests across six files, including D03 in 12.28 s. The original Android protocol and portal E2E tests also passed. |
+| Worktree | **Passed** `git diff --check` and whitespace checks for new files. Checksum comparisons matched server sources, tests, scripts, build configuration and Android sources to the tested copies. |
+
+### Android client
+
+- **Passed** on the development host using an isolated JDK 21, API 35 SDK, offline Gradle dependencies, private temporary home and ephemeral debug signing. `./gradlew --no-daemon --offline --max-workers=3 :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug` built both debug APKs. The final JVM XML reports contained **85 tests, zero skips, zero failures, zero errors**. The baseline had 72.
+- **Passed** on a clean API 35 x86_64 AVD cut off from external services. The private ADB server used a disposable key and only the named emulator. Installed the two debug APKs and ran `adb -P 15487 -s emulator-5784 shell am instrument -w it.toro.app.dev.test/androidx.test.runner.AndroidJUnitRunner`. **18/18 passed in 43.413 s** including five chat, eleven login and two new supervision tests. These cover the Browser list, opening the same run without auto-streaming, read-only watch, offline controls and the existing Android login UI. HTTPS/WSS integration tests use Android protocol clients on the host. This does not constitute a physical phone test.
+- **Passed** the offline Gradle run including `:app:assembleRelease :app:assembleBenchmark :benchmark:assembleBenchmark` in 5 min 34 s, 205 actionable tasks. Debug lint reported 0 errors and 47 warnings. None of the warnings named a changed file. No production signing material, publication or installation on a personal device.
+- **Failed, then passed** the Android benchmarks. A notification prompt obscured the app, then an accessibility node went stale between Compose gestures. Denied notifications on the disposable benchmark app, changed `android/benchmark/src/main/java/it/toro/benchmark/ToroMacrobenchmark.kt` to rediscover the target for each gesture with bounded stale-node retries, and rebuilt `:benchmark:assembleBenchmark`. The app used only the loopback fixture server over private ADB reverse. `adb -P 15487 -s emulator-5784 shell am instrument -w -e androidx.benchmark.suppressErrors EMULATOR it.toro.benchmark/androidx.test.runner.AndroidJUnitRunner` reported **3/3 passed in 278.002 s**. Five iterations each of cold startup, chat and tab switching, and Today scrolling. Only the emulator check was suppressed. These are smoke results. Device performance remains unverified.
+
+### Host regression and recovery
+
+- **Passed** on the host for the M12 supplemental handoff rerun. `npm test -- tests/automation-desktop-e2e.test.ts -t D03` passed three consecutive attempts in 13.43, 13.50 and 13.39 s after checking input readiness. The prior combined run had 1,682 passing tests with only this case over its original 45-second bound. The bound was unchanged.
+- **Failed, then passed** the account isolation case. In one combined run D03 passed in 12.26 s but the second test account did not reach its sign-in wait within 15 s, leaving 1,699/1,700 passing in 341.66 s. Added diagnostics to the assertion and retained its timeout. A subsequent run stopped on the host's temporary storage quota (Linux error 122, SQLite I/O and build errors). Moved verification to fresh private storage. `npm test -- tests/automation-profile-pilot.test.ts -t "forgetting demo"` passed three consecutive attempts in 13.87, 13.85 and 13.93 s. Both profile tests passed together in 26.20 s. The original missed prompt did not recur. Its exact cause is unconfirmed.
+- **Passed** an additional TypeScript check of the automation tests. A disposable config extended the project with `rootDir: "."`, `noEmit: true`, `declaration: false`, libraries ES2023, DOM and DOM.Iterable, and included `src/**/*.ts` and `tests/automation-*.ts`. `node node_modules/typescript/bin/tsc --project tsconfig.fixture.json` initially exposed header, callback, frame and fixture type errors outside the normal build. The final rerun had no diagnostics.
+- **Passed** the full pre-schedule rerun with `npm run check` and `npm run build` on private storage. All 120 suites and 1,700 tests passed in 297.66 s including the local DAV cases. Then added the schedule gate, daemon restart and full chat checkout above.
+- **Passed** a compiled stdio check with two real SDK clients using `node dist/mcp-stdio.js` in separate disposable homes. With learning off, the scheduled bill proposal was refused. With learning enabled it produced one disabled preview for owner review. Neither client had browser controls, created a queue, started a run or enabled a job.
+- **Passed** an in-place migration smoke test using `node --input-type=module` with the compiled baseline and new database clients. Seeded a disposable baseline SQLite database with a bill waiting for login and a queued heartbeat. Reopened it twice with the new migrations. Definitions, both runs, attempts and the single dispatch were unchanged. SQLite integrity and foreign-key checks passed. Claiming the old dispatch once produced the ordered running, heartbeat and succeeded events. The bill remained waiting. The automated concurrent migration check is in `tests/automation-migration.test.ts`.
+- **Passed** the compiled preflight with `node dist/automations/browser/preflight.js "$private"`. Ubuntu 26.04 x64, Node 22.23.1, Chromium 161.0.8219.4. Available RAM 18,797 MiB of 31,096 MiB, free disk 148,954 MiB. PID namespace and seccomp enabled. Open 699 ms, first frame 834 ms, close 58 ms, peak summed RSS 1,171 MiB, zero leftover processes. The initial host run measured 575/831/60 ms and 1,167 MiB, also with zero leftovers.
+
+### Outcomes and outstanding environment checks
+
+- **Sign-in passed** with synthetic credentials and MFA on the owner PC and Android protocol. A pairing or a closed viewer never counts as a verified account.
+- **Job execution passed** in the synthetic browser flows. A verified bill reached the archive and stopped at message approval. Travel, case and invoice results required matching mock receipts or were explicitly left unresolved. The task ledger survives restarts. The demo task sites keep order history in memory, so a full daemon restart may leave a missing receipt unresolved. Reconcile independently before any further action.
+- **Outbound controls passed** with fake transports. Four M9 proposals and the separate D01 proposal stayed pending. No real approval, message, purchase, payment, invoice, support contact or deployment occurred.
+- **Unverified on physical hardware.** No dedicated ARM64 Raspberry Pi or physical test phone was available. With a disposable store and mock transports, follow the [Pi and Android smoke test](docs/automations.md#optional-pi-kiosk-and-android-smoke-test). Repeat the synthetic scheduled replay after a Pi reboot, measure resource use and exercise PC → phone handoff, reconnection and takeover over private HTTPS on the intended LAN or VPN. Check for one retained sign-in, one new PDF, one pending proposal and zero sends.
+- **Unverified by design** for live providers, real mail or accounting, external model services and arbitrary new sites. The configured offline label ranker passed unseen fixture cases. Its coverage is limited to the supported task classes and approved actions. No real provider adapters were added. Keep the switches off outside an isolated fixture pilot.

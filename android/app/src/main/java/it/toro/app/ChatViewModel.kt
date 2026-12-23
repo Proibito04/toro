@@ -4,6 +4,8 @@ import android.content.ContentResolver
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import it.toro.app.data.RunItem
+import it.toro.app.data.isOpaqueId
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -261,7 +263,7 @@ internal class ChatThread(
         if (!current.canSend) return
         val outgoing = current.draft.copy(requestId = UUID.randomUUID().toString())
         current = current.copy(pending = outgoing, draft = ChatDraft(), delivery = Delivery.Sending,
-            hasDecisions = false, notice = null)
+            hasDecisions = false, activity = null, notice = null)
         scope.launch { submit(outgoing) }
     }
 
@@ -282,7 +284,9 @@ internal class ChatThread(
                 dispatched = true
                 JSONObject(api.post("/api/chat", body))
             }
-            current = current.copy(hasDecisions = (result.optJSONArray("pendingActions")?.length() ?: 0) > 0)
+            val activity = result.optJSONObject("activityCard")?.let(RunItem::read)
+                ?.takeIf { it.usesBrowser && it.id == result.str("runId") && isOpaqueId(it.id) }
+            current = current.copy(hasDecisions = (result.optJSONArray("pendingActions")?.length() ?: 0) > 0, activity = activity)
             completeDelivery(outgoing)
         } catch (e: CancellationException) {
             throw e
@@ -375,7 +379,7 @@ internal class ChatThread(
     fun resetHistory(version: String) {
         epoch = version
         revision++
-        current = current.copy(window = ChatWindow(), choice = null, delivered = null, hasLoaded = true)
+        current = current.copy(window = ChatWindow(), choice = null, activity = null, delivered = null, hasLoaded = true)
         saveAnchor(ChatAnchor())
         scope.launch { saveHistory() }
     }

@@ -188,7 +188,8 @@ describe("/api/automations access", () => {
     const s = setup({});
     const { id } = s.automations.seed();
     expect((await s.app.inject({ method: "GET", url: "/api/projects" })).statusCode).toBe(200);
-    for (const headers of [{}, owner, { authorization: "Bearer " }]) {
+    const headerCases: Record<string, string>[] = [{}, owner, { authorization: "Bearer " }];
+    for (const headers of headerCases) {
       expect((await s.get("", headers)).statusCode).toBe(403);
       expect((await s.get(`/${id}`, headers)).statusCode).toBe(403);
     }

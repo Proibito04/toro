@@ -80,6 +80,7 @@ export class PushService {
       this.sources.approvalService.onChange(changed),
       this.sources.reminders.onChange(changed),
     ];
+    if (this.sources.supervision) this.unsubscribe.push(this.sources.supervision.onChange(changed));
     if (this.sources.logins) this.unsubscribe.push(this.sources.logins.onChange(changed));
     this.interval = setInterval(changed, CHECK_INTERVAL_MS);
     this.interval.unref?.();

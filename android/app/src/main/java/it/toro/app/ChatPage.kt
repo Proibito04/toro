@@ -37,6 +37,7 @@ import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
+import it.toro.app.data.RunsSnapshot
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -48,6 +49,8 @@ fun ChatPage(
     onChanged: () -> Unit,
     onDecisions: () -> Unit,
     bottomInset: Dp = 0.dp,
+    runs: RunsSnapshot = RunsSnapshot(),
+    onOpenRun: (String) -> Unit = {},
 ) {
     val thread by model.selected.collectAsState()
     val onUpdate by rememberUpdatedState(onChanged)
@@ -124,6 +127,13 @@ fun ChatPage(
 
                 Column(Modifier.fillMaxWidth().animateContentSize(ToroMotion.fastTween(180))) {
                 state.choice?.let { choice -> LinkChoicePanel(choice, thread, state.isWorking) }
+                state.activity?.let { receipt ->
+                    val latest = runs.inBrowser.find { it.id == receipt.id } ?: runs.browserHistory.find { it.id == receipt.id }
+                    val activity = latest?.takeIf { it.seq >= receipt.seq } ?: receipt
+                    ChatBanner("${activity.goal} · ${activity.headline}", "Segui", highlight = activity.asks) {
+                        onOpenRun(activity.id)
+                    }
+                }
                 if (state.hasDecisions) {
                     ChatBanner("Toro aspetta una conferma", "Rivedi", highlight = true, onClick = onDecisions)
                 }

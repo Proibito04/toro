@@ -1,6 +1,11 @@
+import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { registerMobileRoutes } from "../src/api/mobile.routes.js";
+import type { ApiServerDeps } from "../src/api/server.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
 import {
-  API, cleanUp, Desk, dial, FakeSession, gate, JPEG, listen, ORIGIN, OWNER, PRIVATE_URL, PROXY, TABLET,
+  API, cleanUp, Desk, dial, FakeSession, gate, JPEG, later, listen, ORIGIN, OWNER, PRIVATE_URL, PROXY, TABLET,
   type DeskOptions, type Peer,
 } from "./automation-supervision-fixture.js";
 
@@ -291,5 +296,83 @@ describe("watching and driving", () => {
     await desk.until(id, (run) => expect(run.status).toBe("review"));
     expect(session.viewing).toBe(0);
     expect(desk.card(id)).toMatchObject({ state: "paused", allowed: ["resume", "cancel"] });
+  });
+});
+
+describe("live updates for the app", () => {
+  /** Only what these two routes read. */
+  async function phone(desk: Desk) {
+    const app = Fastify();
+    later(() => app.close());
+    registerMobileRoutes(app, {
+      jobTracker: desk.jobs, approvalService: new ApprovalService(desk.database), memoryService: new MemoryService(desk.database),
+      supervision: desk.supervision,
+      attentionService: { isQuietHours: () => false, listBoardEntries: () => ({ waiting: [] }), onChange: () => () => {} },
+    } as unknown as ApiServerDeps);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    return app;
+  }
+
+  it("links a waiting task on the phone and clears its generic notification after resolution", async () => {
+    const desk = new Desk({ page: "/richieste" });
+    await desk.app();
+    const id = desk.request("Richiesta di prova", async () => ({ status: "waiting_for_login", result: "login_required" }));
+    desk.dispatcher.start();
+    await desk.until(id, (run) => expect(run.status).toBe("waiting_for_login"));
+    const mobile = await phone(desk);
+    const notifications = async () => (await mobile.inject("/api/mobile/notifications")).json().items;
+    const items = await notifications();
+    expect(items).toEqual([{ kind: "run", id, ring: true, key: expect.stringContaining(`run:${id}:login:`),
+      title: "Attività nel browser", body: "Apri Toro per continuare." }]);
+    expect(await notifications()).toEqual(items);
+    const snapshot = (await mobile.inject("/api/mobile/jobs")).json().runs;
+    expect(snapshot.active).toMatchObject([{ id, task: true, request: `${PRIVATE_URL}/richieste#${id}` }]);
+    expect((await desk.control(id, "cancel")).json().status).toBe("cancelled");
+    expect(await notifications()).toEqual([]);
+  });
+
+  it("reports a run although the number of jobs stays the same", async () => {
+    const { desk, step, id } = await busy();
+    const app = await phone(desk);
+    const stream = await listen(app, "/api/mobile/events");
+    await vi.waitFor(() => expect(stream.updates.map((update) => update.event)).toEqual(["connected", "runs"]));
+    expect(stream.updates[0].id).toBeNull();
+    expect(stream.runs()[0].data).toMatchObject({ reset: true });
+    desk.supervision.event(id, "validate", "proposed", "agent");
+    await vi.waitFor(() => expect(stream.runs()).toHaveLength(2));
+    expect(stream.runs()[1]).toMatchObject({ id: String(desk.supervision.cursor()), data: { runId: id, revision: desk.card(id).revision } });
+    expect(stream.updates.filter((update) => update.event === "jobs")).toEqual([]);
+    expect(desk.jobs.listActive()).toHaveLength(1);
+    step.open();
+  });
+
+  it("sends a returning phone what it missed, once", async () => {
+    const { desk, step, id } = await busy();
+    const app = await phone(desk);
+    const before = await listen(app, "/api/mobile/events");
+    await vi.waitFor(() => expect(before.runs()).toHaveLength(1));
+    const last = before.runs()[0].id!;
+    before.drop();
+    step.open();
+    await desk.until(id, (run) => expect(run.state).toBe("finished"));
+    const after = await listen(app, "/api/mobile/events", { "last-event-id": last });
+    await vi.waitFor(() => expect(after.runs()).toHaveLength(1));
+    expect(after.runs()[0].data).toMatchObject({ runId: id });
+    const current = await listen(app, "/api/mobile/events", { "last-event-id": after.runs()[0].id! });
+    const unknown = await listen(app, "/api/mobile/events", { "last-event-id": "999999" });
+    await vi.waitFor(() => expect(unknown.runs()[0].data).toMatchObject({ reset: true }));
+    expect(current.runs()).toEqual([]);
+  });
+
+  it("adds the runs to the jobs list only while supervision is on", async () => {
+    const { desk, step, id } = await busy();
+    const app = await phone(desk);
+    const jobs = async () => (await app.inject("/api/mobile/jobs")).json();
+    expect((await jobs()).runs).toMatchObject({ active: [{ id, state: "waiting_site" }], history: [] });
+    step.open();
+    await desk.until(id, (run) => expect(run.state).toBe("finished"));
+    expect((await jobs()).runs).toMatchObject({ active: [], history: [{ id }] });
+    desk.supervision.close();
+    expect(await jobs()).not.toHaveProperty("runs");
   });
 });

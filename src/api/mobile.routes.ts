@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { followRuns } from "../automations/supervision/stream.js";
 import type { ToroDatabase } from "../db/client.js";
 import type { AttachmentService } from "../services/attachment.service.js";
 import type { AttentionService } from "../services/attention.service.js";
@@ -75,10 +76,11 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
       "X-Accel-Buffering": "no",
       "Access-Control-Allow-Origin": "*",
     });
-    const sendEvent = (topic: string, data: Record<string, unknown> = {}) => {
+    const sendEvent = (topic: string, data: Record<string, unknown> = {}, id?: number) => {
       if (res.writableEnded || res.destroyed) return;
       try {
-        res.write(`event: ${topic}\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...data })}\n\n`);
+        res.write(`${id === undefined ? "" : `id: ${id}\n`}event: ${topic}\n`
+          + `data: ${JSON.stringify({ ts: new Date().toISOString(), ...data })}\n\n`);
       } catch {
         // client disconnected
       }
@@ -93,6 +95,10 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
     if (deps.logins) unsubs.push(deps.logins.onChange(() => sendEvent("logins")));
     if (deps.jobTracker) {
       unsubs.push(deps.jobTracker.onChange(() => sendEvent("jobs", { activeJobs: deps.jobTracker!.listActive().length })));
+    }
+    // Only these events have an ID: a phone that names the last one it got receives what it missed
+    if (deps.jobTracker?.runs) {
+      unsubs.push(followRuns(deps.jobTracker.runs, req.headers["last-event-id"], (update, id) => sendEvent("runs", { ...update }, id)));
     }
     unsubs.push(deps.approvalService.onChange(() => sendEvent("decisions", { pending: pending() })));
     if (deps.attentionService) {
@@ -135,7 +141,9 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
             nextCheckAt: m.next_check_at,
           }))
       : [];
-    return { active, recent, pendingTriageWindows };
+    // Browser and automation runs, also those that wait or have ended. Absent = supervision is off
+    const runs = deps.jobTracker?.runs?.snapshot();
+    return { active, recent, pendingTriageWindows, ...(runs !== undefined && { runs }) };
   });
 
   app.get("/api/mobile/links", async () => {

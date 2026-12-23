@@ -1,5 +1,6 @@
 package it.toro.app
 
+import it.toro.app.data.RunItem
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -137,6 +138,8 @@ internal data class ChatState(
     val isWorking: Boolean = false,
     val isBusy: Boolean = false,
     val hasDecisions: Boolean = false,
+    /** A receipt returned by the browser task API. The private task itself stays on Toro. */
+    val activity: RunItem? = null,
     val choice: LinkChoice? = null,
     val notice: String? = null
 ) {

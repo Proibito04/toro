@@ -15,7 +15,9 @@ import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.*
-import kotlinx.coroutines.delay
+import it.toro.app.feature.runs.RunCard
+import it.toro.app.feature.runs.rememberNow
+import it.toro.app.feature.runs.rememberRunsTime
 
 @Composable
 fun JobsSheet(
@@ -25,16 +27,13 @@ fun JobsSheet(
     onRefresh: () -> Unit,
     onCancelJob: (String) -> Unit,
     onOpenSession: (String) -> Unit,
+    onOpenRun: (String) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val ext = ToroThemeTokens.colors
-    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(jobs.active.isNotEmpty()) {
-        while (jobs.active.isNotEmpty()) {
-            delay(1000)
-            nowMs = System.currentTimeMillis()
-        }
-    }
+    val nowMs by rememberNow(0L, jobs.otherActive.isNotEmpty())
+    val runs = jobs.runs
+    val now by rememberRunsTime(runs)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -58,7 +57,16 @@ fun JobsSheet(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.heightIn(max = 560.dp),
             ) {
-                if (jobs.active.isEmpty() && jobs.pendingTriageWindows.isEmpty()) {
+                if (runs.isDegraded) {
+                    item { Text("Mancano alcuni aggiornamenti delle attività.", color = MaterialTheme.colorScheme.error) }
+                }
+                if (runs.inBrowser.isNotEmpty()) {
+                    item { ToroCaption("Browser (${runs.inBrowser.size})") }
+                    items(runs.inBrowser, key = { "run-${it.id}" }) { run ->
+                        RunCard(run, now, onOpen = { onOpenRun(run.id) })
+                    }
+                }
+                if (jobs.activeCount == 0 && jobs.pendingTriageWindows.isEmpty() && runs.browserHistory.isEmpty()) {
                     item {
                         ToroEmptyState(
                             title = "Nessuna attività in corso",
@@ -68,9 +76,9 @@ fun JobsSheet(
                     }
                 }
 
-                if (jobs.active.isNotEmpty()) {
-                    item { ToroCaption("In corso (${jobs.active.size})") }
-                    items(jobs.active, key = { it.id }) { job ->
+                if (jobs.otherActive.isNotEmpty()) {
+                    item { ToroCaption("In corso (${jobs.otherActive.size})") }
+                    items(jobs.otherActive, key = { it.id }) { job ->
                         ToroCard(borderColor = ext.filetto) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 CuteThinkingDots(color = ext.accent)
@@ -148,9 +156,16 @@ fun JobsSheet(
                     }
                 }
 
-                if (jobs.recent.isNotEmpty()) {
+                if (runs.browserHistory.isNotEmpty()) {
+                    item { ToroCaption("Cronologia del browser") }
+                    items(runs.browserHistory, key = { "run-${it.id}" }) { run ->
+                        RunCard(run, now, onOpen = { onOpenRun(run.id) })
+                    }
+                }
+
+                if (jobs.otherRecent.isNotEmpty()) {
                     item { ToroCaption("Recenti") }
-                    items(jobs.recent, key = { "rec-${it.id}" }) { job ->
+                    items(jobs.otherRecent, key = { "rec-${it.id}" }) { job ->
                         ToroCard(contentPadding = PaddingValues(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Icon(

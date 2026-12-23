@@ -435,7 +435,7 @@ describe("Dispatcher", () => {
     let effects: number;
     /** Ends the run early while its effect is in flight. */
     const interruptions: Record<string, () => Promise<void>> = {
-      timeout: () => advance(TIMING.timeoutMs),
+      timeout: async () => { await advance(TIMING.timeoutMs); },
       shutdown: async () => {
         const stopped = dispatcher.stop();
         await advance(0);

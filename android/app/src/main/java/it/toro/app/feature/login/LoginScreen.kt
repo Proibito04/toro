@@ -43,6 +43,7 @@ import it.toro.app.core.ui.*
 import it.toro.app.data.LoginRequest
 import it.toro.app.data.ViewerInput
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import okio.ByteString
 
@@ -50,13 +51,9 @@ import okio.ByteString
 @Composable
 fun LoginScreen(model: LoginViewModel, onDone: () -> Unit) {
     SecureWindow()
-    WatchForeground(model)
+    WatchForeground(model::onForeground, model::onBackground)
     val state by model.state.collectAsState()
-    val page by produceState<Bitmap?>(null, model) {
-        model.frame.collect { jpeg ->
-            value = if (jpeg == null) null else withContext(Dispatchers.Default) { decodePage(jpeg) } ?: value
-        }
-    }
+    val page by rememberPage(model.frame)
     val session = state.open
     val back = { if (session?.stage?.isWatching == true) model.closePage() else onDone() }
     BackHandler(onBack = back)
@@ -75,7 +72,7 @@ fun LoginScreen(model: LoginViewModel, onDone: () -> Unit) {
 
 /** No screenshots, recordings or preview among the recent apps while this is on screen */
 @Composable
-private fun SecureWindow() {
+internal fun SecureWindow() {
     val window = LocalActivity.current?.window
     DisposableEffect(window) {
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -83,17 +80,27 @@ private fun SecureWindow() {
     }
 }
 
-/** Closes the page when another app comes in front. Turning the phone does not count. */
+/** Tells when another app comes in front, to close the page. Turning the phone does not count. */
 @Composable
-private fun WatchForeground(model: LoginViewModel) {
-    DisposableEffect(model) {
+internal fun WatchForeground(onForeground: () -> Unit, onBackground: () -> Unit) {
+    val back by rememberUpdatedState(onForeground)
+    val away by rememberUpdatedState(onBackground)
+    DisposableEffect(Unit) {
         val lifecycle = ProcessLifecycleOwner.get().lifecycle
         val observer = object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) = model.onForeground()
-            override fun onStop(owner: LifecycleOwner) = model.onBackground()
+            override fun onStart(owner: LifecycleOwner) = back()
+            override fun onStop(owner: LifecycleOwner) = away()
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
+    }
+}
+
+/** The latest picture, ready to draw. A broken one leaves the previous in place. */
+@Composable
+internal fun rememberPage(frames: StateFlow<ByteString?>): State<Bitmap?> = produceState<Bitmap?>(null, frames) {
+    frames.collect { jpeg ->
+        value = if (jpeg == null) null else withContext(Dispatchers.Default) { decodePage(jpeg) } ?: value
     }
 }
 
@@ -259,25 +266,42 @@ private fun ColumnScope.Outcome(stage: LoginStage, onDone: () -> Unit) {
 }
 
 @Composable
-private fun ColumnScope.Viewer(session: LoginSession, page: Bitmap?, onInput: (ViewerInput) -> Unit) {
+private fun ColumnScope.Viewer(session: LoginSession, page: Bitmap?, onInput: (ViewerInput) -> Unit) = RemotePage(
+    page = page,
+    live = session.stage == LoginStage.Live,
+    description = "Pagina di accesso di ${session.request?.provider.orEmpty()}, aperta sul server",
+    waiting = if (session.stage == LoginStage.Reconnecting) "Connessione persa. Mi ricollego e intanto non invio quello che scrivi."
+    else "Apro la pagina sul server. Può volerci un minuto.",
+    onInput = onInput,
+)
+
+/** The page on the server and, when he may act on it, the keys. Used for a sign-in and for a run. */
+@Composable
+internal fun ColumnScope.RemotePage(
+    page: Bitmap?,
+    live: Boolean,
+    description: String,
+    waiting: String,
+    /** Null = he can only look */
+    onInput: ((ViewerInput) -> Unit)?,
+) {
     val density = LocalDensity.current
-    val live = session.stage == LoginStage.Live
     val keyboard = (WindowInsets.ime.getBottom(density) - WindowInsets.navigationBars.getBottom(density)).coerceAtLeast(0)
     var view by remember { mutableStateOf<RemotePageView?>(null) }
-    val provider = session.request?.provider.orEmpty()
+    val input by rememberUpdatedState(onInput.takeIf { live && page != null })
 
     Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHigh)) {
         AndroidView(
-            factory = { RemotePageView(it, onInput).also { created -> view = created } },
+            factory = { RemotePageView(it) { event -> input?.invoke(event) }.also { created -> view = created } },
             update = {
                 it.page = page
                 it.keyboardHeight = keyboard
                 // On the view itself: TalkBack does not see what Compose says about it
-                it.contentDescription = "Pagina di accesso di $provider, aperta sul server"
+                it.contentDescription = description
                 // Codes often have to be read from somewhere else
                 it.keepScreenOn = live
             },
-            onRelease = { it.hideKeyboard() },
+            onRelease = { it.page = null; it.hideKeyboard() },
             modifier = Modifier.fillMaxSize().testTag("loginViewer"),
         )
         androidx.compose.animation.AnimatedVisibility(
@@ -290,15 +314,14 @@ private fun ColumnScope.Viewer(session: LoginSession, page: Bitmap?, onInput: (V
                 CuteThinkingDots()
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    if (session.stage == LoginStage.Reconnecting) "Connessione persa. Mi ricollego e intanto non invio quello che scrivi."
-                    else "Apro la pagina sul server. Può volerci un minuto.",
+                    waiting,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.testTag("loginStatus").semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         }
     }
-    KeyRow(
+    if (onInput != null) KeyRow(
         enabled = live,
         keyboardOpen = keyboard > 0,
         onKeyboard = { open -> if (open) view?.showKeyboard() else view?.hideKeyboard() },

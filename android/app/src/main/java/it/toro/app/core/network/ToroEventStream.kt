@@ -24,7 +24,8 @@ enum class LiveTopic {
     Decisions,
     Alerts,
     Logins,
-    Reminders;
+    Reminders,
+    Runs;
 
     companion object {
         fun fromEventName(name: String?): LiveTopic? = when (name) {
@@ -34,6 +35,7 @@ enum class LiveTopic {
             "alerts" -> Alerts
             "logins" -> Logins
             "reminders" -> Reminders
+            "runs" -> Runs
             else -> null
         }
     }
@@ -46,7 +48,8 @@ enum class ConnectionState { Disconnected, Connecting, Live, Offline }
 /**
  * Foreground-only Server-Sent Events (SSE) client subscribed to /api/mobile/events.
  * Automatically pauses when the app moves to background and reconnects cleanly with
- * exponential backoff on return or transient drops.
+ * exponential backoff on return or transient drops. After a drop it names the last change of a run
+ * it passed on, so Toro sends the ones in between, once each.
  */
 class ToroEventStream(
     private val api: ToroApi,
@@ -62,6 +65,8 @@ class ToroEventStream(
     private var reconnectJob: Job? = null
     private var active = false
     private var backoffMs = 1_500L
+    @Volatile
+    private var lastRunChange: String? = null
 
     fun start() {
         if (!api.isConfigured.value) {
@@ -83,8 +88,10 @@ class ToroEventStream(
         _connectionState.value = ConnectionState.Disconnected
     }
 
+    /** Also after connecting to another Toro, whose changes have other numbers */
     fun restart() {
         stop()
+        lastRunChange = null
         start()
     }
 
@@ -96,6 +103,7 @@ class ToroEventStream(
             api.buildRequest("GET", "/api/mobile/events", null)
                 .newBuilder()
                 .header("Accept", "text/event-stream")
+                .apply { lastRunChange?.let { header("Last-Event-ID", it) } }
                 .build()
         }.getOrElse {
             _connectionState.value = ConnectionState.Offline
@@ -112,7 +120,10 @@ class ToroEventStream(
 
             override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
                 val topic = LiveTopic.fromEventName(type) ?: return
-                _events.tryEmit(ToroLiveEvent(topic, data))
+                val passed = _events.tryEmit(ToroLiveEvent(topic, data))
+                if (topic != LiveTopic.Runs) return
+                // One that could not be passed on is asked for again
+                if (passed) lastRunChange = id else eventSource.cancel()
             }
 
             override fun onClosed(eventSource: EventSource) {

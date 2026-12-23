@@ -308,6 +308,7 @@ async function main() {
 
   const telegramBotService = new TelegramBotService({
     automations: automations?.controls,
+    browserChat: automations?.browserChat,
     config,
     database,
     logger,
@@ -400,7 +401,7 @@ async function main() {
         firebase.setup.app,
         new FirebaseClient(firebase.setup),
         new PushDeviceStore(database),
-        { attentionService, approvalService, reminders: reminderService, logins: automations?.logins },
+        { attentionService, approvalService, reminders: reminderService, logins: automations?.logins, supervision:automations?.supervision },
         logger
       )
     : undefined;
@@ -454,7 +455,8 @@ async function main() {
     pushService,
   });
 
-  automations?.register(apiServer, id => telegramBotService.sendBillApproval(id));
+  automations?.register(apiServer, id => telegramBotService.sendBillApproval(id),
+    config.TELEGRAM_OWNER_CHAT_ID ? text => telegramBotService.sendOwnerMessage(text) : undefined);
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
   logger.info(
     { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },

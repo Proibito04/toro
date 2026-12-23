@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -54,7 +55,7 @@ data class TodayUiState(
     val urgentCount: Int
         get() = openDecisions.count { it.isUrgent } + alerts.waiting.count { it.isUrgent }
     val badgeCount: Int
-        get() = openDecisions.size + alerts.waiting.size
+        get() = openDecisions.size + alerts.waiting.size + jobs.runs.asking.size
 }
 
 internal fun withoutAlertDrafts(decisions: List<DecisionItem>, alerts: AlertsSnapshot): List<DecisionItem> {
@@ -72,6 +73,10 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     private var refreshJob: Job? = null
     /** A change arrived while a refresh was already reading: read again once it ends */
     private var refreshAgain = false
+    private var jobsJob: Job? = null
+    /** Readings of the jobs, counted when they start: one that comes back late does not replace a newer one */
+    private var jobsAsked = 0
+    private var jobsShown = 0
 
     init {
         restoreCache()
@@ -120,8 +125,30 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
         }
     }
 
+    /** A run moved on. Several steps in a row are one reading, and of the jobs only. */
+    fun refreshJobs() {
+        if (!api.isConfigured.value || jobsJob?.isActive == true) return
+        jobsJob = viewModelScope.launch {
+            delay(300)
+            // From here on, a new change needs a new reading
+            jobsJob = null
+            val turn = ++jobsAsked
+            val jobs = runCatching {
+                withContext(Dispatchers.IO) { JobsSnapshot.read(JSONObject(api.get("/api/mobile/jobs"))) }
+            }.getOrElse { if (it is CancellationException) throw it else return@launch }
+            _state.value = _state.value.copy(jobs = newer(jobs, turn))
+        }
+    }
+
+    private fun newer(jobs: JobsSnapshot, turn: Int): JobsSnapshot {
+        if (turn < jobsShown) return _state.value.jobs
+        jobsShown = turn
+        return jobs
+    }
+
     private suspend fun refreshOnce() {
         _state.value = _state.value.copy(isLoading = true)
+        val turn = ++jobsAsked
         try {
             val result = withContext(Dispatchers.IO) {
                 coroutineScope {
@@ -175,7 +202,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
                 isOffline = false,
                 decisions = decisions,
                 alerts = alerts,
-                jobs = jobs,
+                jobs = newer(jobs, turn),
                 briefing = briefing,
                 activeDecision = refreshedActiveDec,
                 // ChatGPT may have written a draft for the open alert meanwhile

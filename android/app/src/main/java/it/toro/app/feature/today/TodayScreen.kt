@@ -37,6 +37,8 @@ import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.*
 import it.toro.app.feature.projects.WorkMark
+import it.toro.app.feature.runs.RunCard
+import it.toro.app.feature.runs.rememberRunsTime
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -55,6 +57,7 @@ fun TodayScreen(
     /** Jobs that wait for him to sign in to a site */
     logins: List<LoginRequest> = emptyList(),
     onOpenLogin: (String) -> Unit = {},
+    onOpenRun: (String) -> Unit = {},
     bottomInset: Dp = 0.dp,
 ) {
     val listState = rememberLazyListState()
@@ -72,6 +75,7 @@ fun TodayScreen(
 
     // Partition single decisions vs multi-item groups while preserving urgent-first order
     val decisions = state.openDecisions
+    val runs = state.jobs.runs
     val (singleDecisions, groupedDecisions) = remember(decisions) {
         val byGroup = decisions.filter { it.groupId != null }.groupBy { it.groupId!! }
         val multiGroupIds = byGroup.filterValues { it.size > 1 }.keys
@@ -105,7 +109,7 @@ fun TodayScreen(
                         dateLine = dateLine,
                         connectionState = connectionState,
                         offline = state.isOffline,
-                        activeJobsCount = state.jobs.active.size,
+                        activeJobsCount = state.jobs.activeCount,
                         quietNow = state.alerts.quietNow,
                         onRetry = model::refresh,
                         onOpenJobs = {
@@ -148,6 +152,19 @@ fun TodayScreen(
                                 haptics.tap()
                                 onOpenLogin(login.runId)
                             },
+                            modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+
+                if (runs.asking.isNotEmpty()) {
+                    item(key = "runsHeader") {
+                        ToroSectionHeader(title = "Il browser aspetta te", count = runs.asking.size, modifier = Modifier.animateItem())
+                    }
+                    items(runs.asking, key = { "run-${it.id}" }, contentType = { "run" }) { run ->
+                        val now by rememberRunsTime(runs)
+                        RunCard(
+                            run, now, onOpen = { haptics.tap(); onOpenRun(run.id) },
                             modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
                         )
                     }
@@ -322,7 +339,7 @@ fun TodayScreen(
                 }
 
                 // Calm All-Clear Hero when both Decisions & Alerts are empty
-                if (state.hasLoaded && decisions.isEmpty() && state.alerts.waiting.isEmpty() && logins.isEmpty()) {
+                if (state.hasLoaded && decisions.isEmpty() && state.alerts.waiting.isEmpty() && logins.isEmpty() && runs.asking.isEmpty()) {
                     item(key = "allClear") {
                         AllClearCard(
                             modifier = Modifier.animateItem(),
@@ -404,6 +421,10 @@ fun TodayScreen(
             onDismiss = { model.setShowJobs(false) },
             onRefresh = model::refresh,
             onCancelJob = model::cancelJob,
+            onOpenRun = { id ->
+                model.setShowJobs(false)
+                onOpenRun(id)
+            },
             onOpenSession = { sid ->
                 model.setShowJobs(false)
                 onOpenSession(sid)

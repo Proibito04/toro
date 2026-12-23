@@ -296,17 +296,19 @@ data class PhoneNotification(
 ) {
     companion object {
         fun read(o: JSONObject): PhoneNotification {
-            // The lock screen shows this one: which site and account it is about stays inside Toro
-            val login = o.str("kind") == "login"
+            // The lock screen shows these: which site, account or job they are about stays inside Toro
+            val privateText = when (o.str("kind")) {
+                "login" -> "Accesso richiesto" to "Un lavoro aspetta che tu acceda. Apri Toro per continuare."
+                "run" -> "Attività nel browser" to "Toro ha bisogno di te. Apri l'app per continuare."
+                else -> null
+            }
             return PhoneNotification(
                 key = o.str("key"),
                 kind = o.str("kind"),
                 id = o.str("id"),
                 ring = o.optBoolean("ring", false),
-                title = if (login) "Accesso richiesto"
-                else o.str("title").ifEmpty { decisionLabel(o.str("actionType"), o.optStr("phase")) },
-                body = if (login) "Un lavoro aspetta che tu acceda. Apri Toro per continuare."
-                else o.str("body").ifEmpty {
+                title = privateText?.first ?: o.str("title").ifEmpty { decisionLabel(o.str("actionType"), o.optStr("phase")) },
+                body = privateText?.second ?: o.str("body").ifEmpty {
                     when (o.str("kind")) {
                         "alert" -> "Messaggio urgente in attesa di risposta"
                         "reminder" -> "Promemoria in scadenza"
@@ -424,12 +426,20 @@ data class JobsSnapshot(
     val active: List<TrackedJobItem> = emptyList(),
     val recent: List<TrackedJobItem> = emptyList(),
     val pendingTriageWindows: List<TriageWindowItem> = emptyList(),
+    val runs: RunsSnapshot = RunsSnapshot(),
 ) {
+    /** A run in the browser is also a job while the worker has it. Its card there says more. */
+    private val browserIds = (runs.inBrowser + runs.browserHistory).mapTo(mutableSetOf()) { it.id }
+    val otherActive = active.filterNot { it.id in browserIds }
+    val otherRecent = recent.filterNot { it.id in browserIds }
+    val activeCount: Int get() = otherActive.size + runs.inBrowser.size
+
     companion object {
         fun read(o: JSONObject) = JobsSnapshot(
             active = o.optJSONArray("active")?.rows()?.map(TrackedJobItem::read).orEmpty(),
             recent = o.optJSONArray("recent")?.rows()?.map(TrackedJobItem::read).orEmpty(),
             pendingTriageWindows = o.optJSONArray("pendingTriageWindows")?.rows()?.map(TriageWindowItem::read).orEmpty(),
+            runs = RunsSnapshot.read(o.optJSONObject("runs")),
         )
     }
 }
