@@ -13,6 +13,7 @@
     "mcp": "tsx src/mcp-stdio.ts",
     "mcp:dist": "node dist/mcp-stdio.js",
     "cli": "tsx src/cli.ts",
+    "automations:import": "node --import tsx src/automations/import-cli.ts",
     "automations:preflight": "node --import tsx src/automations/browser/preflight.ts",
     "calendar:migrate": "node --import tsx src/migrate-calendar.ts",
     "test": "vitest run",

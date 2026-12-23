@@ -1,10 +1,12 @@
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { expect, test, vi } from "vitest";
 import { createDatabase } from "../src/db/client.js";
 import { AutomationStore } from "../src/automations/store.js";
@@ -74,3 +76,23 @@ test.each(["before_enqueue", "before_ack", "claimed", "effect_committed"])(
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 20_000
 );
+
+test("two actual stdio MCP clients open persisted state without starting the queue", async () => {
+  const root = mkdtempSync(join(tmpdir(), "toro-stdio-"));
+  const clients = [1, 2].map(n => new Client({ name: "smoke-" + n, version: "1" }));
+  try {
+    await Promise.all(clients.map(client => client.connect(new StdioClientTransport({
+      command: process.execPath, args: ["--import", loader, resolve("src/mcp-stdio.ts")],
+      cwd: root, env: isolatedEnv(root), stderr: "pipe",
+    }))));
+    for (const client of clients) {
+      const tools = await client.listTools();
+      expect(tools.tools.some(tool => tool.name.includes("automation"))).toBe(true);
+    }
+    expect(existsSync(join(root, "toro.db"))).toBe(true);
+    expect(existsSync(join(root, "automation-queue.db"))).toBe(false);
+  } finally {
+    await Promise.allSettled(clients.map(client => client.close()));
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);

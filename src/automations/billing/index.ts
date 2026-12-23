@@ -27,6 +27,10 @@ const billSchema: z.ZodType<BillParameters> = z.object({
   shareBps: z.number().int().min(1).max(10_000),
 }).strict();
 
+export const billDefinition: Omit<Handler, "execute"> = {
+  name: "bill", version: 1, schema: billSchema, triggers: ["email", "manual"],
+};
+
 const review = (result: string): Outcome => ({ status: "review", result });
 
 /** Throws when the run was cancelled, timed out or lost its lease. Needed after every await. */
@@ -100,10 +104,7 @@ export function createBillHandler(deps: BillDependencies): Handler {
   }
 
   return {
-    name: "bill",
-    version: 1,
-    schema: billSchema,
-    triggers: ["email", "manual"],
+    ...billDefinition,
     async execute(ctx) {
       try {
         return await execute(ctx);
