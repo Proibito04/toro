@@ -20,6 +20,7 @@ async function setup() {
     deleteMessage: async () => undefined,
   } as unknown as AlertsBoardPort;
   const board = new AlertsBoardController({
+    database: t.database,
     attentionService: t.attention, conversationService: t.conversations, approvalService: t.approvals,
     reminderService: new MemoryService(t.database).reminders, logger: t.logger, port,
     chatgptRequests: new ChatgptRequestService(t.database, t.approvals, t.conversations, t.emails, t.attention),

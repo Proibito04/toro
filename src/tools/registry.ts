@@ -7,7 +7,8 @@ import { whatsAppAttachmentSummary, withoutMediaKeys } from "../services/whatsap
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexExecutionResult, CodexSandboxMode, CodexService } from "../services/codex.service.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
-import type { EmailService } from "../services/email.service.js";
+import { proposeChatEmailReply } from "../services/alert-reply.js";
+import type { EmailService, SendEmailInput } from "../services/email.service.js";
 import type { ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { EmailListenerService } from "../services/email-listener.service.js";
 import { emailToolAttachmentsSchema } from "../services/email-attachments.js";
@@ -2006,12 +2007,14 @@ export class ToolRegistry {
           cc: z.string().optional(),
           subject: z.string().min(1),
           text: z.string().min(1).describe("Plain-text email body (humanized into Edoardo's style before preview)"),
-          in_reply_to: z.string().optional(),
+          in_reply_to: z.string().optional().describe(
+            "messageId of the email this answers. Always set it for a reply, also when rewriting one: the new draft replaces the previous one"
+          ),
           attachments: emailToolAttachmentsSchema,
           humanize: z
             .boolean()
             .optional()
-            .describe("Rewrite in Edoardo's personal email style before queueing approval (default true)"),
+            .describe("Rewrite in Edoardo's personal email style before queueing approval (default true). false only for words he dictated"),
           tone_hint: z.string().optional().describe("Optional tone tweak (e.g. 'formale', 'informale')"),
         },
         execute: async (args, ctx) => {
@@ -2026,35 +2029,38 @@ export class ToolRegistry {
                 })
               : null;
           const finalText = humanized ? humanized.text : args.text;
-          const action = emailService.proposeSendEmail(
-            {
-              accountSlug: args.account_slug,
-              to: args.to,
-              cc: args.cc,
-              subject: args.subject,
-              text: finalText,
-              inReplyTo: args.in_reply_to,
-              attachments: args.attachments?.map((file) => {
-                if (typeof file === "string") return file;
-                const contentType = file.content_type;
-                return "path" in file
-                  ? { path: file.path, filename: file.filename, contentType }
-                  : { filename: file.filename, contentBase64: file.content_base64, contentType };
-              }),
-              ...(humanized
-                ? {
-                    originalText: args.text,
-                    humanized: humanized.changed,
-                    register: humanized.register,
-                  }
-                : {}),
-            },
-            ctx.source
-          );
+          const input: SendEmailInput = {
+            accountSlug: args.account_slug,
+            to: args.to,
+            cc: args.cc,
+            subject: args.subject,
+            text: finalText,
+            inReplyTo: args.in_reply_to,
+            attachments: args.attachments?.map((file) => {
+              if (typeof file === "string") return file;
+              const contentType = file.content_type;
+              return "path" in file
+                ? { path: file.path, filename: file.filename, contentType }
+                : { filename: file.filename, contentBase64: file.content_base64, contentType };
+            }),
+            ...(humanized
+              ? {
+                  originalText: args.text,
+                  humanized: humanized.changed,
+                  register: humanized.register,
+                }
+              : {}),
+          };
+          // Words he dictated, and what other clients propose, are never replaced
+          const { action, replaced } = ctx.source === "brain" && args.in_reply_to?.trim() && args.humanize !== false
+            ? proposeChatEmailReply({ approvalService, conversationService, emailService }, input, ctx.createdPendingActions)
+            : { action: emailService.proposeSendEmail(input, ctx.source), replaced: [] };
+          ctx.createdPendingActions = ctx.createdPendingActions.filter((row) => !replaced.includes(row.id));
           ctx.createdPendingActions.push(action);
           return {
             status: "pending_confirmation",
             actionId: action.id,
+            ...(replaced.length > 0 ? { replacedActionIds: replaced } : {}),
             preview: action.previewText,
             ...(humanized ? { humanized: humanized.changed, register: humanized.register } : {}),
             ...(humanized?.changed ? { originalText: args.text } : {}),

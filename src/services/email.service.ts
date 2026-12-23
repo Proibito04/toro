@@ -63,6 +63,10 @@ export interface SendEmailInput<Attachment = EmailAttachmentInput> {
   originalText?: string;
   humanized?: boolean;
   register?: string;
+  /** The text as Toro wrote it: a newer draft may replace this one until Edoardo changes it */
+  autoDraft?: string;
+  /** messages.id of the answered email, when its sender has a conversation */
+  sourceMessageId?: string;
 }
 
 type PendingAttachment = Omit<EmailAttachment, "content"> & { sizeBytes: number };
@@ -1282,6 +1286,15 @@ export class EmailService {
     }));
   }
 
+  /** The email a reply answers. The model may pass its Message-ID, with or without <>, or Toro's own ID. */
+  findAnswered(accountSlug: string, ref: string): { messageId: string | null; fromAddr: string } | null {
+    const row = this.database.sqlite.prepare(`
+      SELECT e.message_id AS messageId, e.from_addr AS fromAddr FROM email_cache e JOIN email_accounts a ON a.id = e.account_id
+      WHERE a.slug = ? AND (e.message_id IN (@ref, '<' || @ref || '>') OR e.id = @ref) LIMIT 1
+    `).get(accountSlug, { ref: ref.trim() }) as { messageId: string | null; fromAddr: string } | undefined;
+    return row ?? null;
+  }
+
   /** The References of a reply: what the answered email listed, plus the email itself. */
   private withThread<T extends SendEmailInput<unknown>>(input: T): T {
     const answered = input.inReplyTo?.trim();
@@ -1294,7 +1307,8 @@ export class EmailService {
 
   proposeSendEmail(
     input: SendEmailInput,
-    requestedBy: "brain" | "api" | "mcp" | "triage" = "brain"
+    requestedBy: "brain" | "api" | "mcp" | "triage" = "brain",
+    sourceConversationId?: string
   ): PendingActionRow {
     const acct = this.getAccountBySlug(input.accountSlug);
     if (!acct) throw new Error(`Email account not found: ${input.accountSlug}`);
@@ -1309,6 +1323,7 @@ export class EmailService {
         payload: { ...input, attachments: attachments.length ? attachments : undefined },
         previewText: emailPreview(acct, input, attachments),
         requestedBy,
+        sourceConversationId,
         ttlMinutes: EMAIL_DRAFT_TTL_MINUTES,
       });
       if (files.length) {

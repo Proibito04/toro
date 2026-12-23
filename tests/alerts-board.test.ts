@@ -158,6 +158,7 @@ function createHarness(
   };
 
   const board = new AlertsBoardController({
+    database,
     attentionService: attention,
     conversationService: convSvc,
     reminderService: memSvc.reminders,

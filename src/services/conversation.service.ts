@@ -262,6 +262,12 @@ export class ConversationService {
     return this.database.db.select().from(conversations).where(eq(conversations.id, id)).get() ?? null;
   }
 
+  /** A stored message by the ID it has in its own chat or mailbox. */
+  findMessage(conversationId: string, externalMsgId: string): MessageRow | null {
+    return this.database.db.select().from(messages)
+      .where(and(eq(messages.conversationId, conversationId), eq(messages.externalMsgId, externalMsgId))).get() ?? null;
+  }
+
   getConversationByExternalId(source: ConversationSource, externalId: string): ConversationRow | null {
     return (
       this.database.db

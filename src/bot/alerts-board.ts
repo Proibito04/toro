@@ -1,5 +1,7 @@
 import { InlineKeyboard, type Context } from "grammy";
-import { actionVersion, type ApprovalService } from "../services/approval.service.js";
+import type { ToroDatabase } from "../db/client.js";
+import { proposeAlertReply } from "../services/alert-reply.js";
+import { actionVersion, isUntouchedDraft, type ApprovalService } from "../services/approval.service.js";
 import type {
   AttentionBoardEntry,
   AttentionChangeEvent,
@@ -51,12 +53,24 @@ export interface AlertsBoardPort {
   askText(chatId: number | string, threadId: number | undefined, prompt: string, placeholder: string): Promise<number | null>;
 }
 
+interface ReplyPreview {
+  mode: "reply";
+  itemId: string;
+  sourceMessageId: string | null;
+  draftText: string;
+  draftSource: "ai" | "manual";
+  aiOriginalDraft?: string;
+  /** The stored draft this preview shows: once that is replaced, changed or settled, the preview goes */
+  actionId?: string;
+  error?: string;
+}
+
 type BoardState =
   | { type: "board"; mode: "list" | "snoozed" | "muted" }
   | { type: "board"; mode: "item" | "drafting"; itemId: string }
-  | { type: "board"; mode: "reply"; itemId: string; sourceMessageId: string | null; draftText: string; draftSource: "ai" | "manual"; aiOriginalDraft?: string; error?: string }
+  | ({ type: "board" } & ReplyPreview)
   | { type: "ping"; mode: "compact" | "item" | "drafting"; itemId: string }
-  | { type: "ping"; mode: "reply"; itemId: string; sourceMessageId: string | null; draftText: string; draftSource: "ai" | "manual"; aiOriginalDraft?: string; error?: string };
+  | ({ type: "ping" } & ReplyPreview);
 
 interface PendingReplyInput {
   itemId: string;
@@ -83,9 +97,12 @@ export class AlertsBoardController {
   private syncDueAt = 0;
   private tickTimer: NodeJS.Timeout | null = null;
   private unsubAttention: (() => void) | null = null;
+  private unsubApprovals: (() => void) | null = null;
+  private previewTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly deps: {
+      database: ToroDatabase;
       attentionService: AttentionService;
       conversationService: ConversationService;
       reminderService: ReminderService;
@@ -108,6 +125,8 @@ export class AlertsBoardController {
     this.unsubAttention = this.deps.attentionService.onChange((event) => {
       void this.handleAttentionChange(event);
     });
+    this.unsubApprovals?.();
+    this.unsubApprovals = this.deps.approvalService.onChange(() => this.schedulePreviewCheck());
     // Refresh waiting ages & sections cleanly every 10 minutes
     this.tickTimer = setInterval(() => this.scheduleSync(0), 10 * 60_000);
     this.tickTimer.unref?.();
@@ -117,6 +136,12 @@ export class AlertsBoardController {
   stop(): void {
     this.unsubAttention?.();
     this.unsubAttention = null;
+    this.unsubApprovals?.();
+    this.unsubApprovals = null;
+    if (this.previewTimer) {
+      clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
@@ -179,6 +204,31 @@ export class AlertsBoardController {
       }
     }
     this.scheduleSync(600);
+  }
+
+  private schedulePreviewCheck(): void {
+    if (this.previewTimer) return;
+    this.previewTimer = setTimeout(() => {
+      this.previewTimer = null;
+      void this.retireObsoletePreviews().catch((err) => this.deps.logger.debug({ err }, "Skipping reply preview check"));
+    }, 300);
+    this.previewTimer.unref?.();
+  }
+
+  private isObsolete(state: BoardState): boolean {
+    if (state.mode !== "reply" || !state.actionId) return false;
+    const row = this.deps.approvalService.getAction(state.actionId);
+    return row?.status !== "pending" || replyTextOf(row) !== state.draftText;
+  }
+
+  /** Previews of a draft that was replaced, changed or settled elsewhere go back to their alert. */
+  private async retireObsoletePreviews(): Promise<void> {
+    for (const [key, state] of [...this.states]) {
+      // Checked again right before each edit: he may have tapped something meanwhile
+      if (this.states.get(key) !== state || state.mode !== "reply" || !this.isObsolete(state)) continue;
+      const at = key.lastIndexOf(":");
+      await this.redraw(key.slice(0, at), Number(key.slice(at + 1)), { type: state.type, mode: "item", itemId: state.itemId });
+    }
   }
 
   scheduleSync(delayMs = 800): void {
@@ -381,11 +431,27 @@ export class AlertsBoardController {
   }
 
   /** The reply Toro already prepared for this alert (Android, or the email listener, asked for it). */
-  private readyDraft(entry: AttentionBoardEntry): { messageId: string; text: string } | null {
+  private readyDraft(entry: AttentionBoardEntry): { messageId: string; text: string; actionId: string } | null {
     const messageId = entry.item.messageId ?? entry.messages.at(-1)?.id;
     const row = this.deps.approvalService.openAlertDraft(messageId);
     const text = row && replyTextOf(row);
-    return messageId && text ? { messageId, text } : null;
+    return messageId && row && text ? { messageId, text, actionId: row.id } : null;
+  }
+
+  /**
+   * A new AI reply. For an email it is stored as the one draft of the alert, in place of the previous one,
+   * so the app and the other cards follow. A stored draft he changed stays as it is until he sends this one.
+   */
+  private async writeDraft(entry: AttentionBoardEntry) {
+    const { attentionService, approvalService } = this.deps;
+    const messageId = entry.item.messageId ?? entry.messages.at(-1)?.id ?? null;
+    const stored = approvalService.openAlertDraft(messageId);
+    if (entry.conversation.source !== "email" || (stored && !isUntouchedDraft(stored))) {
+      const drafted = await attentionService.draftReply(entry.item.id);
+      return drafted && { reply: drafted.reply, targetMessageId: drafted.targetMessageId, actionId: undefined };
+    }
+    const { actionId } = await proposeAlertReply(this.deps, entry.item.id, { replace: stored?.id });
+    return { reply: replyTextOf(approvalService.getAction(actionId)!), targetMessageId: messageId, actionId };
   }
 
   /** Emails can ask for the answer elsewhere (Reply-To): show where it really goes. */
@@ -642,14 +708,14 @@ export class AlertsBoardController {
           await toast();
           await this.redraw(chatId, messageId, {
             type: isPing ? "ping" : "board", mode: "reply", itemId: id, sourceMessageId: ready.messageId,
-            draftText: ready.text, draftSource: "ai", aiOriginalDraft: ready.text,
+            draftText: ready.text, draftSource: "ai", aiOriginalDraft: ready.text, actionId: ready.actionId,
           });
           return true;
         }
         await toast("✍️ Drafting reply…");
         await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "drafting", itemId: id });
         try {
-          const drafted = await this.deps.attentionService.draftReply(id);
+          const drafted = await this.writeDraft(entry);
           if (!drafted || !drafted.reply) {
             await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
             return true;
@@ -662,6 +728,7 @@ export class AlertsBoardController {
             draftText: drafted.reply,
             draftSource: "ai",
             aiOriginalDraft: drafted.reply,
+            actionId: drafted.actionId,
           });
         } catch (err) {
           this.deps.logger.warn({ err, itemId: id }, "Failed to draft reply for alert");
@@ -747,6 +814,11 @@ export class AlertsBoardController {
           else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
           return true;
         }
+        if (this.isObsolete(current)) {
+          await toast("Draft changed, review the latest one.");
+          await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+          return true;
+        }
         const sourceMessageId = entry.item.messageId ?? entry.messages.at(-1)?.id;
         const targetMsg = sourceMessageId && this.deps.conversationService.getMessage(sourceMessageId);
         if (!targetMsg || targetMsg.id !== current.sourceMessageId || entry.item.status !== "open") {
@@ -763,6 +835,8 @@ export class AlertsBoardController {
           return true;
         }
 
+        // From here this message settles the draft itself
+        this.setState(chatId, messageId, { ...current, actionId: undefined });
         const action = this.deps.approvalService.prepareAlertReply(targetMsg.id, {
           ...reply,
           sourceConversationId: entry.conversation.id,
@@ -781,6 +855,7 @@ export class AlertsBoardController {
         if (res.status !== "executed") {
           await this.redraw(chatId, messageId, {
             ...current,
+            actionId: undefined,
             error: "Could not confirm delivery. Check the conversation.",
           });
           return true;

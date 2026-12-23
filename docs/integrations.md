@@ -172,7 +172,7 @@ The Email screen of the Android app lists the inboxes of your accounts by day. *
 - **Opening marks as read.** Toro updates its own copy at once, then sets the `\Seen` flag in the mailbox, so your other mail apps agree. If the mail server does not answer, Toro tries again at the next sync, as long as it was not restarted meanwhile. The envelope button in the reader puts an email back to unread. Reading over MCP, Telegram or `/api/email` never changes the flag.
 - **Clean text.** The reader drops tracking pictures and padding, shortens long links to the site they really open and folds the earlier messages of the thread away. It shows what Toro knows about the sender and up to three earlier emails with them.
 - **Bozza AI.** Toro drafts a reply in your style from the email, up to five earlier ones with that person and the sender's context, which it also brings up to date. It works on every account, with or without listening. You can also write the reply yourself. **Nothing is sent until you confirm the draft.**
-- **One draft per email.** The reader, the alert, Telegram and ChatGPT all open the same one. It is withdrawn when you answer from another mail app. Where Toro does not listen, it checks only the Sent folder, and only while a draft waits.
+- **One draft per email.** The reader, the alert, Telegram and ChatGPT all open the same one. When Toro writes a newer reply to the same sender from the same account, in the background, from a button or in the bot chat, the previous one disappears everywhere. Drafts you wrote or changed stay, and if the new one fails the old one stays too. It is withdrawn when you answer from another mail app. Where Toro does not listen, it checks only the Sent folder, and only while a draft waits.
 
 ### Ask ChatGPT
 

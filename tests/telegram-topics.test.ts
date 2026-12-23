@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Bot } from "grammy";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import type { PendingActionRow } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
 import { ConversationService } from "../src/services/conversation.service.js";
@@ -570,6 +571,73 @@ describe("TelegramBotService subtopics integration", () => {
     const deleted = () => s.calls.filter((c) => c.method === "deleteMessage").map((c) => Number(c.payload.message_id));
     await vi.waitFor(() => expect(deleted()).toContain(staleCard), { timeout: 3000 });
     expect(deleted()).not.toContain(keptCard);
+    await s.botService.stop();
+  });
+
+  it("takes a replaced email draft off its card, also when the card is shared or still being sent", async () => {
+    const s = setupBot();
+    await s.botService.start();
+    await flushAsync();
+    const reply = (text: string) => s.approvalService.createPendingAction({
+      actionType: "send_email", previewText: text,
+      payload: { accountSlug: "home", to: "ada@friends.test", inReplyTo: "<1@mail.test>", text, autoDraft: text },
+    });
+    const bot = s.botService as unknown as {
+      sendPendingActionPrompt(chatId: number, action: PendingActionRow): Promise<void>;
+      sendGroupedPendingActionsPrompt(chatId: number, groupId: string, actions: PendingActionRow[]): Promise<void>;
+    };
+    const cardOf = (id: string) =>
+      s.database.sqlite.prepare("SELECT message_id FROM action_cards WHERE action_id = ?").pluck().get(id) as number;
+    const press = (data: string, message_id: number) => s.bot.handleUpdate({
+      update_id: message_id,
+      callback_query: {
+        id: `cb_${message_id}`, chat_instance: "test", data, from: { id: 42, is_bot: false, first_name: "Test" },
+        message: { message_id, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Card" },
+      },
+    });
+    const sent = vi.fn(async () => ({ ok: true }));
+    const saved = vi.fn(async () => ({ ok: true }));
+    s.approvalService.registerHandler("send_email", sent);
+    s.approvalService.registerHandler("save_memory", saved);
+
+    const old = reply("Old draft");
+    const note = s.approvalService.createPendingAction({
+      actionType: "save_memory", payload: { title: "Fence" }, previewText: "Fence is blue",
+    });
+    const groupId = s.approvalService.assignGroupToActions([old.id, note.id]);
+    await bot.sendGroupedPendingActionsPrompt(42, groupId, s.approvalService.listGroupActions(groupId));
+    const shared = cardOf(old.id);
+    const current = reply("New draft");
+    s.approvalService.supersedeEmailDrafts(current);
+    const edit = () => s.calls.filter((c) => c.method === "editMessageText" && c.payload.message_id === shared).at(-1);
+    await vi.waitFor(() => expect(edit()).toBeTruthy(), { timeout: 3000 });
+    expect(JSON.stringify(edit()!.payload)).toContain("Fence is blue");
+    expect(JSON.stringify(edit()!.payload)).not.toContain("Old draft");
+    const markup = JSON.stringify(edit()!.payload.reply_markup);
+    expect(markup).not.toContain(old.id);
+    await press(/grp_all:[^"]+/.exec(markup)![0], shared);
+    expect(saved).toHaveBeenCalledOnce();
+    expect(sent).not.toHaveBeenCalled();
+
+    // Replaced before Telegram had the card: nothing else changes afterwards, and it still goes
+    const newest = reply("Newest draft");
+    s.approvalService.supersedeEmailDrafts(newest);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await bot.sendPendingActionPrompt(42, current);
+    const late = cardOf(current.id);
+    expect(late).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(
+      s.calls.some((c) => c.method === "deleteMessage" && c.payload.message_id === late)
+    ).toBe(true), { timeout: 3000 });
+
+    // Showing the original wording is not an edit: a newer draft still replaces it
+    const styled = s.approvalService.updatePendingAction(newest.id, {
+      ...JSON.parse(newest.payloadJson), originalText: "Raw wording",
+    }, newest.previewText)!;
+    await press(`rp_orig:${styled.id}`, 5000);
+    expect(JSON.parse(s.approvalService.getAction(styled.id)!.payloadJson).text).toBe("Raw wording");
+    s.approvalService.supersedeEmailDrafts(reply("Last draft"));
+    expect(s.approvalService.getAction(styled.id)?.status).toBe("rejected");
     await s.botService.stop();
   });
 

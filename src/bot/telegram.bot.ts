@@ -41,7 +41,7 @@ import {
 } from "../services/chat-context.service.js";
 import type { ImportanceRulesStore } from "../services/importance-rules.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
-import { outgoingChannel, outgoingPreview, recordDraftEdit, restyleDraft } from "../services/outgoing-draft.js";
+import { outgoingChannel, outgoingPreview, recordDraftEdit, restyleDraft, stillGenerated } from "../services/outgoing-draft.js";
 import {
   parseOrigin,
   replyTextOf,
@@ -523,6 +523,7 @@ export class TelegramBotService {
     const boardKey = (chatId: number | string) => `telegram_alerts_board:${chatId}`;
     const digestKey = (chatId: number | string) => `telegram_alerts_digest:${chatId}`;
     return new AlertsBoardController({
+      database: this.deps.database,
       attentionService,
       conversationService: this.deps.conversationService,
       reminderService: this.deps.memoryService.reminders,
@@ -1318,6 +1319,8 @@ export class TelegramBotService {
       for (const messageId of messageIds) {
         this.deps.approvalService.trackCard({ chatId: String(chatId), messageId, mode }, actionIds);
       }
+      // A draft can be replaced while its card is on the way to Telegram
+      if (actionIds.some((id) => this.deps.approvalService.getAction(id)?.status !== "pending")) this.scheduleCardRetire();
     } catch (err) {
       this.deps.logger.warn({ err }, "Could not track an approval card");
     }
@@ -1341,8 +1344,10 @@ export class TelegramBotService {
     const bot = this.bot;
     if (!bot) return;
     let cards: ActionCard[];
+    let trimmed: ReturnType<ApprovalService["takeTrimmedCards"]>;
     try {
       cards = this.deps.approvalService.takeSettledCards();
+      trimmed = this.deps.approvalService.takeTrimmedCards();
     } catch (err) {
       this.deps.logger.warn({ err }, "Could not read settled approval cards");
       return;
@@ -1354,6 +1359,17 @@ export class TelegramBotService {
       }
       await bot.api
         .editMessageReplyMarkup(card.chatId, card.messageId, { reply_markup: { inline_keyboard: [] } })
+        .catch(() => undefined);
+    }
+    for (const { chatId, messageId, pendingIds } of trimmed) {
+      const actions = pendingIds.flatMap((id) => this.deps.approvalService.getAction(id) ?? [])
+        .filter((row) => row.status === "pending");
+      const groupId = actions[0]?.groupId;
+      if (!groupId) continue; // settled meanwhile: the next round takes the card down
+      const { text, keyboard } = this.buildGroupedPrompt(groupId, actions);
+      if (await this.editRichMarkdown(chatId, messageId, text, keyboard)) continue;
+      await bot.api
+        .editMessageText(chatId, messageId, markdownToTelegramHtml(text), { parse_mode: "HTML", reply_markup: keyboard })
         .catch(() => undefined);
     }
   }
@@ -1959,21 +1975,34 @@ export class TelegramBotService {
     threadId?: number
   ) {
     if (!this.bot) return;
+    const { text, keyboard } = this.buildGroupedPrompt(groupId, actions);
+    const sentIds: number[] = [];
+    await this.sendMarkdown(chatId, text, keyboard, threadId, { sentIds });
+    this.trackCard(chatId, sentIds, actions.map((a) => a.id), "delete");
+  }
+
+  /** `actions`: what is still to decide. Approve All also covers the version of the rest of the group. */
+  private buildGroupedPrompt(groupId: string, actions: PendingActionRow[]): { text: string; keyboard: InlineKeyboard } {
     const lines = ["**⏳ Proposed next steps:**", ""];
     actions.forEach((a, idx) => {
       lines.push(`${idx + 1}. **${formatActionTypeLabel(a.actionType)}** — ${a.previewText}`);
     });
     lines.push("", "_(Tap a button below, or just reply naturally like 'yes do both' or 'only #1'.)_");
 
+    const group = this.groupOnCard(groupId).map((row) => actions.find((shown) => shown.id === row.id) ?? row);
     const kb = new InlineKeyboard();
-    kb.text("✅ Approve All", `grp_all:${groupId}:${groupVersion(actions)}`).text("❌ Dismiss All", `grp_no:${groupId}`);
+    kb.text("✅ Approve All", `grp_all:${groupId}:${groupVersion(group)}`).text("❌ Dismiss All", `grp_no:${groupId}`);
     for (let i = 0; i < actions.length; i++) {
       kb.row().text(`✅ ${this.formatActionButtonLabel(actions[i], i)}`, `act_ok:${approvalButton(actions[i])}`);
     }
 
-    const sentIds: number[] = [];
-    await this.sendMarkdown(chatId, lines.join("\n"), kb, threadId, { sentIds });
-    this.trackCard(chatId, sentIds, actions.map((a) => a.id), "delete");
+    return { text: lines.join("\n"), keyboard: kb };
+  }
+
+  /** In threaded mode reminders have their own cards and are not part of the grouped one. */
+  private groupOnCard(groupId: string): PendingActionRow[] {
+    const actions = this.deps.approvalService.listGroupActions(groupId);
+    return this.reminderBoard ? actions.filter((row) => row.actionType !== "create_reminder") : actions;
   }
 
   // ===================== CHAT <-> PROJECT LINKING =====================
@@ -3019,12 +3048,7 @@ export class TelegramBotService {
         }
 
         if (prefix === "grp_all" && arg1) {
-          const actions = this.deps.approvalService.listGroupActions(arg1);
-          // In threaded mode reminders have their own cards and were not part
-          // of the preview above the Approve All button.
-          const shown = arg2 && this.reminderBoard
-            ? actions.filter((row) => row.actionType !== "create_reminder")
-            : actions;
+          const shown = arg2 ? this.groupOnCard(arg1) : this.deps.approvalService.listGroupActions(arg1);
           if (arg2 && groupVersion(shown) !== arg2) {
             await ctx.answerCallbackQuery({ text: "Draft changed. Review it in /pending." });
             return;
@@ -3189,7 +3213,7 @@ export class TelegramBotService {
             const showingOrig = Boolean(payload.showingOriginal);
             if (showingOrig && typeof payload.styledText === "string" && payload.styledText.trim()) {
               nextText = payload.styledText;
-              nextPayload = { ...payload, text: nextText, showingOriginal: false };
+              nextPayload = { ...payload, text: nextText, showingOriginal: false, ...stillGenerated(payload, nextText) };
               await ctx.answerCallbackQuery({ text: "✨ Showing humanized draft" });
             } else {
               nextText = originalText;
@@ -3199,6 +3223,7 @@ export class TelegramBotService {
                 styledText: currentText,
                 originalText,
                 showingOriginal: true,
+                ...stillGenerated(payload, nextText),
               };
               await ctx.answerCallbackQuery({ text: "📄 Showing original draft" });
             }

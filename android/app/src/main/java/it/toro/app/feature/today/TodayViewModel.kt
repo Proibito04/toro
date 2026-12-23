@@ -214,7 +214,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
         val notice = when (raw.optString("dismissedReason")) {
             "answered_in_chat" -> "Hai già risposto in chat: bozza ritirata."
             "alert_dismissed" -> "Avviso chiuso: bozza ritirata."
-            "superseded" -> "È arrivato un nuovo messaggio: bozza sostituita."
+            "superseded" -> "Bozza sostituita da una più recente."
             else -> "Proposta già gestita altrove."
         }
         _state.value = _state.value.copy(activeDecision = null, notice = notice)

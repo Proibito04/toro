@@ -1,9 +1,13 @@
 import type { ToroDatabase } from "../db/client.js";
-import type { ConversationRow } from "../db/schema.js";
-import type { ApprovalService } from "./approval.service.js";
+import type { ConversationRow, PendingActionRow } from "../db/schema.js";
+import { safeJsonParse } from "../utils/ids.js";
+import { isUntouchedDraft, type ApprovalService } from "./approval.service.js";
 import type { AttentionService, ReplyDraft } from "./attention.service.js";
+import { emailOriginOfMessage } from "./chat-reply.js";
 import { proposeChatReply, replyTextOf } from "./codex-handoff.js";
 import type { ConversationService } from "./conversation.service.js";
+import { emailAddresses } from "./email-headers.js";
+import type { EmailService, SendEmailInput } from "./email.service.js";
 
 export interface AlertReplyDeps {
   database: ToroDatabase;
@@ -32,8 +36,18 @@ export function requireOpenAlert(deps: Pick<AlertReplyDeps, "attentionService">,
 export interface ReplyOptions {
   /** What Edoardo wrote; omitted = drafted by the AI */
   text?: string;
+  /** Nobody asked for it: it stands back when he already worked on a reply to this sender */
   automatic?: boolean;
+  /** "Redraft": the untouched draft (action ID) he wants another version of */
+  replace?: string;
 }
+
+/**
+ * Generations of email replies in the order they started, and the last one stored per sender and account:
+ * a slow one that started earlier must not take the place of a later one.
+ */
+let started = 0;
+const lastStored = new Map<string, number>();
 
 /** The one reply waiting for approval for an alert. Android, Telegram and the email listener share it. */
 export async function proposeAlertReply(
@@ -48,6 +62,32 @@ export async function proposeAlertReply(
     // A new message, dismissal, or a concurrent draft may arrive during the AI call.
     recheck: () => void requireOpenAlert(deps, item.id, item.messageId),
   }, options);
+}
+
+/**
+ * A reply Toro wrote in the bot chat. It joins the sender's conversation when Toro knows the sender, so
+ * it is the draft of the alert too and leaves when Edoardo answers himself, and it replaces the one Toro
+ * wrote before. `together`: proposals of the same request, which only another version of the same reply replaces.
+ */
+export function proposeChatEmailReply(
+  deps: Pick<AlertReplyDeps, "approvalService" | "conversationService"> & { emailService: EmailService },
+  input: SendEmailInput,
+  together: PendingActionRow[]
+): { action: PendingActionRow; replaced: string[] } {
+  const { approvalService, conversationService, emailService } = deps;
+  const answered = emailService.findAnswered(input.accountSlug, input.inReplyTo!);
+  const inReplyTo = answered?.messageId ?? input.inReplyTo;
+  const sender = answered && emailAddresses(answered.fromAddr)[0];
+  const conversation = sender && !conversationService.isExcluded("email", sender)
+    ? conversationService.getConversationByExternalId("email", sender) : null;
+  const message = conversation && inReplyTo ? conversationService.findMessage(conversation.id, inReplyTo) : null;
+  const action = emailService.proposeSendEmail(
+    { ...input, inReplyTo, autoDraft: input.text, sourceMessageId: message?.id }, "brain", conversation?.id
+  );
+  const others = together.filter((row) => safeJsonParse<SendEmailInput | null>(row.payloadJson, null)?.inReplyTo !== inReplyTo);
+  const replaced = approvalService.supersedeEmailDrafts(action, others.map((row) => row.id)).map((row) => row.id);
+  if (message && !approvalService.openAlertDraft(message.id)) approvalService.linkAlertDraft(message.id, action.id);
+  return { action, replaced };
 }
 
 /**
@@ -68,9 +108,14 @@ export async function proposeReply(
 ): Promise<{ actionId: string }> {
   const { text } = options;
   const { conversation, messageId } = target;
+  const account = conversation.source === "email"
+    ? emailOriginOfMessage(deps.conversationService.getMessage(messageId))?.accountSlug : undefined;
+  const sender = `${conversation.id}:${account}`;
+  const order = ++started;
   const existing = () => {
     const row = deps.approvalService.getAlertDraft(messageId);
     if (!row || row.status === "expired" || row.status === "rejected") return;
+    if (row.status === "pending" && row.id === options.replace && isUntouchedDraft(row)) return;
     if (row.status === "executed" && target.again) return;
     if (row.status !== "pending") throw new AlertReplyError(409, "Risposta già gestita. Verifica lo stato dell'invio.");
     if (text && replyTextOf(row) !== text) {
@@ -78,9 +123,15 @@ export async function proposeReply(
     }
     return { actionId: row.id };
   };
+  const requireNoOwnDraft = () => {
+    if (options.automatic && account && deps.approvalService.hasOwnEmailDraft(conversation.id, account)) {
+      throw new AlertReplyError(409, "Hai già una tua bozza per questo mittente.");
+    }
+  };
   deps.approvalService.expireStaleActions();
   const previous = existing();
   if (previous) return previous;
+  requireNoOwnDraft();
   const draft = text ? null : await target.write();
   const reply = text ?? draft?.reply;
   if (!reply) throw new AlertReplyError(409, "Nessuna bozza disponibile.");
@@ -88,13 +139,17 @@ export async function proposeReply(
     target.recheck?.();
     const concurrent = existing();
     if (concurrent) return concurrent;
+    requireNoOwnDraft();
+    if (draft && account && (lastStored.get(sender) ?? 0) > order) {
+      throw new AlertReplyError(409, "Nel frattempo è arrivata una bozza più recente per questo mittente.");
+    }
     const message = deps.conversationService.getMessage(messageId);
     if (!message) throw new AlertReplyError(410, "Il messaggio originale non è più disponibile.");
     const projects = deps.conversationService.getLinkedProjectsForConversation(conversation.id);
     const action = proposeChatReply(deps, {
       text: reply,
       mobileAlert: true,
-      automatic: options.automatic,
+      generated: Boolean(draft),
       originalText: draft?.originalReply,
       humanized: draft?.humanized,
       register: draft?.register,
@@ -106,6 +161,10 @@ export async function proposeReply(
     });
     if (!action) throw new AlertReplyError(409, "La chat non accetta risposte.");
     deps.approvalService.linkAlertDraft(messageId, action.id);
+    if (draft && account) {
+      deps.approvalService.supersedeEmailDrafts(action);
+      lastStored.set(sender, order);
+    }
     return { actionId: action.id };
   }).immediate();
 }

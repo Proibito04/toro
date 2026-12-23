@@ -106,6 +106,14 @@ const DRAFT_TARGETS: Record<string, { actionType: PendingActionType; match: stri
     writtenAt: `COALESCE((SELECT sent_at FROM messages WHERE id = json_extract(payload_json, '$.sourceMessageId')), created_at)`,
   },
 };
+/** Toro wrote the text and Edoardo has not touched it. SQL and isUntouchedDraft must agree. */
+const UNTOUCHED = "json_extract(payload_json, '$.autoDraft') IS NOT NULL AND json_extract(payload_json, '$.autoDraft') = json_extract(payload_json, '$.text')";
+
+export function isUntouchedDraft(row: Pick<PendingActionRow, "payloadJson">): boolean {
+  const { autoDraft, text } = safeJsonParse<{ autoDraft?: unknown; text?: unknown }>(row.payloadJson, {});
+  return typeof autoDraft === "string" && autoDraft === text;
+}
+
 /** How long after approving a draft its own echo from the chat is still recognised. */
 const OWN_ECHO_MS = 10 * 60_000;
 
@@ -152,11 +160,10 @@ export class ApprovalService {
    * Every reply draft for that chat queued before then is stale: it leaves the queue as
    * rejected, with the reason in its result. A message Toro just sent for an approved
    * draft (`ownText` matches it) is not his own reply and dismisses nothing.
-   * `untouchedOnly` spares the drafts he (or ChatGPT for him) wrote or changed.
    */
   dismissChatDrafts(
     target: ChatDraftTarget,
-    input: { at: string; reason: DraftDismissReason; ownText?: string; untouchedOnly?: boolean }
+    input: { at: string; reason: DraftDismissReason; ownText?: string }
   ): PendingActionRow[] {
     const kind = DRAFT_TARGETS[target.source];
     if (!kind || !target.externalId) return [];
@@ -176,26 +183,50 @@ export class ApprovalService {
         SELECT id FROM pending_actions
         WHERE status = 'pending' AND action_type = ? AND ${kind.match}
           AND ${kind.writtenAt ?? "created_at"} <= ?
-          ${input.untouchedOnly ? "AND json_extract(payload_json, '$.autoDraft') = json_extract(payload_json, '$.text')" : ""}
       `).pluck().all(kind.actionType, target.externalId, input.at) as string[];
-      const ts = nowIso();
-      const stmt = this.database.sqlite.prepare(`
-        UPDATE pending_actions SET status = 'rejected', resolved_at = ?, result_json = ?
-        WHERE id = ? AND status = 'pending'
-      `);
-      const result = JSON.stringify({ dismissed: input.reason });
-      return ids.filter((id) => stmt.run(ts, result, id).changes === 1).map((id) => this.getAction(id)!);
+      return this.withdraw(ids, input.reason);
     }).immediate();
     if (dismissed.length > 0) this.emitChange();
     return dismissed;
   }
 
-  /** True while a reply to this chat waits for approval. */
-  hasChatDraft(target: ChatDraftTarget): boolean {
-    const kind = DRAFT_TARGETS[target.source];
-    return Boolean(kind && this.database.sqlite.prepare(`
-      SELECT 1 FROM pending_actions WHERE status = 'pending' AND expires_at > ? AND action_type = ? AND ${kind.match} LIMIT 1
-    `).get(nowIso(), kind.actionType, target.externalId));
+  private withdraw(ids: string[], reason: DraftDismissReason): PendingActionRow[] {
+    const ts = nowIso();
+    const stmt = this.database.sqlite.prepare(`
+      UPDATE pending_actions SET status = 'rejected', resolved_at = ?, result_json = ?
+      WHERE id = ? AND status = 'pending'
+    `);
+    const result = JSON.stringify({ dismissed: reason });
+    return ids.filter((id) => stmt.run(ts, result, id).changes === 1).map((id) => this.getAction(id)!);
+  }
+
+  /**
+   * Toro wrote a new email reply: the ones it wrote before for that sender (or that email) from the same
+   * account are obsolete. What Edoardo, or ChatGPT for him, wrote or changed stays, and so does `keep`.
+   * Call it once the new draft is stored, so a failed generation loses nothing.
+   */
+  supersedeEmailDrafts(current: PendingActionRow, keep: string[] = []): PendingActionRow[] {
+    if (current.actionType !== "send_email" || !isUntouchedDraft(current)) return [];
+    const superseded = this.database.sqlite.transaction(() => this.withdraw(this.database.sqlite.prepare(`
+      SELECT old.id FROM pending_actions old JOIN pending_actions new ON new.id = ?
+      WHERE old.id != new.id AND old.id NOT IN (SELECT value FROM json_each(?))
+        AND old.status = 'pending' AND old.action_type = 'send_email'
+        AND old.id IN (SELECT id FROM pending_actions WHERE ${UNTOUCHED})
+        AND json_extract(old.payload_json, '$.accountSlug') = json_extract(new.payload_json, '$.accountSlug')
+        AND (old.source_conversation_id = new.source_conversation_id
+          OR json_extract(old.payload_json, '$.inReplyTo') = json_extract(new.payload_json, '$.inReplyTo'))
+    `).pluck().all(current.id, JSON.stringify(keep)) as string[], "superseded")).immediate();
+    if (superseded.length > 0) this.emitChange();
+    return superseded;
+  }
+
+  /** True while an email reply to this sender that Edoardo wrote, asked ChatGPT for or changed waits for approval. */
+  hasOwnEmailDraft(conversationId: string, accountSlug: string): boolean {
+    return Boolean(this.database.sqlite.prepare(`
+      SELECT 1 FROM pending_actions
+      WHERE status = 'pending' AND expires_at > ? AND action_type = 'send_email' AND source_conversation_id = ?
+        AND json_extract(payload_json, '$.accountSlug') = ? AND NOT (${UNTOUCHED}) LIMIT 1
+    `).get(nowIso(), conversationId, accountSlug));
   }
 
   /** The reply to an email that waits for approval, whoever prepared it (Toro, ChatGPT or Edoardo). */
@@ -250,6 +281,30 @@ export class ApprovalService {
     }).immediate();
   }
 
+  /**
+   * Approval cards where only some proposals are still pending, with those that are. The settled ones
+   * are no longer tracked: the caller redraws the card without them.
+   */
+  takeTrimmedCards(): Array<ActionCard & { pendingIds: string[] }> {
+    return this.database.sqlite.transaction(() => {
+      const now = nowIso();
+      const rows = this.database.sqlite.prepare(`
+        SELECT c.chat_id AS chatId, c.message_id AS messageId, c.mode, json_group_array(a.id)
+          FILTER (WHERE a.status = 'pending' AND a.expires_at > @now) AS pending
+        FROM action_cards c JOIN pending_actions a ON a.id = c.action_id
+        WHERE c.mode = 'delete' GROUP BY c.chat_id, c.message_id
+        HAVING json_array_length(pending) BETWEEN 1 AND COUNT(*) - 1
+      `).all({ now }) as Array<ActionCard & { pending: string }>;
+      const drop = this.database.sqlite.prepare(`
+        DELETE FROM action_cards WHERE chat_id = ? AND message_id = ? AND action_id NOT IN (SELECT value FROM json_each(?))
+      `);
+      return rows.map(({ pending, ...card }) => {
+        drop.run(card.chatId, card.messageId, pending);
+        return { ...card, pendingIds: JSON.parse(pending) as string[] };
+      });
+    }).immediate();
+  }
+
   /** Subscribes to pending action changes (used to keep the live ⚙️ Jobs dashboard in sync). */
   onChange(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -300,7 +355,7 @@ export class ApprovalService {
       previewText: input.previewText,
       status: "pending",
       requestedBy: input.requestedBy ?? "brain",
-      expiresAt: new Date(Date.now() + ttlMs).toISOString(),
+      expiresAt: new Date(Date.parse(ts) + ttlMs).toISOString(),
       resolvedAt: null,
       resultJson: null,
       createdAt: ts,

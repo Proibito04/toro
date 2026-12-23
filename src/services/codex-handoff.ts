@@ -74,8 +74,8 @@ export function proposeChatReply(
     register?: string;
     projectId?: string | null;
     mobileAlert?: boolean;
-    /** Toro wrote it unasked: a newer message may replace it as long as Edoardo has not touched it */
-    automatic?: boolean;
+    /** Toro wrote it: a newer draft may replace it as long as Edoardo has not touched it */
+    generated?: boolean;
     replyLink?: Omit<CodexReplyLink, "messageId">;
   }
 ): PendingActionRow | null {
@@ -97,7 +97,7 @@ export function proposeChatReply(
     payload: {
       ...reply.payload,
       ...(input.mobileAlert ? { sourceMessageId: request?.id } : {}),
-      ...(input.automatic ? { autoDraft: text } : {}),
+      ...(input.generated ? { autoDraft: text } : {}),
     },
     requestedBy: "triage",
   });

@@ -28,6 +28,11 @@ export function outgoingPreview(action: PendingActionRow, payload: Record<string
   return `${lines[0]}\n"${text}"`;
 }
 
+/** Another version of a text Toro wrote is still Toro's: a newer draft may replace it too. */
+export function stillGenerated(payload: Record<string, unknown>, text: string) {
+  return typeof payload.autoDraft === "string" && payload.autoDraft === payload.text ? { autoDraft: text } : {};
+}
+
 export async function restyleDraft(
   deps: DraftServices, action: PendingActionRow, payload: Record<string, unknown>, variation = true
 ) {
@@ -52,7 +57,7 @@ export async function restyleDraft(
   });
   return {
     ...payload, text: result.text, originalText, styledText: result.text, humanized: result.changed,
-    register: result.register, showingOriginal: false,
+    register: result.register, showingOriginal: false, ...stillGenerated(payload, result.text),
   };
 }
 

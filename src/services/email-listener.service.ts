@@ -479,7 +479,7 @@ export class EmailListenerService {
 
     const origin = this.origin(items[index].mail, items[index].headers);
     if (itemId && result.needs_reply && origin?.canReply && this.config.EMAIL_AUTO_DRAFT) {
-      await this.draft(conversation, itemId, items);
+      await this.draft(conversation, itemId, origin.accountSlug, items);
     }
   }
 
@@ -495,13 +495,10 @@ export class EmailListenerService {
     });
   }
 
-  private async draft(conversation: ConversationRow, itemId: string, items: QueuedEmail[]): Promise<void> {
-    const target = { source: conversation.source, externalId: conversation.externalId };
-    this.approvalService.dismissChatDrafts(target, {
-      at: new Date(this.now()).toISOString(), reason: "superseded", untouchedOnly: true,
-    });
+  /** The new draft takes the place of the one written for an earlier email, which stays if this fails. */
+  private async draft(conversation: ConversationRow, itemId: string, accountSlug: string, items: QueuedEmail[]): Promise<void> {
     // One he already worked on: a second draft next to it would only confuse
-    if (this.approvalService.hasChatDraft(target)) return;
+    if (this.approvalService.hasOwnEmailDraft(conversation.id, accountSlug)) return;
     try {
       await proposeAlertReply({
         database: this.database, attentionService: this.attention,
