@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, lte } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
+import { approvalSql, automationBillApprovals } from "../db/automation-approvals.js";
 import { pendingActions, type PendingActionRow } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 
@@ -44,10 +45,22 @@ export interface CreatePendingActionInput {
   sourceConversationId?: string | null;
   payload: Record<string, unknown>;
   previewText: string;
-  requestedBy?: "triage" | "brain" | "api" | "mcp";
+  requestedBy?: "triage" | "brain" | "api" | "mcp" | "automation";
   ttlMinutes?: number;
   replyLink?: CodexReplyLink;
+  /** Makes it a bill: only approveBill() can send it, and nobody can edit it. */
+  bill?: BillLink;
 }
+
+export interface BillLink {
+  invoiceId: string;
+  runId: string;
+  automationId: string;
+  revision: number;
+}
+
+/** Why a bill cannot be sent now, or null. Runs inside the transaction that claims the approval. */
+export type BillGate = (id: string) => string | null;
 
 export interface CodexReplyLink {
   proposalId: string;
@@ -61,6 +74,8 @@ export interface ActionResolutionResult {
   executed: boolean;
   result?: unknown;
   error?: string;
+  /** A bill whose transport failed midway: it may have arrived, so check the chat before anything else. */
+  uncertain?: true;
 }
 
 export interface ReviewedAction {
@@ -75,6 +90,11 @@ export function actionVersion(row: PendingActionRow): string {
     row.id, row.groupId, row.actionType, row.sourceConversationId, row.projectId,
     row.payloadJson, row.previewText, row.expiresAt,
   ])).digest("base64url");
+}
+
+/** What a bill sends and to whom, whichever action carries it. */
+export function payloadHash(payloadJson: string): string {
+  return createHash("sha256").update(payloadJson).digest("base64url");
 }
 
 /** Why a reply draft left the queue without a decision on the draft itself. */
@@ -109,6 +129,9 @@ const DRAFT_TARGETS: Record<string, { actionType: PendingActionType; match: stri
 /** Toro wrote the text and Edoardo has not touched it. SQL and isUntouchedDraft must agree. */
 const UNTOUCHED = "json_extract(payload_json, '$.autoDraft') IS NOT NULL AND json_extract(payload_json, '$.autoDraft') = json_extract(payload_json, '$.text')";
 
+const NOT_A_BILL = "id NOT IN (SELECT action_id FROM automation_bill_approvals)";
+const BILL_ONLY_IN_TELEGRAM = "Only Edoardo can confirm a bill, with the button on its Telegram card.";
+
 export function isUntouchedDraft(row: Pick<PendingActionRow, "payloadJson">): boolean {
   const { autoDraft, text } = safeJsonParse<{ autoDraft?: unknown; text?: unknown }>(row.payloadJson, {});
   return typeof autoDraft === "string" && autoDraft === text;
@@ -118,8 +141,9 @@ export function isUntouchedDraft(row: Pick<PendingActionRow, "payloadJson">): bo
 const OWN_ECHO_MS = 10 * 60_000;
 
 export class ReviewConflict extends Error {
-  constructor(readonly statusCode: 404 | 409 | 410 = 409) {
-    super(statusCode === 404 ? "Proposta non trovata."
+  constructor(readonly statusCode: 403 | 404 | 409 | 410 = 409) {
+    super(statusCode === 403 ? "Questa bolletta si conferma solo dal bot Telegram."
+      : statusCode === 404 ? "Proposta non trovata."
       : statusCode === 410 ? "Proposta scaduta."
       : "La proposta è cambiata o è già stata gestita. Aggiorna prima di procedere.");
   }
@@ -128,8 +152,13 @@ export class ReviewConflict extends Error {
 export class ApprovalService {
   private readonly handlers = new Map<PendingActionType, ActionHandler>();
   private readonly listeners = new Set<() => void>();
+  /** Actions whose handler is running in this process. */
+  private readonly sending = new Set<string>();
+  private billGate: BillGate | null = null;
 
   constructor(private readonly database: ToroDatabase) {
+    // Every process that can approve must recognise bills, also with automations off
+    database.sqlite.exec(approvalSql);
     database.sqlite.exec(`
       CREATE TABLE IF NOT EXISTS codex_reply_links (
         action_id TEXT PRIMARY KEY REFERENCES pending_actions(id) ON DELETE CASCADE,
@@ -160,6 +189,7 @@ export class ApprovalService {
    * Every reply draft for that chat queued before then is stale: it leaves the queue as
    * rejected, with the reason in its result. A message Toro just sent for an approved
    * draft (`ownText` matches it) is not his own reply and dismisses nothing.
+   * A bill answers no message, so it stays.
    */
   dismissChatDrafts(
     target: ChatDraftTarget,
@@ -194,7 +224,7 @@ export class ApprovalService {
     const ts = nowIso();
     const stmt = this.database.sqlite.prepare(`
       UPDATE pending_actions SET status = 'rejected', resolved_at = ?, result_json = ?
-      WHERE id = ? AND status = 'pending'
+      WHERE id = ? AND status = 'pending' AND ${NOT_A_BILL}
     `);
     const result = JSON.stringify({ dismissed: reason });
     return ids.filter((id) => stmt.run(ts, result, id).changes === 1).map((id) => this.getAction(id)!);
@@ -362,17 +392,20 @@ export class ApprovalService {
     };
 
     const link = input.replyLink;
-    if (link) {
-      this.database.sqlite.transaction(() => {
-        this.database.db.insert(pendingActions).values(row).run();
+    this.database.sqlite.transaction(() => {
+      this.database.db.insert(pendingActions).values(row).run();
+      if (link) {
         this.database.sqlite.prepare(`
           INSERT INTO codex_reply_links(action_id, proposal_id, session_id, message_id, phase)
           VALUES(?, ?, ?, (SELECT id FROM messages WHERE id = ? AND conversation_id = ?), ?)
         `).run(row.id, link.proposalId, link.sessionId, link.messageId, row.sourceConversationId, link.phase);
-      })();
-    } else {
-      this.database.db.insert(pendingActions).values(row).run();
-    }
+      }
+      if (input.bill) {
+        this.database.db.insert(automationBillApprovals).values({
+          ...input.bill, actionId: row.id, version: actionVersion(row), payloadHash: payloadHash(row.payloadJson), createdAt: ts,
+        }).run();
+      }
+    })();
     this.emitChange();
     return row;
   }
@@ -389,7 +422,7 @@ export class ApprovalService {
   assignGroupToActions(actionIds: string[]): string {
     const groupId = newId("grp");
     const stmt = this.database.sqlite.prepare(
-      `UPDATE pending_actions SET group_id = ? WHERE id = ?`
+      `UPDATE pending_actions SET group_id = ? WHERE id = ? AND ${NOT_A_BILL}`
     );
     for (const id of actionIds) {
       stmt.run(groupId, id);
@@ -403,6 +436,7 @@ export class ApprovalService {
     const updated = this.database.sqlite.transaction(() => {
       const current = this.getAction(id);
       if (!current || current.status !== "pending" || current.expiresAt <= nowIso()) return null;
+      if (this.isBill(id)) return null;
       if (current.actionType === "start_t3_thread" && !hasStoredPrompt(current)) return null;
       if (version && version !== actionVersion(current)) return null;
       this.database.sqlite
@@ -500,7 +534,13 @@ export class ApprovalService {
     return res.changes;
   }
 
-  requirePendingAction({ id, version }: ReviewedAction): PendingActionRow {
+  /** The item exactly as reviewed, about to be edited or approved. Call it before spending a model on it. */
+  requirePendingAction(item: ReviewedAction): PendingActionRow {
+    if (this.isBill(item.id)) throw new ReviewConflict(403);
+    return this.requireReviewed(item);
+  }
+
+  private requireReviewed({ id, version }: ReviewedAction): PendingActionRow {
     const row = this.getAction(id);
     if (!row) throw new ReviewConflict(404);
     if (row.status === "expired" || (row.status === "pending" && row.expiresAt <= nowIso())) {
@@ -528,7 +568,8 @@ export class ApprovalService {
         WHERE id = ? AND status = 'pending' AND expires_at > ?
       `);
       return items.map((item) => {
-        const row = this.requirePendingAction(item);
+        // A bill can be refused anywhere, never edited or approved here
+        const row = decision === "approve" || item.edit ? this.requirePendingAction(item) : this.requireReviewed(item);
         if (item.edit && row.actionType === "start_t3_thread" && !hasStoredPrompt(row)) throw new ReviewConflict();
         if (groupId && row.groupId !== groupId) throw new ReviewConflict();
         const ts = nowIso();
@@ -550,7 +591,57 @@ export class ApprovalService {
     return resolved;
   }
 
-  async approveAction(id: string, version?: string): Promise<ActionResolutionResult> {
+  approveAction(id: string, version?: string): Promise<ActionResolutionResult> {
+    return this.claimAndExecute(id, version, () => this.isBill(id) ? BILL_ONLY_IN_TELEGRAM : null);
+  }
+
+  /**
+   * Sends a bill once. Call it only for the owner's tap on the bill's Telegram card, never from an API, a
+   * tool or a model. `version` is the actionVersion() of the card, or its first 20 characters or more.
+   * A refusal leaves the bill pending. Once claimed it is never sent again, whatever happens to the send.
+   */
+  approveBill(id: string, version: string): Promise<ActionResolutionResult> {
+    return this.claimAndExecute(id, version, (action) => {
+      const reviewed = this.database.db.select({ version: automationBillApprovals.version }).from(automationBillApprovals)
+        .where(eq(automationBillApprovals.actionId, id)).get();
+      if (!reviewed) return "This is not a bill.";
+      if (!version || reviewed.version !== actionVersion(action)) return "The bill changed. It needs a new review.";
+      return this.billGate ? this.billGate(id) : "Automations are off.";
+    });
+  }
+
+  /** True for a bill proposed by an automation, also when it is no longer pending. */
+  isBill(id: string): boolean {
+    return this.database.sqlite.prepare("SELECT 1 FROM automation_bill_approvals WHERE action_id = ?").get(id) !== undefined;
+  }
+
+  /** The automations decide whether a bill can go. Without a gate no bill is ever sent. */
+  setBillGate(gate: BillGate): void {
+    this.billGate = gate;
+  }
+
+  /** True while this process waits for the handler. An approved action that is not sending was interrupted. */
+  isSending(id: string): boolean {
+    return this.sending.has(id);
+  }
+
+  /** The bill no longer matches its automation: take it out of the queue on every device. */
+  withdrawBill(id: string): void {
+    const res = this.database.sqlite.prepare(`
+      UPDATE pending_actions SET status = 'rejected', resolved_at = ?, result_json = ?
+      WHERE id = ? AND status = 'pending' AND NOT (${NOT_A_BILL})
+    `).run(nowIso(), JSON.stringify({ dismissed: "automation_changed" }), id);
+    if (res.changes > 0) this.emitChange();
+  }
+
+  /** True once a Telegram message shows this proposal. */
+  hasCard(id: string): boolean {
+    return this.database.sqlite.prepare("SELECT 1 FROM action_cards WHERE action_id = ? LIMIT 1").get(id) !== undefined;
+  }
+
+  private async claimAndExecute(
+    id: string, version: string | undefined, refusal: (action: PendingActionRow) => string | null
+  ): Promise<ActionResolutionResult> {
     this.expireStaleActions();
     const { action, error } = this.database.sqlite.transaction(() => {
       const current = this.getAction(id);
@@ -560,6 +651,8 @@ export class ApprovalService {
       if (version && (version.length < 20 || !actionVersion(current).startsWith(version))) {
         return { action: current, error: "Draft changed. Review it in /pending." };
       }
+      const refused = refusal(current);
+      if (refused) return { action: current, error: refused };
       const ts = nowIso();
       const claimed = this.database.sqlite.prepare(`
         UPDATE pending_actions SET status = 'approved', resolved_at = ?
@@ -588,6 +681,9 @@ export class ApprovalService {
     }
 
     const payload = safeJsonParse<Record<string, unknown>>(action.payloadJson, {});
+    // The transport may have accepted a bill before failing, so its failure is not a "not sent"
+    const uncertain = this.isBill(id) ? { uncertain: true as const } : {};
+    this.sending.add(id);
     try {
       const result = await handler(payload, action);
       this.database.db
@@ -601,11 +697,13 @@ export class ApprovalService {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.database.db
         .update(pendingActions)
-        .set({ status: "failed", resultJson: JSON.stringify({ error: errMsg }) })
+        .set({ status: "failed", resultJson: JSON.stringify({ error: errMsg, ...uncertain }) })
         .where(eq(pendingActions.id, id))
         .run();
       this.emitChange();
-      return { action: this.getAction(id)!, executed: false, error: errMsg };
+      return { action: this.getAction(id)!, executed: false, error: errMsg, ...uncertain };
+    } finally {
+      this.sending.delete(id);
     }
   }
 
