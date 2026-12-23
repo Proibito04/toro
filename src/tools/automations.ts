@@ -1,5 +1,6 @@
 import { z, ZodError } from "zod";
 import type { Automation, Controls, Run } from "../automations/contracts.js";
+import { automationName, settingsIssue } from "../automations/registry.js";
 import type { PendingActionRow } from "../db/schema.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
@@ -10,27 +11,9 @@ export const automationId = z.string()
   .refine((id) => !RESERVED_AUTOMATION_IDS.has(id), "Reserved ID");
 
 /** Handler parameters are plain settings. Toro keeps credentials elsewhere and runs only registered code. */
-const FORBIDDEN_WORDS = new Set([
-  "password", "passwd", "passphrase", "secret", "token", "cookie", "credential", "credentials", "otp", "apikey",
-  "script", "command", "cmd", "shell", "exec", "eval", "executable",
-]);
-const FORBIDDEN_PAIRS = /(^| )(api|private|access) key( |$)/;
-const MAX_PARAMETERS_BYTES = 16_384;
-
-function forbiddenKey(value: unknown): string | undefined {
-  if (!value || typeof value !== "object") return;
-  for (const [key, child] of Object.entries(value)) {
-    const words = key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/);
-    if (words.some((word) => FORBIDDEN_WORDS.has(word)) || FORBIDDEN_PAIRS.test(words.join(" "))) return key;
-    const nested = forbiddenKey(child);
-    if (nested) return nested;
-  }
-}
-
 const parameters = z.record(z.unknown()).superRefine((value, ctx) => {
-  const key = forbiddenKey(value);
-  if (key) ctx.addIssue({ code: "custom", message: `"${key}" is not allowed: no credentials, scripts or commands` });
-  if (JSON.stringify(value).length > MAX_PARAMETERS_BYTES) ctx.addIssue({ code: "custom", message: "Too large" });
+  const message = settingsIssue(value);
+  if (message) ctx.addIssue({ code: "custom", message });
 });
 
 // Enums rather than literals: the OpenAPI and MCP schemas then name the only accepted value
@@ -50,7 +33,7 @@ const trigger = z.union([
 ]);
 
 const definitionShape = {
-  name: z.string().trim().min(1).max(120).describe("Short name Edoardo will recognise"),
+  name: automationName.describe("Short name Edoardo will recognise"),
   handler: z.string().trim().min(1).max(100).describe("Name of a handler registered in Toro"),
   version: z.number().int().min(1).describe("Handler version"),
   parameters: parameters.describe("Handler settings (object). Never credentials, scripts or commands"),

@@ -12,6 +12,7 @@ import {
   type CodexSessionRow,
   type ProjectRow,
 } from "../db/schema.js";
+import { childEnvironment } from "../utils/child-env.js";
 import { newId, nowIso } from "../utils/ids.js";
 import {
   describeAttachmentsForPrompt,
@@ -740,7 +741,7 @@ export class CodexService {
     stderr: string[], onLine: (line: string) => void
   ): Promise<number> {
     return new Promise((resolve, reject) => {
-      const child = spawn(this.config.CODEX_BIN, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(this.config.CODEX_BIN, args, { cwd, env: childEnvironment(), stdio: ["pipe", "pipe", "pipe"] });
       let killTimer: NodeJS.Timeout | undefined;
       const stop = () => {
         child.kill("SIGTERM");
@@ -815,7 +816,7 @@ export class CodexService {
 
   private async sameRepository(a: string, b: string): Promise<boolean> {
     const commonDir = async (cwd: string) => {
-      const { stdout } = await execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, env: childEnvironment() });
       return fs.realpathSync(stdout.trim());
     };
     try {
@@ -828,7 +829,7 @@ export class CodexService {
   private async isInsideGitRepo(dir: string): Promise<boolean> {
     try {
       const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
-        cwd: dir,
+        cwd: dir, env: childEnvironment(),
       });
       return stdout.trim() === "true";
     } catch {
@@ -837,10 +838,12 @@ export class CodexService {
   }
 
   private async getGitSummary(dir: string): Promise<string | null> {
+    // Git can run programs named in the configuration of a repository that Codex just edited
+    const options = { cwd: dir, env: childEnvironment() };
     try {
       const [statusRes, diffRes] = await Promise.all([
-        execFileAsync("git", ["status", "--short"], { cwd: dir }),
-        execFileAsync("git", ["diff", "--stat"], { cwd: dir }),
+        execFileAsync("git", ["status", "--short"], options),
+        execFileAsync("git", ["diff", "--stat"], options),
       ]);
       const parts = [statusRes.stdout.trim(), diffRes.stdout.trim()].filter(Boolean);
       return parts.length > 0 ? parts.join("\n") : null;

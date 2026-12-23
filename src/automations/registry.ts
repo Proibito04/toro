@@ -2,8 +2,76 @@ import { z } from "zod";
 import type { Definition, Handler, Registry } from "./contracts.js";
 
 const identifier = z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/);
+
+/** Searched in the whole key without its separators and case: `pass_word`, `accesstoken`, `shellScript`. */
+const FORBIDDEN_ANYWHERE = new RegExp([
+  "password", "passwd", "pwd", "passphrase", "credential", "secret", "token", "cookie", "authori[sz]ation",
+  "apikey", "privatekey", "accesskey", "shell", "command", "executable", "binary", "path", "constructor", "prototype",
+  "program(?!m)", "(?<!ob|pos)session", "(?<!sub|de|pre|tran|manu)script",
+  // Fine as part of a longer key, such as postalCode
+  "^(?:code|proto|pins?|cmds?|exec|eval|args?)$",
+].join("|"));
+/** Searched word by word: nodeScript and jobSession, but not description, subscription, shipping or footprint. */
+const FORBIDDEN_WORD = new RegExp([
+  "^pin(?:s|code)?$", "^otp", "otps?$", "^arg$", "arg[sv]$", "^cmds?$", "^exec$", "^eval$",
+  "(?<!^(?:ob|pos))session", "(?<!^(?:(?:un|re)?sub|de|pre|tran|manu))script",
+].join("|"));
+
+function forbiddenKey(key: string): boolean {
+  const words = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)(?![A-Z]s(?![a-z]))([A-Z][a-z])/g, "$1 $2") // PINCode, but not PINs
+    .toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  return FORBIDDEN_ANYWHERE.test(words.join("")) || words.some((word) => FORBIDDEN_WORD.test(word));
+}
+
+/** Text that a handler could open: a URL, an absolute or home path, a drive, or any `..` segment. */
+function unsafeText(value: string): boolean {
+  const text = value.replace(/%2e/gi, ".").replace(/%2f/gi, "/").replace(/%5c/gi, "\\");
+  return /[\0\r\n]|:\/\/|^\s*(?:[/\\~]|\.[/\\]|[a-z]:[/\\])|(?:^|[/\\])\s*\.\.\s*(?:$|[/\\])|^\s*file:|\bfile:\S/i.test(text);
+}
+
+function findIssue(value: unknown, depth = 0): string | undefined {
+  if (depth > 8) return "Settings are nested too deep";
+  if (typeof value === "string") {
+    return value.length > 1024 || unsafeText(value) ? "A setting is too long, or is a path or URL" : undefined;
+  }
+  if (value === null || typeof value === "boolean" || Number.isFinite(value)) return;
+  if (typeof value !== "object" || (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)) {
+    return "Settings must be plain JSON";
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (key.length > 100) return "A setting name is too long";
+    if (forbiddenKey(key)) return `"${key}" is not allowed: no credentials, scripts, commands or paths`;
+    const issue = findIssue(child, depth + 1);
+    if (issue) return issue;
+  }
+}
+
+/**
+ * Why a setting cannot be stored, without repeating its value. Even a permissive handler must not
+ * turn one into a program or secret. Its audited schema still decides what each field means.
+ */
+export function settingsIssue(value: unknown): string | undefined {
+  return findIssue(value) ?? (JSON.stringify(value).length > 8192 ? "Settings are too large" : undefined);
+}
+
+function checkSettings(value: unknown): void {
+  const issue = settingsIssue(value);
+  if (issue) throw new Error(issue);
+}
+
+/**
+ * A label for people, such as "Luce/gas: quota dell'ufficio". It is never opened, but Telegram makes
+ * a link of "host.tld/page". Refined, not a pattern: JSON Schema clients cannot all read \p{L}.
+ */
+export const automationName = z.string().trim().min(1).max(80).refine(
+  (name) => /^[\p{L}\p{M}\p{N} _.,()'’:/-]+$/u.test(name) && !unsafeText(name) && !/\.\p{L}{2,}(?::\d+)?\//u.test(name),
+  "Use letters, numbers, spaces and _ . , ( ) ' : / -, not a path or link",
+);
+
 const definition = z.object({
-  name: z.string().trim().min(1).max(80).regex(/^[\p{L}\p{M}\p{N} _.,()-]+$/u),
+  name: automationName,
   handler: identifier,
   version: z.number().int().positive().safe().default(1),
   mode: z.enum(["preview", "live"]).default("preview"),
@@ -23,28 +91,6 @@ const definition = z.object({
     }).strict(),
   ]),
 }).strict();
-
-// Even a permissive handler must not turn a stored setting into a program or secret.
-// The audited schema remains responsible for the meaning of individual field values.
-function checkInput(value: unknown, depth = 0): void {
-  if (depth > 8) throw new Error("Automation input too deep");
-  if (typeof value === "string") {
-    if (value.length > 1024 || /[\0\r\n]|^(?:\s*[/~]|\.\.?[/\\]|[a-z]:\\)|:\/\//i.test(value)) {
-      throw new Error("Unsafe automation setting");
-    }
-    return;
-  }
-  if (value === null || typeof value === "boolean" || Number.isFinite(value)) return;
-  if (typeof value !== "object" || (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)) {
-    throw new Error("Expected JSON settings");
-  }
-  for (const [key, child] of Object.entries(value)) {
-    if (/^proto$|constructor|prototype|password|credential|secret|token|apikey|privatekey|cookie|script|shell|command|executable|binary|path|^cmd$|^exec$|^code$/i.test(key.replace(/[_-]/g, ""))) {
-      throw new Error("Disallowed automation parameter");
-    }
-    checkInput(child, depth + 1);
-  }
-}
 
 /** Only server-side imports can add handlers. No persisted setting selects a module. */
 export class HandlerRegistry implements Registry {
@@ -69,8 +115,7 @@ export class HandlerRegistry implements Registry {
   }
 
   validate(input: unknown): Definition {
-    checkInput(input);
-    if (JSON.stringify(input).length > 8192) throw new Error("Automation settings too large");
+    checkSettings(input);
     const parsed = definition.safeParse(input);
     if (!parsed.success) throw new Error("Invalid automation definition");
     const def = parsed.data;
@@ -79,7 +124,7 @@ export class HandlerRegistry implements Registry {
     const result = handler.schema.safeParse(def.parameters);
     if (!result.success) throw new Error("Invalid automation parameters");
     const parameters = result.data;
-    checkInput(parameters);
+    checkSettings(parameters);
     if (!parameters || typeof parameters !== "object" || Array.isArray(parameters) ||
       Object.keys(def.parameters).some(key => !Object.hasOwn(parameters, key))) {
       throw new Error("Unexpected automation parameter");
