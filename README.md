@@ -10,7 +10,7 @@ You can also use Toro with no messaging accounts at all. The REST API and Model 
 
 ## Quick start
 
-Use **Node.js 22** with npm and **Bun** for the locked dependency install. The commands below use a POSIX shell. The first example works without Codex or third-party credentials.
+Use **Node.js 22** with npm and **Bun 1.5.0** for the locked dependency install. The commands below use a POSIX shell. The first example works without Codex or third-party credentials.
 
 ### 1. Install and configure
 
@@ -89,6 +89,7 @@ Enable only the integrations you want. Restart the server after changing `.env`.
 - [Email](docs/integrations.md#email) supports multiple IMAP and SMTP accounts, searchable messages and drafts with attachments. Toro can [listen to new mail](docs/integrations.md#listening-to-new-mail) on the accounts you choose, flag what matters and prepare replies.
 - [Ask ChatGPT](docs/integrations.md#ask-chatgpt) opens a ready ChatGPT chat from an alert, a draft or an email, and brings the reply back as a draft to approve.
 - [Calendars and contacts](docs/integrations.md#calendars-and-contacts) sync tasks and notes through CalDAV and match senders to CardDAV contacts.
+- [Automations](docs/automations.md) run trusted schedules and synthetic invoice workflows. The runner and browser default to off.
 - [Android notifications](docs/integrations.md#android-notifications) reach the phone within seconds through your own Firebase project.
 - [Garmin Connect](docs/integrations.md#garmin-connect) exposes read-only health and training tools over MCP and REST.
 - [MCP clients and servers](docs/integrations.md#mcp-clients-and-servers) can connect locally, use OAuth over HTTPS or add upstream tools to Toro.
@@ -119,4 +120,4 @@ Stop the development server before starting the compiled server on the same port
 
 The [server entry point](src/index.ts) connects [Fastify routes](src/api/), the [Telegram bot](src/bot/) and the [tool registry](src/tools/registry.ts) to [shared services](src/services/) and [SQLite](src/db/). Both MCP transports use the [same server implementation](src/mcp/server.ts).
 
-**Android is in progress.** [Kotlin and Compose sources](android/app/src/) and a [mobile API contract](android/docs/decisions.md) are included. The Android project has no Gradle build or manifest yet. Tests register the mobile routes separately, and the default server does not expose them.
+Build [Toro for Android](android/) with JDK 21 and the Android SDK. From `android/`, run `./gradlew :app:testDebugUnitTest :app:assembleDebug`. See [Android notifications](docs/integrations.md#android-notifications) for push setup and [automations](docs/automations.md) for private sign-in.
