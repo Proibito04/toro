@@ -2,7 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { ImapFlow, type FetchMessageObject } from "imapflow";
 import nodemailer from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
-import { simpleParser } from "mailparser";
+import { simpleParser, type ParsedMail } from "mailparser";
 import type { ToroDatabase } from "../db/client.js";
 import {
   emailAccounts,
@@ -29,6 +29,8 @@ const LISTEN_PREFIX = "email_listen:";
 const SENT_PREFIX = "email_sent_position:";
 /** Largest part of one email the listener downloads: attachments are not kept anyway */
 const MAX_LISTEN_BYTES = 2_000_000;
+/** Largest email read again for its attachments */
+export const MAX_ORIGINAL_BYTES = 15 * 1024 * 1024;
 /** Drafts wait for Edoardo this long; an email is rarely answered within the hour */
 export const EMAIL_DRAFT_TTL_MINUTES = 3 * 24 * 60;
 const DEADLINE_PATTERN = /\b(scadenz[ae]|scade|entro (oggi|domani)|deadline|due (today|tomorrow|by))\b/i;
@@ -89,6 +91,35 @@ export interface FetchedImapMessage {
   headers?: EmailHeaders;
   /** When the mail server received it: unlike the Date header, the sender cannot choose it */
   receivedAt?: string;
+  /** A Received line stands above the topmost Authentication-Results, so an earlier server or the sender may have written that */
+  authBelowReceived?: boolean;
+}
+
+/** An inbox email queued for the first time, with the account and mailbox it was read from. */
+export interface IntakeMail {
+  account: EmailAccountRow;
+  uidValidity: string;
+  mail: FetchedImapMessage;
+}
+
+/** One exact email on the server. */
+export interface OriginalRef {
+  mailbox: string;
+  uidValidity: string;
+  uid: number;
+  messageId: string;
+}
+
+export interface OriginalMail extends FetchedImapMessage {
+  attachments: Array<{ filename?: string; contentType: string; content: Buffer }>;
+}
+
+/** An email that is not, or can no longer be shown to be, the expected one. The code holds no private data. */
+export class MailRefused extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "MailRefused";
+  }
 }
 
 /** Where the listener stopped reading a mailbox. */
@@ -178,6 +209,8 @@ export interface EmailTransportAdapter {
     boxes: Array<{ mailbox: string; cursor: MailboxCursor | null }>,
     limit: number
   ): Promise<NewMail[]>;
+  /** Reads one email again, whole. Throws MailRefused, before downloading it, when it is another one or too large. */
+  fetchOriginal?(account: EmailAccountRow, ref: OriginalRef, signal: AbortSignal): Promise<OriginalMail>;
   /** Keeps a connection open and calls `onMail` as soon as the mailbox grows. */
   watchMailbox?(account: EmailAccountRow, mailbox: string, onMail: () => void): Promise<MailboxWatch>;
   listMailboxes?(account: EmailAccountRow): Promise<EmailMailboxInfo[]>;
@@ -237,16 +270,23 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
   }
 
   private async parseMessage(msg: FetchMessageObject, clean: (text: string) => string): Promise<FetchedImapMessage> {
+    return this.readMessage(msg, clean, msg.source && await simpleParser(msg.source));
+  }
+
+  private readMessage(msg: FetchMessageObject, clean: (text: string) => string, parsed?: ParsedMail): FetchedImapMessage {
     let textBody = "";
     let headers: EmailHeaders | undefined;
-    if (msg.source) {
-      const parsed = await simpleParser(msg.source);
+    let authBelowReceived = false;
+    if (parsed) {
       textBody = (parsed.text ?? "").trim();
       if (!textBody && typeof parsed.html === "string") {
         textBody = parsed.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
       }
       headers = readEmailHeaders(parsed.headerLines);
       for (const [name, value] of Object.entries(headers)) headers[name as keyof EmailHeaders] = clean(value);
+      const names = parsed.headerLines.map(({ key }) => key.toLowerCase());
+      const auth = names.indexOf("authentication-results");
+      authBelowReceived = auth > 0 && names.slice(0, auth).includes("received");
     }
 
     const addresses = (list: Array<{ name?: string; address?: string }> = []) => list
@@ -267,6 +307,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       isFlagged: flags.has("\\Flagged"),
       headers,
       ...(msg.internalDate ? { receivedAt: new Date(msg.internalDate).toISOString() } : {}),
+      ...(authBelowReceived ? { authBelowReceived } : {}),
     };
   }
 
@@ -318,6 +359,57 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       await client.logout().catch(() => undefined);
     }
     return results;
+  }
+
+  async fetchOriginal(account: EmailAccountRow, ref: OriginalRef, signal: AbortSignal): Promise<OriginalMail> {
+    signal.throwIfAborted();
+    const pass = emailPassword(account);
+    const client = this.imapClient(account, pass);
+    // imapflow never settles a connection closed while it is being made, so the abort ends the wait itself
+    const aborted = new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => {
+        client.close();
+        reject(signal.reason);
+      }, { once: true });
+    });
+    try {
+      return await Promise.race([aborted, this.readOriginal(client, ref, this.redactor(account, pass))]);
+    } catch (err) {
+      if (signal.aborted) throw signal.reason;
+      throw err instanceof MailRefused ? err : mailError(account, err, "IMAP fetch failed");
+    } finally {
+      await client.logout().catch(() => undefined);
+    }
+  }
+
+  private async readOriginal(client: ImapFlow, ref: OriginalRef, clean: (text: string) => string): Promise<OriginalMail> {
+    // A dropped connection also finds nothing, but trying again may help
+    const missing = () => (client.usable ? new MailRefused("mail_missing") : new Error("IMAP connection closed"));
+    await client.connect();
+    const lock = await client.getMailboxLock(ref.mailbox, { readOnly: true });
+    try {
+      if (!client.mailbox) throw new Error(`Mailbox not open: ${ref.mailbox}`);
+      if (String(client.mailbox.uidValidity) !== ref.uidValidity) throw new MailRefused("mailbox_changed");
+      const range = String(ref.uid);
+      const found = await client.fetchOne(range, { uid: true, envelope: true, size: true }, { uid: true });
+      if (!found) throw missing();
+      if (found.uid !== ref.uid || clean(found.envelope?.messageId ?? "") !== ref.messageId) throw new MailRefused("mail_changed");
+      if ((found.size ?? Infinity) > MAX_ORIGINAL_BYTES) throw new MailRefused("mail_too_large");
+
+      // One byte more than allowed: a server can announce a wrong size
+      const msg = await client.fetchOne(range, {
+        uid: true, envelope: true, flags: true, internalDate: true, source: { maxLength: MAX_ORIGINAL_BYTES + 1 },
+      }, { uid: true });
+      if (!msg || !msg.source) throw missing();
+      if (msg.source.length > MAX_ORIGINAL_BYTES) throw new MailRefused("mail_too_large");
+      const parsed = await simpleParser(msg.source, { skipTextToHtml: true, skipImageLinks: true });
+      return {
+        ...this.readMessage(msg, clean, parsed),
+        attachments: parsed.attachments.map(({ filename, contentType, content }) => ({ filename, contentType, content })),
+      };
+    } finally {
+      lock.release();
+    }
   }
 
   async watchMailbox(account: EmailAccountRow, mailbox: string, onMail: () => void): Promise<MailboxWatch> {
@@ -562,6 +654,7 @@ interface ReadMark extends ReadFlag {
 
 export class EmailService {
   private readonly sentListeners = new Set<(mail: SentEmail) => void>();
+  private readonly intakeListeners = new Set<(intake: IntakeMail) => void>();
   private readonly readMarks = new Map<string, ReadMark>();
   /** One connection per account at a time: "read" then "unread" must arrive in that order */
   private readonly flagging = new Map<string, Promise<unknown>>();
@@ -729,13 +822,16 @@ export class EmailService {
     const ts = nowIso();
     this.database.sqlite.transaction(() => {
       if (!this.isListening(acct.id)) return; // turned off meanwhile
-      for (const { mailbox, messages } of [...inbox, ...sent]) {
+      for (const { mailbox, cursor, messages } of [...inbox, ...sent]) {
         for (const { row, mail } of this.storeMessages(acct, mailbox, messages, ts)) {
-          queued += this.database.db.insert(emailIntake).values({
+          const added = this.database.db.insert(emailIntake).values({
             emailId: row.id, accountId: acct.id, direction: mailbox === "INBOX" ? "in" : "out",
             headersJson: JSON.stringify(mail.headers ?? {}),
             receivedAt: mail.receivedAt ?? mail.sentAt, createdAt: ts, updatedAt: ts,
           }).onConflictDoNothing().run().changes;
+          queued += added;
+          if (added === 0 || mailbox !== "INBOX") continue;
+          for (const listener of this.intakeListeners) listener({ account: acct, uidValidity: cursor.uidValidity, mail });
         }
       }
       this.saveListenState(acct.id, {
@@ -788,6 +884,23 @@ export class EmailService {
     return () => {
       this.sentListeners.delete(listener);
     };
+  }
+
+  /**
+   * Each new inbox email, inside the transaction that queues it and moves the mailbox position. The
+   * listener must be synchronous. If it throws, all of that is undone and the next check starts over.
+   */
+  onIntake(listener: (intake: IntakeMail) => void): () => void {
+    this.intakeListeners.add(listener);
+    return () => {
+      this.intakeListeners.delete(listener);
+    };
+  }
+
+  /** One email again, with its attachments, from the mailbox this account row points to. */
+  async fetchOriginal(account: EmailAccountRow, ref: OriginalRef, signal: AbortSignal): Promise<OriginalMail> {
+    if (!this.transport.fetchOriginal) throw new Error(`Cannot read an email again: ${account.slug}`);
+    return this.transport.fetchOriginal(account, ref, signal);
   }
 
   private get cutoff(): string | null {
