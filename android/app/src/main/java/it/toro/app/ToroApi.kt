@@ -479,6 +479,8 @@ internal fun chainLeadsTo(anchor: X509Certificate, chain: Array<out X509Certific
         val leaf = chain.first()
         leaf.checkValidity()
         if (leaf == anchor) return@runCatching // the handshake proves that the server holds its key
+        // A platform validator can exempt its trust anchor from the path validity check.
+        anchor.checkValidity()
         val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
             load(null, null)
             setCertificateEntry("pin", anchor)

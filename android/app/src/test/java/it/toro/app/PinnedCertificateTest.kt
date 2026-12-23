@@ -74,6 +74,10 @@ class PinnedCertificateTest {
         assertThrows(CertificateException::class.java) { check(pinned(ca), expired.signedBy(ca).build(), ca) }
         val alone = expired.signedBy(null).build()
         assertThrows(CertificateException::class.java) { check(pinned(alone), alone) }
+        val pastAuthority = HeldCertificate.Builder().commonName("Expired CA").certificateAuthority(0)
+            .validityInterval(now - TimeUnit.DAYS.toMillis(9), now - TimeUnit.DAYS.toMillis(1)).build()
+        val current = HeldCertificate.Builder().addSubjectAlternativeName("localhost").signedBy(pastAuthority).build()
+        assertThrows(CertificateException::class.java) { check(pinned(pastAuthority), current, pastAuthority) }
     }
 
     @Test

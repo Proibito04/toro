@@ -194,7 +194,13 @@ internal class RemotePageView(context: Context, private val onInput: (ViewerInpu
             }
             MotionEvent.ACTION_MOVE -> onMove(event)
             MotionEvent.ACTION_UP -> {
-                if (gesture == Gesture.Tap) tap(event.x, event.y)
+                if (gesture == Gesture.Tap) {
+                    layout.pointAt(event.x, event.y)?.let { (px, py) ->
+                        lastTap = px.toFloat() to py.toFloat()
+                        performClick()
+                        onInput(ViewerInput.Tap(px, py))
+                    }
+                }
                 if (gesture == Gesture.Scroll) sendScroll()
                 gesture = Gesture.None
             }
@@ -227,13 +233,6 @@ internal class RemotePageView(context: Context, private val onInput: (ViewerInpu
         if (dy == 0) return
         scrolled -= dy
         onInput(ViewerInput.Scroll(dy))
-    }
-
-    private fun tap(x: Float, y: Float) {
-        val (px, py) = layout.pointAt(x, y) ?: return
-        lastTap = px.toFloat() to py.toFloat()
-        performClick()
-        onInput(ViewerInput.Tap(px, py))
     }
 
     // A coordinate-free accessibility click can focus the page for keyboard navigation.
