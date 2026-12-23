@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { escapeRichHtml } from "../bot/rich.js";
 
-export type JobKind = "brain" | "codex" | "triage" | "email";
+export type JobKind = "brain" | "codex" | "triage" | "email" | "automation";
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export interface JobStep {
@@ -106,6 +106,7 @@ const KIND_ICON: Record<JobKind, string> = {
   codex: "🤖",
   triage: "🔍",
   email: "📧",
+  automation: "⏱",
 };
 
 function shortJobId(): string {
@@ -140,7 +141,7 @@ function cloneJob(job: TrackedJob): TrackedJob {
 
 /**
  * In-memory registry of active and recently finished Toro work (brain turns,
- * Codex workers, smart triage runs, email syncs). Powers `/jobs`, `/cancel`,
+ * Codex workers, smart triage runs, email syncs, automations). Powers `/jobs`, `/cancel`,
  * and `GET /api/jobs` so the user can always see what Toro is doing.
  */
 export class JobTrackerService {
@@ -459,7 +460,9 @@ export function formatJobsReport(input: {
     const shown = input.recent.slice(0, 5);
     blocks.push(`<h4>Recently finished · ${shown.length}</h4>`);
     const rows = shown.map((job) => {
-      const mark = job.status === "completed" ? "✅" : job.status === "cancelled" ? "⏹" : "❌";
+      // An automation that ended without finishing its work says what it waits for.
+      const held = job.kind === "automation" && job.status === "completed" ? job.summary : undefined;
+      const mark = held ? "⏸" : job.status === "completed" ? "✅" : job.status === "cancelled" ? "⏹" : "❌";
       const dur = job.finishedAt ? formatDuration(job.finishedAt - job.startedAt) : "?";
       const ago = job.finishedAt ? `${formatDuration(now - job.finishedAt)} ago` : "";
       const note =
@@ -467,7 +470,9 @@ export function formatJobsReport(input: {
           ? ` — <i>${esc(clip(job.error, 80))}</i>`
           : job.status === "cancelled"
             ? " — <i>cancelled</i>"
-            : "";
+            : held
+              ? ` — <i>${esc(clip(held, 80))}</i>`
+              : "";
       return (
         `<tr><td>${mark}</td><td>${esc(clip(job.title, 60))}${note}</td>` +
         `<td align="right">${dur}</td><td align="right">${ago}</td></tr>`
