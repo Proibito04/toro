@@ -1,13 +1,14 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, vi } from "vitest";
+import { fixturePdf } from "../src/automations/billing/fixture.js";
 
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
@@ -37,19 +38,20 @@ async function launch(root: string, enabled: boolean) {
     try { expect((await exit)[0]).toBe(0); }
     finally { clearTimeout(force); }
   };
-  const api = (path = "", body?: unknown, key?: string) =>
-    fetch("http://127.0.0.1:" + port + "/api/automations" + path, {
+  const request = (path: string, body?: unknown, key?: string) =>
+    fetch("http://127.0.0.1:" + port + "/api/" + path, {
       method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
       headers: { authorization: "Bearer " + token, ...(body ? { "content-type": "application/json" } : {}),
         ...(key ? { "Idempotency-Key": key } : {}) },
       signal: AbortSignal.timeout(3000),
     });
+  const api = (path = "", body?: unknown, key?: string) => request("automations" + path, body, key);
   try {
     await Promise.race([
       vi.waitFor(async () => expect((await api()).status).toBe(enabled ? 200 : 404), { timeout: 15_000, interval: 150 }),
       exit.then(() => { throw new Error("Daemon stopped before startup"); }),
     ]);
-    return { api, stop };
+    return { api, request, stop };
   } catch (error) {
     child.kill("SIGKILL");
     await exit;
@@ -88,5 +90,56 @@ test("the daemon alone runs the queue, honors manual request IDs and preserves h
     try {
       expect(await (await restarted.api("/" + id + "/history")).json()).toMatchObject([{ id: runId, status: "succeeded" }]);
     } finally { await restarted.stop(); }
+  } finally { rmSync(root, { force: true, recursive: true }); }
+}, 90_000);
+
+test("an isolated CLI import reaches the real daemon and survives a restart with automations disabled", async () => {
+  const root = mkdtempSync(join(tmpdir(), "toro-cli-bill-"));
+  try {
+    const first = await launch(root, true);
+    let actionId: string;
+    let runId: string;
+    try {
+      const draft = await (await first.api("", {
+        name: "Synthetic only", handler: "bill", version: 1, mode: "live", trigger: { kind: "manual" },
+        parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+      })).json();
+      expect(draft).toMatchObject({ enabled: false, mode: "live", revision: 1 });
+      const { review } = await (await first.api("/" + draft.id)).json();
+      expect((await first.api("/" + draft.id + "/resume", review)).ok).toBe(true);
+      const output = execFileSync(process.execPath, ["--import", loader, resolve("src/automations/import-cli.ts"), draft.id, "1"], {
+        cwd: root, input: fixturePdf(), timeout: 15_000, encoding: "utf8",
+        env: {
+          PATH: process.env.PATH, HOME: root, TORO_DB_PATH: join(root, "toro.db"),
+          TORO_AUTOMATIONS_ENABLED: "true", TORO_AUTOMATION_DIR: join(root, "private"),
+        },
+      });
+      runId = output.match(/Run (run_[a-f0-9]+) is queued/)![1];
+      await vi.waitFor(async () => expect(await (await first.api("/runs/" + runId)).json()).toMatchObject({
+        run: { status: "waiting_for_approval", attempts: 1 },
+      }), 10_000);
+      expect(readdirSync(join(root, "private", "archive"))).toHaveLength(1);
+      expect(existsSync(join(root, "private", "profiles"))).toBe(false);
+      const pending = await (await first.request("actions/pending")).json();
+      expect(pending).toHaveLength(1);
+      actionId = pending[0].id;
+      expect(pending[0].previewText).toContain("EUR 41.70");
+      expect(await (await first.request("mobile/notifications")).json()).toEqual({ items: [] });
+    } finally { await first.stop(); }
+
+    const off = await launch(root, false);
+    try {
+      expect((await off.api()).status).toBe(404);
+      const attempted = await (await off.request("actions/" + actionId + "/approve", {})).json();
+      expect(attempted).toMatchObject({ executed: false, action: { status: "pending" } });
+    } finally { await off.stop(); }
+
+    const next = await launch(root, true);
+    try {
+      expect(await (await next.request("actions/pending")).json()).toMatchObject([{ id: actionId }]);
+      expect((await next.api("/runs/" + runId + "/cancel", {})).ok).toBe(true);
+      await vi.waitFor(async () => expect(await (await next.request("actions/pending")).json()).toEqual([]), 5000);
+      expect(await (await next.api("/runs/" + runId)).json()).toMatchObject({ run: { status: "cancelled" } });
+    } finally { await next.stop(); }
   } finally { rmSync(root, { force: true, recursive: true }); }
 }, 90_000);
