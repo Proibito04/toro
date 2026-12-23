@@ -571,3 +571,5 @@ export * from "./automation-store.js";
 export * from "./automation-billing.js";
 
 export * from "./automation-approvals.js";
+
+export * from "./automation-mail.js";

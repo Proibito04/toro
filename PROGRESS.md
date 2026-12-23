@@ -7,7 +7,7 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 - [x] M0 Audit, pin compatible libraries, verify native SQLite, cross-process queue and clock, freeze contracts
 - [x] M1 Trusted registry, migrations, revisions, logical runs, attempts and outbox
 - [ ] M2 Liteque delivery, fencing, retries, cancellation and restart
-- [ ] M3 Calendar, example and transactional mail intake
+- [x] M3 Calendar, example and transactional mail intake
 - [ ] M4 Optional Pi browser, fixture, preflight and private Android login
 - [ ] M5 Invoice validation, deduplication, archive and approval reconciliation
 - [ ] M6 Telegram, REST, MCP and jobs
@@ -51,3 +51,4 @@ The read-only audits completed on Opus 5.6 xhigh. The store and dispatcher own s
 - C3/D2 `c775cde` passed 23 targeted REST, MCP and authorization tests. An intermediate frozen full run had one Telegram dashboard timing failure under heavy concurrent test load. Rerun pending.
 - B6/C5 `41d637f` passed 55 PDF, allocation, archive and approval-proposal tests. The 12 dashboard tests passed on focused rerun. C4 local import `206cf6f` passed 61 targeted tests. Added billing migration and CLI wiring. Stdio MCP and owner API passed 24 tests plus typecheck, including two independent client processes.
 - B7/C6 `bd19091` plus lead migration and controls passed 102 targeted tests and typecheck. The real queue, parser, archive and approval service combined two simulated mail copies and one portal copy into one proposal, with one mocked delivery on concurrent confirmations.
+- B4 `f420ed4` plus lead migration, review mapping and minute-resolution Croner policy passed typecheck and 226 tests for mail, IMAP, schedules and billing. Sender evidence is specific to the synthetic provider. An existing limitation is that reused UIDs after a UID validity reset may already exist in email intake.

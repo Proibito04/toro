@@ -68,7 +68,7 @@ describe("occurrences", () => {
   });
 
   it.each([
-    ["empty", ""], ["words", "every day"], ["too few fields", "0 9 * *"], ["out of range", "61 * * * *"],
+    ["empty", ""], ["per-second schedule", "* * * * * *"], ["words", "every day"], ["too few fields", "0 9 * *"], ["out of range", "61 * * * *"],
     ["31 February", "0 0 31 2 *"], ["30 February with seconds", "0 0 0 30 2 *"],
     ["a year field", "0 0 9 1 1 * 2027"], ["a single date", "2027-01-01T09:00:00"],
   ])("rejects an expression that is %s", (_name, expression) => {

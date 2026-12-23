@@ -1,3 +1,4 @@
+import { MailRefused } from "../../services/email.service.js";
 import { z } from "zod";
 import type { ToroDatabase } from "../../db/client.js";
 import type { ApprovalBridge, BillParameters, Execution, Handler, Outcome, Portal } from "../contracts.js";
@@ -54,8 +55,9 @@ export function createBillHandler(deps: BillDependencies): Handler {
       const downloaded = await deps.portal.open(ctx);
       assertActive(ctx);
       return downloaded === "waiting_for_login" ? { status: "waiting_for_login", result: "login_required" } : downloaded;
-    } catch {
+    } catch (error) {
       assertActive(ctx);
+      if (error instanceof MailRefused) return review(error.code);
       return { status: "transient", result: `${source}_unavailable` };
     }
   }

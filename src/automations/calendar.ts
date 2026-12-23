@@ -15,7 +15,7 @@ export function occurrences(trigger: Trigger, after: Date): string[] {
   if (!trigger.timezone.trim()) throw new Error("A calendar trigger needs a timezone");
   const next = new Cron(trigger.expression, {
     timezone: trigger.timezone,
-    mode: "5-or-6-parts",
+    mode: "5-part",
     // Listed hours such as "30 2,14 * * *" run once each on both daylight-saving days.
     fixedTimeRule: "no-wildcard",
     paused: true,

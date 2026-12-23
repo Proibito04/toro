@@ -7,6 +7,8 @@ import { billingSql } from "./automation-billing.js";
 
 import { approvalSql } from "./automation-approvals.js";
 
+import { mailSql } from "./automation-mail.js";
+
 const BOOTSTRAP_SQL = `
 CREATE TABLE IF NOT EXISTS t3_threads (
   thread_id TEXT PRIMARY KEY,
@@ -678,6 +680,7 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   sqlite.transaction(() => {
     migrateColumns(sqlite);
     // Automation state belongs to Toro. Liteque migrates only its own file.
+    sqlite.exec(mailSql);
     sqlite.exec(approvalSql);
     sqlite.exec(billingSql);
     sqlite.exec(storeSql);
