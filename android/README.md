@@ -38,6 +38,8 @@ cd android
 ./gradlew :benchmark:connectedBenchmarkAndroidTest
 ```
 
+La build Debug si chiama **toroDEV** (`it.toro.app.dev`) e si installa accanto a **Toro** (`it.toro.app`). Ha dati e credenziali separati. Al primo avvio collegala al server di sviluppo. Nel selettore dei widget cerca **Promemoria toroDEV**. Le build Release e Benchmark mantengono l'identità di Toro.
+
 Gli APK generati si trovano in:
 - Debug: `android/app/build/outputs/apk/debug/app-debug.apk`
 - Benchmark/ottimizzato: `android/app/build/outputs/apk/benchmark/app-benchmark.apk`
