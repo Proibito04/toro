@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { STATUS_CODES, type IncomingMessage, type Server } from "node:http";
+import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { asc, eq } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -9,10 +9,11 @@ import { automationLogins, type AutomationLoginRow } from "../../db/automation-l
 import type { ToroDatabase } from "../../db/client.js";
 import { BrowserError } from "../browser/errors.js";
 import type {
-  Automation, BillParameters, BrowserFactory, BrowserSession, Execution, LoginInfo, Portal, Run, RunStore,
+  Automation, BillParameters, BrowserFactory, BrowserSession, Execution, LoginInfo, Portal, Run, RunStatus, RunStore,
 } from "../contracts.js";
 import { digest, PrivateAccess } from "./access.js";
-import { MAX_INPUT_BYTES, Viewer } from "./viewer.js";
+import { refuseUpgrade, routeUpgrade } from "./upgrade.js";
+import { MAX_INPUT_BYTES, Viewer, type CloseReason } from "./viewer.js";
 
 const BASE = "/api/automations/logins";
 const VIEWER_PATH = "/api/automations/viewer";
@@ -34,8 +35,15 @@ const DOWNLOAD_LIMIT_MS = 5 * 60_000;
 const DRAIN_LIMIT_MS = 4_000;
 /** Below the grace period the dispatcher gives an aborted handler */
 const CLOSE_LIMIT_MS = 4_000;
+/** Sign-ins a portal may ask for again in the middle of one browser's work */
+const MAX_INTERRUPTIONS = 3;
+/** After these the phone waits for its owner. After any other end it asks for a new grant by itself */
+const PHONE_WAITS_AFTER: ReadonlySet<number | null | undefined> = new Set([1001, 4000, 4001, 4002, 4003, 4004]);
 
-/** Why a viewer closed. The phone reads the code; every code but 1000 needs a new grant to continue. */
+/**
+ * Why a viewer closed. Both viewers read the code; every code but 1000 needs a new grant to
+ * continue. The phone treats a code it does not know as a lost connection.
+ */
 export const VIEWER_CLOSE = {
   done: [1000, "login_complete"],
   stopping: [1001, "server_stopping"],
@@ -45,16 +53,64 @@ export const VIEWER_CLOSE = {
   mismatch: [4003, "account_mismatch"],
   browser: [4004, "browser_unavailable"],
   loginRequired: [4005, "login_required"],
-} as const satisfies Record<string, readonly [number, string]>;
-type CloseReason = readonly [number, string];
+  originChanged: [4006, "origin_changed"],
+  /** Desktop only: disconnected, expired or switched off */
+  accessEnded: [4007, "access_ended"],
+} as const satisfies Record<string, CloseReason>;
 
 type SignIn = Awaited<ReturnType<BrowserSession["check"]>>;
 type GrantResult = { grant: string; expiresAt: string; origin: string } | { resumed: true };
+type Account = Pick<BillParameters, "provider" | "account">;
+
+/** Where a browser session is: open, waiting for the owner, signed in by the owner, in use by its run, gone. */
+export type SessionPhase = "open" | "login" | "verified" | "working" | "closed";
+
+export interface LoginCallbacks {
+  /**
+   * Replaces `session.download()` for a run whose account was just checked. It ends early when
+   * `ctx.signal` aborts, and rejects with BrowserError "login_required" to ask the owner to sign in
+   * again; the run then comes back with the same session.
+   */
+  download?: (ctx: Execution, session: BrowserSession) => Promise<Buffer>;
+  /** How long `download` above may take, waits for the owner excluded. The standard download keeps its own limit. */
+  downloadTimeoutMs?: number;
+  /** Told about every change, in order. "login" comes before the owner can touch the page. */
+  lifecycle?: (runId: string, session: BrowserSession, phase: SessionPhase) => void;
+}
+
+/** A signed-in dashboard session. The broker checks `live` before every frame and input. */
+export interface WebAccess {
+  id: string;
+  deviceId: string;
+  /** False once it expired, was disconnected or desktop access is off */
+  live: () => boolean;
+}
+
+/** Who has the page. A new one starts with every tap on "Accedi" or "Apri browser", also in another tab. */
+interface Owner {
+  deviceId: string;
+  web?: WebAccess;
+  /** Desktop only: names this opening, so that only the same tab can reconnect to it */
+  opening?: string;
+}
+
+/** One sign-in, from when the owner is first needed. It outlives a browser that failed or was closed for another run. */
+interface Attempt {
+  began: number;
+  /** Phones that had the page and their last view of it, to stop one that would return by itself */
+  phones: Map<string, Viewer | null>;
+}
 
 /** The one open browser and the run it belongs to. */
 interface Held {
   runId: string;
+  account: Account;
   session: BrowserSession;
+  /** The portal address the owner was last shown */
+  origin: string;
+  /** It changed since: nothing continues until the owner opens the page at the new one */
+  unreviewed: boolean;
+  interruptions: number;
   /** Aborted once the browser is closed, whatever became of the worker that asked for it */
   control: AbortController;
   /**
@@ -65,11 +121,12 @@ interface Held {
   signIn: SignIn;
   /** The run was seen waiting, so the worker has let go of it */
   parked: boolean;
-  openedAt: number;
+  attempt: Attempt;
   until: number;
   checkedAt: number;
   viewer: Viewer | null;
-  grant: { hash: Buffer; deviceId: string; expiresAt: number } | null;
+  owner: Owner | null;
+  grant: { hash: Buffer; owner: Owner; expiresAt: number } | null;
 }
 
 interface Job {
@@ -77,8 +134,9 @@ interface Job {
   config: Automation;
 }
 
-class LoginError extends Error {
-  constructor(readonly statusCode: number, code: string) {
+export class LoginError extends Error {
+  /** `origin` = the portal address to review, when that is what stopped it */
+  constructor(readonly statusCode: number, code: string, readonly origin?: string) {
     super(code);
   }
 }
@@ -122,7 +180,8 @@ async function within<T>(work: Promise<T>, ms: number, signal?: AbortSignal): Pr
 }
 
 /**
- * Lets the owner sign in to a provider's portal from the phone, inside the browser the job uses.
+ * Lets the owner sign in to a provider's portal from the phone or the dashboard, inside the browser
+ * the job uses.
  *
  * A run that meets a sign-in page gives its worker slot back while the browser stays open here.
  * The owner gets a one-time grant for a live view of that page. Once the page itself shows the
@@ -132,7 +191,11 @@ async function within<T>(work: Promise<T>, ms: number, signal?: AbortSignal): Pr
  */
 export class LoginBroker implements Portal {
   private held: Held | null = null;
-  private launching: { runId: string; abort: () => void } | null = null;
+  private launching: { runId: string; account: Account; abort: () => void } | null = null;
+  /** Open sign-ins by run */
+  private readonly attempts = new Map<string, Attempt>();
+  /** How recent sign-ins ended, for the page that asked. Never decides anything */
+  private readonly ended = new Map<string, { how: "successful" | "cancelled"; at: number }>();
   /** The previous browser going away. The next one waits: they may share a profile */
   private closing: Promise<void> = Promise.resolve();
   /** Opening, checking and handing over happen one at a time */
@@ -148,7 +211,8 @@ export class LoginBroker implements Portal {
     private readonly store: RunStore,
     private readonly factory: BrowserFactory,
     // The local fixture binds a new port after each restart. Never show the old one.
-    private readonly reviewedOrigin?: string
+    private readonly reviewedOrigin?: string,
+    private readonly callbacks: LoginCallbacks = {}
   ) {}
 
   /** Sign-ins the owner can act on now, oldest first. */
@@ -157,8 +221,13 @@ export class LoginBroker implements Portal {
       const job = state === "waiting" ? this.job(runId) : null;
       if (!job || !isWaiting(job)) return [];
       const { provider, account } = billOf(job.config);
-      return [{ runId, provider, origin: this.reviewedOrigin ?? origin, maskedAccount: maskAccount(account), job: job.config.name }];
+      return [{ runId, provider, origin: this.reviewedOrigin ?? this.current(runId, origin), maskedAccount: maskAccount(account), job: job.config.name }];
     });
+  }
+
+  /** The page is open now, so the address is the one it has now. */
+  private current(runId: string, saved: string): string {
+    return this.held?.runId === runId ? this.held.session.origin : saved;
   }
 
   /** Called when the list changes. */
@@ -183,13 +252,26 @@ export class LoginBroker implements Portal {
     try {
       ctx.checkpoint("portal_download");
       ctx.guard();
-      const document = await within(held.session.download(ctx.signal), DOWNLOAD_LIMIT_MS, ctx.signal);
+      const { download, downloadTimeoutMs = DOWNLOAD_LIMIT_MS } = this.callbacks;
+      const work = download ? Promise.resolve().then(() => download(ctx, held.session)) : held.session.download(ctx.signal);
+      // Also ends when someone else closed the browser
+      const signal = AbortSignal.any([ctx.signal, held.control.signal]);
+      const document = await within(work, download ? downloadTimeoutMs : DOWNLOAD_LIMIT_MS, signal);
       ctx.guard();
       this.forget(ctx.run.id);
       return document;
     } catch (error) {
-      kept = this.keep(held, ctx, error);
-      throw error;
+      let cause = error;
+      if (error instanceof BrowserError && error.code === "login_required") {
+        try {
+          kept = await this.exclusive(() => this.interrupt(held, ctx), ctx.signal);
+          if (kept) return "waiting_for_login";
+        } catch (failure) {
+          cause = failure;
+        }
+      }
+      kept = this.keep(held, ctx, cause);
+      throw cause;
     } finally {
       if (!kept) await this.release(held, VIEWER_CLOSE.superseded);
     }
@@ -203,6 +285,23 @@ export class LoginBroker implements Portal {
     if (this.held) void this.release(this.held, VIEWER_CLOSE.stopping);
     await within(this.turn, CLOSE_LIMIT_MS).catch(() => undefined);
     await within(this.closing, CLOSE_LIMIT_MS).catch(() => undefined);
+  }
+
+  /**
+   * Closes this account's browser, also one that is still opening, and resolves once it is gone and
+   * its profile is free. Rejects when that takes too long: the profile may still be in use. A
+   * sign-in that was waiting stays on the list and opens a new browser when the owner asks.
+   */
+  async stopAccount(provider: string, account: string): Promise<void> {
+    const matches = (item: Account | undefined) => item?.provider === provider && item.account === account;
+    const stop = async () => {
+      if (this.launching && matches(this.launching.account)) this.launching.abort();
+      if (this.held && matches(this.held.account)) await this.release(this.held, VIEWER_CLOSE.browser);
+    };
+    // At once, then again after whoever was busy with it
+    await stop();
+    await this.exclusive(stop);
+    await within(this.closing, CLOSE_LIMIT_MS);
   }
 
   /**
@@ -246,7 +345,7 @@ export class LoginBroker implements Portal {
     app.get(BASE, options, async () => ({ items: this.list() }));
     app.post<{ Params: { runId: string } }>(`${BASE}/:runId/grant`, options, async (req) => {
       const { deviceId } = deviceBody.parse(req.body);
-      return this.exclusive(() => this.grant(req.params.runId, deviceId.toLowerCase()));
+      return this.exclusive(() => this.grant(req.params.runId, { deviceId: deviceId.toLowerCase() }));
     });
     app.post<{ Params: { runId: string } }>(`${BASE}/:runId/cancel`, options, async (req) => {
       emptyBody.parse(req.body);
@@ -258,13 +357,9 @@ export class LoginBroker implements Portal {
       noServer: true, clientTracking: false, perMessageDeflate: false, maxPayload: MAX_INPUT_BYTES, closeTimeout: 2_000,
     };
     const sockets = new WebSocketServer(socketOptions);
-    const isViewer = (req: IncomingMessage) => req.url?.split("?")[0] === VIEWER_PATH;
-    const server = app.server as Server & { shouldUpgradeCallback?: (req: IncomingMessage) => boolean };
-    // Node stops answering every request with an Upgrade header as soon as someone listens for one
-    server.shouldUpgradeCallback = (req) => isViewer(req) || server.listenerCount("upgrade") > 1;
-    server.on("upgrade", (req, socket, head) => {
-      if (isViewer(req)) this.connect(access, sockets, req, socket, head);
-      else if (server.listenerCount("upgrade") === 1) refuseUpgrade(socket, 404);
+    routeUpgrade(app, VIEWER_PATH, {
+      active: () => true,
+      connect: (req, socket, head) => this.connect(access, sockets, req, socket, head),
     });
     // Before the server waits for its open sockets
     app.addHook("preClose", () => this.close());
@@ -300,22 +395,22 @@ export class LoginBroker implements Portal {
     const held = this.held ?? await this.launch(runId, ctx.config, "working", ctx.signal);
     held.phase = "working";
     held.grant = null;
+    held.owner = null;
     try {
       held.viewer?.close(...VIEWER_CLOSE.superseded);
       await this.drain(held, ctx.signal);
       const signIn = await this.ask(held, ctx.signal);
       ctx.guard();
       if (this.held !== held) throw new LoginError(503, "browser_unavailable");
+      if (held.session.origin !== held.origin) throw new LoginError(503, "unexpected_origin");
       if (signIn === "signed_in") {
         // Only a new sign-in starts the time, never a retry
         if (!before || before === "waiting") held.until = Date.now() + READY_MS;
+        this.emit(held, "working");
         return held;
       }
       if (before !== "kept") {
-        ctx.checkpoint("waiting_for_login");
-        this.save(runId, "waiting", held.session.origin);
-        const now = Date.now();
-        Object.assign(held, { phase: "waiting", signIn, parked: false, openedAt: now, until: now + IDLE_MS } satisfies Partial<Held>);
+        this.park(held, ctx, signIn);
         return null;
       }
     } catch (error) {
@@ -325,6 +420,39 @@ export class LoginBroker implements Portal {
     // A browser is kept only for its sign-in. Without it, its page may be an error the owner cannot leave
     await this.release(held, VIEWER_CLOSE.superseded);
     return this.acquire(ctx);
+  }
+
+  /** Leaves the browser on the sign-in page for the owner. The worker stores the wait next. */
+  private park(held: Held, ctx: Execution, signIn: SignIn): void {
+    ctx.checkpoint("waiting_for_login");
+    this.save(held.runId, "waiting", held.session.origin);
+    const attempt = this.begin(held.runId);
+    this.ended.delete(held.runId);
+    Object.assign(held, {
+      phase: "waiting", signIn, parked: false, attempt, until: attempt.began + IDLE_MS,
+    } satisfies Partial<Held>);
+    this.emit(held, "login");
+  }
+
+  private begin(runId: string): Attempt {
+    const attempt: Attempt = { began: Date.now(), phones: new Map() };
+    this.attempts.set(runId, attempt);
+    return attempt;
+  }
+
+  /**
+   * The portal asked for the sign-in again halfway through: the owner gets the same page, as for a
+   * first sign-in. False = the work has failed.
+   */
+  private async interrupt(held: Held, ctx: Execution): Promise<boolean> {
+    if (this.stopped || this.held !== held || held.interruptions === MAX_INTERRUPTIONS) return false;
+    held.interruptions++;
+    const signIn = await this.ask(held, ctx.signal);
+    ctx.guard();
+    // A portal that says both would send the run straight back here, without the owner
+    if (this.held !== held || signIn === "signed_in" || held.session.origin !== held.origin) return false;
+    this.park(held, ctx, signIn);
+    return true;
   }
 
   /**
@@ -342,7 +470,7 @@ export class LoginBroker implements Portal {
     }
     if (this.stopped || this.held !== held) return false;
     held.phase = "kept";
-    return !this.ended(held);
+    return !this.ending(held);
   }
 
   private async launch(runId: string, config: Automation, phase: Held["phase"], signal?: AbortSignal): Promise<Held> {
@@ -353,17 +481,25 @@ export class LoginBroker implements Portal {
     const abort = () => control.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
-    this.launching = { runId, abort: () => control.abort() };
-    const browser = Promise.resolve().then(() => this.factory(billOf(config), control.signal));
+    const bill = billOf(config);
+    const account = { provider: bill.provider, account: bill.account };
+    this.launching = { runId, account, abort: () => control.abort() };
+    const browser = Promise.resolve().then(() => this.factory(bill, control.signal));
     try {
       const session = await within(browser, LAUNCH_LIMIT_MS, control.signal);
       if (this.reviewedOrigin && session.origin !== this.reviewedOrigin) throw new LoginError(503, "unexpected_origin");
       const now = Date.now();
-      this.held = {
-        runId, session, control, phase, signIn: "login", parked: phase === "waiting",
-        openedAt: now, until: now + IDLE_MS, checkedAt: now, viewer: null, grant: null,
+      const open = phase === "waiting" ? this.attempts.get(runId) : undefined;
+      const attempt = open && now < open.began + SIGN_IN_MS ? open : this.begin(runId);
+      const held: Held = {
+        runId, account, session, origin: session.origin, unreviewed: false, interruptions: 0, control, phase,
+        signIn: "login", parked: phase === "waiting", attempt,
+        until: Math.min(now + IDLE_MS, attempt.began + SIGN_IN_MS), checkedAt: now, viewer: null, owner: null, grant: null,
       };
-      return this.held;
+      this.held = held;
+      this.emit(held, "open");
+      if (phase === "waiting") this.emit(held, "login");
+      return held;
     } catch (error) {
       control.abort();
       // It may still appear later, and must not stay
@@ -380,12 +516,18 @@ export class LoginBroker implements Portal {
     if (this.held === held) {
       this.held = null;
       held.grant = null;
+      held.owner = null;
       held.viewer?.close(...reason);
+      // The next opening after a time limit is a new sign-in
+      if (reason === VIEWER_CLOSE.expired) this.attempts.delete(held.runId);
       this.closing = this.drain(held)
         .catch(() => undefined)
         .then(() => held.session.close())
         .catch(() => undefined)
-        .finally(() => held.control.abort());
+        .finally(() => {
+          held.control.abort(new BrowserError("browser_closed"));
+          this.emit(held, "closed");
+        });
     }
     await within(this.closing, CLOSE_LIMIT_MS).catch(() => undefined);
   }
@@ -393,6 +535,15 @@ export class LoginBroker implements Portal {
   /** Waits until no input of the owner can reach the page any more. */
   private async drain(held: Held, signal?: AbortSignal): Promise<void> {
     if (held.viewer) await within(held.viewer.halt(), DRAIN_LIMIT_MS, signal);
+  }
+
+  /** Whoever watches must not be able to stop a sign-in. */
+  private emit(held: Held, phase: SessionPhase): void {
+    try {
+      this.callbacks.lifecycle?.(held.runId, held.session, phase);
+    } catch {
+      // Only a view of the work is lost
+    }
   }
 
   /** Null = the page does not answer. */
@@ -416,8 +567,61 @@ export class LoginBroker implements Portal {
 
   // ---- The owner's side ----
 
-  /** Every call ends the previous grant and view, also on another phone. */
-  private async grant(runId: string, deviceId: string): Promise<GrantResult> {
+  /**
+   * Opens a pending sign-in from the dashboard, like a tap on "Accedi" does on the phone. `origin` is the
+   * portal address the owner has just reviewed. `opening` = the same tab lost its connection: it may
+   * return to its own view, never take it back from someone else.
+   */
+  openWeb(web: WebAccess, runId: string, origin: string, opening?: string): Promise<GrantResult & { opening?: string }> {
+    return this.exclusive(async () => {
+      if (!web.live()) throw new LoginError(401, "access_ended");
+      if (opening !== undefined) {
+        const owner = this.held?.runId === runId ? this.held.owner : null;
+        if (owner?.opening !== opening || owner.web?.id !== web.id) {
+          throw new LoginError(409, owner ? "opened_elsewhere" : "reopen_required");
+        }
+      }
+      const owner = { deviceId: web.deviceId, web, opening: opening ?? randomBytes(16).toString("base64url") };
+      const result = await this.grant(runId, owner, origin);
+      return "grant" in result ? { ...result, opening: owner.opening } : result;
+    });
+  }
+
+  /** The first message of a desktop socket. True = the socket now shows the page. */
+  redeemWeb(client: WebSocket, web: WebAccess, claim: { runId: string; opening: string; grant: string }): boolean {
+    const held = this.claimable(claim.runId, claim.grant);
+    const owner = held?.grant?.owner;
+    if (!held || !owner?.web || owner.web.id !== web.id || owner.deviceId !== web.deviceId) return false;
+    if (owner.opening !== claim.opening) return false;
+    if (!this.use(held)) return false;
+    this.attach(held, owner, client);
+    return true;
+  }
+
+  /** A PC that may no longer look. The request and its browser stay. Null = every PC. */
+  endWeb(id: string | null, reason: CloseReason = VIEWER_CLOSE.accessEnded): void {
+    const held = this.held;
+    if (!held?.owner?.web || (id !== null && held.owner.web.id !== id)) return;
+    held.owner = null;
+    held.grant = null;
+    held.viewer?.close(...reason);
+  }
+
+  /** How a sign-in and its run are doing: two answers, because one never proves the other. */
+  progress(runId: string): { signIn: "waiting" | "successful" | "cancelled" | "closed"; automation: RunStatus; browserLeftMs: number | null } {
+    const job = this.job(runId);
+    if (!job) throw new LoginError(404, "not_found");
+    const waiting = isWaiting(job) && this.rows().some((row) => row.runId === runId && row.state === "waiting");
+    const held = this.held?.runId === runId && this.held.phase === "waiting" ? this.held : null;
+    return {
+      signIn: waiting ? "waiting" : this.ended.get(runId)?.how ?? "closed",
+      automation: job.run.status,
+      browserLeftMs: held && Math.max(0, held.until - Date.now()),
+    };
+  }
+
+  /** Every call ends the previous grant and view, also on another device. */
+  private async grant(runId: string, by: Owner, reviewed?: string): Promise<GrantResult> {
     const job = this.job(runId);
     const row = this.rows().find((item) => item.runId === runId);
     if (!job || !row) throw new LoginError(404, "not_found");
@@ -427,31 +631,40 @@ export class LoginBroker implements Portal {
 
     let held = this.held;
     if (held && held.runId !== runId) {
-      const inUse = held.phase !== "waiting" || held.viewer?.open || (held.grant && held.grant.expiresAt > Date.now());
+      // The same PC may change its mind before the page appears
+      const pending = held.grant && held.grant.expiresAt > Date.now() && (!by.web || held.owner?.web?.id !== by.web.id);
+      const inUse = held.phase !== "waiting" || held.viewer?.open || pending;
       if (inUse) throw new LoginError(409, "browser_busy");
       // The owner chose this sign-in; the other one opens again when tapped
       await this.release(held, VIEWER_CLOSE.superseded);
       held = null;
     }
+    if (held) {
+      this.stopReturning(held, by);
+      this.requireReviewed(held, reviewed);
+    }
 
     let signIn: SignIn | null = null;
     if (held) {
       this.touch(held);
-      held.grant = null;
+      this.hand(held, by);
       held.viewer?.close(...VIEWER_CLOSE.superseded);
       signIn = await this.drain(held).then(() => this.check(held as Held), () => null);
       if (!signIn) await this.release(held, VIEWER_CLOSE.browser);
     }
     if (!held || !signIn) {
       this.requireWaiting(runId);
-      try {
-        held = await this.launch(runId, job.config, "waiting");
-        signIn = await this.check(held);
-      } catch {
+      held = await this.launch(runId, job.config, "waiting").catch(() => null);
+      if (!held) {
         this.requireWaiting(runId);
+        throw new LoginError(503, "browser_unavailable");
       }
-      if (!held || !signIn) {
-        if (held) await this.release(held, VIEWER_CLOSE.browser);
+      held.unreviewed = reviewed !== undefined && reviewed !== held.origin;
+      this.requireReviewed(held, reviewed);
+      this.hand(held, by);
+      signIn = await this.check(held);
+      if (!signIn) {
+        await this.release(held, VIEWER_CLOSE.browser);
         throw new LoginError(503, "browser_unavailable");
       }
     }
@@ -463,7 +676,16 @@ export class LoginBroker implements Portal {
       throw new LoginError(409, "not_waiting");
     }
     held.signIn = signIn;
-    if (signIn === "signed_in") {
+    this.requireReviewed(held, reviewed);
+    // Disconnected while the browser was busy
+    if (by.web && (held.owner !== by || !by.web.live())) {
+      this.endWeb(by.web.id);
+      throw new LoginError(401, "access_ended");
+    }
+    held.owner = by;
+    // The phone compares the address itself and connects only to the one its owner saw
+    if (reviewed !== undefined) held.unreviewed = false;
+    if (signIn === "signed_in" && !held.unreviewed) {
       if (this.resume(held)) return { resumed: true };
       await this.release(held, VIEWER_CLOSE.notWaiting);
       throw new LoginError(409, "not_waiting");
@@ -472,8 +694,54 @@ export class LoginBroker implements Portal {
     this.touch(held);
     const grant = randomBytes(32).toString("base64url");
     const expiresAt = Date.now() + GRANT_MS;
-    held.grant = { hash: digest(grant), deviceId, expiresAt };
+    held.grant = { hash: digest(grant), owner: by, expiresAt };
     return { grant, expiresAt: new Date(expiresAt).toISOString(), origin: held.session.origin };
+  }
+
+  /** A new owner of the page. Nothing of the previous one counts any more. */
+  private hand(held: Held, by: Owner): void {
+    held.grant = null;
+    held.owner = by;
+    if (!by.web) held.attempt.phones.set(by.deviceId, null);
+  }
+
+  /**
+   * The phone asks for a new grant by itself after a lost connection or a moment in another app, and
+   * the request looks like a tap. If a PC took the page meanwhile and the phone does not know, it is
+   * told once, with an answer after which it waits for its owner.
+   */
+  private stopReturning(held: Held, by: Owner): void {
+    const { phones } = held.attempt;
+    if (by.web || !held.owner?.web || !phones.has(by.deviceId)) return;
+    if (PHONE_WAITS_AFTER.has(phones.get(by.deviceId)?.told)) return;
+    phones.delete(by.deviceId);
+    throw new LoginError(409, "browser_busy");
+  }
+
+  /** The owner of a PC reviewed this address and no other. */
+  private requireReviewed(held: Held, reviewed: string | undefined): void {
+    this.moved(held);
+    if (this.held !== held) throw new LoginError(503, "browser_unavailable");
+    if (reviewed === undefined || reviewed === held.origin) return;
+    this.save(held.runId, "waiting", held.origin);
+    this.announce();
+    throw new LoginError(409, "origin_changed", held.origin);
+  }
+
+  /** The portal's address is no longer the one the owner saw: the view ends until they review the new one. */
+  private moved(held: Held): boolean {
+    const { origin } = held.session;
+    if (origin === held.origin) return false;
+    held.origin = origin;
+    held.unreviewed = true;
+    held.owner = null;
+    held.grant = null;
+    // Never one that nobody approved for this provider
+    if (this.reviewedOrigin && origin !== this.reviewedOrigin) void this.release(held, VIEWER_CLOSE.browser);
+    else held.viewer?.close(...VIEWER_CLOSE.originChanged);
+    if (this.held === held) this.save(held.runId, "waiting", origin);
+    this.announce();
+    return true;
   }
 
   private requireWaiting(runId: string): void {
@@ -485,7 +753,7 @@ export class LoginBroker implements Portal {
    * The owner does not want to sign in now. The run moves to review, not to cancelled: a cancelled
    * run cannot be retried and its event never starts another one, so the document would be lost.
    */
-  private async cancel(runId: string): Promise<{ cancelled: true }> {
+  async cancel(runId: string): Promise<{ cancelled: true }> {
     if (!this.store.resolve(runId, "waiting_for_login", "review", "login_cancelled")) {
       const run = this.job(runId)?.run;
       if (!run) throw new LoginError(404, "not_found");
@@ -493,6 +761,7 @@ export class LoginBroker implements Portal {
       throw new LoginError(409, "not_waiting");
     }
     this.forget(runId);
+    this.settle(runId, "cancelled");
     this.announce();
     if (this.launching?.runId === runId) this.launching.abort();
     if (this.held?.runId === runId) await this.release(this.held, VIEWER_CLOSE.notWaiting);
@@ -506,40 +775,66 @@ export class LoginBroker implements Portal {
       if (refusal) return refuseUpgrade(socket, refusal.status);
       const held = this.redeem(req);
       // The same answer for a wrong, used, expired or foreign grant
-      if (!held) return refuseUpgrade(socket, 410);
-      sockets.handleUpgrade(req, socket, head, (client) => this.attach(held, client));
+      if (!held?.owner) return refuseUpgrade(socket, 410);
+      const { owner } = held;
+      sockets.handleUpgrade(req, socket, head, (client) => this.attach(held, owner, client));
     } catch {
       refuseUpgrade(socket, 500);
     }
   }
 
-  /** Uses the grant up. */
   private redeem({ headers }: IncomingMessage): Held | null {
-    const held = this.held;
-    const grant = held?.grant;
-    if (!held || !grant || held.phase !== "waiting" || grant.expiresAt <= Date.now()) return null;
-    if (headers["x-toro-run"] !== held.runId) return null;
-    if (String(headers["x-toro-device"]).toLowerCase() !== grant.deviceId) return null;
-    if (!timingSafeEqual(digest(String(headers["x-toro-grant"])), grant.hash)) return null;
-    held.grant = null;
-    return this.mayAct(held) ? held : null;
+    const held = this.claimable(headers["x-toro-run"], String(headers["x-toro-grant"]));
+    const owner = held?.grant?.owner;
+    if (!held || !owner || owner.web || String(headers["x-toro-device"]).toLowerCase() !== owner.deviceId) return null;
+    return this.use(held) ? held : null;
   }
 
-  private attach(held: Held, client: WebSocket): void {
-    held.viewer = new Viewer(client, held.session, () => this.mayAct(held), () => this.touch(held));
+  /** The open browser, if this is its unused grant. The caller still checks whose it is. */
+  private claimable(runId: unknown, grant: string): Held | null {
+    const held = this.held;
+    if (!held?.grant || held.phase !== "waiting" || held.grant.expiresAt <= Date.now() || runId !== held.runId) return null;
+    return timingSafeEqual(digest(grant), held.grant.hash) ? held : null;
+  }
+
+  /** Uses the grant up. */
+  private use(held: Held): boolean {
+    held.grant = null;
+    if (this.moved(held) || !this.mayAct(held, held.owner)) return false;
+    held.unreviewed = false;
+    return true;
+  }
+
+  private attach(held: Held, owner: Owner, client: WebSocket): void {
+    const viewer = new Viewer(client, held.session, () => this.mayAct(held, owner), (code) => {
+      // Closed by the owner, not lost: nobody has the page any more
+      if ((code === 1000 || code === 1001) && viewer.told === null && owner.web && held.owner === owner) held.owner = null;
+      this.touch(held);
+    }, () => this.refusal(held, owner));
+    held.viewer = viewer;
+    if (!owner.web) held.attempt.phones.set(owner.deviceId, viewer);
     this.touch(held);
   }
 
+  /** Why this view may not go on. */
+  private refusal(held: Held, owner: Owner | null): CloseReason | null {
+    if (this.held !== held || held.phase !== "waiting") return VIEWER_CLOSE.notWaiting;
+    if (this.moved(held)) return VIEWER_CLOSE.originChanged;
+    if (owner?.web?.live() === false) return VIEWER_CLOSE.accessEnded;
+    return owner && held.owner === owner ? null : VIEWER_CLOSE.superseded;
+  }
+
   /** Asked for every input: a tap that arrives late must not reach a page that moved on. */
-  private mayAct(held: Held): boolean {
+  private mayAct(held: Held, owner: Owner | null): boolean {
+    if (this.refusal(held, owner) || Date.now() >= held.until) return false;
     const job = this.job(held.runId);
-    if (this.held !== held || held.phase !== "waiting" || Date.now() >= held.until || !job || !isWaiting(job)) return false;
+    if (!job || !isWaiting(job)) return false;
     this.touch(held);
     return true;
   }
 
   private touch(held: Held): void {
-    if (held.phase === "waiting") held.until = Math.min(Date.now() + IDLE_MS, held.openedAt + SIGN_IN_MS);
+    if (held.phase === "waiting") held.until = Math.min(Date.now() + IDLE_MS, held.attempt.began + SIGN_IN_MS);
   }
 
   // ---- Upkeep ----
@@ -549,11 +844,12 @@ export class LoginBroker implements Portal {
     // The worker's own signal and claim bound its work
     if (!held || held.phase === "working") return;
     held.viewer?.beat();
-    const reason = this.ended(held);
+    if (held.owner?.web?.live() === false) this.endWeb(held.owner.web.id);
+    const reason = this.ending(held);
     if (reason) void this.release(held, reason);
   }
 
-  private ended(held: Held): CloseReason | null {
+  private ending(held: Held): CloseReason | null {
     const job = this.job(held.runId);
     if (!job || !isActive(job)) return VIEWER_CLOSE.notWaiting;
     const { status } = job.run;
@@ -561,7 +857,7 @@ export class LoginBroker implements Portal {
       if (status !== "queued" && status !== "running") return VIEWER_CLOSE.notWaiting;
     } else if (status === "waiting_for_login") {
       held.parked = true;
-    } else if (held.parked || status !== "running" || Date.now() - held.openedAt > PARK_MS) {
+    } else if (held.parked || status !== "running" || Date.now() - held.attempt.began > PARK_MS) {
       return VIEWER_CLOSE.notWaiting;
     }
     return Date.now() >= held.until ? VIEWER_CLOSE.expired : null;
@@ -569,6 +865,9 @@ export class LoginBroker implements Portal {
 
   private async sweep(): Promise<void> {
     await this.probe();
+    const old = Date.now() - SIGN_IN_MS;
+    for (const [runId, { at }] of this.ended) if (at < old) this.ended.delete(runId);
+    for (const [runId, { began }] of this.attempts) if (began < old) this.attempts.delete(runId);
     for (const { runId, state } of this.rows()) {
       const job = this.job(runId);
       if (!job || this.held?.runId === runId) continue;
@@ -585,7 +884,13 @@ export class LoginBroker implements Portal {
   private async probe(): Promise<void> {
     const held = this.held;
     if (!held || held.phase !== "waiting" || !held.parked || Date.now() - held.checkedAt < CHECK_EVERY_MS) return;
+    if (this.moved(held)) return;
     let signIn = await this.check(held);
+    if (signIn === "signed_in" && this.held === held && (held.unreviewed || this.moved(held))) {
+      // Signed in, but at an address the owner has not seen
+      held.signIn = signIn;
+      return;
+    }
     if (signIn === "signed_in" && this.held === held) {
       // The owner's hands off the page first, then the answer that counts
       held.grant = null;
@@ -607,14 +912,22 @@ export class LoginBroker implements Portal {
   /** Queues the run again, once: only the caller that finds it waiting wins. */
   private resume(held: Held): boolean {
     const job = this.job(held.runId);
-    if (!job || !isWaiting(job)) return false;
+    if (!job || !isWaiting(job) || held.unreviewed || held.session.origin !== held.origin) return false;
     if (!this.store.resolve(held.runId, "waiting_for_login", "queued", "login_verified")) return false;
     held.phase = "verified";
     held.grant = null;
+    held.owner = null;
+    this.settle(held.runId, "successful");
     held.until = Date.now() + READY_MS;
     this.save(held.runId, "verified", held.session.origin);
+    this.emit(held, "verified");
     this.announce();
     return true;
+  }
+
+  private settle(runId: string, how: "successful" | "cancelled"): void {
+    this.attempts.delete(runId);
+    this.ended.set(runId, { how, at: Date.now() });
   }
 
   /** `signal` ends the wait for the turn; the work itself must watch it too. */
@@ -678,9 +991,4 @@ function aborted(signal: AbortSignal): Promise<never> {
     if (signal.aborted) reject(signal.reason as Error);
     else signal.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
   });
-}
-
-function refuseUpgrade(socket: Duplex, status: number): void {
-  socket.once("finish", () => socket.destroy());
-  socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }

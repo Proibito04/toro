@@ -19,6 +19,10 @@ export interface DispatcherOptions {
   /** How often a running attempt checks that it still owns its claim. */
   ownershipMs: number;
   onError?: ErrorListener<Stage>;
+  /** Called after the corresponding durable transition, never with raw page content. */
+  onSettled?: (runId: string, result: string) => void;
+  browserTimeoutMs?: number;
+  boundary?: (ctx: Execution) => Promise<void>;
 }
 
 const DEFAULTS: DispatcherOptions = {
@@ -58,6 +62,12 @@ const REPEATABLE: Record<Outcome["status"], boolean> = {
 
 /** An effect may have happened that the run does not remember, so repeating it is up to the owner. */
 const UNSAVED: Outcome = { status: "uncertain", result: "checkpoint_failed" };
+
+/** Only review outcomes may interrupt work at a supervised boundary. */
+export function isOwnerPause(error: unknown): error is Error & {outcome: Outcome} {
+  const outcome = (error as {outcome?:Outcome} | null)?.outcome;
+  return error instanceof Error && outcome?.status === "review" && isCode(outcome.result);
+}
 
 type Interruption = "timeout" | "shutdown" | "ownership_lost" | "cancelled";
 
@@ -146,7 +156,9 @@ export class Dispatcher {
   private async deliver(item: Dispatch, shutdown: AbortSignal): Promise<void> {
     let claim: Claim | null;
     try {
-      claim = this.store.claim(item, this.options.leaseMs);
+      const { leaseMs, browserTimeoutMs, graceMs } = this.options;
+      const browserLeaseMs = browserTimeoutMs && Math.max(leaseMs, browserTimeoutMs + graceMs + 60_000);
+      claim = this.store.claim(item, leaseMs, browserLeaseMs);
     } catch (error) {
       this.report("claim", error);
       return;
@@ -167,7 +179,9 @@ export class Dispatcher {
 
   /** Always ends within timeout and grace. Null means this process has nothing to record. */
   private async execute(claim: Claim, shutdown: AbortSignal, job?: JobHandle): Promise<Outcome | null> {
-    const { timeoutMs, graceMs, ownershipMs } = this.options;
+    const { graceMs, ownershipMs } = this.options;
+    const timeoutMs = ["bill", "browser_task"].includes(claim.config.handler)
+      ? this.options.browserTimeoutMs ?? this.options.timeoutMs : this.options.timeoutMs;
     const controller = new AbortController();
     const { signal } = controller;
     const interrupt = (code: Interruption) => controller.abort(new InterruptedError(code));
@@ -240,6 +254,8 @@ export class Dispatcher {
       }
       try {
         guard();
+        if (this.options.boundary) await this.options.boundary(context);
+        guard();
         // An outcome returned after the abort still counts: the work it describes has happened.
         const outcome = this.checked(await handler.execute(context));
         return unsaved && REPEATABLE[outcome.status] ? UNSAVED : outcome;
@@ -248,6 +264,7 @@ export class Dispatcher {
         if (code === "ownership_lost" || code === "cancelled") return null;
         if (unsaved) return UNSAVED;
         if (code) return { status: "transient", result: code };
+        if (isOwnerPause(error)) return this.checked(error.outcome);
         this.report("execute", error);
         return { status: "transient", result: "handler_error" };
       }
@@ -291,6 +308,8 @@ export class Dispatcher {
       }
       this.store.finish(claim, outcome);
       this.unrecorded.delete(claim.run.id);
+      try { this.options.onSettled?.(claim.run.id, outcome.result); }
+      catch (error) { this.report("checkpoint", error); }
     } catch (error) {
       // The lease runs out and recovery decides what is left to do.
       this.report("finish", error);

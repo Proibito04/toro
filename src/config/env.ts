@@ -2,6 +2,7 @@ import { config as loadDotenv } from "dotenv";
 import path from "node:path";
 import os from "node:os";
 import { z } from "zod";
+import { overrides as navigationOverrides } from "../automations/navigation/budget.js";
 
 loadDotenv();
 
@@ -18,6 +19,16 @@ const boolString = z.preprocess((v) => {
   return v;
 }, z.boolean());
 
+const operationDeadlines = z.string().transform((value, ctx) => {
+  try {
+    return z.record(z.enum(["download", "model", "page", "step"]),
+      z.number().int().min(1_000).max(3_600_000)).parse(JSON.parse(value));
+  } catch {
+    ctx.addIssue({code: "custom", message: "Invalid browser operation deadlines"});
+    return z.NEVER;
+  }
+});
+
 const envSchema = z.object({
   TORO_HOST: z.string().default("127.0.0.1"),
   TORO_PORT: z.coerce.number().int().min(1).max(65535).default(3456),
@@ -25,12 +36,22 @@ const envSchema = z.object({
   // The runner and the local interactive fixture are independent opt-ins.
   TORO_AUTOMATIONS_ENABLED: boolString.default(false),
   TORO_AUTOMATION_BROWSER: boolString.default(false),
+  // The learning fixture needs a navigable history. Explicitly false simulates the original portal.
+  TORO_FIXTURE_HISTORY: boolString.default(true),
+  TORO_AUTOMATION_LEARNING: boolString.default(false),
+  TORO_AUTOMATION_TASKS: boolString.default(false),
+  TORO_BROWSER_DEADLINES_MS: emptyToUndefined(operationDeadlines.optional()),
+  TORO_INVOICE_REVIEW_AFTER_STEPS: emptyToUndefined(z.coerce.number().int().min(0).max(1000).default(0)),
+  TORO_NAVIGATION_AGENT: z.enum(["off", "local"]).default("off"),
+  TORO_NAVIGATION_LIMITS: emptyToUndefined(navigationOverrides.optional()),
+  TORO_NAVIGATION_TOKEN_LIMIT: emptyToUndefined(z.coerce.number().int().min(1).max(500_000).optional()),
   TORO_AUTOMATION_DIR: emptyToUndefined(z.string().default(path.join(os.homedir(), ".local/share/toro/automations"))),
   TORO_MCP_SERVERS_PATH: z.string().default("./mcp-servers.json"),
   TORO_PUBLIC_URL: emptyToUndefined(z.string().optional()),
   // HTTPS address only your own devices reach (VPN, Tailscale); the email password page opens here
   TORO_PRIVATE_URL: emptyToUndefined(z.string().optional()),
   TORO_API_KEY: emptyToUndefined(z.string().optional()),
+  TORO_DASHBOARD_SESSION_DAYS: emptyToUndefined(z.coerce.number().int().min(1).max(365).optional()),
 
   // OAuth 2.1 Authorization Server (for ChatGPT MCP connectors & other MCP clients)
   TORO_OAUTH_ENABLED: boolString.default(true),

@@ -33,7 +33,7 @@ export interface Preflight {
     openMs: number;
     firstFrameMs: number;
     closeMs: number;
-    /** Resident memory added up over Chromium, Xvfb and FFmpeg. Shared pages count more than once. */
+    /** Resident memory added up over Chromium and Xvfb. Shared pages count more than once. */
     peakMiB: number;
     leftoverProcesses: number;
   } | { ok: false; reason: string };

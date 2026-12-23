@@ -70,3 +70,13 @@ export async function openProfile(root: string, provider: string, account: strin
     throw error;
   }
 }
+
+/** Confirmation, cancellation and broker shutdown occur before this exclusive operation. */
+export async function forgetProfile(root: string, provider: string, account: string) {
+  const profile = await openProfile(root, provider, account);
+  try {
+    await rm(profile.data, {recursive:true, force:true});
+  } finally {
+    await profile.release();
+  }
+}

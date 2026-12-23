@@ -10,6 +10,7 @@ declare module "./server.js" {
   interface ApiServerDeps {
     /** Absent = Firebase is not set up: the app checks every 15 minutes instead */
     pushService?: PushService;
+    supervision?: PhoneItemSources["supervision"] & Pick<import("../automations/supervision/index.js").Supervision,"find">;
     logins?: PhoneItemSources["logins"];
   }
 }

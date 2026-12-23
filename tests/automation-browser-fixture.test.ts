@@ -1,14 +1,17 @@
+import { EventEmitter } from "node:events";
+import type { Page } from "playwright";
 import { mkdtempSync, rmSync, statSync, symlinkSync, existsSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createBrowserFactory, FIXTURE_LOGIN, startFixture, VIEW } from "../src/automations/browser/index.js";
-import { frameReader, startDisplay } from "../src/automations/browser/display.js";
+import { screencast } from "../src/automations/live/screencast.js";
+import { startDisplay } from "../src/automations/browser/display.js";
 import { platform } from "../src/automations/browser/preflight.js";
 import { openProfile } from "../src/automations/browser/profile.js";
 
-/** Everything here runs without Chromium, Xvfb or FFmpeg. */
+/** Everything here runs without Chromium or Xvfb. */
 
 const PDF = Buffer.from("%PDF-1.4\nsynthetic\n%%EOF");
 const bill = { provider: "fixture", account: "DEMO-001", recipient: "", shareBps: 0 };
@@ -126,22 +129,117 @@ test("a missing Xvfb is reported instead of retried", async () => {
   }
 });
 
-describe("frames", () => {
-  const jpeg = (...body: number[]) => Buffer.from([0xff, 0xd8, ...body, 0xff, 0xd9]);
-
-  test("survive any chunk boundary, skip repeats and drop all but the newest of a burst", () => {
+describe("on-demand CDP frames", () => {
+  const jpeg = (byte: number) => Buffer.from([0xff, 0xd8, byte, 0xff, 0xd9]);
+  function fixture() {
+    const cdp = Object.assign(new EventEmitter(), {
+      send: vi.fn(async (_method: string, _args?: object) => undefined),
+      detach: vi.fn(async () => undefined),
+    });
+    const newCDPSession = vi.fn(async () => cdp);
+    const main = {};
+    const page = Object.assign(new EventEmitter(), { context: () => ({ newCDPSession }), mainFrame: () => main });
+    const frame = (sessionId: number, bytes: Buffer) =>
+      cdp.emit("Page.screencastFrame", { sessionId, data: bytes.toString("base64") });
     const seen: Buffer[] = [];
-    const read = frameReader((frame) => seen.push(frame));
-    for (const byte of Buffer.concat([jpeg(1), jpeg(1), jpeg(2)])) read(Buffer.from([byte]));
-    expect(seen).toEqual([jpeg(1), jpeg(2)]);
-    read(Buffer.concat([jpeg(3), jpeg(4), Buffer.from([0xff, 0xd8])]));
-    expect(seen.at(-1)).toEqual(jpeg(4));
-    expect(seen).toHaveLength(3);
+    const start = (allowed: () => boolean | Promise<boolean> = () => true) =>
+      screencast(page as unknown as Page, (image) => seen.push(image), allowed);
+    return { page, newCDPSession, cdp, seen, frame, start };
+  }
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  test("acknowledges every frame, skips repeats and limits burst traffic to the latest frame", async () => {
+    const { page, newCDPSession, cdp, seen, frame, start } = fixture();
+    expect(newCDPSession).not.toHaveBeenCalled();
+    const starting = start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(newCDPSession).toHaveBeenCalledExactlyOnceWith(page);
+    expect(cdp.send).toHaveBeenCalledWith("Page.startScreencast", expect.objectContaining({
+      format: "jpeg", maxWidth: VIEW.width, maxHeight: VIEW.height,
+    }));
+    frame(1, jpeg(1));
+    const stop = await starting;
+    frame(2, jpeg(1));
+    await vi.advanceTimersByTimeAsync(100);
+    frame(3, jpeg(2));
+    frame(4, jpeg(3));
+    frame(5, jpeg(4));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(seen).toEqual([jpeg(1), jpeg(4)]);
+    frame(6, Buffer.alloc(VIEW.maxFrameBytes + 1, 0xff));
+    frame(7, Buffer.from("invalid image"));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(seen).toHaveLength(2);
+    for (let sessionId = 1; sessionId <= 7; sessionId++) {
+      expect(cdp.send).toHaveBeenCalledWith("Page.screencastFrameAck", { sessionId });
+    }
+    await Promise.all([stop(), stop()]);
+    expect(cdp.send).toHaveBeenCalledWith("Page.stopScreencast");
+    expect(cdp.detach).toHaveBeenCalledOnce();
+    expect(cdp.listenerCount("Page.screencastFrame")).toBe(0);
+    expect(page.listenerCount("close")).toBe(0);
+    expect(page.listenerCount("framenavigated")).toBe(0);
   });
 
-  test("have a size limit", () => {
-    const read = frameReader(() => {});
-    expect(() => read(Buffer.alloc(VIEW.maxFrameBytes + 1))).toThrow(/^viewer_unavailable$/);
+  test("does not display images from a previous document after an asynchronous privacy check", async () => {
+    const { page, frame, start, seen } = fixture();
+    let release!: (allowed: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => { release = resolve; });
+    const starting = start(() => pending);
+    await vi.advanceTimersByTimeAsync(0);
+    frame(1, jpeg(1));
+    frame(2, jpeg(2));
+    page.emit("framenavigated", page.mainFrame());
+    release(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(seen).toEqual([]);
+    frame(3, jpeg(3));
+    const stop = await starting;
+    expect(seen).toEqual([jpeg(3)]);
+    await stop();
+  });
+
+  test("redacts failed attachments and times out an unresponsive start command", async () => {
+    const { cdp, newCDPSession, start } = fixture();
+    newCDPSession.mockRejectedValueOnce(new Error("private page details"));
+    await expect(start()).rejects.toThrow(/^viewer_unavailable$/);
+    cdp.send.mockImplementationOnce(() => new Promise(() => {}));
+    const ended = expect(start()).rejects.toThrow("viewer_unavailable");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await ended;
+    expect(cdp.detach).toHaveBeenCalledOnce();
+  });
+
+  test("drops an in-flight frame and a queued frame when the page closes during a privacy check", async () => {
+    const { page, cdp, seen, frame, start } = fixture();
+    let release!: (allowed: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => { release = resolve; });
+    const starting = start(() => pending);
+    const ended = expect(starting).rejects.toThrow("viewer_unavailable");
+    await vi.advanceTimersByTimeAsync(0);
+    frame(1, jpeg(1));
+    frame(2, jpeg(2));
+    page.emit("close");
+    release(true);
+    await ended;
+    expect(seen).toEqual([]);
+    expect(cdp.detach).toHaveBeenCalledOnce();
+  });
+
+  test("ends a stream with no safe first picture and drops protocol details on failure", async () => {
+    const { cdp, seen, frame, start } = fixture();
+    const timeout = expect(start(() => false)).rejects.toThrow("viewer_unavailable");
+    await vi.advanceTimersByTimeAsync(0);
+    frame(1, jpeg(1));
+    await vi.advanceTimersByTimeAsync(5_000);
+    await timeout;
+    expect(seen).toEqual([]);
+    expect(cdp.detach).toHaveBeenCalledOnce();
+    cdp.send.mockRejectedValueOnce(new Error("private page details"));
+    await expect(start()).rejects.toThrow(/^viewer_unavailable$/);
+    expect(cdp.detach).toHaveBeenCalledTimes(2);
   });
 });
 

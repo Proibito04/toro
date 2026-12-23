@@ -86,9 +86,11 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-function setup(options: { key?: string; oauthService?: OAuthService } = { key: KEY }) {
+function setup(options: { key?: string; oauthService?: OAuthService; sessionDays?: string } = { key: KEY }) {
   const database = createDatabase(":memory:");
-  const config = loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: options.key ?? "" });
+  const config = loadConfig({
+    TORO_DB_PATH: ":memory:", TORO_API_KEY: options.key ?? "", TORO_DASHBOARD_SESSION_DAYS: options.sessionDays,
+  });
   const logger = createLogger("silent");
   const conversationService = new ConversationService(database);
   const memoryService = new MemoryService(database);
@@ -129,6 +131,57 @@ async function mcpClient(s: ReturnType<typeof setup>) {
   };
   return { client, call };
 }
+
+describe("local dashboard", () => {
+  const host = "127.0.0.1:3456";
+  const origin = "http://" + host;
+  const url = "/api/dashboard/session";
+  const signIn = { host, origin, authorization: "Bearer " + KEY };
+
+  it("uses the configured lifetime for the cookie and the server deadline without extending it on reload", async () => {
+    const { app } = setup({ key: KEY, sessionDays: "90" });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      const answer = await app.inject({ method: "POST", url, headers: signIn });
+      const deadline = start + 90 * 86_400_000;
+      expect(answer.json().expiresAt).toBe(deadline);
+      expect(answer.headers["set-cookie"]).toContain("Max-Age=7776000");
+      const headers = { host, cookie: String(answer.headers["set-cookie"]).split(";")[0] };
+      clock.mockReturnValue(deadline - 1);
+      expect((await app.inject({ url, headers })).json()).toEqual({ signedIn: true, expiresAt: deadline });
+      clock.mockReturnValue(deadline);
+      expect((await app.inject({ url, headers })).json()).toEqual({ signedIn: false });
+    } finally { clock.mockRestore(); }
+  });
+
+  it("limits the local session to explicit same-origin dashboard requests", async () => {
+    const { app } = setup();
+    const answer = await app.inject({ method:"POST", url, headers:signIn });
+    expect(answer.statusCode).toBe(200);
+    const cookie = String(answer.headers["set-cookie"]).split(";")[0];
+    expect(cookie).toMatch(/^toro-local=/);
+    const headers = { host, cookie, "x-toro-dashboard":"1" };
+    const tasks = "/api/automations";
+    expect((await app.inject({ url:tasks, headers })).statusCode).toBe(200);
+    expect((await app.inject({ url:tasks, headers:{ host, cookie } })).statusCode).toBe(401);
+    expect((await app.inject({ url:tasks, headers:{ ...headers, host:"localhost:3456" } })).statusCode).toBe(401);
+    expect((await app.inject({ url:tasks, headers:{ ...headers, "sec-fetch-site":"cross-site" } })).statusCode).toBe(401);
+    expect((await app.inject({ method:"DELETE", url, headers })).statusCode).toBe(403);
+    expect((await app.inject({ method:"DELETE", url, headers:{ ...headers, origin } })).statusCode).toBe(200);
+    expect((await app.inject({ url:tasks, headers })).statusCode).toBe(401);
+  });
+
+  it("refuses an unset key, forwarded HTTP and credentials in the URL", async () => {
+    const { app } = setup();
+    const off = setup({ key:"" }).app;
+    expect((await off.inject({ method:"POST", url, headers:signIn })).statusCode).toBe(503);
+    expect((await app.inject({ method:"POST", url:url + "?key=wrong", headers:signIn })).statusCode).toBe(400);
+    expect((await app.inject({ method:"POST", url, headers:{ ...signIn, "x-forwarded-for":"10.1.1.2" } })).statusCode).toBe(403);
+    expect((await app.inject({ url:"/", headers:{ host:"public.example.test" } })).statusCode).toBe(403);
+    expect((await app.inject({ method:"POST", url, headers:signIn, remoteAddress:"192.168.1.3" })).statusCode).toBe(403);
+  });
+});
 
 describe("/api/automations access", () => {
   it("denies everyone when no API key is configured, though the rest of the API is open", async () => {

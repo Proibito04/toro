@@ -46,7 +46,7 @@ class DispatchQueue extends SqliteQueue<Dispatch> {
 }
 
 /**
- * Durable at-least-once delivery of dispatch IDs, one at a time, in a file of its own.
+ * Durable at-least-once delivery of dispatch IDs, serial by default, in a file of its own.
  * Attempts, backoff and deduplication belong to Toro's run store. One process may start each file.
  */
 export class LitequeQueue implements DeliveryQueue {
@@ -58,7 +58,7 @@ export class LitequeQueue implements DeliveryQueue {
   private stopped?: Promise<void>;
 
   /** `onError` hears about storage errors the queue survives: a poll or an acknowledgment that failed. */
-  constructor(file: string, onError?: ErrorListener<Stage>) {
+  constructor(file: string, onError?: ErrorListener<Stage>, private readonly concurrency = 1) {
     mkdirSync(dirname(file), { recursive: true });
     this.db = buildDBClient(file, { runMigrations: true });
     // Toro records a dispatch as delivered after enqueue returns, so the row must survive a power cut.
@@ -85,7 +85,7 @@ export class LitequeQueue implements DeliveryQueue {
     this.runner = new Runner<Dispatch>(
       this.queue,
       { run: ({ data, abortSignal }) => consume(data, AbortSignal.any([abortSignal, this.aborting.signal])) },
-      { concurrency: 1, pollIntervalMs: POLL_MS, timeoutSecs: DELIVERY_TIMEOUT_SECS }
+      { concurrency: this.concurrency, pollIntervalMs: POLL_MS, timeoutSecs: DELIVERY_TIMEOUT_SECS }
     );
     this.loop = this.runner.run();
   }

@@ -1,5 +1,5 @@
 import { Cron } from "croner";
-import type { RunStore, Trigger } from "./contracts.js";
+import type { Automation, RunStore, Trigger } from "./contracts.js";
 
 const PREVIEW = 3;
 /** Lateness still counted as on time under the "skip" policy: slow polls, not downtime. */
@@ -30,10 +30,12 @@ export function occurrences(trigger: Trigger, after: Date): string[] {
  * run and moves the due instant atomically, so repeated or concurrent ticks are harmless.
  * One failing automation does not hold back the others: failures are thrown together at the end.
  */
-export function tickCalendar(store: RunStore, now: Date): void {
+export function tickCalendar(store: RunStore, now: Date, available?: (config: Automation) => boolean): void {
   const failures: Error[] = [];
-  for (const { id, revision, enabled, retired, trigger, nextAt } of store.list()) {
+  for (const config of store.list()) {
+    const { id, revision, enabled, retired, trigger, nextAt } = config;
     if (!enabled || retired || trigger.kind !== "cron" || !nextAt) continue;
+    if (available && !available(config)) continue;
     const late = now.getTime() - Date.parse(nextAt);
     if (late < 0) continue;
     try {

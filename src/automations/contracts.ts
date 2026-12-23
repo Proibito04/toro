@@ -86,7 +86,7 @@ export interface RunStore {
   recover(): void;
   due(limit: number): Dispatch[];
   dispatched(item: Dispatch): void;
-  claim(item: Dispatch, leaseMs: number): Claim | null;
+  claim(item: Dispatch, leaseMs: number, browserLeaseMs?: number): Claim | null;
   owns(claim: Claim): boolean;
   checkpoint(claim: Claim, step: string): void;
   finish(claim: Claim, outcome: Outcome): void;
@@ -136,10 +136,13 @@ export interface Portal {
   close(): Promise<void>;
 }
 export interface LoginInfo { runId: string; provider: string; origin: string; maskedAccount: string; job: string }
-/** Taps use normalized coordinates in [0,1] measured from the top left of the frame. */
+/** Normalized coordinates measured from the top left of the visible frame. */
+export type PointerMotion =
+  | { type: "move"; x: number; y: number }
+  | { type: "scroll"; dy: number };
 export type ViewerInput =
+  | PointerMotion
   | { type: "tap"; x: number; y: number }
-  | { type: "scroll"; dy: number }
   | { type: "text"; text: string }
   | { type: "key"; key: "Enter" | "Tab" | "Backspace" | "ArrowUp" | "ArrowDown" };
 /** A single dedicated display and the same persistent browser throughout login and retrieval. */

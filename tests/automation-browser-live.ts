@@ -13,7 +13,7 @@ import type { PortalSession } from "../src/automations/browser/session.js";
 
 /** Shared by the live tests: real sandboxed Chromium in a private display, against the local fixture. */
 const missing = [
-  ...["Xvfb", "ffmpeg", "flock"].filter((name) => spawnSync("sh", ["-c", `command -v ${name}`]).status !== 0),
+  ...["Xvfb", "flock"].filter((name) => spawnSync("sh", ["-c", `command -v ${name}`]).status !== 0),
   ...(existsSync(chromium.executablePath()) ? [] : ["Playwright Chromium"]),
 ];
 if (missing.length) console.warn(`Skipping the live browser tests. Missing: ${missing.join(", ")}`);

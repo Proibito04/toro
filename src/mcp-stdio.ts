@@ -84,7 +84,9 @@ async function main() {
   );
 
   const toolRegistry = new ToolRegistry({
-    automations: config.TORO_AUTOMATIONS_ENABLED ? automationClient(database) : undefined,
+    automations: config.TORO_AUTOMATIONS_ENABLED ? automationClient(database, {
+      billSchedules: config.TORO_AUTOMATION_BROWSER && config.TORO_AUTOMATION_LEARNING,
+    }) : undefined,
     conversationService,
     memoryService,
     emailService,

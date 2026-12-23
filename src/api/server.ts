@@ -1,3 +1,4 @@
+import { registerDashboard } from "./dashboard.js";
 import crypto from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -48,6 +49,7 @@ import { registerMobileRoutes } from "./mobile.routes.js";
 import type { Logger } from "../utils/logger.js";
 
 export interface ApiServerDeps {
+  browserChat?: import("../automations/navigation/chat.js").BrowserChat;
   config: AppConfig;
   logger: Logger;
   aiProvider: AiProvider;
@@ -127,8 +129,9 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
 
   if (deps.emailPasswordLinks) registerEmailPasswordRoutes(app, deps.emailPasswordLinks);
 
-  // CORS headers + Bearer auth: the static TORO_API_KEY everywhere, OAuth 2.1 access tokens on /mcp only
+  const dashboard = registerDashboard(app, deps);
   app.addHook("onRequest", async (req, reply) => {
+    if (dashboard(req, reply)) return;
     reply.header("Access-Control-Allow-Origin", "*");
     reply.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
     reply.header(

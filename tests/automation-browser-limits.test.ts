@@ -3,6 +3,26 @@ import { expect, test, vi } from "vitest";
 import { describeLive, hits, neighbour, never, open, PDF, portal, signIn } from "./automation-browser-live.js";
 
 describeLive("browser limits", () => {
+  test("supervised input is exclusive and is drained before learned steps resume", async () => {
+    const session = await open(await portal());
+    await expect(session.control("owner")).rejects.toThrow("login_required");
+    await signIn(session);
+    await session.automate(never, async (browser) => {
+      await expect(session.view(() => {})).rejects.toThrow("browser_busy");
+      await session.control("owner");
+      await session.view(() => {});
+      await session.input({ type: "scroll", dy: 20 });
+      await expect(browser.goto("account")).rejects.toThrow("browser_busy");
+      await expect(session.download(never)).rejects.toThrow("browser_busy");
+      await session.control("toro");
+      await expect(session.input({ type: "key", key: "Enter" })).rejects.toThrow("viewer_closed");
+      await expect(session.view(() => {})).rejects.toThrow("browser_busy");
+      expect(await session.check()).toBe("signed_in");
+      await browser.goto("account");
+    });
+    expect(hits).not.toContain("GET /invoice.pdf");
+  });
+
   test("never follows the portal to another address", async () => {
     const other = await neighbour();
     let entry = "/login";

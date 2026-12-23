@@ -37,31 +37,31 @@ export function digest(secret: string): Buffer {
   return createHash("sha256").update(secret).digest();
 }
 
-/**
- * Who may reach the sign-in screen: the API key as a Bearer header, over HTTPS, at the private
- * address, from a private network. The rest of the API is more lenient (key in the query, plain
- * HTTP), so these checks do not rely on it. Without a key or an HTTPS address nobody gets in.
- */
-export class PrivateAccess {
-  private readonly key: Buffer | null;
-  private readonly url: URL | null;
+/** The private HTTPS address of this Toro, for a request that must come through it from a private network. */
+export class PrivateOrigin {
+  /** Null = no HTTPS address is configured, so nobody gets in */
+  protected readonly url: URL | null;
 
-  constructor(apiKey: string, privateUrl: string) {
+  constructor(privateUrl: string) {
     const url = URL.canParse(privateUrl) ? new URL(privateUrl) : null;
     this.url = url?.protocol === "https:" ? url : null;
-    this.key = apiKey.trim() ? digest(apiKey.trim()) : null;
   }
 
-  refuse(req: IncomingMessage): Refusal | null {
-    if (!this.key || !this.url) return { status: 503, error: "private_access_not_configured" };
+  get host(): string | null {
+    return this.url?.host ?? null;
+  }
+
+  get origin(): string | null {
+    return this.url?.origin ?? null;
+  }
+
+  /** `named` = the caller must say which page it is. A browser always does on sockets and changes. */
+  outsider(req: IncomingMessage, named = false): Refusal | null {
+    if (!this.url) return { status: 503, error: "private_access_not_configured" };
     if (!this.isPrivate(req, this.url.host)) return { status: 403, error: "private_https_required" };
     // The app sends no Origin. A web page always does on these requests
     const { origin } = req.headers;
-    if (origin !== undefined && origin !== this.url.origin) return { status: 403, error: "origin_refused" };
-    const token = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
-    if (!token || !timingSafeEqual(digest(token), this.key)) return { status: 401, error: "unauthorized" };
-    // Proxies log URLs, so nothing here takes a query and a secret in one is refused
-    if (req.url?.includes("?")) return { status: 400, error: "query_refused" };
+    if (origin === undefined ? named : origin !== this.url.origin) return { status: 403, error: "origin_refused" };
     return null;
   }
 
@@ -81,5 +81,30 @@ export class PrivateAccess {
     if (chain === undefined) return direct;
     // Every hop: a caller can prepend addresses to this list but not remove its own
     return String(chain).split(",").every((address) => within(reachable, address.trim()));
+  }
+}
+
+/**
+ * Who may reach the sign-in screen: the API key as a Bearer header, over HTTPS, at the private
+ * address, from a private network. The rest of the API is more lenient (key in the query, plain
+ * HTTP), so these checks do not rely on it. Without a key or an HTTPS address nobody gets in.
+ */
+export class PrivateAccess extends PrivateOrigin {
+  private readonly key: Buffer | null;
+
+  constructor(apiKey: string, privateUrl: string) {
+    super(privateUrl);
+    this.key = apiKey.trim() ? digest(apiKey.trim()) : null;
+  }
+
+  refuse(req: IncomingMessage): Refusal | null {
+    if (!this.key) return { status: 503, error: "private_access_not_configured" };
+    const refusal = this.outsider(req);
+    if (refusal) return refusal;
+    const token = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
+    if (!token || !timingSafeEqual(digest(token), this.key)) return { status: 401, error: "unauthorized" };
+    // Proxies log URLs, so nothing here takes a query and a secret in one is refused
+    if (req.url?.includes("?")) return { status: 400, error: "query_refused" };
+    return null;
   }
 }

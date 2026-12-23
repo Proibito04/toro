@@ -93,6 +93,30 @@ export function formatActionTypeLabel(actionType: string): string {
   return ACTION_TYPE_LABEL[actionType] ?? actionType;
 }
 
+export interface RunChange {
+  runId: string;
+  /** What an owner's control must name: it grows whenever the allowed controls may have changed */
+  revision: number;
+  /** Position in the ledger, over all runs */
+  seq: number;
+}
+
+/**
+ * Durable automation runs, also while no worker holds them. The tracker only knows what this process
+ * is executing; the run supervisor attaches itself here so that the jobs list and its live updates
+ * can show the rest.
+ */
+export interface RunSource {
+  snapshot(): unknown;
+  cursor(): number;
+  /** `reset` = some changes are no longer known, so the reader must load the snapshot again */
+  since(cursor: number): { reset: boolean; cursor: number; changes: RunChange[] };
+  onChange(listener: () => void): () => void;
+  /** Null for an unknown run */
+  job(id: string): TrackedJob | null;
+  cancel(id: string): void;
+}
+
 interface InternalJob {
   data: TrackedJob;
   cancelFn: (() => void) | null;
@@ -148,6 +172,19 @@ export class JobTrackerService {
   private readonly active = new Map<string, InternalJob>();
   private readonly recent: TrackedJob[] = [];
   private readonly listeners = new Set<() => void>();
+  private source?: RunSource;
+
+  /** The durable runs, when supervision is on. */
+  get runs(): RunSource | undefined {
+    return this.source;
+  }
+
+  attachRuns(source: RunSource): () => void {
+    this.source = source;
+    return () => {
+      if (this.source === source) this.source = undefined;
+    };
+  }
 
   /** Subscribes to job lifecycle updates (used to keep the live ⚙️ Jobs dashboard in sync). */
   onChange(listener: () => void): () => void {
@@ -305,6 +342,9 @@ export class JobTrackerService {
   getJob(id: string): TrackedJob | null {
     const active = this.active.get(id);
     if (active) return cloneJob(active.data);
+    // The ledger is newer than the last thing this process did for the run
+    const run = this.source?.job(id);
+    if (run) return run;
     const recent = this.recent.find((j) => j.id === id);
     return recent ? cloneJob(recent) : null;
   }
@@ -312,6 +352,15 @@ export class JobTrackerService {
   cancelJob(id: string): { ok: boolean; job?: TrackedJob; reason?: string } {
     const entry = this.active.get(id);
     if (!entry) {
+      // A run that waits, for example for a sign-in, is not executing here but can still be stopped
+      if (this.source?.job(id)?.canCancel) {
+        try {
+          this.source.cancel(id);
+        } catch (err) {
+          return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+        return { ok: true, job: this.getJob(id) ?? undefined };
+      }
       const recent = this.recent.find((j) => j.id === id);
       if (recent) {
         return { ok: false, job: cloneJob(recent), reason: `Job ${id} already ${recent.status}.` };

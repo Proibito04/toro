@@ -4,6 +4,7 @@ import { HandlerRegistry, heartbeat } from "./registry.js";
 
 interface Services {
   bill: BillDependencies;
+  browserHandler?: Handler;
 }
 
 interface Registration {
@@ -21,9 +22,21 @@ async function unavailable(): Promise<never> {
   throw new Error("Only the daemon executes automations");
 }
 
-export function installedRegistry(services?: Services): HandlerRegistry {
-  return new HandlerRegistry(installed.map(({ definition, bind }) => ({
+export function installedRegistry(services?: Services, { billSchedules = false } = {}): HandlerRegistry {
+  const handlers: Handler[] = installed.map(({ definition, bind }) => ({
     ...definition,
     execute: services ? bind(services) : unavailable,
-  })));
+  }));
+  const bill = handlers.find((handler) => handler.name === "bill")!;
+  if (billSchedules) {
+    bill.triggers = [...bill.triggers, "cron"];
+  } else if (services) {
+    // A scheduled run may already be in Liteque when learning is disabled.
+    const execute = bill.execute;
+    bill.execute = (ctx) => ctx.config.trigger.kind === "cron"
+      ? Promise.resolve({ status: "review", result: "bill_schedule_disabled" })
+      : execute(ctx);
+  }
+  if (services?.browserHandler) handlers.push(services.browserHandler);
+  return new HandlerRegistry(handlers);
 }

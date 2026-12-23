@@ -3,7 +3,7 @@ import { openSession } from "./session.js";
 
 export { VIEW } from "./display.js";
 export { BrowserError, type BrowserErrorCode } from "./errors.js";
-export { FIXTURE_LOGIN, startFixture } from "./fixture.js";
+export { exampleHistory, FIXTURE_LOGIN, startFixture, type FixtureBill, type FixtureHistory } from "./fixture.js";
 
 /**
  * Opens the portal in a private display on this machine. The signal covers opening only: afterwards the session

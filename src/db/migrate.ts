@@ -1,5 +1,9 @@
 import type Database from "better-sqlite3";
 import { categoryKey, selectCategories } from "../services/categories.js";
+import { migrateLearning } from "../automations/learning/schema.js";
+import { migrateTasks } from "../automations/tasks/schema.js";
+import { migrateSupervision } from "../automations/supervision/schema.js";
+import { migrateNavigation } from "../automations/navigation/budget.js";
 import { storeSql } from "./automation-store.js";
 import { billingSql } from "./automation-billing.js";
 import { approvalSql } from "./automation-approvals.js";
@@ -679,11 +683,15 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
     migrateColumns(sqlite);
     // Automation state belongs to Toro. Liteque migrates only its own file.
     sqlite.exec(storeSql);
+    migrateSupervision(sqlite);
     sqlite.exec(mailSql);
     sqlite.exec(loginSql);
     sqlite.exec(billingSql);
     sqlite.exec(approvalSql);
     sqlite.exec(reconciliationSql);
+    migrateNavigation(sqlite);
+    migrateLearning(sqlite);
+    migrateTasks(sqlite);
   }).immediate();
 }
 

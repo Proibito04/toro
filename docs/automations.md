@@ -1,8 +1,8 @@
 # Operating Toro automations
 
-The existing Toro daemon runs one automation at a time. Croner calculates due dates. Toro commits each run and a dispatch request together in its own SQLite database. Liteque delivers only the two IDs from a separate file. Waiting for sign-in or approval frees the worker. The reminder scheduler and email listener retain their original roles.
+The Toro daemon runs one automation at a time by default. Interactive browser features allow one more worker so a demonstration cannot stop ordinary work. One lock still covers all browser profiles. Croner calculates due dates. Toro commits each run and a dispatch request together in its own SQLite database. Liteque delivers only the two IDs from a separate file. Waiting for sign-in or approval frees the worker. The reminder scheduler and email listener retain their original roles.
 
-Only the heartbeat and the synthetic invoice provider are included. A real integration needs reviewed sender evidence, invoice formats, allowed origins, account verification and sanitized fixtures. Never enter real credentials into the test portal.
+The heartbeat, synthetic bill portal and optional [browser pilots](#private-browser-pilots) are included. A real integration needs reviewed sender evidence, invoice formats, allowed origins, account verification and sanitized fixtures. Never enter real credentials into the test portal.
 
 ## Install on a development copy first
 
@@ -10,8 +10,10 @@ Use Node 22.23.1 or a compatible Node 22 release with npm, and Bun 1.5.0 for the
 
 ```sh
 bun install --frozen-lockfile
-npm run check
+(cd web && bun install --frozen-lockfile)
+bun run check:web
 npm run build
+npm run check
 ```
 
 - Leave `TORO_AUTOMATIONS_ENABLED=false` for the first startup. The additive tables are installed when Toro opens the database. No schedule is seeded.
@@ -38,7 +40,7 @@ Create a configuration with this JSON. It begins disabled. The omitted mode defa
 }
 ```
 
-Inspect the next three UTC instants and preview the job. The only output is a local result code. To run it live, save a new revision with `"mode": "live"`, review the new schedule and confirm activation. Review every edit before resuming. Use `/jobs` for active progress and `/automations` for durable history.
+Inspect the next three UTC instants and preview the job. The only output is a local result code. To run it live, save a new revision with `"mode": "live"`, review the new schedule and confirm activation. Review every edit before resuming. In the dashboard use **Activity** at `/#/runs` for active progress and **Automations** at `/#/automations` for durable history. The existing chat commands are `/jobs` and `/automations`.
 
 The default policy admits only the oldest missed instant once after downtime, then schedules the next future one. The `skip` policy discards occurrences more than 30 seconds late. A resume starts from the next future occurrence. A fixed local time in a spring gap moves to the next valid instant. A repeated fixed time runs once in autumn.
 
@@ -151,7 +153,7 @@ The JVM tests and instrumented Compose tests cover different paths. The standard
 
 This procedure has **not been run on a physical Raspberry Pi**. Use an isolated copy of Toro under the same non-root Linux user and systemd restrictions intended for operation. Keep the primary database, queue, browser data and test files separate from any live instance. The existing Toro service owns the runner, display, broker and private fixture. No desktop session or second service is required.
 
-1. Check 64-bit Linux, available RAM, disk and the [pinned Playwright browser requirements](https://playwright.dev/docs/browsers). On supported Debian or Ubuntu hosts install Chromium's system libraries with the pinned Playwright CLI's `install-deps chromium` as administrator, plus `xvfb`, `ffmpeg`, `util-linux` (flock) and `openssl`. As the service user run the following from the checkout. The folder must be outside the repository and owned by that user.
+1. Check 64-bit Linux, available RAM, disk and the [pinned Playwright browser requirements](https://playwright.dev/docs/browsers). On supported Debian or Ubuntu hosts install Chromium's system libraries with the pinned Playwright CLI's `install-deps chromium` as administrator, plus `xvfb`, `util-linux` (flock) and `openssl`. As the service user run the following from the checkout. The folder must be outside the repository and owned by that user.
 
    ```sh
    umask 077
@@ -170,9 +172,9 @@ This procedure has **not been run on a physical Raspberry Pi**. Use an isolated 
 4. Disconnect the laptop. From the phone save a **new live revision of the fixture only**, inspect and activate it, then use **Run now**. Tap the generic **Accesso richiesto** notification or go to **Oggi → Accessi richiesti**. Verify the provider, site address, job and masked account in Toro, then tap **Accedi**. The test portal uses a random loopback port on the Pi. After a restart, review the new address if prompted. The proxy must keep WebSockets open while the app is in use.
    - Use **Scrivi** to enter `demo`, **Tab** to move to the password, then `demo` and **Invio**. Switch apps and return within five minutes. Enter `000000` for MFA and tap **Invio**. Check for **Accesso riuscito** and a dismissed notification. Returning later requires another tap on **Accedi**.
    - For a separate negative test, use `altro` as the username. This must block the download. Cancel that request before retrying.
-5. Check that the notification disappears and the same run reaches `waiting_for_approval`. Confirm one PDF in the private archive. Check another heartbeat can complete during a login wait. Reject the bill in Telegram if using the configured bot, or cancel the pending run through REST. Confirm no WhatsApp send. Repeat with a delayed tap after browser expiry and a service restart. Record the observed results and verify that Chromium, FFmpeg and Xvfb exit after the run. Turn both switches off afterwards.
+5. Check that the notification disappears and the same run reaches `waiting_for_approval`. Confirm one PDF in the private archive. Check another heartbeat can complete during a login wait. Reject the bill in Telegram if using the configured bot, or cancel the pending run through REST. Confirm no WhatsApp send. Repeat with a delayed tap after browser expiry and a service restart. Record the observed results and verify that Chromium and Xvfb exit after the run. Turn both switches off afterwards.
 
-The app streams the dedicated display over WSS. Typed credentials reach the Pi, so trust the Pi, its service user and private TLS endpoint. A browser profile may retain sign-in state. The grant lasts 60 seconds, is single use and bound to the device, run and browser. After a dropped connection the phone retries four times with fresh grants. If the certificate chain changes, verify the host and fingerprint independently before pairing again. TalkBack cannot read the contents of the streamed page. See the [Android sign-in guide in Italian](../android/docs/login.md).
+The server captures the isolated Chromium page through CDP and streams JPEG frames over WSS. Typed credentials reach the Pi, so trust the Pi, its service user and private TLS endpoint. A browser profile may retain sign-in state. The grant lasts 60 seconds, is single use and bound to the device, run and browser. After a dropped connection the phone retries four times with fresh grants. If the certificate chain changes, verify the host and fingerprint independently before pairing again. TalkBack cannot read the contents of the streamed page. See the [Android sign-in guide in Italian](../android/docs/login.md).
 
 A display closes after ten idle minutes or thirty minutes total. The pending request outlives that display. The broker checks the signed-in account on the Pi and stops input and frames before scripted retrieval. Cancelling login moves the run to review. After sign-in a temporary provider outage can keep the same private session available for automatic retries for up to ten minutes. Each retry rechecks the account. A longer outage or restart may require another sign-in. Other portal runs wait for the display to close. Non-browser jobs continue.
 
@@ -202,3 +204,40 @@ When WhatsApp delivery is uncertain, first check the recipient conversation your
 4. To roll back, keep automation switches off. Never run older approval code on a database with pending bill actions. Use the pre-upgrade snapshot with its matching code and lockfile, or run the current release with automations disabled. Preserve the newer snapshot for reconciliation. Compare external delivery evidence before any restored run can act.
 
 The [accounting proposal](accounting-design.md) is design work only.
+
+## Private browser pilots
+
+Use a disposable copy of the daemon with a fresh database and automation directory. The supplied providers, mailbox, billing directory, passenger and documents are test data. Disconnect real messaging, listener and push integrations. Keep all personal accounts, payment details, browser profiles and production data out of this environment. A synthetic invoice can still produce a pending message in Toro. Reject the proposal.
+
+### Rollout and migration
+
+1. Stop the test daemon. Back up the entire private data directory, including SQLite databases and any WAL files, the Liteque queue, profiles and archive together. Do not copy the files over a running instance. Run the install, check and build commands above. On first database open the idempotent migrations in `src/db/migrate.ts` add the run and session history, budgets, version and document records, task ledger and reviewed effects. They create no new scheduled jobs. No manual SQL is needed.
+2. Run `npm run automations:preflight` as the service user. Check Chromium sandboxing, display isolation, resources and cleanup. Set the private HTTPS origin and owner key as described above. Require a trusted reverse proxy, WebSocket upgrades and no buffering for event streams. Strip incoming forwarding headers before setting them from the authenticated connection. Keep bodies, headers, screen traffic and query strings out of proxy logs.
+3. Enable only the switches needed below in the daemon's private environment. Restart after a setting changes. The runner, browser, learning and task flags default to false. Synthetic history defaults to true and takes effect only when learning is enabled. The fixture pilots never enable an external provider or change the configured chat model.
+
+| Setting | Enables | Requires |
+| --- | --- | --- |
+| `TORO_AUTOMATIONS_ENABLED` | Durable runner | Dedicated private storage |
+| `TORO_AUTOMATION_BROWSER` | Isolated Chromium, [supervision](supervision.md) and [portal sign-in](desktop.md) | Runner, private HTTPS, owner key, successful preflight |
+| `TORO_AUTOMATION_LEARNING` | [Bill learning](learning.md) at `/#/procedures` | Browser |
+| `TORO_FIXTURE_HISTORY` | Synthetic history of three bills and persistent demo cookie | Learning |
+| `TORO_AUTOMATION_TASKS` | [Task intake](tasks.md) and [owner decisions](task-owner.md) at `/#/tasks`, budget and saved-path review at `/#/procedures` | Browser |
+
+**Migration from the standalone pages.** The former desktop and supervision flags and pairing command have been retired. Sign in once with `TORO_API_KEY` at the exact private HTTPS origin configured in `TORO_PRIVATE_URL`. All sections share one session that lasts 30 days by default. Old links at `/accessi`, `/attivita`, `/richieste` and `/procedure` open the corresponding dashboard sections. [Proxy and session setup](desktop.md) covers the WSS endpoints and event stream. The local loopback dashboard cannot display private browser sessions.
+
+Set `TORO_NAVIGATION_AGENT=local` for the offline pilot. The default `off` leaves deterministic steps, owner teaching and manual review available. The local option ranks approved labels by word and character similarity. Known fields use reviewed rules. The read-only invoice classifier checks an opaque recipient, redacted descriptions, amount basis, line totals and possible unrelated instructions. It may ask the owner to resolve a discrepancy. Deterministic checks still control every effect. It has no shell, external provider, coding tools, unrestricted browser or outbound approval capability. These fixture tests do not establish that it can navigate arbitrary sites. Stdio starts no browser and receives no recovery grants. The general daemon MCP tools can inspect redacted results or leave proposals for owner review.
+
+Discovery starts at 40 model calls, 160 tools and 20 active minutes. Repair starts at 20, 80 and 10 minutes. An example setting is `TORO_NAVIGATION_LIMITS={"bill":{"repair":{"models":10}},"travel":{"discovery":{"tools":120}}}`. The other workflow keys are `support` and `invoice`. Limits also accept `activeMs` and `tokens`. `TORO_NAVIGATION_TOKEN_LIMIT` sets the shared starting token ceiling. Tokens stay unknown when no count is reported. Each run keeps its original limits, including after a retry. Only the owner can add a finite allowance at a limit in **Procedures**. A limit extension cannot authorize an action. Three failed bill repairs suspend automatic repair for that account until reviewed. If a worker dies mid-call the next worker retains the count and charges through the last heartbeat with at most one second of rounding. An interrupted tool stops for reconciliation.
+
+Set `TORO_BROWSER_DEADLINES_MS` to a JSON object to override operation thresholds. Defaults are `{"download":300000,"model":180000,"page":90000,"step":180000}`. These describe lack of progress. Waiting for the owner has its own lifecycle. Set `TORO_INVOICE_REVIEW_AFTER_STEPS` to a positive count for an additional progress check. Zero leaves the initial and preview checks in place.
+
+### Owner walkthrough
+
+1. In **Automations**, create the manual synthetic bill configuration above and enable its reviewed live revision. Enable history and learning. In **Procedures** choose **Teach Toro**, open the configuration, select **Latest billing period** and confirm **Start demonstration**. Complete the synthetic portal login when prompted. In Activity, choose **Start recording**, point and click through the bill history and select the scoped download. Choose **Review steps** and **Confirm download**. Follow the [learning guide](learning.md#private-pilot) to preview and activate the candidate. A message needs a separate approval. Use **View metrics** to inspect replay and **Roll back** to restore an earlier version. **Forget session** removes local access for the selected account. It keeps the workflow and cannot revoke server-side sessions at a provider.
+2. Open **Activity** at `/#/runs` to follow the run. Eligible pages stream over CDP on demand. **Watch only** accepts no input. Wait for a pause acknowledgement, take over only when offered and explicitly return control. If Toro cannot establish the previous origin, identity or checkpoint, review the run before retrying. Closing the page leaves the job intact. On Android the activity list remains in **Oggi → In corso**.
+3. In authenticated personal chat try “Comprami un biglietto FlixBus per Amsterdam nelle date della prenotazione dell’ostello nella mia email”, “Apri un ticket con Luce Demo per la fattura FX-4587 addebitata due volte” or “Prepara una fattura per Rudy per ‘Consulenza tecnica’ di 560 euro totale finale”. A receipt names the run. Use `Stato run_…`, `Rispondi run_… 2 Milano, solo andata` or `Scegli run_… 3 <id>` with the actual current revision and option. Use the private request link to correct facts and review exact effects. A chat answer cannot grant permission. On the synthetic checkout the owner alone completes the payment step. Inspect the receipt before considering a task finished. After verified support submission, **Review reusable steps** offers only validated navigation labels for that account. Reuse always needs fresh inputs and a fresh submission decision.
+4. To resolve a pending portal login, select the run in Activity. Check the origin and masked customer. **Open browser** takes the page from any previous device. **Close browser view** leaves the sign-in waiting. **Cancel sign-in** requests confirmation and stops for review. **Sign out** ends dashboard access. Check login verification, job outcome and the pending message independently.
+
+### Rollback
+
+Pause the affected automation, end viewers, and check for submissions already in flight. Record the provider reference for any verified effect. With a missing receipt use read-only reconciliation and keep the original ledger. Never use a fresh database to retry a possibly accepted action. Disable tasks and learning first. Set `TORO_FIXTURE_HISTORY=false` to test the original portal on a later learning run. Restart Toro to invalidate sessions. Keep the browser enabled if Android sign-in is still needed. Disabling the browser stops desktop access, supervision and Android portal sign-in together. Disable the runner as well for a full stop. Unused additive tables may remain in place. If a binary downgrade is required, restore the matching pre-upgrade backup offline only after reconciling all later effects. Keep the newer ledger for auditing.

@@ -1,3 +1,5 @@
+import { isOwnerPause } from "../dispatcher.js";
+import { NavigationStop } from "../navigation/budget.js";
 import { BrowserError } from "../browser/errors.js";
 import { MailRefused } from "../../services/email.service.js";
 import { z } from "zod";
@@ -15,6 +17,10 @@ export interface BillDependencies {
   archiveRoot: string;
   /** The PDF of the email that started the run, or null when there is none */
   attachment: (ctx: Execution) => Promise<Buffer | null>;
+  /** A provider-authorized read-only API, if the installed adapter has one. */
+  api?: (ctx: Execution) => Promise<Buffer | null>;
+  /** A download already captured for this run, even after a crash. */
+  staged?: (ctx: Execution) => Promise<Buffer | null>;
   /** Owns its browser session, including closing it after a download, a failure or a timeout */
   portal?: Portal;
   approvals: ApprovalBridge;
@@ -51,6 +57,18 @@ export function createBillHandler(deps: BillDependencies): Handler {
       const attached = await deps.attachment(ctx);
       assertActive(ctx);
       if (attached) return attached;
+      if (deps.api) {
+        source = "api";
+        const document = await deps.api(ctx);
+        assertActive(ctx);
+        if (document) return document;
+      }
+      if (deps.staged) {
+        source = "staged";
+        const saved = await deps.staged(ctx);
+        assertActive(ctx);
+        if (saved) return saved;
+      }
       if (!deps.portal) return review("no_document");
       source = "portal";
       const downloaded = await deps.portal.open(ctx);
@@ -58,6 +76,9 @@ export function createBillHandler(deps: BillDependencies): Handler {
       return downloaded === "waiting_for_login" ? { status: "waiting_for_login", result: "login_required" } : downloaded;
     } catch (error) {
       assertActive(ctx);
+      if (isOwnerPause(error)) return error.outcome;
+      if (error instanceof NavigationStop) return error.reason === "unverified"
+        ? {status:"uncertain",result:"navigation_unverified"} : review("navigation_" + error.reason);
       if (error instanceof MailRefused) return review(error.code);
       if (error instanceof BrowserError && !["portal_unavailable", "browser_busy", "browser_closed", "browser_unavailable"].includes(error.code)) {
         return review(error.code);

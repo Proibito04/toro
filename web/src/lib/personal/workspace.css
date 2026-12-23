@@ -1,0 +1,25 @@
+.personal { min-width: 0; overflow-wrap: anywhere; }
+.personal .p-copy { font-size: .94rem; white-space: pre-wrap; line-height: 1.65; }
+.personal .p-main { flex: 1 1 12rem; min-width: 0; }
+.personal .p-cut { display: -webkit-box; line-clamp: 2; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.personal .p-check { display: inline-flex; gap: .55rem; align-items: center; cursor: pointer; }
+.personal .p-check input { width: 1rem; height: 1rem; }
+.personal .p-meta { display: flex; align-items: center; gap: .4rem .8rem; flex-wrap: wrap; font-size: .82rem; margin-top: .25rem; }
+.personal .p-entry { display: block; min-width: 0; background: none; text-align: left; cursor: pointer; }
+.personal .p-entry:hover strong { text-decoration: underline; text-underline-offset: .22em; }
+.personal .p-preview { margin-top: .25rem; font-size: .9rem; }
+.personal .p-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.personal .p-controls > input, .personal .p-controls > select { width: auto; max-width: 100%; }
+.personal .p-controls > input[type=search] { flex: 1 1 13rem; }
+.personal .p-controls > select { min-width: 0; max-width: min(100%, 19rem); }
+.personal .p-message { border-left: 2px solid var(--border); padding-left: 1rem; }
+.personal details > summary { cursor: pointer; font-weight: 600; }
+.personal details[open] > summary { margin-bottom: .8rem; }
+
+.personal [data-slot="native-select-wrapper"] { max-width: 100%; min-width: 0; }
+.personal .p-controls [data-slot="native-select-wrapper"] { max-width: min(100%, 16rem); }
+.personal .p-controls input:not([type="checkbox"]) { flex-shrink: 1; }
+.personal .record { align-items: center; }
+.personal .p-check { font-size: .88rem; }
+.personal textarea { max-height: 45dvh; }
+.personal .p-form-grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); }

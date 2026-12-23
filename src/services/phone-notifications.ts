@@ -18,6 +18,10 @@ export interface PhoneItemSources {
   attentionService: AttentionService;
   approvalService: ApprovalService;
   reminders: ReminderService;
+  supervision?: {
+    attention(): Array<{key:string;runId:string}>;
+    onChange(listener: () => void): () => void;
+  };
   logins?: {
     list(): Array<{ runId: string }>;
     onChange(listener: () => void): () => void;

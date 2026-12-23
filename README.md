@@ -18,6 +18,8 @@ Use **Node.js 22** with npm and **Bun 1.5.0** for the locked dependency install.
 git clone https://github.com/Proibito04/toro.git
 cd toro
 bun install --frozen-lockfile
+(cd web && bun install --frozen-lockfile)
+npm run build:web
 ```
 
 Create a private `.env` from the [configuration template](.env.example). This generates a random API key and refuses to overwrite an existing file.
@@ -49,6 +51,10 @@ curl -fsS http://127.0.0.1:3456/health
 
 Look for `"ok":true` and `"service":"toro"`. The separate `aiProvider` check reports whether the Codex CLI is available. You can continue with the notes API if that check fails.
 
+Open [the dashboard](http://127.0.0.1:3456/) on the server and enter the value of `TORO_API_KEY`. This is the single dashboard credential. The browser receives an HttpOnly session cookie that lasts 30 days by default. Set `TORO_DASHBOARD_SESSION_DAYS` to change the lifetime. Sign out from the sidebar to close the session and its browser views.
+
+For browser viewing, teaching and private handoffs, open Toro at its [private HTTPS address](docs/desktop.md). The [dashboard guide](web/README.md) covers setup, available providers and the development server.
+
 ### 3. Save and find a note
 
 The commands below read the generated key from `.env` and pass it to curl through standard input.
@@ -71,6 +77,7 @@ The first request returns the saved note with its ID. The second returns an arra
 
 | Interface | Entry point | What it does |
 | --- | --- | --- |
+| [Dashboard](web/README.md) | [Local workspace](http://127.0.0.1:3456/) or your private HTTPS address | Manage Toro, watch browser runs, teach procedures and review proposed actions |
 | REST | `http://127.0.0.1:3456/api` | Search notes and messages, manage projects, review actions and start jobs |
 | MCP over HTTP | `http://127.0.0.1:3456/mcp` | Connect an MCP client to the running server with a bearer token or OAuth |
 | MCP over stdio | `node dist/mcp-stdio.js` after `npm run build` | Run tools and read resources from a local client |
@@ -111,7 +118,7 @@ npm run build
 npm start
 ```
 
-`npm run check` runs `npm run typecheck` followed by `npm test`. On Raspberry Pi,
+`npm run check` checks the backend and Svelte project, builds the dashboard and runs the tests. `npm run build` compiles the server and the dashboard. On Raspberry Pi,
 the TypeScript scripts and one-shot Vitest runs use `flock` to take turns even
 when launched separately. Vitest runs one test file at a time. Watch mode
 does not hold the lock between edits.

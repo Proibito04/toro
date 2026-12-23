@@ -257,7 +257,9 @@ async function main() {
     : undefined;
 
   const toolRegistry = new ToolRegistry({
+    learning: automations?.learning,
     automations: automations?.controls,
+    browserChat: automations?.browserChat,
     conversationService,
     memoryService,
     emailService,
@@ -415,7 +417,9 @@ async function main() {
 
   const apiServer = createApiServer({
     automations: automations?.controls,
+    browserChat: automations?.browserChat,
     logins: automations?.logins,
+    supervision:automations?.supervision,
     config,
     database,
     logger,

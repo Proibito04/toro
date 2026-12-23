@@ -202,6 +202,7 @@ export class AutomationStore implements RunStore {
     return this.write(() => {
       const { status, result } = this.run(runId);
       if (status === "waiting_for_approval" && this.transmissionStarted(runId)) return this.run(runId);
+      if ((ACTIVE.includes(status) || status === "review") && this.stopTaskEffect(runId)) return this.run(runId);
       if (ACTIVE.includes(status)) this.settle(runId, "cancelled", "cancelled");
       else if (status === "review") this.settle(runId, "cancelled", result);
       return this.run(runId);
@@ -253,7 +254,7 @@ export class AutomationStore implements RunStore {
    * Null for a duplicate delivery or work that must not start now. The lease is fixed, so the
    * runner's timeout must be shorter.
    */
-  claim(item: Dispatch, leaseMs: number): Claim | null {
+  claim(item: Dispatch, leaseMs: number, browserLeaseMs?: number): Claim | null {
     return this.write(() => {
       const found = this.prepare(`
         SELECT r.automation_id FROM automation_dispatches d
@@ -262,17 +263,19 @@ export class AutomationStore implements RunStore {
       `).pluck().get(item.runId, item.dispatchId) as string | undefined;
       if (found === undefined) return null;
 
+      const config = this.get(found);
+      const duration = ["bill", "browser_task"].includes(config.handler) ? browserLeaseMs ?? leaseMs : leaseMs;
       const token = crypto.randomUUID();
       const ts = this.iso();
       this.prepare(`DELETE FROM automation_dispatches WHERE run_id = ?`).run(item.runId);
       this.prepare(`
         UPDATE automation_runs SET status = 'running', attempts = attempts + 1, claim_token = ?, lease_until = ?,
           updated_at = ? WHERE id = ?
-      `).run(token, this.iso(leaseMs), ts, item.runId);
+      `).run(token, this.iso(duration), ts, item.runId);
       const run = this.run(item.runId);
       this.prepare(`INSERT INTO automation_attempts (run_id, number, started_at) VALUES (?, ?, ?)`)
         .run(run.id, run.attempts, ts);
-      return { config: this.get(found), run, token };
+      return { config, run, token };
     });
   }
 
@@ -373,8 +376,20 @@ export class AutomationStore implements RunStore {
       SELECT id FROM automation_runs WHERE automation_id = ? AND status IN (SELECT value FROM json_each(?))
     `).pluck().all(id, JSON.stringify(ACTIVE)) as string[];
     for (const runId of active) {
-      if (!this.transmissionStarted(runId)) this.settle(runId, "cancelled", reason, { attempt: reason });
+      if (!this.transmissionStarted(runId) && !this.stopTaskEffect(runId)) this.settle(runId, "cancelled", reason, { attempt: reason });
     }
+  }
+
+  /** A cancellation fences the worker. It cannot say that the provider never received an in-flight action. */
+  private stopTaskEffect(runId: string): boolean {
+    const ts = this.iso();
+    this.prepare(`UPDATE automation_task_effects SET state='superseded', settled_at=?
+      WHERE run_id=? AND state IN ('proposed','approved')`).run(ts,runId);
+    this.prepare(`UPDATE automation_task_effects SET state='uncertain', settled_at=?
+      WHERE run_id=? AND state='claimed'`).run(ts,runId);
+    if (!this.prepare("SELECT 1 FROM automation_task_effects WHERE run_id=? AND state='uncertain'").get(runId)) return false;
+    this.settle(runId, "uncertain", "outcome_unverified");
+    return true;
   }
 
   /** After handoff only the transport or restart reconciliation can say how it ended. */

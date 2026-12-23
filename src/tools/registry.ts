@@ -100,6 +100,8 @@ export interface ToolServices {
   t3Service?: T3Service;
   /** Saved automations: tools only read them and propose disabled previews; absent = no automation tools */
   automations?: Controls;
+  learning?: {command(action:string,input:unknown):unknown};
+  browserChat?: import("../automations/navigation/chat.js").BrowserChat;
   /** Outgoing personal-style humanizer middleware (sits in front of propose_send_*) */
   messageHumanizer?: MessageHumanizerService;
   openProjectTopic?: (project: ProjectRow) => Promise<{
@@ -2439,6 +2441,24 @@ export class ToolRegistry {
         },
       }),
 
+      ...(this.services.learning ? [
+        defineTool({name:"browser_workflows",category:"second_brain",kind:"read",
+          description:"Consulta le procedure e le prove locali, senza avviare il browser.",
+          shape:{action:z.enum(["list","inspect","review","compare","preview","metrics"]),input:z.record(z.unknown()).default({})},
+          execute:async ({action,input})=>this.services.learning!.command(action,input)}),
+        defineTool({name:"propose_browser_workflow",category:"second_brain",kind:"permission_required",
+          description:"Proponi una versione da verificare. Solo il proprietario può attivarla.",
+          shape:{workflowId:z.string().min(1).max(128),definition:z.record(z.unknown())},
+          execute:async args=>this.services.learning!.command("propose",args)}),
+      ] : []),
+      ...(this.services.browserChat ? [
+        defineTool({name:"propose_browser_task",category:"second_brain",kind:"permission_required",
+          description:"Proponi un’attività nel browser. Il proprietario deve avviarla separatamente.",
+          shape:{goal:z.string().min(1).max(1024)},execute:async ({goal})=>this.services.browserChat!.propose(goal)}),
+        defineTool({name:"browser_task_status",category:"second_brain",kind:"read",
+          description:"Stato sintetico dell’attività, senza dati privati.",
+          shape:{runId:z.string().regex(/^[a-z0-9_-]{1,128}$/i)},execute:async ({runId})=>this.services.browserChat!.redacted(runId)}),
+      ] : []),
       ...(this.services.automations ? buildAutomationTools(this.services.automations) : []),
 
       // ===================== CALENDAR, TASKS & CONTACTS (CalDAV / CardDAV) =====================
