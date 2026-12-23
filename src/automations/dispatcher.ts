@@ -5,7 +5,7 @@ import type {
 
 const DUE_BATCH = 20;
 
-type Stage = "tick" | "claim" | "execute" | "finish";
+type Stage = "tick" | "claim" | "execute" | "checkpoint" | "finish";
 
 export interface DispatcherOptions {
   /** How often due dispatches and stale claims are looked for. */
@@ -18,8 +18,7 @@ export interface DispatcherOptions {
   leaseMs: number;
   /** How often a running attempt checks that it still owns its claim. */
   ownershipMs: number;
-  /** Receives an error's code or class name, never its message: handler errors can quote private data. */
-  onError?: (stage: Stage, code: string) => void;
+  onError?: ErrorListener<Stage>;
 }
 
 const DEFAULTS: DispatcherOptions = {
@@ -30,12 +29,49 @@ const DEFAULTS: DispatcherOptions = {
   ownershipMs: 1_000,
 };
 
+/** Receives an error's code or class name, never its message: errors can quote private data. */
+export type ErrorListener<S extends string> = (stage: S, code: string) => void;
+
+/** What the run history shows as a diagnostic code. Text, addresses and long numbers do not fit. */
+const CODE = /^(?!.*\d{4})[a-z][a-z0-9_.:-]{0,63}$/i;
+const isCode = (value: unknown): value is string => typeof value === "string" && CODE.test(value);
+
+export function errorCode(error: unknown): string {
+  const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
+  return [code, name].find(isCode) ?? "unknown";
+}
+
+/** A broken listener must not stop the work it watches. */
+export function notify<S extends string>(listener: ErrorListener<S> | undefined, stage: S, code: string): void {
+  try {
+    listener?.(stage, code);
+  } catch {
+    // Nobody is left to tell.
+  }
+}
+
+/** Every status a handler may return, and whether the run can execute again after it. */
+const REPEATABLE: Record<Outcome["status"], boolean> = {
+  transient: true, waiting_for_login: true, waiting_for_approval: true, review: true, failed: true,
+  succeeded: false, cancelled: false, rejected: false, expired: false, uncertain: false,
+};
+
+/** An effect may have happened that the run does not remember, so repeating it is up to the owner. */
+const UNSAVED: Outcome = { status: "uncertain", result: "checkpoint_failed" };
+
 type Interruption = "timeout" | "shutdown" | "ownership_lost" | "cancelled";
 
 class InterruptedError extends Error {
   constructor(readonly code: Interruption) {
     super(`Automation run interrupted: ${code}`);
     this.name = "InterruptedError";
+  }
+}
+
+class InvalidCodeError extends Error {
+  constructor(readonly code: "invalid_step" | "invalid_outcome" | "invalid_result") {
+    super(`Automation handler error: ${code}`);
+    this.name = "InvalidCodeError";
   }
 }
 
@@ -46,6 +82,8 @@ class InterruptedError extends Error {
 export class Dispatcher {
   private readonly options: DispatcherOptions;
   private readonly active = new Map<string, (code: Interruption) => void>();
+  /** Uncertain runs the store could not record. Recovery will queue them again, but they must not execute. */
+  private readonly unrecorded = new Map<string, { claim: Claim; outcome: Outcome }>();
   private timer?: NodeJS.Timeout;
   private ticking?: Promise<void>;
   private stopped = false;
@@ -77,6 +115,7 @@ export class Dispatcher {
     clearInterval(this.timer);
     await this.ticking?.catch(() => undefined);
     await this.queue.stop();
+    this.recordUncertain();
   }
 
   /** Recovers expired claims and hands over every due dispatch. Overlapping calls share one pass. */
@@ -94,6 +133,7 @@ export class Dispatcher {
 
   private async handOver(): Promise<void> {
     if (this.stopped) return;
+    this.recordUncertain();
     this.store.recover();
     for (const item of this.store.due(DUE_BATCH)) {
       if (this.stopped) return;
@@ -118,10 +158,10 @@ export class Dispatcher {
       id: claim.run.id,
       kind: "automation",
       title: claim.config.name,
-      phase: claim.run.step || "Starting",
+      phase: isCode(claim.run.step) ? claim.run.step : "Starting",
       cancel: () => this.cancel(claim.run.id),
     });
-    const outcome = await this.execute(claim, shutdown, job);
+    const outcome = this.unrecorded.get(claim.run.id)?.outcome ?? await this.execute(claim, shutdown, job);
     this.settle(claim, outcome, job);
   }
 
@@ -132,17 +172,22 @@ export class Dispatcher {
     const { signal } = controller;
     const interrupt = (code: Interruption) => controller.abort(new InterruptedError(code));
     const interruption = () => (signal.reason as InterruptedError).code;
+    /** The last checkpoint did not reach the store, so a repeated run would not know what this one did. */
+    let unsaved = false;
 
     let grace: NodeJS.Timeout | undefined;
+    let onAbort = () => {};
     const abandoned = new Promise<Outcome | null>((resolve) => {
-      signal.addEventListener("abort", () => {
+      onAbort = () => {
         grace = setTimeout(() => {
           // Still running after its abort: an effect may be in flight, so nobody may repeat it unseen.
           // On shutdown the lease stays, exactly as if the process had been killed.
-          resolve(interruption() === "timeout" ? { status: "uncertain", result: "timeout_unsettled" } : null);
+          if (interruption() === "timeout") resolve({ status: "uncertain", result: "timeout_unsettled" });
+          else resolve(unsaved ? UNSAVED : null);
         }, graceMs);
-      }, { once: true });
+      };
     });
+    signal.addEventListener("abort", onAbort, { once: true });
 
     const onShutdown = () => interrupt("shutdown");
     shutdown.addEventListener("abort", onShutdown, { once: true });
@@ -158,19 +203,31 @@ export class Dispatcher {
     }, ownershipMs);
     this.active.set(claim.run.id, interrupt);
 
-    const guard = () => {
-      signal.throwIfAborted();
+    const assertOwned = () => {
       if (this.store.owns(claim)) return;
       interrupt("ownership_lost");
       signal.throwIfAborted();
+    };
+    const guard = () => {
+      signal.throwIfAborted();
+      assertOwned();
     };
     const context: Execution = {
       ...claim,
       signal,
       guard,
       checkpoint: (step) => {
-        guard();
-        this.store.checkpoint(claim, step);
+        // Unlike guard(), this works after an abort: the step may record an effect that has just happened.
+        unsaved = true;
+        try {
+          if (!isCode(step)) throw new InvalidCodeError("invalid_step");
+          assertOwned();
+          this.store.checkpoint(claim, step);
+        } catch (error) {
+          if (!(error instanceof InterruptedError)) this.report("checkpoint", error);
+          throw error;
+        }
+        unsaved = false;
         job?.setPhase(step);
       },
     };
@@ -184,14 +241,15 @@ export class Dispatcher {
       try {
         guard();
         // An outcome returned after the abort still counts: the work it describes has happened.
-        return await handler.execute(context);
+        const outcome = this.checked(await handler.execute(context));
+        return unsaved && REPEATABLE[outcome.status] ? UNSAVED : outcome;
       } catch (error) {
-        if (!signal.aborted) {
-          this.report("execute", error);
-          return { status: "transient", result: "handler_error" };
-        }
-        const code = interruption();
-        return code === "timeout" || code === "shutdown" ? { status: "transient", result: code } : null;
+        const code = signal.aborted ? interruption() : null;
+        if (code === "ownership_lost" || code === "cancelled") return null;
+        if (unsaved) return UNSAVED;
+        if (code) return { status: "transient", result: code };
+        this.report("execute", error);
+        return { status: "transient", result: "handler_error" };
       }
     };
 
@@ -201,9 +259,28 @@ export class Dispatcher {
       clearTimeout(deadline);
       clearTimeout(grace);
       clearInterval(ownership);
+      signal.removeEventListener("abort", onAbort);
       shutdown.removeEventListener("abort", onShutdown);
       this.active.delete(claim.run.id);
     }
+  }
+
+  /** A handler's outcome reaches the run history and the jobs list, so only known statuses and codes pass. */
+  private checked(value: unknown): Outcome {
+    const { status, result } = (value ?? {}) as { status?: unknown; result?: unknown };
+    if (typeof status !== "string" || !Object.hasOwn(REPEATABLE, status)) {
+      // The handler ended without saying how, so its effects are unknown.
+      this.report("execute", new InvalidCodeError("invalid_outcome"));
+      return { status: "uncertain", result: "invalid_outcome" };
+    }
+    if (isCode(result)) return { status: status as Outcome["status"], result };
+    this.report("execute", new InvalidCodeError("invalid_result"));
+    return { status: status as Outcome["status"], result: "invalid_result" };
+  }
+
+  /** Tries again to store the outcomes in `unrecorded`, before their lease ends and recovery queues the runs. */
+  private recordUncertain(): void {
+    for (const { claim, outcome } of this.unrecorded.values()) this.settle(claim, outcome);
   }
 
   private settle(claim: Claim, outcome: Outcome | null, job?: JobHandle): void {
@@ -213,9 +290,11 @@ export class Dispatcher {
         return;
       }
       this.store.finish(claim, outcome);
+      this.unrecorded.delete(claim.run.id);
     } catch (error) {
       // The lease runs out and recovery decides what is left to do.
       this.report("finish", error);
+      if (outcome?.status === "uncertain") this.unrecorded.set(claim.run.id, { claim, outcome });
       job?.fail("not_recorded");
       return;
     }
@@ -227,7 +306,6 @@ export class Dispatcher {
   }
 
   private report(stage: Stage, error: unknown): void {
-    const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
-    this.options.onError?.(stage, typeof code === "string" ? code : typeof name === "string" ? name : "unknown");
+    notify(this.options.onError, stage, errorCode(error));
   }
 }

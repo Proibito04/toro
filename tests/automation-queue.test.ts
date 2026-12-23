@@ -14,8 +14,8 @@ describe("LitequeQueue", () => {
   let file: string;
   let open: LitequeQueue[];
 
-  const queue = () => {
-    const created = new LitequeQueue(file);
+  const queue = (onError?: ConstructorParameters<typeof LitequeQueue>[1]) => {
+    const created = new LitequeQueue(file, onError);
     open.push(created);
     return created;
   };
@@ -114,14 +114,21 @@ describe("LitequeQueue", () => {
     expect(consume.mock.calls.map(([item]) => item.runId)).toEqual(["run-1", "run-2"]);
   });
 
-  it("survives storage errors while polling and acknowledging", async () => {
-    const q = queue();
+  it.each([
+    ["reports", (errors: string[]) => (stage: string, code: string) => { errors.push(`${stage}:${code}`); }],
+    ["survives a listener that throws on", (errors: string[]) => (stage: string, code: string) => {
+      errors.push(`${stage}:${code}`);
+      throw new Error("logger closed");
+    }],
+  ])("%s storage errors while polling and acknowledging", async (_, listen) => {
+    const errors: string[] = [];
+    const q = queue(listen(errors));
     const inner = (q as unknown as { db: { transaction: unknown; delete: unknown } }).db;
     const transaction = vi.spyOn(inner as never, "transaction" as never).mockImplementationOnce((() => {
-      throw new Error("SQLITE_BUSY");
+      throw Object.assign(new Error("private detail"), { code: "SQLITE_BUSY" });
     }) as never);
     const acknowledge = vi.spyOn(inner as never, "delete" as never).mockImplementationOnce((() => {
-      throw new Error("SQLITE_FULL");
+      throw Object.assign(new Error("private detail"), { code: "private detail" });
     }) as never);
     const consume = vi.fn(async () => undefined);
     await q.enqueue(dispatch(1));
@@ -131,6 +138,27 @@ describe("LitequeQueue", () => {
     expect(transaction.mock.calls.length).toBeGreaterThan(1);
     await q.enqueue(dispatch(2));
     await vi.waitFor(() => expect(consume).toHaveBeenCalledTimes(2));
+    expect(errors).toEqual(["dequeue:SQLITE_BUSY", "ack:Error"]);
+  });
+
+  it("reports an outage once, and again after polling has recovered", async () => {
+    const errors: string[] = [];
+    const inner = (queue((stage, code) => errors.push(`${stage}:${code}`)) as unknown as {
+      queue: { attemptDequeue(options: { timeoutSecs: number }): Promise<unknown>; db: object };
+    }).queue;
+    const poll = () => inner.attemptDequeue({ timeoutSecs: 1 });
+    let code: string | null = null;
+    const { transaction } = inner.db as { transaction: (...args: unknown[]) => unknown };
+    vi.spyOn(inner.db as never, "transaction" as never).mockImplementation(((...args: unknown[]) => {
+      if (code) throw Object.assign(new Error("private detail"), { code });
+      return transaction.apply(inner.db, args);
+    }) as never);
+    for (code of ["SQLITE_BUSY", "SQLITE_BUSY", "SQLITE_FULL", null, "SQLITE_FULL"]) {
+      // An empty queue is only looked at, without a transaction.
+      (inner as unknown as { wasEmpty: boolean }).wasEmpty = false;
+      await expect(poll()).resolves.toBeNull();
+    }
+    expect(errors).toEqual(["dequeue:SQLITE_BUSY", "dequeue:SQLITE_FULL", "dequeue:SQLITE_FULL"]);
   });
 
   it("delivers after a kill that followed enqueue", async () => {
@@ -177,7 +205,8 @@ describe("LitequeQueue", () => {
   });
 
   it("bounds the drain even when a delivery ignores its abort signal", async () => {
-    const q = queue();
+    const errors: string[] = [];
+    const q = queue((stage, code) => errors.push(`${stage}:${code}`));
     await q.enqueue(dispatch(1));
     let received: AbortSignal | undefined;
     let finish = () => {};
@@ -201,6 +230,7 @@ describe("LitequeQueue", () => {
     finish();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(rows()).toMatchObject([{ status: "running" }]);
+    expect(errors).toEqual(["ack:TypeError"]);
   });
 
   it("starts once and refuses work after stop", async () => {
