@@ -131,6 +131,7 @@ internal class RemotePageView(context: Context, private val onInput: (ViewerInpu
     ).apply { isQuickScaleEnabled = false }
 
     init {
+        isClickable = true
         isFocusable = true
         isFocusableInTouchMode = true
         defaultFocusHighlightEnabled = false
@@ -232,8 +233,15 @@ internal class RemotePageView(context: Context, private val onInput: (ViewerInpu
         val (px, py) = layout.pointAt(x, y) ?: return
         lastTap = px.toFloat() to py.toFloat()
         performClick()
-        requestFocus() // for a keyboard plugged into the phone
         onInput(ViewerInput.Tap(px, py))
+    }
+
+    // A coordinate-free accessibility click can focus the page for keyboard navigation.
+    // Only a physical tap with a position can activate a remote control.
+    override fun performClick(): Boolean {
+        super.performClick()
+        requestFocus()
+        return true
     }
 
     /** Between the fingers that stay on the screen */

@@ -41,7 +41,7 @@ sealed interface LoginGrant {
     data object Resumed : LoginGrant
 
     /** Opens the page once, on this phone */
-    class Viewer(val code: String) : LoginGrant
+    class Viewer(val code: String, val origin: String) : LoginGrant
 }
 
 /** What the phone sends to the page. It goes straight to the socket and is never kept or logged. */

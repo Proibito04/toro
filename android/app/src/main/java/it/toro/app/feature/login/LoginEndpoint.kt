@@ -114,8 +114,9 @@ internal class ToroLoginEndpoint(
         }
         if (answer.optBoolean("resumed", false)) return LoginGrant.Resumed
         val code = answer.str("grant")
-        if (!isOpaqueId(code)) throw IOException(BAD_ANSWER)
-        return LoginGrant.Viewer(code)
+        val origin = answer.str("origin")
+        if (!isOpaqueId(code) || origin.isBlank()) throw IOException(BAD_ANSWER)
+        return LoginGrant.Viewer(code, origin)
     }
 
     override suspend fun cancel(runId: String) {

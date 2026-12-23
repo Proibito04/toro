@@ -6,7 +6,7 @@ Un lavoro automatico può fermarsi su una pagina di accesso. Il telefono mostra 
 
 1. La notifica dice solo *Accesso richiesto*. Sito, account e lavoro si vedono dentro Toro.
 2. Toccarla mostra la richiesta e la verifica sul server. Nessun link apre la pagina: serve *Accedi*, attivo solo dopo la verifica.
-3. *Accedi* chiede un codice monouso e apre la pagina. In alto restano nome e indirizzo del sito forniti da Toro.
+3. *Accedi* chiede un codice monouso e apre la pagina. In alto restano nome e indirizzo del sito forniti da Toro. Se l'indirizzo è cambiato, l'app scarta il codice e mostra di nuovo la richiesta. Controlla il nuovo indirizzo prima di proseguire.
 4. Il server controlla l’account, chiude la pagina e riprende il lavoro. L’app dice che l’accesso è riuscito solo quando la richiesta è uscita dall’elenco.
 
 *Indietro* chiude la pagina e lascia aperta la richiesta. *Annulla* la chiude sul server, dopo una conferma. L’accesso non approva nessun invio.
@@ -18,7 +18,7 @@ Ogni chiamata usa `Authorization: Bearer <chiave API>`. Nessun dato passa nella 
 | Operazione | Richiesta | Risultato |
 | --- | --- | --- |
 | Elenco | `GET /api/automations/logins` | `{"items":[{"runId","provider","origin","maskedAccount","job"}]}` |
-| Codice | `POST /api/automations/logins/:runId/grant` con `{"deviceId":"…"}` | `{"grant","expiresAt"}`, oppure `{"resumed":true}` se l’accesso c’è già |
+| Codice | `POST /api/automations/logins/:runId/grant` con `{"deviceId":"…"}` | `{"grant","expiresAt","origin"}`, oppure `{"resumed":true}` se l’accesso c’è già |
 | Annulla | `POST /api/automations/logins/:runId/cancel` con `{}` | Qualsiasi 2xx |
 | Pagina | WSS `/api/automations/viewer` con `X-Toro-Device`, `X-Toro-Grant`, `X-Toro-Run` | Immagini JPEG in messaggi binari |
 
@@ -51,7 +51,7 @@ Il codice di chiusura del WebSocket decide che cosa succede:
 
 - Serve HTTPS verso un indirizzo privato: rete di casa, VPN o `100.64.0.0/10`. HTTP, indirizzi pubblici e redirect sono rifiutati prima di inviare la chiave.
 - Un certificato privato approvato vale solo per il suo host e solo se la catena del server porta davvero a quel certificato, con firme e date valide.
-- Se la linea cade l’app riprova dopo 1, 2, 4 e 8 secondi, ogni volta con un codice nuovo. Poi decide lui.
+- Se la linea cade l’app riprova dopo 1, 2, 4 e 8 secondi, ogni volta con un codice nuovo. Poi serve un altro tocco su *Accedi*.
 - Passare a un’altra app chiude la pagina. Entro 5 minuti si riapre da sola al ritorno, sempre con un codice nuovo. Dopo serve *Accedi*.
 
 ## Riservatezza

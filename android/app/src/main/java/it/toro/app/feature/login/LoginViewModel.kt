@@ -221,6 +221,9 @@ class LoginViewModel internal constructor(
             val problem = try {
                 val grant = endpoint.grant(runId)
                 if (grant !is LoginGrant.Viewer) return finish(runId, LoginStage.Resumed)
+                // A restart while this screen was open can change the fixture's port.
+                // Discard the grant and ask the owner to review the current address first.
+                if (grant.origin != _state.value.open?.request?.origin) return check(runId, ORIGIN_CHANGED)
                 val started = clock()
                 when (show(runId, grant)) {
                     ViewerEnd.Done -> return verify(runId, LoginStage.Resumed)
@@ -364,9 +367,10 @@ class LoginViewModel internal constructor(
         const val STILL_WAITING = "Toro aspetta ancora l'accesso. Tocca Accedi per continuare."
         const val SUPERSEDED = "La pagina è stata aperta altrove. Tocca Accedi per riprenderla qui."
         const val EXPIRED = "Il tempo per accedere è finito. Tocca Accedi per riaprire la pagina."
-        const val WRONG_ACCOUNT = "Sei entrato con un account diverso da quello atteso. Tocca Accedi, esci dal sito ed entra con quello giusto."
+        const val WRONG_ACCOUNT = "Sei entrato con un account diverso da quello atteso. Se il sito non permette di cambiare account, annulla l'accesso e riprova il lavoro."
         const val BROWSER_GONE = "La pagina si è chiusa sul server. Tocca Accedi per riaprirla."
         const val STOPPING = "Toro si sta riavviando. Riprova tra poco."
+        const val ORIGIN_CHANGED = "L'indirizzo del sito è cambiato. Controllalo prima di toccare Accedi."
         const val AWAY_TOO_LONG = "La pagina è rimasta chiusa a lungo. Tocca Accedi per riaprirla."
         const val CANCEL_UNKNOWN = "Toro non ha confermato l'annullamento. Riprova."
     }

@@ -112,7 +112,7 @@ private class FakeToro(val ca: HeldCertificate = authority(), signer: HeldCertif
                 }
                 device = JSONObject(request.body.readUtf8()).getString("deviceId")
                 code = "code-${++codes}"
-                json(JSONObject().put("grant", code).put("expiresAt", "2099-01-01T00:00:00Z"))
+                json(JSONObject().put("grant", code).put("origin", item.getString("origin")).put("expiresAt", "2099-01-01T00:00:00Z"))
             }
             "/api/automations/logins/$RUN/cancel" -> {
                 calls += "cancel"
@@ -491,15 +491,25 @@ class LoginFlowTest {
         assertNotEquals(0, info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
         assertNotEquals(0, info.inputType and android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD)
 
-        // Two fingers enlarge the picture on the phone, and a tap still lands where the finger is
-        compose.onNodeWithTag("loginViewer").performTouchInput {
-            pinch(center - Offset(100f, 0f), center - Offset(480f, 0f), center + Offset(100f, 0f), center + Offset(480f, 0f))
+        // The portrait page may be narrower than the view. Measure the same tap on both
+        // sides of the pinch so the check works across screen sizes and gesture thresholds.
+        fun tapBesideCenter(): Double {
+            compose.onNodeWithTag("loginViewer").performTouchInput {
+                click(center + Offset(minOf(width, height / 2) * 0.2f, 0f))
+            }
+            val tap = toro.next()
+            assertEquals("tap", tap.getString("type"))
+            return tap.getDouble("x") - 0.5
         }
-        var width = 0
-        compose.onNodeWithTag("loginViewer").performTouchInput { width = this.width; click(center + Offset(200f, 0f)) }
-        val beside = toro.next().getDouble("x") - 0.5
-        // At its normal size the page is as wide as the screen, or less
-        assertTrue("$beside", beside > 0.01 && beside < 0.7 * 200 / width)
+        val beforeZoom = tapBesideCenter()
+        assertEquals(0.2, beforeZoom, 0.01)
+        compose.onNodeWithTag("loginViewer").performTouchInput {
+            val start = Offset(width * 0.1f, 0f)
+            val end = Offset(width * 0.45f, 0f)
+            pinch(center - start, center - end, center + start, center + end, durationMillis = 500)
+        }
+        val afterZoom = tapBesideCenter()
+        assertTrue("$beforeZoom to $afterZoom", afterZoom > 0.01 && afterZoom < 0.7 * beforeZoom)
         // However large, it stays inside its frame: above it are the name and address of the site
         val drawn = Bitmap.createBitmap(view.width, view.height + 100, Bitmap.Config.ARGB_8888)
         instrumentation.runOnMainSync { view.draw(Canvas(drawn).apply { translate(0f, 100f) }) }

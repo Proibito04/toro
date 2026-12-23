@@ -52,7 +52,7 @@ private class FakeToro : LoginEndpoint {
     var items = listOf(LoginRequest(RUN, "Luce", "https://luce.test", "e•••@example.test", "Bolletta"))
     var listProblem: IOException? = null
     var cancelProblem: IOException? = null
-    var grant: () -> LoginGrant = { LoginGrant.Viewer("g${codes + 1}") }
+    var grant: () -> LoginGrant = { LoginGrant.Viewer("g${codes + 1}", "https://luce.test") }
     var codes = 0
     val pages = mutableListOf<FakePage>()
     val log = mutableListOf<String>()
@@ -178,6 +178,25 @@ class LoginViewModelTest {
         assertEquals(LoginStage.Resumed, stage)
         assertEquals(listOf("login:$RUN"), handled)
         assertEquals(listOf("grant", "open g1"), toro.log)
+    }
+
+    @Test
+    fun aChangedPortalAfterAnAppSwitchNeedsAnotherTap() = test {
+        goLive()
+        model.onBackground()
+        val newOrigin = "https://luce.test:4567"
+        toro.items = listOf(toro.items.single().copy(origin = newOrigin))
+        toro.grant = { LoginGrant.Viewer("g${toro.codes + 1}", newOrigin) }
+        model.onForeground()
+        runCurrent()
+        assertNull(model.frame.value)
+        assertEquals(LoginStage.Ready, stage)
+        assertEquals(LoginViewModel.ORIGIN_CHANGED, model.state.value.open?.message)
+        assertEquals(newOrigin, model.state.value.open?.request?.origin)
+        assertEquals(1, toro.pages.size)
+        model.signIn()
+        runCurrent()
+        assertEquals("open g3", toro.log.last())
     }
 
     @Test
@@ -334,7 +353,7 @@ class LoginViewModelTest {
         toro.page.end.complete(ViewerEnd.Lost)
         advanceTimeBy(3_500)
         assertEquals(LoginStage.Reconnecting, stage)
-        toro.grant = { LoginGrant.Viewer("fresh") }
+        toro.grant = { LoginGrant.Viewer("fresh", "https://luce.test") }
         advanceTimeBy(5_000)
         toro.page.frames.value = PICTURE
         runCurrent()

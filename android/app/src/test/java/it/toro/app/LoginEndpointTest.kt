@@ -9,6 +9,7 @@ import it.toro.app.feature.login.LoginBlockedException
 import it.toro.app.feature.login.PageLayout
 import it.toro.app.feature.login.ToroLoginEndpoint
 import it.toro.app.feature.login.ViewerEnd
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -60,8 +61,10 @@ class LoginEndpointTest {
             assertEquals("Bearer test-key", it.getHeader("Authorization"))
         }
 
-        toro.enqueue(MockResponse().setBody("""{"grant":"g-1","expiresAt":"2026-12-23T10:00:00Z"}"""))
-        assertEquals("g-1", (endpoint().grant("a/../b?c") as LoginGrant.Viewer).code)
+        toro.enqueue(MockResponse().setBody("""{"grant":"g-1","origin":"https://luce.test","expiresAt":"2026-12-23T10:00:00Z"}"""))
+        val grant = endpoint().grant("a/../b?c") as LoginGrant.Viewer
+        assertEquals("g-1", grant.code)
+        assertEquals("https://luce.test", grant.origin)
         toro.takeRequest().let {
             // The id stays one segment, whatever is in it
             assertEquals("POST /api/automations/logins/a%2F..%2Fb%3Fc/grant HTTP/1.1", it.requestLine)
@@ -82,6 +85,12 @@ class LoginEndpointTest {
     }
 
     @Test
+    fun refusesAGrantWithoutTheAddressOfThePage() {
+        toro.enqueue(MockResponse().setBody("""{"grant":"g-1"}"""))
+        assertThrows(IOException::class.java) { runBlocking { endpoint().grant("run-1") } }
+    }
+
+    @Test
     fun opensThePageWithHeadersOnlyAndTalksInBothDirections() = runBlocking {
         val received = LinkedBlockingQueue<String>()
         var page: WebSocket? = null
@@ -97,7 +106,7 @@ class LoginEndpointTest {
                 received += text
             }
         }))
-        val viewer = endpoint().connect("run-1", LoginGrant.Viewer("secret-grant"))
+        val viewer = endpoint().connect("run-1", LoginGrant.Viewer("secret-grant", "https://luce.test"))
         toro.takeRequest().let {
             assertEquals("GET /api/automations/viewer HTTP/1.1", it.requestLine)
             assertEquals("Bearer test-key", it.getHeader("Authorization"))
@@ -137,7 +146,7 @@ class LoginEndpointTest {
                     webSocket.close(code, null)
                 }
             }))
-            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g"))
+            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
             assertEquals("$code", end, withTimeout(5_000) { viewer.end.await() })
         }
     }
@@ -157,7 +166,7 @@ class LoginEndpointTest {
     @Test
     fun aRefusedCodeOrADroppedLineIsNotAGoodbye() = runBlocking {
         toro.enqueue(MockResponse().setResponseCode(410))
-        val refused = endpoint().connect("run-1", LoginGrant.Viewer("used"))
+        val refused = endpoint().connect("run-1", LoginGrant.Viewer("used", "https://luce.test"))
         assertEquals(ViewerEnd.Lost, withTimeout(5_000) { refused.end.await() })
     }
 
@@ -177,9 +186,9 @@ class LoginEndpointTest {
         }
         blocked(endpoint(names = publicName))
         assertThrows(LoginBlockedException::class.java) {
-            endpoint(server = "http://localhost").connect("run-1", LoginGrant.Viewer("g"))
+            endpoint(server = "http://localhost").connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
         }
-        val viewer = endpoint(names = publicName).connect("run-1", LoginGrant.Viewer("g"))
+        val viewer = endpoint(names = publicName).connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
         assertEquals(ViewerEnd.Lost, runBlocking { withTimeout(5_000) { viewer.end.await() } })
         assertEquals(0, toro.requestCount)
     }
@@ -193,7 +202,7 @@ class LoginEndpointTest {
             assertThrows(LoginBlockedException::class.java) { runBlocking { endpoint().pending() } }
             assertThrows(LoginBlockedException::class.java) { runBlocking { endpoint().grant("run-1") } }
             assertThrows(LoginBlockedException::class.java) { runBlocking { endpoint().cancel("run-1") } }
-            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g"))
+            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
             assertEquals(ViewerEnd.Lost, runBlocking { withTimeout(5_000) { viewer.end.await() } })
             assertEquals(4, toro.requestCount)
             assertEquals(0, other.requestCount)
@@ -228,7 +237,7 @@ class LoginEndpointTest {
         // A character made of two halves is never cut
         assertEquals(listOf("x".repeat(63), "😀"), sent("x".repeat(63) + "😀"))
         assertFalse(ViewerInput.typed("segreto").single().toString().contains("segreto"))
-        assertFalse(LoginGrant.Viewer("segreto").toString().contains("segreto"))
+        assertFalse(LoginGrant.Viewer("segreto", "https://luce.test").toString().contains("segreto"))
     }
 
     @Test
