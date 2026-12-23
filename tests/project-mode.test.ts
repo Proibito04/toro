@@ -346,6 +346,8 @@ describe("Telegram project mode", () => {
     const cleanFirstLine = cleanSummary.split("\n")[0];
     expect(cleanFirstLine).toContain("📂 **shop-app**");
     expect(cleanFirstLine).toContain("clean");
+    expect(cleanSummary.split("\n")[1]).toContain("Write here what you need");
+    expect(cleanSummary).not.toContain("Work in T3");
 
     // Dirty git repo + waiting attachments headline
     fs.writeFileSync(path.join(s.shopRoot, "src", "checkout.ts"), "export const total = 2;\n");
@@ -359,6 +361,33 @@ describe("Telegram project mode", () => {
     const prev = s.projectModeService.exit(42);
     expect(prev?.pinnedMessageId).toBe(9876);
     expect(s.projectModeService.getState(42)).toBeNull();
+  });
+
+  it("shows the latest T3 work above the project details, and still works when T3 is down", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-project-mode-"));
+    const s = setup(tmpDir);
+    database = s.database;
+    const project = s.codexService.registerProject({ slug: "shop-app", rootPath: s.shopRoot });
+    const listThreads = vi.fn().mockResolvedValue({
+      threads: [
+        { threadId: "a", title: "Login", status: "running", waitingForInput: true },
+        { threadId: "b", title: "Checkout", status: "rolled_back", waitingForInput: false },
+      ],
+    });
+    const pms = new ProjectModeService({
+      ...(s.projectModeService as unknown as { deps: ConstructorParameters<typeof ProjectModeService>[0] }).deps,
+      t3Service: { inUse: true, listThreads } as never,
+    });
+    const card = await pms.describeForEntry(project, { inTopic: true });
+    expect(listThreads).toHaveBeenCalledWith({ projectSlug: "shop-app", limit: 3 });
+    expect(card).toContain("- Login (needs your answer)");
+    expect(card).toContain("- Checkout (rolled back)");
+    expect(card.indexOf("Work in T3")).toBeLessThan(card.indexOf("Path:"));
+
+    listThreads.mockRejectedValue(new Error("T3 is down"));
+    const offline = await pms.describeForEntry(project, { inTopic: true });
+    expect(offline).toContain("Path:");
+    expect(offline).not.toContain("Work in T3");
   });
 
   it("builds persistent bottom keyboard, bounded input placeholder, shortcut parsing, and jobs header", () => {

@@ -1432,6 +1432,8 @@ export class TelegramBotService {
         content: `[T3 ${what} | thread_id ${u.threadId} | ${u.title}]\n${body}`,
       });
     }
+    // The pinned card names the latest work: without this it would still say "running"
+    if (project) void this.syncPinnedProjectBanner(ownerChatId, project, sent.threadId);
     return sent.threadId;
   }
 
@@ -2186,19 +2188,19 @@ export class TelegramBotService {
       await this.sendMarkdown(
         ctx.chat.id,
         [
-          "**Toro is ready** — just chat with me naturally, no `/commands` needed.",
-          "",
-          "**Examples:**",
-          '- "Read the messages I received in the work group"',
-          '- "Check my emails about the invoice and remind me tomorrow at 9am"',
-          '- "Fix the checkout bug on shop-app with Codex"',
-          '- "Check what docker containers are running on my computer"',
+          "**Toro is ready.** Write what you need, no commands required.",
           "",
           this.topicsEnabled
-            ? "**Subtopics:** Toro opens a fixed **Reminders** topic for reminders & follow-ups, plus one always-open topic per followed project so you can chat directly about a project without `/project`. Use `/project <name>` to open another project's topic, or `/topics` to list/sync them."
-            : "**Project mode:** `/project <name>` scopes the chat to one project (its code, memories, linked chats, Codex workers; send screenshots/files too). `/exit` to leave.",
+            ? "**To work on a project,** open its topic and write there: a question, a bug, a change. `/project <name>` opens the topic of another project."
+            : "**To work on a project,** send `/project <name>`, then write a question, a bug or a change. `/exit` leaves the project.",
+          '- "Fix the checkout bug and show me what changed"',
+          '- "How does the login work?"',
           "",
-          "_(Optional shortcuts: `/topics`, `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/emails`, `/reminders`, `/goals`, `/sessions`, `/pending`)_",
+          "**For everything else,** write here:",
+          '- "Read the messages I received in the work group"',
+          '- "Check my emails about the invoice and remind me tomorrow at 9am"',
+          "",
+          "`/help` explains the commands.",
         ].join("\n"),
         undefined,
         threadId
@@ -2234,7 +2236,31 @@ export class TelegramBotService {
       const threadId = this.extractThreadId(ctx);
       await this.sendMarkdown(
         ctx.chat.id,
-        "Send any normal message to chat with Toro (it automatically picks the right tools). Toro keeps a fixed **Reminders** subtopic (due reminders, proposed reminders, unanswered follow-ups) and one always-open subtopic per followed project — write directly inside a project topic to talk about that project without `/project`. Use `/topics` to list or sync subtopics, `/project <name>` to open a project subtopic (or enter project mode in General chat), `/clear` to reset Toro's conversation context without deleting your Telegram messages, `/jobs` to see what Toro is doing, and `/cancel` to stop a stuck job. `/status` checks every service, and `/password` sets a new password for an email account. Every chat is tracked unless you blacklist it: `/context <name>` reads and updates a chat's context, `/ignore <name>` (or `/ignore` to pick from your busiest chats), `/ignored` to track one again, `/rules` to see or change what is important to you. Shortcuts: `/topics`, `/project`, `/clear`, `/jobs`, `/cancel`, `/briefing`, `/model`, `/projects`, `/chats`, `/context`, `/link`, `/links`, `/codex`, `/reply`, `/sessions`, `/emails`, `/reminders`, `/goals`, `/memory`, `/pending`.",
+        [
+          "Write what you need in normal words: Toro picks the right tools.",
+          "",
+          "**Projects**",
+          this.topicsEnabled
+            ? "- Open the project's topic and write there. Results and questions come back in the same topic."
+            : "- `/project <name>` opens a project, then just write. `/exit` leaves it.",
+          this.topicsEnabled
+            ? "- `/project <name>` opens another project, `/projects` lists them, `/topics` lists or syncs the topics"
+            : "- `/projects` lists them",
+          "- `/codex` starts a Codex session directly, `/sessions` lists them, `/reply` continues one",
+          "- `/link`, `/links`: chats linked to a project",
+          "",
+          "**Your day**",
+          "- `/reminders`, `/goals`, `/briefing`, `/emails`",
+          "",
+          "**Chats**",
+          "- `/chats` lists them, `/context <name>` reads and updates what Toro knows about one",
+          "- `/ignore <name>` stops tracking a chat, `/ignored` tracks it again, `/rules` says what is important to you",
+          "",
+          "**Toro**",
+          "- `/jobs` shows what is running, `/cancel` stops a job, `/pending` lists what waits for your approval",
+          "- `/clear` resets the conversation context and keeps your messages",
+          "- `/status` checks every service, `/password` updates an email account, `/model` shows the models, `/memory` searches memories",
+        ].join("\n"),
         undefined,
         threadId
       );

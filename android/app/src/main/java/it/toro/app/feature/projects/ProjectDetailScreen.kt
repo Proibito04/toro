@@ -2,40 +2,65 @@ package it.toro.app.feature.projects
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Chat
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import it.toro.app.ChatComposer
+import it.toro.app.ChatState
+import it.toro.app.ChatThread
 import it.toro.app.core.theme.ToroMonoBody
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.*
 
+/** Work shown before "Mostra tutti": enough for today, short enough to keep the rest in reach */
+private const val WORK_PREVIEW = 4
+
+private enum class ProjectSection { Chats, Files, Folder }
+
+/**
+ * One project. The field at the bottom is the main action: a question or a job, to the project's own
+ * chat. Above it: what waits for Edoardo, the chat, the work. The rest stays folded.
+ */
 @Composable
-fun ProjectDetailScreen(
+internal fun ProjectDetailScreen(
     slug: String,
+    name: String,
     detail: ProjectDetailSnapshot?,
+    thread: ChatThread,
+    decisions: List<DecisionItem>,
+    work: List<WorkItem>,
+    t3Access: T3Access,
     links: List<ChatProjectLink>,
     linkableChats: List<LinkableChat>,
     isWorking: Boolean,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onOpenChat: () -> Unit,
+    onPickFiles: () -> Unit,
+    onOpenDecision: (String) -> Unit,
+    onOpenWork: (WorkItem) -> Unit,
     onOpenReminders: () -> Unit,
-    onOpenSession: (String) -> Unit,
     onStartCodex: (prompt: String, useWorktree: Boolean) -> Unit,
     onLoadLinkableChats: () -> Unit,
     onLinkChat: (conversationId: String, autoTriage: Boolean, instructions: String) -> Unit,
@@ -47,207 +72,165 @@ fun ProjectDetailScreen(
     BackHandler { onBack() }
     val context = LocalContext.current
     val haptics = rememberToroHaptics()
-    val ext = ToroThemeTokens.colors
+    val chat by thread.state.collectAsState()
+    var menu by remember { mutableStateOf(false) }
     var showCodexDialog by rememberSaveable { mutableStateOf(false) }
     var showLinkDialog by rememberSaveable { mutableStateOf(false) }
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
+    var showAllWork by rememberSaveable(slug) { mutableStateOf(false) }
+    var openSection by rememberSaveable(slug) { mutableStateOf<ProjectSection?>(null) }
+    val toggle: (ProjectSection) -> Unit = { section -> openSection = section.takeIf { it != openSection } }
 
-    Column(modifier.fillMaxSize().statusBarsPadding()) {
+    // The field needs to know whether Toro is still answering the previous message
+    LaunchedEffect(thread) { thread.refresh() }
+    PollWhile(chat.isThinking, everyMs = 4_000, action = thread::refresh)
+
+    Column(modifier.fillMaxSize().statusBarsPadding().dockOrKeyboardPadding(0.dp)) {
         ToroBackHeader(
-            title = detail?.name ?: slug,
+            title = detail?.name ?: name,
             onBack = onBack,
             working = detail == null || isWorking,
-            subtitle = { Text(slug, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant) },
         ) {
-            IconButton(onClick = onRefresh, modifier = Modifier.size(48.dp)) { Icon(Icons.Rounded.Refresh, "Aggiorna") }
-            IconButton(onClick = { confirmRemove = true }, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Rounded.DeleteOutline, "Rimuovi progetto")
+            Box {
+                IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.MoreVert, "Altre azioni")
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Aggiorna") }, onClick = { menu = false; onRefresh() })
+                    DropdownMenuItem(
+                        text = { Text("Nuova sessione Codex") },
+                        onClick = { menu = false; showCodexDialog = true },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Rimuovi da Toro", color = MaterialTheme.colorScheme.error) },
+                        onClick = { menu = false; confirmRemove = true },
+                    )
+                }
             }
         }
 
         LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 8.dp,
-                bottom = 24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
-            ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.weight(1f).fillMaxWidth().testTag("projectDetail"),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
         ) {
-            // Quick actions row (Chat, Reminders, Start Codex)
-            item(key = "actions") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = { haptics.tap(); onOpenChat() },
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.Chat, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Chat", maxLines = 1, softWrap = false)
-                    }
-                    FilledTonalButton(
-                        onClick = { haptics.tap(); onOpenReminders() },
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.TaskAlt, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Attività", maxLines = 1, softWrap = false)
-                    }
-                    FilledTonalButton(
-                        onClick = { haptics.tap(); showCodexDialog = true },
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Terminal, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Codex", maxLines = 1, softWrap = false)
-                    }
+            if (decisions.isNotEmpty()) {
+                item(key = "decisionsHeader") { ToroSectionHeader("Aspettano una conferma", count = decisions.size) }
+                items(decisions, key = { "dec-${it.id}" }) { decision ->
+                    ProjectDecisionRow(decision, onClick = { haptics.tap(); onOpenDecision(decision.id) })
                 }
             }
 
-            if (detail == null) item(key = "firstLoad") { ToroSkeleton(rowHeight = 132.dp) }
+            item(key = "chat") { ProjectChatCard(chat, onClick = { haptics.tap(); onOpenChat() }) }
 
-            // Git & Repository Card
+            item(key = "workHeader") {
+                ToroSectionHeader(
+                    title = "Lavori",
+                    trailing = if (work.size <= WORK_PREVIEW) null else {
+                        {
+                            TextButton(onClick = { showAllWork = !showAllWork }, Modifier.heightIn(min = 48.dp)) {
+                                Text(if (showAllWork) "Mostra meno" else "Mostra tutti (${work.size})")
+                            }
+                        }
+                    },
+                )
+            }
+            item(key = "workNote") {
+                WorkNote(
+                    t3Access, isEmpty = work.isEmpty(),
+                    emptyText = "Ancora nessun lavoro. Scrivi qui sotto cosa ti serve: Toro lo avvia e lo trovi qui.",
+                    modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 4.dp),
+                )
+            }
+            items(if (showAllWork) work else work.take(WORK_PREVIEW), key = { it.key }) { item ->
+                WorkRow(
+                    item,
+                    onClick = { haptics.tap(); onOpenWork(item) },
+                    modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
+                )
+            }
+
+            item(key = "moreHeader") { ToroSectionHeader("Altro", modifier = Modifier.padding(top = 12.dp)) }
+            item(key = "reminders") {
+                NavigationRow(
+                    "Promemoria del progetto", Icons.Rounded.TaskAlt,
+                    onClick = { haptics.tap(); onOpenReminders() },
+                )
+            }
+
+            item(key = "links") {
+                DisclosureRow(
+                    title = "Chat collegate",
+                    summary = if (links.isEmpty()) "Nessuna" else links.joinToString(", ") { it.chatTitle },
+                    icon = Icons.Rounded.Forum,
+                    expanded = openSection == ProjectSection.Chats,
+                    onToggle = { toggle(ProjectSection.Chats) },
+                )
+            }
+            if (openSection == ProjectSection.Chats) {
+                items(links, key = { "lnk-${it.id}" }) { link -> LinkedChatRow(link, enabled = !isWorking) { onUnlinkChat(link.id) } }
+                item(key = "linkChat") {
+                    TextButton(
+                        onClick = { onLoadLinkableChats(); showLinkDialog = true },
+                        modifier = Modifier.padding(start = 44.dp).heightIn(min = 48.dp),
+                    ) { Text("Collega una chat") }
+                }
+            }
+
             detail?.let { d ->
-                item(key = "git") {
-                    ToroCard {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Rounded.AccountTree, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            Text(
-                                d.git?.branch ?: "Repository",
-                                style = ToroMonoLabel,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            Spacer(Modifier.weight(1f))
-                            d.git?.let { g ->
-                                PriorityPill(
-                                    label = if (g.changedFiles == 0) "Pulito" else "${g.changedFiles} modificati",
-                                    urgent = g.changedFiles > 0,
-                                )
-                            }
-                        }
-                        if (d.description.isNotBlank()) {
-                            Spacer(Modifier.height(8.dp))
-                            Text(d.description, style = MaterialTheme.typography.bodyMedium)
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(d.rootPath, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (d.defaultSandbox.isNotBlank()) {
-                            Text("Sandbox: ${d.defaultSandbox}", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (!d.git?.status.isNullOrBlank()) {
-                            Spacer(Modifier.height(10.dp))
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = ext.codeSurface,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(d.git!!.status, style = ToroMonoBody, modifier = Modifier.padding(10.dp))
-                            }
-                        }
-                        if (!d.git?.log.isNullOrBlank()) {
-                            Spacer(Modifier.height(8.dp))
-                            ToroCaption("Ultimi commit")
-                            Spacer(Modifier.height(4.dp))
-                            Text(d.git!!.log, style = ToroMonoBody, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
+                item(key = "files") {
+                    DisclosureRow(
+                        title = "File",
+                        summary = when (d.files.size) {
+                            0 -> "Nessuno"
+                            1 -> d.files.first().fileName
+                            else -> "${d.files.size} file inviati a Toro"
+                        },
+                        icon = Icons.Rounded.AttachFile,
+                        expanded = openSection == ProjectSection.Files,
+                        onToggle = { toggle(ProjectSection.Files) },
+                    )
                 }
-
-                // Codex Sessions
-                item(key = "sessionsHeader") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Sessioni Codex", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { showCodexDialog = true }) { Text("+ Nuova") }
+                if (openSection == ProjectSection.Files) {
+                    if (d.files.isEmpty()) item(key = "noFiles") {
+                        Text(
+                            "Qui trovi i file che invii nella chat di questo progetto.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 56.dp, end = 20.dp, bottom = 12.dp),
+                        )
                     }
-                }
-                if (d.recentSessions.isEmpty()) {
-                    item(key = "noSessions") {
-                        Text("Nessuna sessione Codex per questo progetto.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                } else {
-                    items(d.recentSessions, key = { "ps-${it.id}" }) { session ->
-                        SessionListCard(session = session, onClick = { onOpenSession(session.id) })
-                    }
-                }
-
-                // Linked Chats
-                item(key = "linksHeader") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Chat collegate", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                        TextButton(onClick = {
-                            onLoadLinkableChats()
-                            showLinkDialog = true
-                        }) { Text("+ Collega chat") }
-                    }
-                }
-                if (links.isEmpty()) {
-                    item(key = "noLinks") {
-                        Text("Nessuna chat WhatsApp o Telegram collegata.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                } else {
-                    items(links, key = { "lnk-${it.id}" }) { link ->
-                        ToroCard(contentPadding = PaddingValues(14.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        ChannelBadge(link.platform)
-                                        Text(link.chatTitle, style = MaterialTheme.typography.titleSmall)
-                                    }
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        if (link.autoTriage) "Auto-triage attivo" else "Solo contesto",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                IconButton(onClick = { onUnlinkChat(link.id) }, enabled = !isWorking) {
-                                    Icon(Icons.Rounded.LinkOff, "Scollega ${link.chatTitle}")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Project Files
-                item(key = "filesHeader") {
-                    Text("File del progetto (${d.files.size})", style = MaterialTheme.typography.titleMedium)
-                }
-                if (d.files.isEmpty()) {
-                    item(key = "noFiles") {
-                        Text("I file inviati nella chat di questo progetto compariranno qui.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                } else {
                     items(d.files, key = { "f-${it.fileName}" }) { file ->
-                        ToroCard(
-                            onClick = { onOpenFile(context, file.fileName) },
-                            contentPadding = PaddingValues(14.dp),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Icon(
-                                    if (file.kind == "image") Icons.Rounded.Image else Icons.Rounded.Description,
-                                    null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                                Column(Modifier.weight(1f)) {
-                                    Text(file.fileName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(
-                                        "${formatBytes(file.sizeBytes)} · ${formatTimestampCompact(file.savedAt)}",
-                                        style = ToroMonoLabel,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
+                        ProjectFileRow(file, onClick = { onOpenFile(context, file.fileName) })
                     }
                 }
+
+                item(key = "folder") {
+                    DisclosureRow(
+                        title = if (d.git == null) "Cartella" else "Git e cartella",
+                        summary = d.git?.let { git ->
+                            val changes = when (git.changedFiles) {
+                                0 -> "nessuna modifica"
+                                1 -> "1 file modificato"
+                                else -> "${git.changedFiles} file modificati"
+                            }
+                            "${git.branch} · $changes"
+                        } ?: d.rootPath,
+                        icon = Icons.Rounded.AccountTree,
+                        expanded = openSection == ProjectSection.Folder,
+                        onToggle = { toggle(ProjectSection.Folder) },
+                    )
+                }
+                if (openSection == ProjectSection.Folder) item(key = "folderDetail") { FolderDetail(d) }
             }
         }
+
+        HorizontalDivider(color = ToroThemeTokens.colors.subtleBorder)
+        ChatComposer(
+            thread, chat,
+            onPick = onPickFiles,
+            placeholder = "Chiedi o affida un lavoro…",
+            onSent = onOpenChat,
+        )
     }
 
     if (showCodexDialog) {
@@ -290,6 +273,154 @@ fun ProjectDetailScreen(
 }
 
 @Composable
+private fun ProjectDecisionRow(decision: DecisionItem, onClick: () -> Unit) {
+    ToroCard(
+        onClick = onClick,
+        borderColor = ToroThemeTokens.colors.filetto,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(decision.typeLabel, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    decision.summary ?: decision.previewText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** The mark Toro puts before a result of T3 in the chat history */
+private val T3_REPORT_PREFIX = Regex("^\\[T3 [^\\]]*\\]\\s*")
+
+@Composable
+private fun ProjectChatCard(chat: ChatState, onClick: () -> Unit) {
+    val last = chat.window.messages.firstOrNull()
+    ToroCard(
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp).testTag("projectChat"),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f)) {
+                Text("Chat del progetto", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    when {
+                        chat.isThinking -> "Toro sta lavorando alla risposta…"
+                        last == null -> "Ancora nessun messaggio"
+                        else -> (if (last.isMine) "Tu: " else "Toro: ") + last.content.replace(T3_REPORT_PREFIX, "").trim()
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun NavigationRow(title: String, icon: ImageVector, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(title) },
+        leadingContent = { Icon(icon, null) },
+        trailingContent = { Icon(Icons.Rounded.ChevronRight, null) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.clickable(role = Role.Button, onClick = onClick),
+    )
+}
+
+/** A folded section: its summary often answers the question without opening it */
+@Composable
+internal fun DisclosureRow(
+    title: String,
+    summary: String,
+    icon: ImageVector,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = rememberToroHaptics()
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = { Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingContent = { Icon(icon, null) },
+        trailingContent = { Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = modifier
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Chiudi" else "Apri") { haptics.tick(); onToggle() }
+            .semantics { stateDescription = if (expanded) "Aperto" else "Chiuso" },
+    )
+}
+
+@Composable
+private fun LinkedChatRow(link: ChatProjectLink, enabled: Boolean, onUnlink: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(link.chatTitle) },
+        supportingContent = {
+            Text("${link.platform} · ${if (link.autoTriage) "Toro propone risposte e lavori" else "Solo contesto"}")
+        },
+        trailingContent = {
+            IconButton(onClick = onUnlink, enabled = enabled, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Rounded.LinkOff, "Scollega ${link.chatTitle}")
+            }
+        },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.padding(start = 40.dp),
+    )
+}
+
+@Composable
+private fun ProjectFileRow(file: ProjectFileItem, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(file.fileName, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        supportingContent = { Text("${formatBytes(file.sizeBytes)} · ${formatTimestampCompact(file.savedAt)}") },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.clickable(onClickLabel = "Apri file", onClick = onClick).padding(start = 40.dp),
+    )
+}
+
+@Composable
+private fun FolderDetail(detail: ProjectDetailSnapshot) {
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        Modifier.fillMaxWidth().padding(start = 56.dp, end = 20.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (detail.description.isNotBlank()) Text(detail.description, style = MaterialTheme.typography.bodyMedium)
+        Text(detail.rootPath, style = ToroMonoLabel, color = secondary)
+        if (detail.defaultSandbox.isNotBlank()) {
+            Text("Permessi delle sessioni Codex: ${detail.defaultSandbox}", style = MaterialTheme.typography.bodySmall, color = secondary)
+        }
+        detail.git?.let { git ->
+            if (git.status.isNotBlank()) {
+                ToroCaption("File modificati")
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ToroThemeTokens.colors.codeSurface,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(git.status, style = ToroMonoBody, modifier = Modifier.padding(10.dp))
+                }
+            }
+            if (git.log.isNotBlank()) {
+                ToroCaption("Ultimi commit")
+                Text(git.log, style = ToroMonoBody, maxLines = 4, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
 private fun LinkChatPickerDialog(
     chats: List<LinkableChat>,
     busy: Boolean,
@@ -313,9 +444,14 @@ private fun LinkChatPickerDialog(
                             val isSel = selected?.id == chat.id
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .selectable(selected = isSel, role = Role.RadioButton, onClick = { selected = chat })
+                                    .heightIn(min = 48.dp)
+                                    .padding(vertical = 4.dp),
                             ) {
-                                RadioButton(selected = isSel, onClick = { selected = chat })
+                                RadioButton(selected = isSel, onClick = null)
                                 Column(Modifier.weight(1f)) {
                                     Text(chat.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(

@@ -10,11 +10,13 @@ import type { Logger } from "../utils/logger.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttachmentService } from "./attachment.service.js";
 import type { CodexService } from "./codex.service.js";
-import type { T3Service } from "./t3/t3.service.js";
+import type { T3Service, T3ThreadView } from "./t3/t3.service.js";
 import type { ConversationService } from "./conversation.service.js";
 import type { MemoryService } from "./memory.service.js";
 
 const execFileAsync = promisify(execFile);
+
+const T3_STATUS_WAIT_MS = 3000;
 
 const SETTING_PREFIX = "telegram_project_mode:";
 
@@ -345,39 +347,63 @@ export class ProjectModeService {
     const snapshot =
       opts.snapshot ?? (await this.getStatusSnapshot(project, { waitingAttachments: opts.waitingAttachments }));
 
-    const lines = [this.formatStatusHeadline(snapshot)];
-    if (opts.notes && opts.notes.length > 0) {
-      lines.push(...opts.notes);
-    }
-    if (project.name !== project.slug) {
-      lines.push(`Project: ${project.name}`);
-    }
-    lines.push(`Path: \`${project.rootPath}\``);
-    if (project.description) lines.push(project.description);
-    if (snapshot.git) {
-      lines.push(
-        `Git: \`${snapshot.git.branch}\`${snapshot.git.changedFiles > 0 ? `, ${snapshot.git.changedFiles} changed file(s)` : ", clean"}`
-      );
-    }
+    // First what to type, then the work in progress, then the details
+    const lines = [
+      this.formatStatusHeadline(snapshot),
+      "Write here what you need: a question, a bug, a change. Screenshots and files work too.",
+    ];
     if (snapshot.waitingAttachments > 0) {
-      lines.push(
-        `Waiting attachments: ${snapshot.waitingAttachments} file(s) ready for your next message`
-      );
+      lines.push(`${snapshot.waitingAttachments} file(s) ready for your next message`);
     }
-    if (snapshot.linkedChats.length > 0) {
-      lines.push(`Linked chats: ${snapshot.linkedChats.join(", ")}`);
+    if (opts.notes && opts.notes.length > 0) {
+      lines.push("", ...opts.notes);
+    }
+
+    const threads = await this.latestThreads(project.slug);
+    if (threads.length > 0) {
+      lines.push("", "**Work in T3**");
+      for (const t of threads) {
+        lines.push(`- ${t.title} (${t.waitingForInput ? "needs your answer" : t.status.replace(/_/g, " ")})`);
+      }
     }
     if (snapshot.recentSessions.length > 0) {
-      lines.push("", "Recent Codex sessions");
-      for (const s of snapshot.recentSessions) lines.push(`- \`${s.id}\` (${s.status}) ${s.title}`);
+      lines.push("", "**Codex sessions**");
+      for (const s of snapshot.recentSessions) lines.push(`- ${s.title} (${s.status}) \`${s.id}\``);
+    }
+
+    lines.push("", "**Project**");
+    if (project.name !== project.slug) lines.push(project.name);
+    if (project.description) lines.push(project.description);
+    lines.push(`Path: \`${project.rootPath}\``);
+    if (snapshot.linkedChats.length > 0) {
+      lines.push(`Linked chats: ${snapshot.linkedChats.join(", ")}`);
     }
     lines.push(
       "",
       opts.inTopic
-        ? "This subtopic is always scoped to this project — send messages, screenshots, files, or `/codex` anytime (`/project` refreshes status)."
-        : "Scoped to this project — send messages, screenshots or files, or use the buttons below (`/project` status, `/exit` to leave)."
+        ? "_`/project` refreshes this status, `/codex` starts a Codex session directly._"
+        : "_`/project` refreshes this status, `/exit` leaves the project._"
     );
     return lines.join("\n");
+  }
+
+  /** Newest T3 threads for the status card, which must not fail or wait long because T3 is down. */
+  private async latestThreads(projectSlug: string): Promise<T3ThreadView[]> {
+    const t3 = this.deps.t3Service;
+    if (!t3?.inUse) return [];
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        t3.listThreads({ projectSlug, limit: 3 }).then((page) => page.threads),
+        new Promise<T3ThreadView[]>((resolve) => {
+          timer = setTimeout(() => resolve([]), T3_STATUS_WAIT_MS);
+        }),
+      ]);
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Full project context injected into every brain turn while in project mode. */

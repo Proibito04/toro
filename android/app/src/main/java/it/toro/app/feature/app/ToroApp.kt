@@ -32,6 +32,7 @@ import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.ui.DockTab
 import it.toro.app.core.ui.DockHeight
 import it.toro.app.core.ui.ToroDock
+import it.toro.app.data.workItems
 import it.toro.app.feature.email.EmailViewModel
 import it.toro.app.feature.hub.HubHostScreen
 import it.toro.app.feature.hub.HubViewModel
@@ -131,6 +132,8 @@ private fun ToroMainShell(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0=Oggi, 1=Chat, 2=Progetti, 3=Promemoria
     var hubOpen by rememberSaveable { mutableStateOf(false) }
     var hubInitialSection by rememberSaveable { mutableStateOf<String?>(null) }
+    // Chat or reminders opened from a project: going back returns to that project
+    var openedFromProject by rememberSaveable { mutableStateOf(false) }
     var reminderComposerFocusNonce by rememberSaveable { mutableIntStateOf(0) }
 
     // Nothing is drawn until the local copy has been read (a few ms, behind the splash), so title,
@@ -206,6 +209,7 @@ private fun ToroMainShell(
     LaunchedEffect(pendingDeepLink) {
         val target = pendingDeepLink ?: return@LaunchedEffect
         hubOpen = false
+        openedFromProject = false
         when (target.kind) {
             "today" -> selectedTab = 0
             "decision" -> {
@@ -218,7 +222,7 @@ private fun ToroMainShell(
             }
             "session" -> {
                 selectedTab = 2
-                if (target.id.isNotBlank()) projectsVm.openSession(target.id)
+                if (target.id.isNotBlank()) projectsVm.openSession(target.id, fromOutside = true)
             }
             "reminder" -> {
                 selectedTab = 3
@@ -245,23 +249,32 @@ private fun ToroMainShell(
 
     // The bar stays in place on the main tabs, also behind the keyboard, and leaves only full-screen details
     val inNestedView = hubOpen ||
-        (selectedTab == 2 && (projectsState.selectedSessionId != null || projectsState.selectedProjectSlug != null)) ||
+        (selectedTab == 2 && projectsState.isNested) ||
         (selectedTab == 3 && reminderState.detail != null)
     val dockInset = DockHeight + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val tabStates = rememberSaveableStateHolder()
-    BackHandler(enabled = selectedTab != 0 && !inNestedView) { selectedTab = 0 }
+    BackHandler(enabled = selectedTab != 0 && !inNestedView) {
+        if (openedFromProject && projectsState.selectedProjectSlug != null) {
+            // The list goes back to all the reminders: the project's filter belonged to this visit
+            if (selectedTab == 3) reminderVm.select()
+            selectedTab = 2
+        } else {
+            selectedTab = 0
+        }
+        openedFromProject = false
+    }
 
     val openRemindersCount = remember(reminderState.items, reminderState.filter.isDone) {
         if (reminderState.filter.isDone) 0 else reminderState.items.count { it.isOpen }
     }
 
-    val tabs = remember(todayState.badgeCount, todayState.urgentCount, projectsState.sessions, openRemindersCount) {
-        val runningSessions = projectsState.sessions.count { it.isRunning }
+    val tabs = remember(todayState.badgeCount, todayState.urgentCount, projectsState.sessions, projectsState.t3Threads, openRemindersCount) {
+        val openWork = workItems(projectsState.t3Threads, projectsState.sessions).count { it.phase.isOpen }
         listOf(
-            DockTab("today", "Oggi", Icons.Rounded.WbSunny, badgeCount = todayState.badgeCount, badgeUrgent = todayState.urgentCount > 0),
+            DockTab("today", "Oggi", Icons.Rounded.WbSunny, badgeCount = todayState.badgeCount, badgeUrgent = todayState.urgentCount > 0, badgeDescription = "${todayState.badgeCount} in attesa"),
             DockTab("chat", "Chat", Icons.AutoMirrored.Rounded.Chat),
-            DockTab("projects", "Progetti", Icons.Rounded.FolderCopy, badgeCount = runningSessions, badgeUrgent = runningSessions > 0),
-            DockTab("reminders", "Promemoria", Icons.Rounded.TaskAlt, badgeCount = openRemindersCount, badgeUrgent = false),
+            DockTab("projects", "Progetti", Icons.Rounded.FolderCopy, badgeCount = openWork, badgeUrgent = openWork > 0, badgeDescription = "$openWork in corso"),
+            DockTab("reminders", "Promemoria", Icons.Rounded.TaskAlt, badgeCount = openRemindersCount, badgeDescription = "$openRemindersCount aperti"),
         )
     }
 
@@ -309,7 +322,7 @@ private fun ToroMainShell(
                             selectedTab = 2
                         },
                         onOpenSession = { sid ->
-                            projectsVm.openSession(sid)
+                            projectsVm.openSession(sid, fromOutside = true)
                             selectedTab = 2
                         },
                         onOpenReminders = { selectedTab = 3 },
@@ -335,12 +348,19 @@ private fun ToroMainShell(
                     )
                     2 -> ProjectsScreen(
                         model = projectsVm,
+                        chats = chatVm,
+                        decisions = todayState.openDecisions,
+                        onOpenDecision = todayVm::openDecision,
+                        decisionNotice = todayState.notice,
+                        onDecisionNoticeShown = todayVm::dismissNotice,
                         onOpenProjectChat = { slug ->
                             chatVm.select(slug)
+                            openedFromProject = true
                             selectedTab = 1
                         },
                         onOpenProjectReminders = { slug ->
                             reminderVm.select(projectSlug = slug)
+                            openedFromProject = true
                             selectedTab = 3
                         },
                         bottomInset = dockInset,
@@ -364,18 +384,19 @@ private fun ToroMainShell(
         }
 
         LaunchedEffect(hubOpen) { if (!hubOpen) emailVm.close() }
-        if (hubOpen) {
-            // Today shows its own sheets; over the emails only the draft he opened from there
+        if (hubOpen || selectedTab == 2) {
+            // Today shows its own sheets; over the emails and a project only the proposal opened from there
             OpenChatgptEffect(todayState.chatgptLink, todayVm::chatgptOpened)
             ActiveDecisionSheet(todayVm, todayState) { sessionId ->
+                // From a project, going back returns to it
+                projectsVm.openSession(sessionId, fromOutside = hubOpen)
                 hubOpen = false
-                projectsVm.openSession(sessionId)
                 selectedTab = 2
             }
             val draftOpen = todayState.activeDecision != null
             var wasOpen by remember { mutableStateOf(false) }
             LaunchedEffect(draftOpen) {
-                if (wasOpen && !draftOpen) emailVm.refreshOpen()
+                if (hubOpen && wasOpen && !draftOpen) emailVm.refreshOpen()
                 wasOpen = draftOpen
             }
         }
@@ -390,6 +411,7 @@ private fun ToroMainShell(
                 tabs = tabs,
                 selectedIndex = selectedTab,
                 onSelect = { idx ->
+                    openedFromProject = false
                     selectedTab = idx
                     when (idx) {
                         0 -> todayVm.refresh()

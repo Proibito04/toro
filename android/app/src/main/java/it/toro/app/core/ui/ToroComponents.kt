@@ -13,7 +13,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -35,6 +34,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -43,18 +43,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import it.toro.app.R
-import it.toro.app.core.theme.Bosco
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
@@ -321,27 +318,29 @@ fun ToroSectionHeader(
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+        // Same height with and without an action on the right
+        modifier = modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.semantics { heading() },
-        )
-        if (count != null && count > 0) {
-            Spacer(Modifier.width(8.dp))
-            Text(count.toString(), style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.weight(1f, fill = false).semantics { heading() },
+            )
+            if (count != null && count > 0) {
+                Spacer(Modifier.width(8.dp))
+                Text(count.toString(), style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
-        Spacer(Modifier.weight(1f))
         trailing?.invoke()
     }
 }
 
 /**
- * Header shared by the main screens. Every line has a fixed height, so the title sits at the same
- * point in each tab, and the offline notice replaces the caption instead of pushing the page down.
+ * Header shared by the main screens: the title, one line of status below it, and the actions beside
+ * them. The status line keeps its height, so "Offline" replaces the caption without moving the page.
  */
 @Composable
 fun ToroScreenHeader(
@@ -350,33 +349,25 @@ fun ToroScreenHeader(
     offline: Boolean,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
-    titleTrailing: (@Composable RowScope.() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
-    Column(
+    Row(
         modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 10.dp)
+            .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-            EbMark()
-            SyncCaption(caption, offline, onRetry, Modifier.weight(1f).padding(start = 12.dp, end = 8.dp))
-            actions()
-        }
-        Row(
-            Modifier.padding(top = 4.dp).heightIn(min = 44.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
             Text(
                 title,
-                style = MaterialTheme.typography.displaySmall,
+                style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier.semantics { heading() },
             )
-            titleTrailing?.invoke(this)
+            SyncCaption(caption, offline, onRetry)
         }
+        actions()
     }
 }
 
@@ -394,7 +385,7 @@ fun SyncCaption(
                 Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(onClickLabel = "Riprova", role = Role.Button, onClick = onRetry)
-                    .heightIn(min = 40.dp)
+                    .heightIn(min = 36.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -415,12 +406,12 @@ fun SyncCaption(
                 )
             }
         } else {
-            Box(Modifier.heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {
+            Box(Modifier.heightIn(min = 36.dp), contentAlignment = Alignment.CenterStart) {
                 Text(
                     caption,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -689,14 +680,17 @@ data class DockTab(
     val icon: ImageVector,
     val badgeCount: Int = 0,
     val badgeUrgent: Boolean = false,
+    /** What the number counts, for TalkBack */
+    val badgeDescription: String = "",
 )
 
-/** Height of [ToroDock] without the system navigation bar */
-val DockHeight = 66.dp
+/** Height of [ToroDock] without the system navigation bar: the one Material 3 gives its navigation bar */
+val DockHeight = 80.dp
 
-/**
- * Bottom navigation. It stays put, also behind the keyboard: only the highlight fades between tabs.
- */
+/** Four labels have to fit side by side. Beyond this scale they would be cut off instead of read. */
+private const val DOCK_MAX_FONT_SCALE = 1.3f
+
+/** Bottom navigation. It stays put, also behind the keyboard. */
 @Composable
 fun ToroDock(
     tabs: List<DockTab>,
@@ -706,65 +700,50 @@ fun ToroDock(
 ) {
     val scheme = MaterialTheme.colorScheme
     val haptics = rememberToroHaptics()
+    val density = LocalDensity.current
 
-    Column(modifier.fillMaxWidth().background(scheme.background)) {
-        HorizontalDivider(color = ToroThemeTokens.colors.subtleBorder)
-        Row(Modifier.fillMaxWidth().navigationBarsPadding().height(DockHeight - 1.dp)) {
+    CompositionLocalProvider(
+        LocalDensity provides Density(density.density, density.fontScale.coerceAtMost(DOCK_MAX_FONT_SCALE)),
+    ) {
+        NavigationBar(modifier = modifier, containerColor = scheme.surfaceContainer, tonalElevation = 0.dp) {
             tabs.forEachIndexed { index, tab ->
                 val selected = index == selectedIndex
-                val highlight by animateColorAsState(
-                    targetValue = if (selected) scheme.primaryContainer else scheme.primaryContainer.copy(alpha = 0f),
-                    animationSpec = ToroMotion.fastTween(140),
-                    label = "dockHighlight",
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = {
+                        if (!selected) haptics.tick()
+                        onSelect(index)
+                    },
+                    icon = {
+                        BadgedBox(badge = { DockBadge(tab) }) { Icon(tab.icon, contentDescription = null) }
+                    },
+                    label = { Text(tab.label, maxLines = 1) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = scheme.onPrimaryContainer,
+                        selectedTextColor = scheme.onSurface,
+                        indicatorColor = scheme.primaryContainer,
+                        unselectedIconColor = scheme.onSurfaceVariant,
+                        unselectedTextColor = scheme.onSurfaceVariant,
+                    ),
                 )
-                val content by animateColorAsState(
-                    targetValue = if (selected) scheme.onBackground else scheme.onSurfaceVariant,
-                    animationSpec = ToroMotion.fastTween(140),
-                    label = "dockContent",
-                )
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .selectable(
-                            selected = selected,
-                            interactionSource = null,
-                            indication = null,
-                            role = Role.Tab,
-                            onClick = {
-                                if (!selected) haptics.tick()
-                                onSelect(index)
-                            },
-                        ),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Box(
-                        Modifier.size(width = 60.dp, height = 32.dp).background(highlight, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(tab.icon, contentDescription = null, tint = content, modifier = Modifier.size(23.dp))
-                        if (tab.badgeCount > 0) {
-                            Text(
-                                text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                                style = ToroMonoLabel.copy(fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
-                                color = if (tab.badgeUrgent) scheme.onPrimary else Bosco,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .clip(CircleShape)
-                                    .background(if (tab.badgeUrgent) scheme.primary else scheme.outline)
-                                    .widthIn(min = 18.dp)
-                                    .padding(horizontal = 4.dp, vertical = 1.dp),
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(3.dp))
-                    Text(tab.label, style = MaterialTheme.typography.labelSmall, color = content, maxLines = 1)
-                }
             }
         }
+    }
+}
+
+@Composable
+private fun DockBadge(tab: DockTab) {
+    if (tab.badgeCount <= 0) return
+    val scheme = MaterialTheme.colorScheme
+    Badge(
+        containerColor = if (tab.badgeUrgent) scheme.primary else scheme.surfaceContainerHighest,
+        contentColor = if (tab.badgeUrgent) scheme.onPrimary else scheme.onSurface,
+    ) {
+        Text(
+            if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+            modifier = if (tab.badgeDescription.isEmpty()) Modifier
+            else Modifier.semantics { contentDescription = tab.badgeDescription },
+        )
     }
 }
 

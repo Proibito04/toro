@@ -32,7 +32,8 @@ class ChatViewModel internal constructor(private val api: ChatEndpoint) : ViewMo
     private val threads = mutableMapOf<String?, ChatThread>()
     private val _changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     internal val changes = _changes.asSharedFlow()
-    private fun thread(slug: String?) = threads.getOrPut(slug) {
+    /** The chat of one project, with its draft, without leaving the selected one */
+    internal fun thread(slug: String?) = threads.getOrPut(slug) {
         ChatThread(api, slug, viewModelScope) { _changes.tryEmit(Unit) }
     }
     private val _selected = MutableStateFlow(thread(null))

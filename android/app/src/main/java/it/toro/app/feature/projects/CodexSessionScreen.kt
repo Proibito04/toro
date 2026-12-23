@@ -23,6 +23,9 @@ import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.CodexSessionDetail
+import it.toro.app.data.codexPhase
+import it.toro.app.data.codexStatusLabel
+import it.toro.app.data.codexTurnLabel
 import it.toro.app.data.formatElapsed
 import it.toro.app.renderChatText
 
@@ -51,8 +54,8 @@ fun CodexSessionScreen(
             working = detail == null || isWorking || detail.session.isRunning,
             subtitle = {
                 Text(
-                    listOfNotNull(detail?.projectSlug, sessionId).joinToString(" · "),
-                    style = ToroMonoLabel,
+                    listOfNotNull("Codex", detail?.projectSlug, sessionId).joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -74,12 +77,9 @@ fun CodexSessionScreen(
                 item(key = "meta") {
                     ToroCard(contentPadding = PaddingValues(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            LivePulseDot(
-                                color = if (d.session.isRunning) ext.accent else ext.success,
-                                pulsing = d.session.isRunning,
-                            )
+                            WorkMark(codexPhase(d.session.status))
                             Text(
-                                if (d.session.isRunning) "In esecuzione…" else "Stato: ${d.session.status}",
+                                codexStatusLabel(d.session.status),
                                 style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.weight(1f),
                             )
@@ -145,7 +145,7 @@ fun CodexSessionScreen(
                         ToroCard(contentPadding = PaddingValues(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 ToroCaption("Codex", color = MaterialTheme.colorScheme.onSurface)
-                                ToroCaption(turn.status)
+                                ToroCaption(codexTurnLabel(turn.status))
                                 turn.durationMs?.let { dur ->
                                     Text("· ${formatElapsed(dur)}", style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }

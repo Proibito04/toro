@@ -22,7 +22,10 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -33,6 +36,7 @@ import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.*
+import it.toro.app.feature.projects.WorkMark
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -133,7 +137,7 @@ fun TodayScreen(
                 if (decisions.isNotEmpty()) {
                     item(key = "decisionsHeader") {
                         ToroSectionHeader(
-                            title = "Richiede una decisione",
+                            title = "Da decidere",
                             count = decisions.size,
                             modifier = Modifier.animateItem(),
                         )
@@ -425,20 +429,9 @@ private fun TodayTopHeader(
     val scheme = MaterialTheme.colorScheme
     ToroScreenHeader(
         title = "Oggi",
-        caption = dateLine,
+        caption = if (quietNow) "$dateLine · in silenzio" else dateLine,
         offline = offline,
         onRetry = onRetry,
-        titleTrailing = if (!quietNow) null else {
-            {
-                Icon(Icons.Rounded.Bedtime, null, Modifier.size(15.dp), tint = scheme.onSurfaceVariant)
-                Text(
-                    "Fascia di silenzio",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.onSurfaceVariant,
-                    modifier = Modifier.offset(x = (-6).dp),
-                )
-            }
-        },
     ) {
         // Same width whether or not Toro is connected, so it does not twitch at every start
         Surface(
@@ -545,7 +538,7 @@ private fun DecisionPreviewCard(
 
         val reasonText = when {
             decision.phase == "ack" -> "Primo riscontro rapido · ${decision.summary ?: "pronto da confermare"}"
-            decision.phase == "reply" -> "Risposta finale dopo Codex · pronta da verificare"
+            decision.phase == "reply" -> "Risposta a lavoro concluso · pronta da verificare"
             else -> decision.summary ?: decision.reason ?: decision.subject
         }
         if (!reasonText.isNullOrBlank()) {
@@ -626,7 +619,7 @@ private fun DecisionPreviewCard(
                         decision.isOutgoing -> "Rivedi bozza"
                         else -> "Rivedi"
                     },
-                    maxLines = 1,
+                    textAlign = TextAlign.Center,
                 )
             }
             if (!decision.isOutgoing) {
@@ -793,7 +786,8 @@ private fun AlertPreviewCard(
         }
 
         Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Wraps with large text instead of cutting a label
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             FilledTonalButton(
                 onClick = { if (!busy) { acting = alert.draftActionId == null; onDraft() } },
                 shape = RoundedCornerShape(14.dp),
@@ -811,16 +805,15 @@ private fun AlertPreviewCard(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
-                Text("+2 h")
+                Text("Rinvia 2 h")
             }
-            Spacer(Modifier.weight(1f))
-            OutlinedIconButton(
+            TextButton(
                 onClick = { if (!busy) { acting = true; onDone() } },
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, ext.subtleBorder),
-                modifier = Modifier.size(48.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Segna gestito ${alert.displayWho}" },
             ) {
-                Icon(Icons.Rounded.Done, contentDescription = "Segna gestito ${alert.displayWho}")
+                Text("Gestito")
             }
         }
     }
@@ -837,8 +830,8 @@ private fun AllClearCard(
         modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         contentPadding = PaddingValues(20.dp),
     ) {
-        Text("Tutto risolto.", style = MaterialTheme.typography.headlineMedium)
-        Filetto(Modifier.padding(vertical = 12.dp))
+        Text("Tutto risolto.", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(6.dp))
         Text(
             if (nextReminder != null) {
                 "Prossimo impegno: ${nextReminder.first}" +
@@ -850,11 +843,13 @@ private fun AllClearCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onAskToro, shape = RoundedCornerShape(14.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onAskToro, shape = RoundedCornerShape(14.dp), modifier = Modifier.heightIn(min = 48.dp)) {
                 Text("Chiedi a Toro")
             }
-            OutlinedButton(onClick = onOpenReminders, shape = RoundedCornerShape(14.dp)) {
+            OutlinedButton(
+                onClick = onOpenReminders, shape = RoundedCornerShape(14.dp), modifier = Modifier.heightIn(min = 48.dp),
+            ) {
                 Text("Promemoria")
             }
         }
@@ -921,16 +916,12 @@ private fun BriefingSection(
                             .clickable { onOpenSession(session.id) }
                             .padding(vertical = 6.dp, horizontal = 4.dp),
                     ) {
-                        LivePulseDot(
-                            color = if (session.isRunning) ext.accent else ext.success,
-                            size = 6.dp,
-                            pulsing = session.isRunning,
-                        )
+                        WorkMark(codexPhase(session.status))
                         Spacer(Modifier.width(8.dp))
                         Column(Modifier.weight(1f)) {
                             Text(session.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                "${session.projectSlug} · ${if (session.isRunning) "in esecuzione" else session.status}",
+                                "${session.projectSlug} · ${codexStatusLabel(session.status)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

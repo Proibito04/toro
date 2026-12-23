@@ -7,7 +7,7 @@ Client Android nativo (Kotlin + Jetpack Compose + Material 3) per **Toro**, prog
 Basata sul personal brand kit di Edoardo Balzano:
 - **Palette**: Bosco (`#062F24`) e Carta (`#F3F0E8`) come sfondi, scuro e chiaro; Salvia (`#B6D4BC`) per i riempimenti; Edera (`#32644F`) per testi secondari e link; Ottone (`#BC985C`) solo per filetti e bordi sottili; Bianco (`#FFFFFF`) per il monogramma su Bosco.
 - **Tipografia** (SIL OFL 1.1, licenze in `app/src/main/assets/licenses/`): **Manrope** (titoli), **Instrument Sans** (testo UI), **DM Mono** (codice, branch Git, timestamp, ID sessioni, badge).
-- **Marchio**: monogramma *eb*, mai deformato o animato: icona adattiva (con variante monocromatica per One UI), splash, intestazioni, widget e, nella variante per piccole dimensioni, notifiche.
+- **Marchio**: monogramma *eb*, mai deformato o animato: icona adattiva (con variante monocromatica per One UI), splash, widget e, nella variante per piccole dimensioni, notifiche.
 - **Movimento**: lo splash resta finché la copia locale è pronta; aggiornamenti, stato offline e caricamenti usano spazi già riservati e non spostano il contenuto. Le animazioni sono brevi, senza rimbalzi.
 
 ## Requisiti e build

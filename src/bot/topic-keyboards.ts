@@ -84,7 +84,7 @@ export function buildJobsTopicKeyboard(): Keyboard {
 
 export function buildProjectTopicKeyboard(projectSlug: string, branch?: string | null): Keyboard {
   const b = branch?.trim();
-  const placeholder = b ? `📂 ${projectSlug} (${b})` : `📂 ${projectSlug}`;
+  const name = b ? `${projectSlug} (${b})` : projectSlug;
   return new Keyboard()
     .text(TOPIC_BUTTONS.status)
     .text(TOPIC_BUTTONS.todo)
@@ -92,7 +92,7 @@ export function buildProjectTopicKeyboard(projectSlug: string, branch?: string |
     .text(TOPIC_BUTTONS.clear)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder(placeholder));
+    .placeholder(clipPlaceholder(`📂 Scrivi cosa ti serve · ${name}`));
 }
 
 export function buildKeyboardForTopic(

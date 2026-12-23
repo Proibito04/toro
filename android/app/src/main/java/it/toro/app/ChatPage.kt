@@ -55,11 +55,7 @@ fun ChatPage(
         model.changes.collect { onUpdate() }
     }
     LaunchedEffect(thread) { thread.refresh() }
-    val resolver = LocalContext.current.contentResolver
-    var pickerSlug by rememberSaveable { mutableStateOf<String?>(null) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) model.importShare(resolver, SharedInput("", uris), pickerSlug)
-    }
+    val pickFiles = rememberChatFilePicker(model)
 
     key(thread) {
         val state by thread.state.collectAsState()
@@ -136,11 +132,22 @@ fun ChatPage(
                 }
             }
 
-            ChatComposer(thread, state) {
-                pickerSlug = thread.projectSlug
-                picker.launch(arrayOf("*/*"))
-            }
+            ChatComposer(thread, state, onPick = { pickFiles(thread.projectSlug) })
         }
+    }
+}
+
+/** Opens the document picker; the files land in the draft of the chat it was opened for */
+@Composable
+internal fun rememberChatFilePicker(model: ChatViewModel): (String?) -> Unit {
+    val resolver = LocalContext.current.contentResolver
+    var pickerSlug by rememberSaveable { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) model.importShare(resolver, SharedInput("", uris), pickerSlug)
+    }
+    return { slug ->
+        pickerSlug = slug
+        picker.launch(arrayOf("*/*"))
     }
 }
 
@@ -165,10 +172,9 @@ private fun ChatHeader(
     ) {
         Column {
             Row(
-                Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 4.dp).height(48.dp),
+                Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 4.dp).heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                EbMark()
                 Row(
                     Modifier
                         .weight(1f)
@@ -178,7 +184,7 @@ private fun ChatHeader(
                             haptics.tick()
                             choosing = true
                         }
-                        .fillMaxHeight()
+                        .heightIn(min = 48.dp)
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -551,8 +557,15 @@ private fun LinkChoicePanel(choice: LinkChoice, thread: ChatThread, busy: Boolea
     )
 }
 
+/** Writes to Toro in [thread]. The project page shows the same draft as the chat itself. */
 @Composable
-private fun ChatComposer(thread: ChatThread, state: ChatState, onPick: () -> Unit) {
+internal fun ChatComposer(
+    thread: ChatThread,
+    state: ChatState,
+    onPick: () -> Unit,
+    placeholder: String = thread.projectSlug?.let { "Scrivi in $it" } ?: "Scrivi a Toro",
+    onSent: () -> Unit = {},
+) {
     val draft = state.draft
     val haptics = rememberToroHaptics()
 
@@ -586,13 +599,14 @@ private fun ChatComposer(thread: ChatThread, state: ChatState, onPick: () -> Uni
         ToroComposer(
             value = draft.text,
             onValueChange = thread::edit,
-            placeholder = thread.projectSlug?.let { "Scrivi in $it" } ?: "Scrivi a Toro",
+            placeholder = placeholder,
             actionIcon = Icons.AutoMirrored.Rounded.Send,
             actionLabel = "Invia a Toro",
             actionEnabled = state.canSend,
             onAction = {
                 haptics.confirm()
                 thread.send()
+                onSent()
             },
             fieldModifier = Modifier.testTag("chatComposer"),
             enabled = state.isReady,
