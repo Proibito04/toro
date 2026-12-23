@@ -14,6 +14,10 @@ Baseline `0d496ed` on `t3/develop`. Development and synthetic data only. No depl
 - [x] M7 Integrated tests, operator guide, Android build and smoke instructions
 - [x] M8 Accounting design only in docs/accounting-design.md
 
+## Proposed follow-up
+
+- [ ] [M4.2 Desktop sign-in from a private web page](docs/m4.2-accesso-desktop.md) — specification only. Implementation and acceptance tests are pending.
+
 ## Evidence
 
 - Ubuntu 26.04 x86_64, Node 22.23.1. System Bun 1.3.14 rejected lockfile v2. Used a temporary Bun 1.5.0 installation. Original frozen install and `npm run check` passed (386 tests, 5 skipped).
