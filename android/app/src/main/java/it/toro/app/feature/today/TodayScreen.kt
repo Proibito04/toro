@@ -52,6 +52,9 @@ fun TodayScreen(
     onOpenReminders: () -> Unit,
     onOpenHub: (String?) -> Unit,
     modifier: Modifier = Modifier,
+    /** Jobs that wait for him to sign in to a site */
+    logins: List<LoginRequest> = emptyList(),
+    onOpenLogin: (String) -> Unit = {},
     bottomInset: Dp = 0.dp,
 ) {
     val listState = rememberLazyListState()
@@ -130,6 +133,23 @@ fun TodayScreen(
                         } else {
                             ToroSkeleton(modifier = Modifier.padding(horizontal = 16.dp))
                         }
+                    }
+                }
+
+                // A job is stopped until he signs in
+                if (logins.isNotEmpty()) {
+                    item(key = "loginsHeader") {
+                        ToroSectionHeader(title = "Accessi richiesti", count = logins.size, modifier = Modifier.animateItem())
+                    }
+                    items(logins, key = { "login-${it.runId}" }, contentType = { "login" }) { login ->
+                        LoginCard(
+                            login = login,
+                            onOpen = {
+                                haptics.tap()
+                                onOpenLogin(login.runId)
+                            },
+                            modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp),
+                        )
                     }
                 }
 
@@ -302,7 +322,7 @@ fun TodayScreen(
                 }
 
                 // Calm All-Clear Hero when both Decisions & Alerts are empty
-                if (state.hasLoaded && decisions.isEmpty() && state.alerts.waiting.isEmpty()) {
+                if (state.hasLoaded && decisions.isEmpty() && state.alerts.waiting.isEmpty() && logins.isEmpty()) {
                     item(key = "allClear") {
                         AllClearCard(
                             modifier = Modifier.animateItem(),
@@ -710,6 +730,26 @@ private fun GroupedDecisionCard(
             ) {
                 Text("Scarta")
             }
+        }
+    }
+}
+
+@Composable
+private fun LoginCard(login: LoginRequest, onOpen: () -> Unit, modifier: Modifier = Modifier) {
+    ToroCard(onClick = onOpen, modifier = modifier.fillMaxWidth().testTag("loginCard-${login.runId}")) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(Icons.Rounded.LockOpen, null, tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f)) {
+                Text(login.provider, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    listOf(login.maskedAccount, login.job).filter(String::isNotBlank).joinToString(" · "),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

@@ -158,6 +158,9 @@ object ToroNotifications {
         api.setShownNotifications(changes.shown)
     }
 
+    /** Removes the notification of an item handled in the app, without waiting for the next check. */
+    fun dismiss(context: Context, key: String) = NotificationManagerCompat.from(context).cancel(key, NOTIFICATION_ID)
+
     /** Something is new but Toro did not answer, for example because the VPN is off. */
     fun showUnread(context: Context) =
         show(context, CHANNEL_URGENT, TAG_UNREAD, "Novità su Toro", "Il server non risponde. Controlla la VPN o apri Toro.", "today", "")
