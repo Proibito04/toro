@@ -86,6 +86,9 @@ import { formatCategories } from "./reminder-board.view.js";
 import { ReminderListCatalog } from "../services/reminder-lists.js";
 import { ReminderBoardController } from "./reminder-board.js";
 import { AlertsBoardController } from "./alerts-board.js";
+import type { Controls } from "../automations/contracts.js";
+import { AutomationBoardController } from "./automation-board.js";
+import { billApprovals, billBehindButton, billVersionMatches, isOpenBill, renderBillCard } from "./bill-card.js";
 import {
   MediaGroupCollector,
   PendingAttachmentBuffer,
@@ -170,6 +173,8 @@ export interface TelegramBotDeps {
   serviceStatus?: ServiceStatusService;
   /** One-time pages to set an email password (/password) */
   emailPasswordLinks?: EmailPasswordLinks;
+  /** Saved automations (/automations). They also need TELEGRAM_OWNER_CHAT_ID to be set. */
+  automations?: Controls;
   /** Optional Bot factory override (used in tests) */
   createBot?: (token: string) => Bot;
 }
@@ -212,6 +217,7 @@ export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: st
   { command: "password", description: "Set a new password for an email account" },
   { command: "jobs", description: "See what Toro is currently doing" },
   { command: "cancel", description: "Cancel a running job (/cancel [job_id])" },
+  { command: "automations", description: "Scheduled and bill automations: review, activate, pause, history" },
   { command: "project", description: "Open or inspect a project subtopic (/project <name>)" },
   { command: "topics", description: "List & sync Reminders and project subtopics" },
   { command: "exit", description: "Leave project mode (in General chat)" },
@@ -277,9 +283,12 @@ export class TelegramBotService {
   private reminderBoard: ReminderBoardController | null = null;
   /** 🔔 Alerts: pinned live waiting-on-you board, urgent VIP/mention pings, draft & manual reply */
   private alertsBoard: AlertsBoardController | null = null;
+  /** `/automations`: saved automations and their history */
+  private readonly automationBoard: AutomationBoardController | null;
 
   constructor(private readonly deps: TelegramBotDeps) {
     this.jobTracker = deps.jobTracker ?? new JobTrackerService();
+    this.automationBoard = deps.automations ? this.createAutomationBoard(deps.automations) : null;
   }
 
   getBotUserId(): string | null {
@@ -296,6 +305,15 @@ export class TelegramBotService {
       this.deps.database.getSetting("telegram_owner_chat_id") ||
       null
     );
+  }
+
+  /**
+   * Automations and bills act on accounts and money, so the owner must be named in the configuration.
+   * The chat ID saved from the first /start is not enough for them.
+   */
+  private isTrustedOwner(ctx: Context): boolean {
+    const owner = this.deps.config.TELEGRAM_OWNER_CHAT_ID;
+    return Boolean(owner) && String(ctx.chat?.id) === owner && String(ctx.from?.id) === owner;
   }
 
   private rememberOwnerChatId(chatId: number | string): void {
@@ -562,6 +580,27 @@ export class TelegramBotService {
             reply_markup: { force_reply: true, input_field_placeholder: placeholder.slice(0, 64) },
           });
           return sent.message_id;
+        },
+      },
+    });
+  }
+
+  private createAutomationBoard(controls: Controls): AutomationBoardController {
+    return new AutomationBoardController({
+      controls,
+      timeZone: this.deps.config.TZ,
+      port: {
+        sendHtml: (chatId, html, keyboard, threadId) => this.sendRichHtml(chatId, html, keyboard, threadId),
+        editHtml: (chatId, messageId, html, keyboard) => this.editRichHtml(chatId, messageId, html, keyboard),
+        askText: async (chatId, threadId, prompt, placeholder) => {
+          // Otherwise the JSON could go out as the reply or prompt that was asked for before
+          this.pendingInputs.delete(this.threadScopeKey(chatId, threadId));
+          this.reminderBoard?.cancelInput(chatId, threadId);
+          this.alertsBoard?.cancelInput(chatId, threadId);
+          await this.bot?.api.sendMessage(chatId, prompt, {
+            ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+            reply_markup: { force_reply: true, input_field_placeholder: placeholder },
+          });
         },
       },
     });
@@ -1312,6 +1351,90 @@ export class TelegramBotService {
     this.trackCard(chatId, sentIds, [action.id], "delete");
   }
 
+  // ===================== BILL SHARES =====================
+
+  private isBill(id: string): boolean {
+    return billApprovals(this.deps.approvalService).isBill?.(id) ?? false;
+  }
+
+  /**
+   * Shows a bill share that waits for approval to the configured owner. For the approval bridge:
+   * call it once per proposal, since each call sends a card. It rejects when the card could not be
+   * shown, so the bridge can try again, and does nothing for a bill that is no longer waiting.
+   */
+  async sendBillApproval(id: string): Promise<void> {
+    const action = this.deps.approvalService.getAction(id);
+    if (!action || !this.isBill(id) || !isOpenBill(action)) return;
+    const owner = this.deps.config.TELEGRAM_OWNER_CHAT_ID;
+    if (!this.bot || !owner) throw new Error("A bill card needs the Telegram bot and TELEGRAM_OWNER_CHAT_ID.");
+    const { html, keyboard } = renderBillCard(action, { timeZone: this.deps.config.TZ, controls: true });
+    const { messageId } = await this.sendHtmlToFixedTopic(owner, "general", html, keyboard);
+    if (messageId !== null) this.trackCard(owner, [messageId], [id], "delete");
+  }
+
+  /** The same card where Edoardo asked for it (/pending, ⚙️ Jobs, or an older button). */
+  private async sendBillCard(chatId: number | string, action: PendingActionRow, threadId?: number): Promise<void> {
+    const controls = String(chatId) === this.deps.config.TELEGRAM_OWNER_CHAT_ID;
+    const { html, keyboard } = renderBillCard(action, { timeZone: this.deps.config.TZ, controls });
+    const messageId = await this.sendRichHtml(chatId, html, keyboard, threadId);
+    if (messageId !== null && isOpenBill(action)) this.trackCard(chatId, [messageId], [action.id], "delete");
+  }
+
+  /** Approve and Reject on a bill card hold only for the version that the card shows. */
+  private async handleBillCallback(ctx: Context, verb: string | undefined, id: string | undefined, shown = ""): Promise<void> {
+    const toast = (text?: string) => ctx.answerCallbackQuery(text ? { text } : undefined).catch(() => undefined);
+    const chatId = ctx.chat?.id;
+    const messageId = ctx.callbackQuery?.message?.message_id;
+    const approvals = this.deps.approvalService;
+    const action = id && this.isBill(id) ? approvals.getAction(id) : null;
+    if (!this.isTrustedOwner(ctx) || chatId === undefined || !action) {
+      await toast("Not available");
+      return;
+    }
+    if (verb === "show" || messageId === undefined) {
+      await toast();
+      await this.sendBillCard(chatId, action, this.extractThreadId(ctx));
+      return;
+    }
+
+    let note: string | undefined;
+    // The card rewrites itself below, so it must not be taken down while the message goes out
+    const untrack = () => approvals.untrackCard(String(chatId), messageId);
+    if (!isOpenBill(action)) {
+      untrack();
+      await toast(`Already ${action.status === "pending" ? "expired" : action.status}`);
+    } else if (!billVersionMatches(action, shown)) {
+      note = "The bill changed after this card was sent. Nothing was sent: review it again.";
+      await toast("The bill changed. Review it again.");
+    } else {
+      const version = actionVersion(action);
+      try {
+        if (verb === "no") {
+          untrack();
+          await approvals.resolveReviewedActions([{ id: action.id, version }], "reject");
+          await toast("❌ Rejected");
+        } else if (verb === "ok") {
+          await toast("📤 Sending…");
+          const approve = billApprovals(approvals).approveBill;
+          if (!approve) throw new Error("Bill approval is not available.");
+          untrack();
+          const res = await approve.call(approvals, action.id, version);
+          if (!res.executed) note = res.error;
+        }
+      } catch (err) {
+        note = err instanceof Error ? err.message : String(err);
+        this.deps.logger.warn({ err, actionId: action.id }, "Bill decision failed");
+      }
+    }
+    const current = approvals.getAction(action.id) ?? action;
+    // Before anything else runs: a waiting bill without a tracked card would be posted again
+    if (isOpenBill(current)) this.trackCard(chatId, [messageId], [current.id], "delete");
+    const { html, keyboard } = renderBillCard(current, { timeZone: this.deps.config.TZ, controls: true, note });
+    if (!(await this.editRichHtml(chatId, messageId, html, keyboard))) {
+      await this.sendBillCard(chatId, current, this.extractThreadId(ctx));
+    }
+  }
+
   /** Remembers which Telegram messages show buttons for these proposals. */
   private trackCard(chatId: number | string, messageIds: number[], actionIds: string[], mode: ActionCard["mode"]): void {
     if (actionIds.length === 0) return;
@@ -1929,6 +2052,10 @@ export class TelegramBotService {
     threadId?: number
   ) {
     if (!this.bot) return;
+    if (this.isBill(action.id)) {
+      await this.sendBillCard(chatId, action, threadId);
+      return;
+    }
     if (action.actionType === "create_reminder" && this.reminderBoard) {
       await this.reminderBoard.sendProposalCard(action, { chatId, threadId });
       return;
@@ -2287,6 +2414,7 @@ export class TelegramBotService {
           "",
           "**Toro**",
           "- `/jobs` shows what is running, `/cancel` stops a job, `/pending` lists what waits for your approval",
+          "- `/automations` reviews, activates and pauses the scheduled and bill automations, and shows their history",
           "- `/clear` resets the conversation context and keeps your messages",
           "- `/status` checks every service, `/password` updates an email account, `/model` shows the models, `/memory` searches memories",
         ].join("\n"),
@@ -2303,6 +2431,19 @@ export class TelegramBotService {
       const threadId = this.extractThreadId(ctx);
       const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
       await this.sendRichHtml(ctx.chat.id, html, keyboard, threadId);
+    });
+
+    bot.command("automations", async (ctx) => {
+      const threadId = this.extractThreadId(ctx);
+      if (!this.automationBoard) {
+        await this.sendMarkdown(ctx.chat.id, "Automations are not available in this setup.", undefined, threadId);
+      } else if (!this.isTrustedOwner(ctx)) {
+        await this.sendMarkdown(
+          ctx.chat.id, "To manage automations here, set `TELEGRAM_OWNER_CHAT_ID` in `.env` and restart Toro.", undefined, threadId
+        );
+      } else {
+        await this.automationBoard.handleCommand(ctx.chat.id, threadId, (ctx.match ?? "").trim());
+      }
     });
 
     bot.command("status", async (ctx) => {
@@ -2931,6 +3072,23 @@ export class TelegramBotService {
       const [prefix, arg1, arg2, arg3] = data.split(":");
       const chatId = ctx.chat?.id ?? ctx.from.id;
       const threadId = this.extractThreadId(ctx);
+      if (prefix === "bl") {
+        await this.handleBillCallback(ctx, arg1, arg2, arg3);
+        return;
+      }
+      // A bill is decided only on its own card, also when an older or grouped button points at it
+      const billId = billBehindButton(this.deps.approvalService, data);
+      if (billId) {
+        await ctx.answerCallbackQuery({ text: "Bills are decided on their own card." }).catch(() => undefined);
+        const bill = this.deps.approvalService.getAction(billId);
+        if (bill) await this.sendBillCard(chatId, bill, threadId);
+        return;
+      }
+      if (prefix === "au") {
+        if (this.automationBoard && this.isTrustedOwner(ctx)) await this.automationBoard.handleCallback(ctx, threadId);
+        else await ctx.answerCallbackQuery({ text: "Not available" }).catch(() => undefined);
+        return;
+      }
       // A card answered by its own buttons rewrites itself: it is not taken down later
       const cardMessageId = ctx.callbackQuery.message?.message_id;
       if (cardMessageId !== undefined && CARD_DECISION_PREFIXES.has(prefix)) {
@@ -3311,6 +3469,7 @@ export class TelegramBotService {
           this.pendingInputs.delete(this.threadScopeKey(chatId, threadId));
           this.reminderBoard?.cancelInput(chatId, threadId);
           this.alertsBoard?.cancelInput(chatId, threadId);
+          this.automationBoard?.cancelInput(chatId, threadId);
           await ctx.answerCallbackQuery({ text: "Cancelled" });
           return;
         }
@@ -4053,6 +4212,10 @@ export class TelegramBotService {
     }
     const shownPending = pendingActions.slice(0, 4);
     shownPending.forEach((act, idx) => {
+      if (this.isBill(act.id)) {
+        kb.row().text(`👁 ${idx + 1}. Review bill share`, `bl:show:${act.id}`);
+        return;
+      }
       const label = formatActionTypeLabel(act.actionType);
       const btn = `✅ ${idx + 1}. ${label}`.slice(0, 32);
       kb.row().text(btn, `jobs:ok:${approvalButton(act)}`).text("❌ Reject", `jobs:no:${act.id}`);
@@ -4467,6 +4630,8 @@ export class TelegramBotService {
       // Answer to an Alerts reply/edit button (💬 Reply, ✏️ Edit)
       if (await this.alertsBoard?.consumeInput(ctx.chat.id, threadId, text)) return;
       if (await this.handleTopicShortcut(ctx.chat.id, text, threadId)) return;
+      // The JSON sent after ➕ New or ✏️ Edit in /automations
+      if (this.isTrustedOwner(ctx) && (await this.automationBoard?.consumeInput(ctx.chat.id, threadId, text))) return;
       if (await this.handleProjectModeShortcut(ctx.chat.id, text, threadId)) return;
       if (await this.handleRemindersTopicText(ctx.chat.id, text, threadId)) return;
       // Dispatch asynchronously so grammY stays responsive to `/jobs`, `/cancel`,
