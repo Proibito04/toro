@@ -42,7 +42,8 @@ export function canCancel(run: Run): boolean {
 
 /** A preview is started again, not retried, and an uncertain run may already have had its effect. */
 export function canRetry(run: Run, config: Automation): boolean {
-  return RETRYABLE.includes(run.status) && !run.preview && !config.retired;
+  return RETRYABLE.includes(run.status) && !run.preview && config.enabled && !config.retired
+    && config.revision === run.revision;
 }
 
 function clip(text: string, max: number): string {
@@ -127,7 +128,13 @@ function runLines(run: Run, config: Automation, timeZone: string): string {
     ...(run.result ? [`result: ${clip(run.result, 160)}`] : []),
     ...(run.revision !== config.revision ? [`revision ${run.revision}`] : []),
   ];
-  const held = run.status === "queued" && !config.enabled && !run.preview ? "Held until you activate the automation." : hint;
+  let held = hint;
+  if (run.status === "queued" && !config.enabled && !run.preview) held = "Held until you activate the automation.";
+  if (RETRYABLE.includes(run.status) && !canRetry(run, config)) {
+    if (config.retired || config.revision !== run.revision) held = "This revision is no longer active.";
+    else if (run.preview) held = "Check the reason, then start a new preview.";
+    else held = "Check the reason and review the automation before resuming.";
+  }
   return `<b>${label}</b>${run.preview ? " · 🧪 Preview" : ""}<br>${facts.map(esc).join(" · ")}${held ? `<br><i>${esc(held)}</i>` : ""}`;
 }
 

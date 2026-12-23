@@ -362,6 +362,16 @@ describe("/automations", () => {
     await t.tap(`au:y:${uncertain.run.id}:2`);
     expect(t.controls.retry).not.toHaveBeenCalled();
 
+    const paused = await offers("failed");
+    expect(paused.labels).toEqual([]);
+    await t.tap(`au:y:${paused.run.id}:2`);
+    expect(t.controls.retry).not.toHaveBeenCalled();
+    t.controls.change(id, 1, "resume");
+    const outdated = await offers("failed", { revision: 0 });
+    expect(outdated.labels).not.toContain("🔁 Retry run");
+    await t.tap(`au:y:${outdated.run.id}:2`);
+    expect(t.controls.retry).not.toHaveBeenCalled();
+
     const failed = await offers("failed");
     expect(failed.text).toMatch(/attempts: 2 · step: download · result: code/);
     const retry = t.button("Retry run");

@@ -41,7 +41,7 @@ describe("a trusted bill", () => {
   it("does not ask twice when the provider mails the same bill again", async () => {
     const { card } = await toro.proposed();
     const again = await toro.receive({ subject: "Reminder: your bill" });
-    await toro.reaches(again.id, "succeeded", "duplicate_invoice");
+    await toro.reaches(again.id, "succeeded", "duplicate_bill");
     await toro.settled();
     expect(toro.runs()).toHaveLength(2);
     expect(toro.approvals.listPendingActions()).toHaveLength(1);
@@ -182,7 +182,8 @@ describe("the owner's decision", () => {
     await toro.reaches(run.id, "uncertain", "delivery_uncertain");
     expect(await toro.tap(card.approve, card)).toBe("Already failed");
     expect(() => toro.controls.retry(run.id)).toThrow();
-    await toro.receive();
+    const copy = await toro.receive();
+    await toro.reaches(copy.id, "review", "earlier_delivery_uncertain");
     await toro.settled();
     expect(toro.whatsapp).toHaveBeenCalledOnce();
     expect(toro.screen.get(card.message)?.text).toContain("not confirmed");
@@ -194,7 +195,8 @@ describe("the owner's decision", () => {
     expect(await toro.tap(card.reject, card)).toContain("Rejected");
     await toro.reaches(run.id, "rejected", "owner_rejected");
     expect(await toro.tap(card.approve, card)).toBe("Already rejected");
-    await toro.receive();
+    const copy = await toro.receive();
+    await toro.reaches(copy.id, "rejected", "owner_rejected");
     await toro.settled();
     expect(status(action.id)).toBe("rejected");
     expect(toro.approvals.listPendingActions()).toEqual([]);
