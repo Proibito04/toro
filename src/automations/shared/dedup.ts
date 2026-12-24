@@ -269,12 +269,6 @@ export function getLatestDelivery(
   );
 }
 
-export function listOpenDeliveries(sqlite: Database.Database): DeliveryRow[] {
-  return sqlite
-    .prepare(`${DELIVERY_SELECT} WHERE state IN ('proposed', 'sending') ORDER BY rowid ASC`)
-    .all() as DeliveryRow[];
-}
-
 export function insertDelivery(
   sqlite: Database.Database,
   input: {

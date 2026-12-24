@@ -198,7 +198,6 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
     const now = Date.now();
     const checks = [
       () => tickCalendar(store, new Date(now)),
-      () => externalApprovals.reconcile(),
       () => workflowApprovals.reconcile(),
       () => workflowMonitor.refresh(),
       () => {
@@ -227,17 +226,10 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
     supervision,
     learning,
     sites,
-    approvals: externalApprovals,
     register(app: FastifyInstance, callbacks: AutomationRegisterCallbacks = {}) {
       pilot.notify = callbacks.notify;
       if (callbacks.notifyApproval) {
         workflowApprovals.onProposed(id => callbacks.notifyApproval!(id));
-        externalApprovals.onProposed((id) =>
-          callbacks.notifyApproval!(id).catch(() => {
-            logger.warn("Could not deliver automation approval notification");
-            throw new Error("Approval notification unavailable");
-          }),
-        );
       }
       if (!privateAccessReady) return;
       logins?.register(app, config.TORO_API_KEY!, config.TORO_PRIVATE_URL!);

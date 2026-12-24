@@ -12,7 +12,7 @@ import type { Outcome } from "../src/automations/contracts.js";
 import { registerReconciliation } from "../src/automations/reconciliation.js";
 import {
   checkDeliveryDeduplication, claimArtifact, getArtifact, getArtifactsForRun, getDeliveryByActionId, getLatestDelivery, insertDelivery,
-  listOpenDeliveries, markArtifactArchived, migrateSharedDedup, transitionDeliveryState, type DeliveryState,
+  markArtifactArchived, migrateSharedDedup, transitionDeliveryState, type DeliveryState,
 } from "../src/automations/shared/dedup.js";
 import {
   assertOutsideCheckout, checkDirectory, ensurePrivateDirectory, opaqueFilePath, readBounded, readDocument, readVerifiedDocument,
@@ -544,15 +544,16 @@ describe("delivery deduplication", () => {
     expect(() => deliver("proposed", { businessKey: "y", actionId: "act_1" })).toThrow(/UNIQUE/);
   });
 
-  it("dates a delivery when it settles, and lists only the open ones", () => {
+  it("dates a delivery only when it settles", () => {
     const first = deliver("proposed", { businessKey: "a", actionId: "act_a" });
     const second = deliver("sending", { businessKey: "b", actionId: "act_b" });
-    deliver("executed", { businessKey: "c" });
-    expect(listOpenDeliveries(database.sqlite).map(({ id }) => id)).toEqual([first, second]);
-    expect(getDeliveryByActionId(database.sqlite, "act_a")).toMatchObject({ id: first, settledAt: null });
+    const third = deliver("executed", { businessKey: "c", actionId: "act_c" });
+    expect(getDeliveryByActionId(database.sqlite, "act_a")).toMatchObject({ id: first, state: "proposed", settledAt: null });
+    expect(getDeliveryByActionId(database.sqlite, "act_b")).toMatchObject({ id: second, state: "sending", settledAt: null });
+    expect(getDeliveryByActionId(database.sqlite, "act_c")).toMatchObject({ id: third, state: "executed", settledAt: expect.any(String) });
     transitionDeliveryState(database.sqlite, first, "uncertain");
     expect(getDeliveryByActionId(database.sqlite, "act_a")).toMatchObject({ state: "uncertain", settledAt: expect.any(String) });
-    expect(listOpenDeliveries(database.sqlite).map(({ id }) => id)).toEqual([second]);
+    expect(getDeliveryByActionId(database.sqlite, "act_b")).toMatchObject({ id: second, state: "sending", settledAt: null });
     expect(getDeliveryByActionId(database.sqlite, "act_missing")).toBeNull();
     expect(transitionDeliveryState(database.sqlite, "dlv_missing", "failed")).toBe(false);
     expect(() => transitionDeliveryState(database.sqlite, second, "executed", null)).toThrow(/CHECK/);
