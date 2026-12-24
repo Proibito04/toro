@@ -336,6 +336,24 @@ describe("approval cards", () => {
     expect(t.remember).toHaveBeenCalledOnce();
   });
 
+  it("sends one neutral triage error without stale content, provider details or controls", async () => {
+    const t = await setup();
+    const chat = t.conversations.getOrCreateConversation({ source: "whatsapp", externalId: ADA, chatType: "group", title: "*Casa*" });
+    const { message } = t.conversations.appendMessage({ conversationId: chat.id, role: "member", content: "stale question" });
+    const { groupId, actions } = t.approvals.createActionBatch([
+      { actionType: "save_memory", payload: {}, previewText: "stale proposal" },
+    ]);
+    t.calls.length = 0;
+    await t.service.sendTriageNotification({
+      verdict: "error", project: { slug: "home" }, conversation: chat, summary: "stale summary", reason: "raw provider trace",
+      groupId, actions, messageCount: 1, windowStartedAt: "", replyMessage: message, attentionItemId: "stale",
+    } as never);
+    expect(t.shown()).toHaveLength(1);
+    expect(t.screen()).toBe('**Smart triage failed after 3 attempts** in "\\*Casa\\*" [home]\n\nPlease check the chat manually.');
+    expect(t.shown()[0].payload.reply_markup).toBeUndefined();
+    expect(t.cards()).toEqual([]);
+  });
+
   it("saves from a triage card only what the card showed", async () => {
     const t = await setup();
     const { groupId, actions } = t.approvals.createActionBatch([

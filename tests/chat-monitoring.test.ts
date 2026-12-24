@@ -377,9 +377,11 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(service.queue.listRuns()).toMatchObject([{ verdict: "error", reason: "codex timeout", messageCount: 1 }]);
     expect(t.notifications).toMatchObject([{
+      verdict: "error", groupId: null,
       conversation: t.convSvc.getConversationById(t.conv.id), project: t.project, summary: expect.stringMatching(/failed.*3/i),
       actions: [], replyMessage: null, attentionItemId: null,
     }]);
+    expect(JSON.stringify(t.notifications)).not.toContain("codex timeout");
     expect(service.queue.pendingWindows()).toEqual([]);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(t.aiMock.completeStructured).toHaveBeenCalledTimes(3);

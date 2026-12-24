@@ -38,7 +38,7 @@ import type { MessageHumanizerService } from "./style/message-humanizer.service.
 import { platformOfSource } from "./link.service.js";
 
 export interface TriageNotification {
-  verdict: "notify_only" | "propose_actions";
+  verdict: "notify_only" | "propose_actions" | "error";
   project: ProjectRow;
   conversation: ConversationRow;
   summary: string;
@@ -390,8 +390,8 @@ export class TriageService {
       const summary = `Smart triage failed after ${claim.attempt} attempts. Please check the chat manually.`;
       run = this.queue.finish(claim, () => this.stillMonitored(entry) ? { verdict: "error", reason: msg, summary } : null);
       notification = {
-        verdict: "notify_only", project: entry.project, conversation: entry.conversation,
-        summary, reason: msg, groupId: null, actions: [], messageCount: batch.length,
+        verdict: "error", project: entry.project, conversation: entry.conversation,
+        summary, reason: "", groupId: null, actions: [], messageCount: batch.length,
         windowStartedAt: claim.windowStartedAt, replyMessage: null, attentionItemId: null,
       };
     } finally {
