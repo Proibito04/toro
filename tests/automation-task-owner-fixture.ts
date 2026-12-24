@@ -8,21 +8,10 @@ import { AutomationStore } from "../src/automations/store.js";
 import { registerTaskOwner } from "../src/automations/task-owner/index.js";
 import { TaskError, type EffectView, type Pending, type TaskBrowser, type TaskView } from "../src/automations/tasks/types.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { API_KEY, HEADERS, later, PRIVATE_URL, PROXY } from "./private-page-fixture.js";
 
-export const API_KEY = "fixture-owner-key";
-export const PRIVATE_URL = "https://toro.fixture.test";
 export const SITE = "https://bus.fixture.test";
 export const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
-
-/** What Tailscale Serve or Caddy on the same machine adds. */
-export const PROXY = { host: "toro.fixture.test", "x-forwarded-proto": "https", "x-forwarded-for": "100.101.102.103" };
-export const HEADERS = { ...PROXY, authorization: `Bearer ${API_KEY}` };
-
-const cleanup: Array<() => unknown> = [];
-export async function cleanUp(): Promise<void> {
-  for (const undo of cleanup.splice(0).reverse()) await undo();
-}
-export const later = (undo: () => unknown) => void cleanup.push(undo);
 
 /** The part of a task's browser that the owner's screen uses. */
 export class FakePage {

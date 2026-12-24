@@ -1,5 +1,6 @@
 import { describeLive } from "./automation-browser-live.js";
-import { cleanUp as closeOwner, dial } from "./automation-task-owner-fixture.js";
+import { dial } from "./automation-task-owner-fixture.js";
+import { cleanUp as closeOwner } from "./private-page-fixture.js";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

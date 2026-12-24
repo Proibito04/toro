@@ -10,14 +10,12 @@ import { loadConfig } from "../src/config/env.js";
 import { registerTaskOwner } from "../src/automations/task-owner/index.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { createLogger } from "../src/utils/logger.js";
-import { API_KEY, PROXY, cleanUp, effect, fixture, later, serve } from "./automation-task-owner-fixture.js";
-import { certificate, launch, missing, proxy, type Tls } from "./automation-task-owner-phone.js";
+import { effect, fixture, serve } from "./automation-task-owner-fixture.js";
+import { API_KEY, PROXY, certificate, cleanUp, later, launch, missing, proxy, type Tls } from "./private-page-fixture.js";
 
 let root: string;
 let browser: Browser;
 let tls: Tls;
-/** 540 × 960 like the real screen, red at the top and blue at the bottom. */
-let picture: Buffer;
 
 async function owner(device: "phone" | "desk" = "phone") {
   const f = fixture();
@@ -103,45 +101,11 @@ describe.skipIf(missing.length > 0)("the owner's page", { timeout: 45_000 }, () 
     root = mkdtempSync(join(tmpdir(), "toro-owner-"));
     tls = certificate(root);
     browser = await launch(root);
-    const sheet = await browser.newPage({ viewport: { width: 540, height: 960 } });
-    await sheet.setContent("<body style='margin:0;background:linear-gradient(#f00 0 50%, #00f 50% 100%)'>");
-    picture = await sheet.screenshot({ type: "jpeg", quality: 90 });
-    await sheet.close();
   }, 60_000);
   afterEach(cleanUp);
   afterAll(async () => {
     await browser?.close();
     rmSync(root, { recursive: true, force: true });
-  });
-
-  test("one secret signs in, stays out of URLs and storage, and signs out across reloads", async () => {
-    const { page, add, visit, context, problems, requested, url } = await owner("desk");
-    const id = add({ goal: "Biglietto per Amsterdam" });
-    await page.goto(url + "/#/tasks/" + id);
-    await page.getByLabel("Secret key").fill("wrong");
-    await page.getByRole("button", { name: "Sign in" }).click();
-    await page.getByText("That secret key was not accepted.").waitFor();
-    expect(await page.content()).not.toContain("Amsterdam");
-
-    await visit(id);
-    const heading = page.getByRole("heading", { name: "Biglietto per Amsterdam" });
-    await heading.waitFor();
-    expect(await page.evaluate(() => {
-      const g = globalThis as unknown as Record<string, { length: number } & { cookie: string }>;
-      return [g.localStorage.length, g.sessionStorage.length, g.document.cookie];
-    })).toEqual([0, 0, ""]);
-    expect(await context.cookies()).toMatchObject([{ httpOnly: true, secure: true, sameSite: "Strict" }]);
-    expect(await page.content()).not.toContain(API_KEY);
-    expect(requested.some(address => address.includes(API_KEY))).toBe(false);
-    await page.reload();
-    await heading.waitFor();
-    await page.getByRole("button", { name: "Sign out" }).click();
-    await page.getByLabel("Secret key").waitFor();
-    expect(await page.content()).not.toContain("Amsterdam");
-    await page.reload();
-    await page.getByLabel("Secret key").waitFor();
-    expect(await context.cookies()).toEqual([]);
-    expect(problems).toEqual([]);
   });
 
   test("paginates, filters, preserves local travel times and submits the selected option", async () => {
@@ -303,12 +267,6 @@ describe.skipIf(missing.length > 0)("the owner's page", { timeout: 45_000 }, () 
     expect(tasks.respond).not.toHaveBeenCalled();
   });
 
-  async function painted(page: Page) {
-    await expect.poll(() => page.getByLabel("Remote browser").evaluate(node =>
-      [...(node as unknown as { getContext(kind: string): { getImageData(...at: number[]): { data: number[] } } }).getContext("2d").getImageData(10, 10, 1, 1).data]
-        .slice(0, 3).map(n => Math.round(n / 255)))).toEqual([1, 0, 0]);
-  }
-
   test("a lost handoff can ask Toro to check the site again without resending the request", async () => {
     const { page, add, hand, visit, tasks } = await owner();
     const id = add();
@@ -318,76 +276,5 @@ describe.skipIf(missing.length > 0)("the owner's page", { timeout: 45_000 }, () 
     await page.getByRole("button", { name: "Check site again" }).tap();
     await expect.poll(() => tasks.respond.mock.calls).toEqual([[id, 2, "returned", {}]]);
     expect(await page.getByRole("link", { name: "Continue on site" }).count()).toBe(0);
-  });
-
-  test("a phone can tap, scroll and type on a reviewed screen, then return it to Toro", async () => {
-    const { page, add, hand, visit, tasks, problems, requested } = await owner();
-    const id = add();
-    const site = hand(id, "payment");
-    site.frame = picture;
-    await visit(id);
-    await page.getByRole("link", { name: "Continue on site" }).tap();
-    expect(site.views).toBe(0);
-    await page.getByRole("button", { name: "Open browser" }).tap();
-    await painted(page);
-    expect(requested.some(url => url.endsWith("/checklist"))).toBe(false);
-    const canvas = page.getByLabel("Remote browser");
-    await canvas.scrollIntoViewIfNeeded();
-    const { x, y, width, height } = (await canvas.boundingBox())!;
-    expect(width / height).toBeCloseTo(540 / 960, 2);
-    await page.touchscreen.tap(x + width * 0.25, y + height * 0.75);
-    await expect.poll(() => site.inputs.length).toBe(1);
-    const tap = site.inputs[0] as { type: string; x: number; y: number };
-    expect([tap.type, tap.x.toFixed(2), tap.y.toFixed(2)]).toEqual(["tap", "0.25", "0.75"]);
-    await page.getByRole("button", { name: "Scroll down" }).tap();
-    await expect.poll(() => site.inputs[1]).toEqual({ type: "scroll", dy: 400 });
-    await page.getByRole("button", { name: "Show keyboard" }).tap();
-    await page.keyboard.type("è 4€");
-    await page.keyboard.press("Tab");
-    await expect.poll(() => site.inputs.slice(2)).toEqual([
-      ...[..."è 4€"].map(text => ({ type: "text", text })), { type: "key", key: "Tab" },
-    ]);
-    expect(await page.getByLabel("Remote keyboard").inputValue()).toBe("");
-    expect(tasks.respond).not.toHaveBeenCalled();
-    await page.getByRole("button", { name: "Return to Toro" }).tap();
-    await expect.poll(() => tasks.log).toEqual(expect.arrayContaining(["view stopped", "returned"]));
-    expect(tasks.log.indexOf("view stopped")).toBeLessThan(tasks.log.indexOf("returned"));
-    await canvas.waitFor({ state: "hidden" });
-    expect(problems).toEqual([]);
-  });
-
-  test("desktop pointer motion, scrolling and taps stay in bounds and a replacement view closes the original", async () => {
-    const { page, add, hand, visit, context, tasks, url } = await owner("desk");
-    const id = add();
-    const site = hand(id, "login");
-    site.frame = picture;
-    await visit(id);
-    await page.getByRole("link", { name: "Continue on site" }).click();
-    await page.getByRole("button", { name: "Open browser" }).click();
-    await painted(page);
-    const canvas = page.getByLabel("Remote browser");
-    await canvas.scrollIntoViewIfNeeded();
-    const { x, y, width, height } = (await canvas.boundingBox())!;
-    await page.mouse.move(x + width / 2, y + height / 2);
-    await expect.poll(() => site.inputs.some(i => i.type === "move")).toBe(true);
-    await page.mouse.wheel(0, 300);
-    await expect.poll(() => site.inputs).toContainEqual({ type: "scroll", dy: 300 });
-    await page.mouse.click(x + width / 2, y + height / 2);
-    await page.mouse.click(x + width + 10, y + height / 2);
-    await expect.poll(() => site.inputs.filter(i => i.type === "tap")).toHaveLength(1);
-    const other = await context.newPage();
-    await other.goto(url + "/#/runs/" + id);
-    await other.getByRole("button", { name: "Open browser" }).click();
-    await painted(other);
-    await page.getByText("The page was opened elsewhere.").waitFor();
-    expect(site.views).toBe(2);
-    await other.getByRole("button", { name: "Close browser view" }).click();
-    await expect.poll(() => tasks.log.filter(line => line === "view stopped")).toHaveLength(2);
-    await other.getByRole("button", { name: "Open browser" }).click();
-    await painted(other);
-    await page.getByRole("button", { name: "Sign out" }).click();
-    await expect.poll(() => tasks.log.filter(line => line === "view stopped")).toHaveLength(3);
-    await other.getByLabel("Remote browser").waitFor({ state: "hidden" });
-    expect(tasks.respond).not.toHaveBeenCalled();
   });
 });

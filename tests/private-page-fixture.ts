@@ -5,7 +5,19 @@ import { createServer } from "node:https";
 import { connect, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright";
-import { later } from "./automation-task-owner-fixture.js";
+
+export const API_KEY = "fixture-owner-key";
+export const PRIVATE_URL = "https://toro.fixture.test";
+
+/** What Tailscale Serve or Caddy on the same machine adds. */
+export const PROXY = { host: "toro.fixture.test", "x-forwarded-proto": "https", "x-forwarded-for": "100.101.102.103" };
+export const HEADERS = { ...PROXY, authorization: `Bearer ${API_KEY}` };
+
+const cleanup: Array<() => unknown> = [];
+export async function cleanUp(): Promise<void> {
+  for (const undo of cleanup.splice(0).reverse()) await undo();
+}
+export const later = (undo: () => unknown) => void cleanup.push(undo);
 
 /** The owner's own browser and the private HTTPS address in front of Toro. */
 export const missing = [

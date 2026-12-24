@@ -3,9 +3,8 @@ import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { routeUpgrade } from "../src/automations/login/upgrade.js";
 import type { ViewerInput } from "../src/automations/contracts.js";
-import {
-  API_KEY, cleanUp, dial, effect, fixture, HEADERS, JPEG, later, PRIVATE_URL, PROXY, serve, SITE, SOCKET_HEADERS, type Owner,
-} from "./automation-task-owner-fixture.js";
+import { dial, effect, fixture, JPEG, serve, SITE, SOCKET_HEADERS, type Owner } from "./automation-task-owner-fixture.js";
+import { API_KEY, cleanUp, HEADERS, later, PRIVATE_URL, PROXY } from "./private-page-fixture.js";
 
 // Sockets need real timeouts. The screen's own interval would make the order depend on speed
 beforeEach(() => {

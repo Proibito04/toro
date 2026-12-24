@@ -6,11 +6,9 @@ import { devices, type Browser } from "playwright";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import type { TaskFixtures } from "../src/automations/tasks/index.js";
 import type { EffectView, TaskView } from "../src/automations/tasks/types.js";
-import { API_KEY, cleanUp, dial, later, serve, type Owner } from "./automation-task-owner-fixture.js";
-import { certificate, launch, missing, proxy, type Tls } from "./automation-task-owner-phone.js";
+import { dial, serve, type Owner } from "./automation-task-owner-fixture.js";
+import { API_KEY, certificate, cleanUp, later, launch, missing, proxy, type Tls } from "./private-page-fixture.js";
 import { bench, describeTasks } from "./automation-tasks-harness.js";
-import { describeLive } from "./automation-browser-live.js";
-import { dashboard } from "./dashboard-fixture.js";
 import { createApiServer, type ApiServerDeps } from "../src/api/server.js";
 import { createAutomationRuntime } from "../src/automations/runtime.js";
 import { loadConfig } from "../src/config/env.js";
@@ -24,43 +22,6 @@ import { createLogger } from "../src/utils/logger.js";
 import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
 
 type Detail = TaskView & { screen: { origin: string } | null };
-
-describeLive("automation setup on the dashboard", () => {
-  test.skipIf(missing.length > 0)("reviews a schedule, starts one preview and pauses the next revision for review", async () => {
-    const { page, button, login, origin, controls, problems } = await dashboard();
-    await page.goto(origin + "/#/automations/new");
-    await login();
-    await page.getByLabel("Name", { exact: true }).fill("Monthly system check");
-    await page.getByLabel("Execution mode").selectOption("live");
-    await page.getByLabel("When to run").selectOption("cron");
-    await page.getByLabel("Cron expression").fill("0 10 5 * *");
-    await button("Save and review").click();
-    await button("Enable automation").waitFor();
-    const id = new URL(page.url()).hash.split("/").at(-1)!;
-    expect(controls.inspect(id).config).toMatchObject({
-      enabled: false, handler: "heartbeat", mode: "live", revision: 1,
-      trigger: { kind: "cron", expression: "0 10 5 * *", timezone: "Europe/Rome" },
-      parameters: {},
-    });
-    await button("Enable automation").click();
-    const dialog = page.getByRole("dialog");
-    await dialog.getByText("0 10 5 * *").waitFor();
-    await dialog.getByRole("button", { name: "Enable automation" }).click();
-    await button("Pause").waitFor();
-    expect(controls.inspect(id).config.enabled).toBe(true);
-    await button("Preview").click();
-    await page.getByRole("link", { name: "Open run" }).waitFor();
-    expect(controls.history(id)).toMatchObject([{ preview: true, revision: 1 }]);
-    await button("Edit").click();
-    await page.getByLabel("Cron expression").fill("0 11 5 * *");
-    await button("Save and review").click();
-    await button("Enable automation").waitFor();
-    expect(controls.inspect(id).config).toMatchObject({
-      enabled: false, revision: 2, trigger: { kind: "cron", expression: "0 11 5 * *" },
-    });
-    expect(problems).toEqual([]);
-  });
-});
 
 // The real engine, its private Chromium and the demo sites. The owner acts only through this surface
 describeTasks("the owner's surface with the real engine", () => {
