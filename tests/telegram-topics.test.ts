@@ -394,6 +394,53 @@ describe("TelegramBotService subtopics integration", () => {
     };
   }
 
+  it("prj opens the topic, prj_exit keeps it open, top_sync lists it and top_del closes it", async () => {
+    const s = setupBot();
+    s.codexService.registerProject({ slug: "shop", rootPath: s.shopRoot });
+    await s.botService.start();
+    await flushAsync();
+    const press = async (data: string, threadId?: number) => {
+      s.calls.length = 0;
+      await s.bot.handleUpdate({ update_id: 1, callback_query: {
+        id: "cb", chat_instance: "x", data, from: { id: 42, is_bot: false, first_name: "Test" },
+        message: { message_id: 789, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Projects",
+          ...(threadId && { is_topic_message: true, message_thread_id: threadId }) },
+      } } as never);
+      return s.calls.filter(c => c.method === "answerCallbackQuery").map(c => c.payload.text);
+    };
+    const projectTopic = () => s.topicsService.getTopicByKey(42, projectTopicKey("shop"));
+    expect(await press("prj:shop")).toEqual([undefined]);
+    expect(s.calls[0].method).toBe("answerCallbackQuery");
+    const { threadId } = projectTopic()!;
+    expect(await press("prj_exit", threadId)).toEqual([undefined]);
+    const reply = s.calls.find(isSendCall)!;
+    expect(reply.payload.message_thread_id).toBe(threadId);
+    expect(callText(reply)).toContain("subtopic stays open for **shop**");
+
+    const view = vi.spyOn(s.codexService, "getSessionWithRuns").mockResolvedValue(null);
+    const cancel = vi.spyOn(s.codexService, "cancelSession").mockResolvedValue(true);
+    for (const prefix of ["cx_more", "cx_stop", "cx_show"]) {
+      expect(await press(`${prefix}:foreign:turn`, threadId)).toEqual(["Codex session not found in this project."]);
+      expect(s.calls.some(isSendCall)).toBe(false);
+    }
+    expect(view).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+
+    expect(await press("top_sync")).toEqual(["Syncing topics…"]);
+    expect(s.calls[0].method).toBe("answerCallbackQuery");
+    const card = () => s.calls.find(c => c.method === "editMessageText" && c.payload.message_id === 789)!;
+    expect(JSON.stringify(card().payload.reply_markup)).toContain("top_del:shop");
+    expect(await press("top_del:shop")).toEqual(["Closed shop"]);
+    expect(s.calls.findIndex(c => c.method === "deleteForumTopic")).toBeLessThan(
+      s.calls.findIndex(c => c.method === "answerCallbackQuery")
+    );
+    expect(s.calls.find(c => c.method === "deleteForumTopic")?.payload.message_thread_id).toBe(threadId);
+    expect(projectTopic()).toBeNull();
+    expect(JSON.stringify(card().payload.reply_markup)).not.toContain("top_del:shop");
+    expect(await press("top_del:shop")).toEqual(["Already closed"]);
+    await s.botService.stop();
+  });
+
   it("shows the service status and hands out the password page, never asking for it in the chat", async () => {
     const s = setupBot();
     s.emailService.addAccount({
