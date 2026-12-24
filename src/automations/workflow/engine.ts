@@ -16,6 +16,8 @@ import {
   toDiagnosticCode,
   WorkflowStepError,
   type ActionDefinition,
+  type ActionExecutionResult,
+  type ActionSimulationResult,
   type IntegrationId,
   type StepApprovalRequest,
   type ValidationIssue,
@@ -24,12 +26,15 @@ import {
   type WorkflowCapabilities,
   type WorkflowDefinition,
   type WorkflowNotificationEvent,
+  type WorkflowNotifications,
+  type WorkflowPolicy,
   type WorkflowRunInputRecord,
   type WorkflowRuntimeState,
   type WorkflowServices,
   type WorkflowSimulationResult,
   type WorkflowSimulationStepResult,
   type WorkflowStep,
+  type WorkflowStepRecord,
   type WorkflowTemplateContext,
 } from "./types.js";
 
@@ -106,17 +111,16 @@ async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function normalizeStepError(
-  err: unknown,
-  actionDef: ActionDefinition,
-): {
+interface NormalizedStepError {
   code: string;
   kind: WorkflowStepError["kind"];
   retryable: boolean;
   message: string;
   question?: string;
   options?: string[];
-} {
+}
+
+function normalizeStepError(err: unknown, actionDef: ActionDefinition): NormalizedStepError {
   if (err instanceof WorkflowStepError) {
     return {
       code: err.code,
@@ -181,6 +185,71 @@ function buildGenericApprovalRequest(
       ownerAnswer,
     },
   };
+}
+
+function retryLimit(step: WorkflowStep, action: ActionDefinition, policy: WorkflowPolicy): number {
+  return action.retryable
+    ? Math.max(
+        0,
+        Math.min(policy.maxRetries, step.maxRetries ?? action.defaultMaxRetries ?? policy.maxRetries),
+      )
+    : 0;
+}
+
+type TriggeringMail = NonNullable<Awaited<ReturnType<NonNullable<WorkflowServices["fetchTriggeredMail"]>>>>;
+
+function mailTriggerData(mail: TriggeringMail): Record<string, unknown> {
+  return {
+    uid: mail.uid,
+    messageId: mail.messageId ?? null,
+    from: mail.fromAddr,
+    fromAddr: mail.fromAddr,
+    to: mail.toAddrs,
+    toAddrs: mail.toAddrs,
+    subject: mail.subject,
+    body: mail.textBody,
+    textBody: mail.textBody,
+    sentAt: mail.sentAt,
+    ...("attachments" in mail ? { attachments: mail.attachments } : {}),
+  };
+}
+
+/** The run stops with this outcome. The notice is sent first. */
+interface RunEnd {
+  outcome: Outcome;
+  notice?: WorkflowNotificationEvent | false;
+}
+
+/** A run that passed the checks before its first step. */
+interface AdmittedRun {
+  ctx: Execution;
+  def: WorkflowDefinition;
+  policy: WorkflowPolicy;
+  notifications: WorkflowNotifications;
+  isPreview: boolean;
+  isFreshStart: boolean;
+}
+
+/** What the steps of one run share. */
+interface WorkflowRun extends AdmittedRun {
+  /** Initial snapshots by raw key, before applying output aliases. */
+  previousOutputs: ReadonlyMap<string, unknown>;
+  templateContext: WorkflowTemplateContext;
+  runtimeState: WorkflowRuntimeState;
+}
+
+interface StepEntry {
+  action: ActionDefinition;
+  answeredInput: WorkflowRunInputRecord | null;
+}
+
+/** A step with its input resolved, ready for approval and execution. */
+interface BoundStep {
+  step: WorkflowStep;
+  stepIndex: number;
+  action: ActionDefinition;
+  input: Record<string, unknown>;
+  actionCtx: WorkflowActionContext;
 }
 
 /**
@@ -315,49 +384,11 @@ export class WorkflowEngine {
    * conditional branching, retries, snapshots, and lifecycle notifications.
    */
   async execute(ctx: Execution): Promise<Outcome> {
-    let def: WorkflowDefinition;
-    try {
-      def = extractWorkflowPayload(ctx.config);
-    } catch {
-      return { status: "failed", result: "invalid_workflow" };
-    }
+    const admitted = this.admitRun(ctx);
+    if ("outcome" in admitted) return admitted.outcome;
 
-    const security = validateWorkflowSecurity(def);
-    if (!security.valid) {
-      return { status: "failed", result: "unsafe_workflow" };
-    }
-
-    const policy = resolvePolicy(def.policy);
-    const isPreview = ctx.run.preview || ctx.config.mode !== "live";
-    const notifications = isPreview
-      ? { onStart: false, onSuccess: false, onFailure: false, onIntervention: false }
-      : resolveNotifications(def.notifications);
-
-    const existingSteps = this.recovery.listSteps(ctx.run.id);
-    // A worker can die after the transport accepted a direct (e.g. owner)
-    // delivery and before the result reached SQLite. Never run that step again.
-    for (const row of existingSteps) {
-      if (row.status !== "running" || isPreview) continue;
-      const action = this.catalog.get(row.action);
-      if (action && !externalEffect(action)) continue;
-      this.recovery.markStepFailed(ctx.run.id, row.stepId, {
-        status: "uncertain", errorCode: "delivery_uncertain",
-        errorMessage: "No receipt was recorded. Verify the destination before taking further action.",
-      });
-      return { status: "uncertain", result: "delivery_uncertain" };
-    }
-    if (validateWorkflowReferences(def.checklist, def.parameters, def.trigger).some(issue => issue.severity === "error") ||
-      def.checklist.some((step, index) => !this.catalog.validateStep(step, undefined, index).valid)) {
-      return { status: "failed", result: "invalid_workflow" };
-    }
-    const isFreshStart = existingSteps.length === 0;
-    this.recovery.atomic(() => {
-      if (isFreshStart) this.recovery.pinBaseline(ctx.config.id, ctx.run.id);
-      this.recovery.initSteps(ctx.run.id, def.checklist);
-    });
-    if (this.services.pauseRequested?.(ctx.run.id)) return { status: "review", result: "workflow_paused" };
-
-    if (isFreshStart && notifications.onStart) {
+    const { isPreview, notifications } = admitted;
+    if (admitted.isFreshStart && notifications.onStart) {
       await this.emitNotification({
         kind: "start",
         automationId: ctx.config.id,
@@ -373,21 +404,7 @@ export class WorkflowEngine {
     if (!isPreview && ctx.config.trigger.kind === "mail" && this.services.fetchTriggeredMail) {
       try {
         const mail = await this.services.fetchTriggeredMail(ctx);
-        if (mail) {
-          Object.assign(triggerData, {
-            uid: mail.uid,
-            messageId: mail.messageId ?? null,
-            from: mail.fromAddr,
-            fromAddr: mail.fromAddr,
-            to: mail.toAddrs,
-            toAddrs: mail.toAddrs,
-            subject: mail.subject,
-            body: mail.textBody,
-            textBody: mail.textBody,
-            sentAt: mail.sentAt,
-            ...("attachments" in mail ? { attachments: mail.attachments } : {}),
-          });
-        }
+        if (mail) Object.assign(triggerData, mailTriggerData(mail));
       } catch (err) {
         const code = toDiagnosticCode((err as { code?: string })?.code, "trigger_mail_failed");
         if (notifications.onFailure) {
@@ -405,6 +422,72 @@ export class WorkflowEngine {
       }
     }
 
+    return this.runChecklist(this.openRun(admitted, triggerData));
+  }
+
+  /** Checks the definition and earlier attempts, then seeds the step ledger. */
+  private admitRun(ctx: Execution): RunEnd | AdmittedRun {
+    let def: WorkflowDefinition;
+    try {
+      def = extractWorkflowPayload(ctx.config);
+    } catch {
+      return { outcome: { status: "failed", result: "invalid_workflow" } };
+    }
+
+    const security = validateWorkflowSecurity(def);
+    if (!security.valid) {
+      return { outcome: { status: "failed", result: "unsafe_workflow" } };
+    }
+
+    const policy = resolvePolicy(def.policy);
+    const isPreview = ctx.run.preview || ctx.config.mode !== "live";
+    const notifications = isPreview
+      ? { onStart: false, onSuccess: false, onFailure: false, onIntervention: false }
+      : resolveNotifications(def.notifications);
+
+    const existingSteps = this.recovery.listSteps(ctx.run.id);
+    const interrupted = this.settleInterruptedEffect(ctx, existingSteps, isPreview);
+    if (interrupted) return interrupted;
+    if (validateWorkflowReferences(def.checklist, def.parameters, def.trigger).some(issue => issue.severity === "error") ||
+      def.checklist.some((step, index) => !this.catalog.validateStep(step, undefined, index).valid)) {
+      return { outcome: { status: "failed", result: "invalid_workflow" } };
+    }
+    const isFreshStart = existingSteps.length === 0;
+    this.recovery.atomic(() => {
+      if (isFreshStart) this.recovery.pinBaseline(ctx.config.id, ctx.run.id);
+      this.recovery.initSteps(ctx.run.id, def.checklist);
+    });
+    if (this.services.pauseRequested?.(ctx.run.id)) {
+      return { outcome: { status: "review", result: "workflow_paused" } };
+    }
+    return { ctx, def, policy, notifications, isPreview, isFreshStart };
+  }
+
+  /**
+   * A worker can die after the transport accepted a direct (e.g. owner)
+   * delivery and before the result reached SQLite. Never run that step again.
+   */
+  private settleInterruptedEffect(
+    ctx: Execution,
+    existingSteps: WorkflowStepRecord[],
+    isPreview: boolean,
+  ): RunEnd | null {
+    for (const row of existingSteps) {
+      if (row.status !== "running" || isPreview) continue;
+      const action = this.catalog.get(row.action);
+      if (action && !externalEffect(action)) continue;
+      this.recovery.markStepFailed(ctx.run.id, row.stepId, {
+        status: "uncertain", errorCode: "delivery_uncertain",
+        errorMessage: "No receipt was recorded. Verify the destination before taking further action.",
+      });
+      return { outcome: { status: "uncertain", result: "delivery_uncertain" } };
+    }
+    return null;
+  }
+
+  /** Loads what templates can refer to: the previous run and the steps this run already completed. */
+  private openRun(admitted: AdmittedRun, triggerData: Record<string, unknown>): WorkflowRun {
+    const { ctx, def, isPreview } = admitted;
     const previousOutputs = this.recovery.previousOutputs(ctx.config.id, ctx.run.id);
     const previousMap: Record<string, unknown> = Object.fromEntries(previousOutputs);
     // An output name wins over a step id or compare key, as it does for the current run
@@ -434,127 +517,40 @@ export class WorkflowEngine {
       activeBrowserKey: null,
       cleanups: [],
     };
+    return { ...admitted, previousOutputs, templateContext, runtimeState };
+  }
 
+  /**
+   * Drives every step through its phases. The phases are synchronous and this function does the
+   * waiting, so no other code runs between a check and the effect it protects, or between an
+   * effect's result and the write that records it.
+   */
+  private async runChecklist(run: WorkflowRun): Promise<Outcome> {
+    const { ctx, def, policy, isPreview, runtimeState } = run;
     try {
       for (let idx = 0; idx < def.checklist.length; idx++) {
         const step = def.checklist[idx]!;
         ctx.guard();
 
-        const persisted = this.recovery.getStep(ctx.run.id, step.id);
-        if (persisted?.status === "succeeded" || persisted?.status === "skipped") {
-          continue;
-        }
-        if (persisted?.status === "failed" && (step.onError === "continue" ||
-          ((!step.onError || step.onError === "inherit") && policy.onError === "continue"))) {
-          templateContext.steps[step.id] = { error: persisted.errorCode };
-          continue;
-        }
-        if (this.services.pauseRequested?.(ctx.run.id)) return { status: "review", result: "workflow_paused" };
-        if (persisted?.status === "uncertain") {
-          if (notifications.onIntervention || notifications.onFailure) {
-            await this.emitNotification({
-              kind: "intervention",
-              automationId: ctx.config.id,
-              automationName: ctx.config.name,
-              runId: ctx.run.id,
-              stepId: step.id,
-              status: "uncertain",
-              code: "delivery_uncertain",
-              message: `Step "${step.id}" has an uncertain external delivery and requires manual reconciliation.`,
-            });
-          }
-          return { status: "uncertain", result: "delivery_uncertain" };
+        const entry = this.enterStep(run, step);
+        if (entry === "next") continue;
+        if ("outcome" in entry) {
+          if (entry.notice) await this.emitNotification(entry.notice);
+          return entry.outcome;
         }
 
-        // Evaluate conditional branching
-        if (step.when !== undefined) {
-          const cond = evaluateCondition(step.when, templateContext);
-          if (!cond.matched) {
-            this.recovery.markStepSkipped(ctx.run.id, step.id, cond.reason);
-            ctx.checkpoint(toDiagnosticCode(`skip_${step.id}`, "step_skipped"));
-            continue;
-          }
-        }
-
-        const actionDef = this.catalog.get(step.action);
-        if (!actionDef) {
-          this.recovery.markStepFailed(ctx.run.id, step.id, {
-            errorCode: "unknown_action",
-            errorMessage: `Unregistered action: ${step.action}`,
+        const bound = this.bindInput(run, step, idx, entry);
+        if ("inputError" in bound) {
+          const outcome = await this.handleTerminalStepError(run, step, {
+            code: "invalid_step_input", message: bound.inputError, durationMs: 0,
           });
-          if (notifications.onFailure) {
-            await this.emitNotification({
-              kind: "failure",
-              automationId: ctx.config.id,
-              automationName: ctx.config.name,
-              runId: ctx.run.id,
-              stepId: step.id,
-              status: "failed",
-              code: "unknown_action",
-              message: `Step "${step.id}" uses unregistered action "${step.action}".`,
-            });
-          }
-          return { status: "failed", result: "unknown_action" };
-        }
-
-        // Check if owner answered a previous error review with skip or cancel
-        const answeredInput = this.recovery.getAnsweredInput(ctx.run.id, step.id);
-        if (answeredInput?.kind === "error") {
-          if (answeredInput.answer === "skip") {
-            this.recovery.markStepSkipped(ctx.run.id, step.id, "owner_skipped_after_error");
-            continue;
-          }
-          if (answeredInput.answer === "cancel") {
-            this.recovery.markStepFailed(ctx.run.id, step.id, {
-              status: "cancelled",
-              errorCode: "owner_cancelled",
-              errorMessage: "Cancelled by owner after step error.",
-            });
-            return { status: "cancelled", result: "owner_cancelled" };
-          }
-        }
-
-        const { resolved: resolvedArgs, missingRefs } = stepInput(step, actionDef, templateContext);
-        const parsedInput = actionDef.inputSchema.safeParse(resolvedArgs);
-
-        const actionCtx: WorkflowActionContext = {
-          execution: ctx,
-          runId: ctx.run.id,
-          automationId: ctx.config.id,
-          step,
-          stepIndex: idx,
-          preview: isPreview,
-          signal: ctx.signal,
-          guard: () => ctx.guard(),
-          templateContext,
-          services: this.services,
-          recovery: this.recovery,
-          previousSnapshots: previousOutputs,
-          runtimeState,
-          ownerAnswer: answeredInput?.kind !== "error" ? answeredInput?.answer : undefined,
-        };
-
-        if (!parsedInput.success || missingRefs.length) {
-          const msg = parsedInput.success ? "An input was unavailable. Check the preceding steps and conditions." : parsedInput.error.issues
-            .map((iss) => `${iss.path.join(".") || "input"}: ${iss.message}`)
-            .join("; ");
-          const outcome = await this.handleTerminalStepError(
-            ctx,
-            def,
-            step,
-            policy,
-            notifications,
-            { code: "invalid_step_input", message: msg, durationMs: 0 },
-            templateContext,
-          );
           if (outcome) return outcome;
           continue;
         }
-
-        const validatedInput = parsedInput.data as Record<string, unknown>;
+        const { action, input, actionCtx } = bound;
 
         // Evaluate approval requirements before executing side effects
-        const approvalReq = evaluateApprovalRequirement(step, actionDef, validatedInput, policy);
+        const approvalReq = evaluateApprovalRequirement(step, action, input, policy);
         if (approvalReq.required && !isPreview) {
           if (!this.approvals) {
             this.recovery.markStepFailed(ctx.run.id, step.id, {
@@ -566,174 +562,49 @@ export class WorkflowEngine {
 
           let proposal: StepApprovalRequest;
           try {
-            proposal = actionDef.prepareApproval
-              ? await actionDef.prepareApproval(validatedInput, actionCtx)
-              : buildGenericApprovalRequest(step, actionDef, validatedInput, actionCtx.ownerAnswer);
+            proposal = action.prepareApproval
+              ? await action.prepareApproval(input, actionCtx)
+              : buildGenericApprovalRequest(step, action, input, actionCtx.ownerAnswer);
           } catch (err) {
             if (ctx.signal.aborted) throw err;
-            const norm = normalizeStepError(err, actionDef);
-            if (norm.kind === "ambiguity") {
-              const ambOutcome = await this.handleAmbiguity(
-                ctx,
-                def,
-                step,
-                policy,
-                notifications,
-                norm,
-              );
-              return ambOutcome;
-            }
-            const errOutcome = await this.handleTerminalStepError(
-              ctx,
-              def,
-              step,
-              policy,
-              notifications,
-              { code: norm.code, message: norm.message, durationMs: 0 },
-              templateContext,
-            );
-            if (errOutcome) return errOutcome;
+            const norm = normalizeStepError(err, action);
+            if (norm.kind === "ambiguity") return await this.handleAmbiguity(run, step, norm);
+            const outcome = await this.handleTerminalStepError(run, step, {
+              code: norm.code, message: norm.message, durationMs: 0,
+            });
+            if (outcome) return outcome;
             continue;
           }
 
-          const propResult = this.approvals.propose(ctx, step, proposal, {
-            preventDuplicates: policy.preventDuplicates,
-          });
-
-          if (propResult.kind === "duplicate") {
-            this.recovery.markStepSucceeded(ctx.run.id, step.id, {
-              outputName: step.output,
-              output: propResult.output,
-              preview: { deduplicated: true, deliveryId: propResult.delivery.id },
-            });
-            templateContext.steps[step.id] = propResult.output;
-            if (step.output) templateContext.outputs[step.output] = propResult.output;
-            continue;
-          }
-
-          if (propResult.kind === "waiting") {
-            this.recovery.markStepWaiting(ctx.run.id, step.id, "waiting_for_approval", {
-              actionId: propResult.actionId,
-              reasons: approvalReq.reasons,
-              previewText: proposal.previewText,
-            });
-            ctx.checkpoint(toDiagnosticCode(`wait_${step.id}`, "waiting_approval"));
-            if (notifications.onIntervention) {
-              await this.emitNotification({
-                kind: "intervention",
-                automationId: ctx.config.id,
-                automationName: ctx.config.name,
-                runId: ctx.run.id,
-                stepId: step.id,
-                status: "waiting_for_approval",
-                code: "waiting_for_owner",
-                message: `Workflow "${ctx.config.name}" is waiting for your approval on step "${step.title ?? step.id}".`,
-              });
-            }
-            return propResult.outcome;
-          }
-
-          if (propResult.kind === "settled") {
-            const stepStatus =
-              propResult.outcome.status === "uncertain"
-                ? "uncertain"
-                : propResult.outcome.status === "rejected"
-                  ? "cancelled"
-                  : "failed";
-            this.recovery.markStepFailed(ctx.run.id, step.id, {
-              status: stepStatus,
-              errorCode: propResult.outcome.result,
-              errorMessage: `Approval gate settled with ${propResult.outcome.status}: ${propResult.outcome.result}`,
-            });
-            if (notifications.onFailure || notifications.onIntervention) {
-              await this.emitNotification({
-                kind: propResult.outcome.status === "uncertain" ? "intervention" : "failure",
-                automationId: ctx.config.id,
-                automationName: ctx.config.name,
-                runId: ctx.run.id,
-                stepId: step.id,
-                status: propResult.outcome.status === "transient" ? "failed" : propResult.outcome.status,
-                code: propResult.outcome.result,
-                message: `Step "${step.id}" halted (${propResult.outcome.result}).`,
-              });
-            }
-            return propResult.outcome;
+          const gate = this.requestApproval(run, step, this.approvals, proposal, approvalReq.reasons);
+          if (gate === "next") continue;
+          if (gate) {
+            if (gate.notice) await this.emitNotification(gate.notice);
+            return gate.outcome;
           }
         }
 
         // Execute (or simulate in preview mode) with bounded retries
         ctx.checkpoint(toDiagnosticCode(`step_${step.id}`, "step"));
-        const maxRetries = actionDef.retryable
-          ? Math.max(
-              0,
-              Math.min(policy.maxRetries, step.maxRetries ?? actionDef.defaultMaxRetries ?? policy.maxRetries),
-            )
-          : 0;
-
+        const maxRetries = retryLimit(step, action, policy);
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           ctx.guard();
           const started = performance.now();
-          this.recovery.markStepRunning(ctx.run.id, step.id, summarizeInput(validatedInput), !isPreview && externalEffect(actionDef));
+          this.recovery.markStepRunning(ctx.run.id, step.id, summarizeInput(input), !isPreview && externalEffect(action));
 
           try {
+            let end: RunEnd | null;
             if (isPreview) {
-              const sim = await actionDef.simulate(validatedInput, actionCtx);
-              const durationMs = Math.round(performance.now() - started);
-              this.recovery.atomic(() => {
-                this.recovery.markStepSucceeded(ctx.run.id, step.id, {
-                  outputName: step.output,
-                  output: sim.output,
-                  preview: sim.preview,
-                  aiUsed: sim.aiUsed,
-                  durationMs,
-                });
-                if (sim.stopWorkflow) this.skipRemaining(ctx.run.id, def.checklist, idx);
-              });
-              templateContext.steps[step.id] = sim.output;
-              if (step.output) templateContext.outputs[step.output] = sim.output;
-              if (sim.stopWorkflow) return { status: "succeeded", result: "condition_not_met" };
-              break;
+              const sim = await action.simulate(input, actionCtx);
+              end = this.recordSimulation(run, bound, sim, started);
+            } else {
+              const res = await action.execute(input, actionCtx);
+              ctx.guard();
+              end = this.recordExecution(run, bound, res, started);
             }
-
-            const res = await actionDef.execute(validatedInput, actionCtx);
-            ctx.guard();
-            const durationMs = Math.round(performance.now() - started);
-            const snapshotKey =
-              step.action === "control.compare" && typeof validatedInput.key === "string"
-                ? validatedInput.key
-                : step.id;
-            // A resumed run trusts a succeeded step. Its snapshot and an early stop must be there too.
-            this.recovery.atomic(() => {
-              this.recovery.markStepSucceeded(ctx.run.id, step.id, {
-                outputName: step.output,
-                output: res.output,
-                outputRef: res.outputRef,
-                preview: res.preview,
-                aiUsed: res.aiUsed,
-                aiModel: res.aiModel,
-                durationMs,
-              });
-              this.recovery.saveSnapshot(ctx.config.id, snapshotKey, ctx.run.id, res.output);
-              if (res.stopWorkflow) this.skipRemaining(ctx.run.id, def.checklist, idx);
-            });
-            templateContext.steps[step.id] = res.output;
-            if (step.output) templateContext.outputs[step.output] = res.output;
-
-            if (res.stopWorkflow) {
-              const code = toDiagnosticCode(res.stopCode, "condition_not_met");
-              if (notifications.onSuccess) {
-                await this.emitNotification({
-                  kind: "success",
-                  automationId: ctx.config.id,
-                  automationName: ctx.config.name,
-                  runId: ctx.run.id,
-                  stepId: step.id,
-                  status: "succeeded",
-                  code,
-                  message: `Workflow "${ctx.config.name}" ended early at "${step.id}" (${code}).`,
-                });
-              }
-              return { status: "succeeded", result: code };
+            if (end) {
+              if (end.notice) await this.emitNotification(end.notice);
+              return end.outcome;
             }
             break;
           } catch (err) {
@@ -741,95 +612,25 @@ export class WorkflowEngine {
             ctx.guard();
             if (isOwnerPause(err)) return err.outcome;
             const durationMs = Math.round(performance.now() - started);
-            const norm = normalizeStepError(err, actionDef);
+            const norm = normalizeStepError(err, action);
 
-            if (norm.kind === "login_required") {
-              this.recovery.markStepWaiting(
-                ctx.run.id,
-                step.id,
-                "waiting_for_login",
-                { reason: norm.code },
-                durationMs,
-              );
-              if (notifications.onIntervention) {
-                await this.emitNotification({
-                  kind: "intervention",
-                  automationId: ctx.config.id,
-                  automationName: ctx.config.name,
-                  runId: ctx.run.id,
-                  stepId: step.id,
-                  status: "waiting_for_login",
-                  code: "login_required",
-                  message: `Workflow "${ctx.config.name}" needs site sign-in on step "${step.id}".`,
-                });
-              }
-              return { status: "waiting_for_login", result: "login_required" };
+            const end = this.stopFailedAttempt(run, bound, err, norm, durationMs);
+            if (end) {
+              if (end.notice) await this.emitNotification(end.notice);
+              return end.outcome;
             }
 
-            if (norm.kind === "uncertain" || (externalEffect(actionDef) && !(err instanceof WorkflowStepError))) {
-              const code = toDiagnosticCode(norm.code, "delivery_uncertain");
-              this.recovery.markStepFailed(ctx.run.id, step.id, {
-                status: "uncertain",
-                errorCode: code,
-                errorMessage: norm.message,
-                durationMs,
-              });
-              if (notifications.onFailure || notifications.onIntervention) {
-                await this.emitNotification({
-                  kind: "intervention",
-                  automationId: ctx.config.id,
-                  automationName: ctx.config.name,
-                  runId: ctx.run.id,
-                  stepId: step.id,
-                  status: "uncertain",
-                  code,
-                  message: `Step "${step.id}" ended with uncertain external outcome (${code}).`,
-                });
-              }
-              return { status: "uncertain", result: code };
-            }
-
-            if (norm.kind === "input_required") {
-              this.recovery.markStepWaiting(
-                ctx.run.id,
-                step.id,
-                "waiting_for_input",
-                { question: norm.question ?? norm.message, options: norm.options ?? null },
-                durationMs,
-              );
-              if (notifications.onIntervention) {
-                await this.emitNotification({
-                  kind: "intervention",
-                  automationId: ctx.config.id,
-                  automationName: ctx.config.name,
-                  runId: ctx.run.id,
-                  stepId: step.id,
-                  status: "review",
-                  code: "owner_input_required",
-                  message: `Workflow "${ctx.config.name}" asks: ${norm.question ?? norm.message}`,
-                });
-              }
-              return { status: "review", result: "owner_input_required" };
-            }
-
-            if (norm.kind === "ambiguity") {
-              return this.handleAmbiguity(ctx, def, step, policy, notifications, norm, durationMs);
-            }
+            // Not awaited, unlike above: the cleanup below starts while the owner is being notified.
+            if (norm.kind === "ambiguity") return this.handleAmbiguity(run, step, norm, durationMs);
 
             if (norm.retryable && attempt < maxRetries) {
               await sleepAbortable(this.retryDelayMs * (attempt + 1), ctx.signal);
               continue;
             }
 
-            const outcome = await this.handleTerminalStepError(
-              ctx,
-              def,
-              step,
-              policy,
-              notifications,
-              { code: norm.code, message: norm.message, durationMs },
-              templateContext,
-            );
+            const outcome = await this.handleTerminalStepError(run, step, {
+              code: norm.code, message: norm.message, durationMs,
+            });
             if (outcome) return outcome;
             break;
           }
@@ -837,7 +638,7 @@ export class WorkflowEngine {
       }
 
       const resultCode = isPreview ? "workflow_preview_ok" : "workflow_succeeded";
-      if (notifications.onSuccess) {
+      if (run.notifications.onSuccess) {
         await this.emitNotification({
           kind: "success",
           automationId: ctx.config.id,
@@ -856,6 +657,356 @@ export class WorkflowEngine {
       runtimeState.browserSessions.clear();
       runtimeState.activeBrowserKey = null;
     }
+  }
+
+  /** Decides from the ledger, the condition and the owner's answers whether a step runs at all. */
+  private enterStep(run: WorkflowRun, step: WorkflowStep): "next" | RunEnd | StepEntry {
+    const { ctx, templateContext, notifications } = run;
+    const resumed = this.resumePersistedStep(run, step);
+    if (resumed) return resumed;
+
+    // Evaluate conditional branching
+    if (step.when !== undefined) {
+      const cond = evaluateCondition(step.when, templateContext);
+      if (!cond.matched) {
+        this.recovery.markStepSkipped(ctx.run.id, step.id, cond.reason);
+        ctx.checkpoint(toDiagnosticCode(`skip_${step.id}`, "step_skipped"));
+        return "next";
+      }
+    }
+
+    const action = this.catalog.get(step.action);
+    if (!action) {
+      this.recovery.markStepFailed(ctx.run.id, step.id, {
+        errorCode: "unknown_action",
+        errorMessage: `Unregistered action: ${step.action}`,
+      });
+      return {
+        outcome: { status: "failed", result: "unknown_action" },
+        notice: notifications.onFailure && {
+          kind: "failure",
+          automationId: ctx.config.id,
+          automationName: ctx.config.name,
+          runId: ctx.run.id,
+          stepId: step.id,
+          status: "failed",
+          code: "unknown_action",
+          message: `Step "${step.id}" uses unregistered action "${step.action}".`,
+        },
+      };
+    }
+
+    // Check if owner answered a previous error review with skip or cancel
+    const answeredInput = this.recovery.getAnsweredInput(ctx.run.id, step.id);
+    if (answeredInput?.kind === "error") {
+      if (answeredInput.answer === "skip") {
+        this.recovery.markStepSkipped(ctx.run.id, step.id, "owner_skipped_after_error");
+        return "next";
+      }
+      if (answeredInput.answer === "cancel") {
+        this.recovery.markStepFailed(ctx.run.id, step.id, {
+          status: "cancelled",
+          errorCode: "owner_cancelled",
+          errorMessage: "Cancelled by owner after step error.",
+        });
+        return { outcome: { status: "cancelled", result: "owner_cancelled" } };
+      }
+    }
+    return { action, answeredInput };
+  }
+
+  /** Applies what an earlier attempt of this run left in the ledger, and a requested pause. */
+  private resumePersistedStep(run: WorkflowRun, step: WorkflowStep): "next" | RunEnd | null {
+    const { ctx, policy, templateContext, notifications } = run;
+    const persisted = this.recovery.getStep(ctx.run.id, step.id);
+    if (persisted?.status === "succeeded" || persisted?.status === "skipped") {
+      return "next";
+    }
+    if (persisted?.status === "failed" && (step.onError === "continue" ||
+      ((!step.onError || step.onError === "inherit") && policy.onError === "continue"))) {
+      templateContext.steps[step.id] = { error: persisted.errorCode };
+      return "next";
+    }
+    if (this.services.pauseRequested?.(ctx.run.id)) {
+      return { outcome: { status: "review", result: "workflow_paused" } };
+    }
+    if (persisted?.status === "uncertain") {
+      return {
+        outcome: { status: "uncertain", result: "delivery_uncertain" },
+        notice: (notifications.onIntervention || notifications.onFailure) && {
+          kind: "intervention",
+          automationId: ctx.config.id,
+          automationName: ctx.config.name,
+          runId: ctx.run.id,
+          stepId: step.id,
+          status: "uncertain",
+          code: "delivery_uncertain",
+          message: `Step "${step.id}" has an uncertain external delivery and requires manual reconciliation.`,
+        },
+      };
+    }
+    return null;
+  }
+
+  /** Resolves templates into validated action input. */
+  private bindInput(
+    run: WorkflowRun,
+    step: WorkflowStep,
+    stepIndex: number,
+    { action, answeredInput }: StepEntry,
+  ): { inputError: string } | BoundStep {
+    const { ctx, templateContext } = run;
+    const { resolved: resolvedArgs, missingRefs } = stepInput(step, action, templateContext);
+    const parsedInput = action.inputSchema.safeParse(resolvedArgs);
+    if (!parsedInput.success || missingRefs.length) {
+      return {
+        inputError: parsedInput.success ? "An input was unavailable. Check the preceding steps and conditions." : parsedInput.error.issues
+          .map((iss) => `${iss.path.join(".") || "input"}: ${iss.message}`)
+          .join("; "),
+      };
+    }
+
+    const actionCtx: WorkflowActionContext = {
+      execution: ctx,
+      runId: ctx.run.id,
+      automationId: ctx.config.id,
+      step,
+      stepIndex,
+      preview: run.isPreview,
+      signal: ctx.signal,
+      guard: () => ctx.guard(),
+      templateContext,
+      services: this.services,
+      recovery: this.recovery,
+      previousSnapshots: run.previousOutputs,
+      runtimeState: run.runtimeState,
+      ownerAnswer: answeredInput?.kind !== "error" ? answeredInput?.answer : undefined,
+    };
+    return { step, stepIndex, action, input: parsedInput.data as Record<string, unknown>, actionCtx };
+  }
+
+  /** Proposes the step to the owner. Null means it is already authorized and may execute now. */
+  private requestApproval(
+    run: WorkflowRun,
+    step: WorkflowStep,
+    approvals: WorkflowStepApprovals,
+    proposal: StepApprovalRequest,
+    reasons: string[],
+  ): "next" | RunEnd | null {
+    const { ctx, policy, templateContext, notifications } = run;
+    const propResult = approvals.propose(ctx, step, proposal, {
+      preventDuplicates: policy.preventDuplicates,
+    });
+
+    if (propResult.kind === "duplicate") {
+      this.recovery.markStepSucceeded(ctx.run.id, step.id, {
+        outputName: step.output,
+        output: propResult.output,
+        preview: { deduplicated: true, deliveryId: propResult.delivery.id },
+      });
+      templateContext.steps[step.id] = propResult.output;
+      if (step.output) templateContext.outputs[step.output] = propResult.output;
+      return "next";
+    }
+
+    if (propResult.kind === "waiting") {
+      this.recovery.markStepWaiting(ctx.run.id, step.id, "waiting_for_approval", {
+        actionId: propResult.actionId,
+        reasons,
+        previewText: proposal.previewText,
+      });
+      ctx.checkpoint(toDiagnosticCode(`wait_${step.id}`, "waiting_approval"));
+      return {
+        outcome: propResult.outcome,
+        notice: notifications.onIntervention && {
+          kind: "intervention",
+          automationId: ctx.config.id,
+          automationName: ctx.config.name,
+          runId: ctx.run.id,
+          stepId: step.id,
+          status: "waiting_for_approval",
+          code: "waiting_for_owner",
+          message: `Workflow "${ctx.config.name}" is waiting for your approval on step "${step.title ?? step.id}".`,
+        },
+      };
+    }
+
+    if (propResult.kind === "settled") {
+      const stepStatus =
+        propResult.outcome.status === "uncertain"
+          ? "uncertain"
+          : propResult.outcome.status === "rejected"
+            ? "cancelled"
+            : "failed";
+      this.recovery.markStepFailed(ctx.run.id, step.id, {
+        status: stepStatus,
+        errorCode: propResult.outcome.result,
+        errorMessage: `Approval gate settled with ${propResult.outcome.status}: ${propResult.outcome.result}`,
+      });
+      return {
+        outcome: propResult.outcome,
+        notice: (notifications.onFailure || notifications.onIntervention) && {
+          kind: propResult.outcome.status === "uncertain" ? "intervention" : "failure",
+          automationId: ctx.config.id,
+          automationName: ctx.config.name,
+          runId: ctx.run.id,
+          stepId: step.id,
+          status: propResult.outcome.status === "transient" ? "failed" : propResult.outcome.status,
+          code: propResult.outcome.result,
+          message: `Step "${step.id}" halted (${propResult.outcome.result}).`,
+        },
+      };
+    }
+    return null;
+  }
+
+  private recordSimulation(
+    run: WorkflowRun,
+    { step, stepIndex }: BoundStep,
+    sim: ActionSimulationResult,
+    started: number,
+  ): RunEnd | null {
+    const { ctx, def, templateContext } = run;
+    const durationMs = Math.round(performance.now() - started);
+    this.recovery.atomic(() => {
+      this.recovery.markStepSucceeded(ctx.run.id, step.id, {
+        outputName: step.output,
+        output: sim.output,
+        preview: sim.preview,
+        aiUsed: sim.aiUsed,
+        durationMs,
+      });
+      if (sim.stopWorkflow) this.skipRemaining(ctx.run.id, def.checklist, stepIndex);
+    });
+    templateContext.steps[step.id] = sim.output;
+    if (step.output) templateContext.outputs[step.output] = sim.output;
+    return sim.stopWorkflow ? { outcome: { status: "succeeded", result: "condition_not_met" } } : null;
+  }
+
+  private recordExecution(
+    run: WorkflowRun,
+    { step, stepIndex, input }: BoundStep,
+    res: ActionExecutionResult,
+    started: number,
+  ): RunEnd | null {
+    const { ctx, def, templateContext, notifications } = run;
+    const durationMs = Math.round(performance.now() - started);
+    const snapshotKey =
+      step.action === "control.compare" && typeof input.key === "string"
+        ? input.key
+        : step.id;
+    // A resumed run trusts a succeeded step. Its snapshot and an early stop must be there too.
+    this.recovery.atomic(() => {
+      this.recovery.markStepSucceeded(ctx.run.id, step.id, {
+        outputName: step.output,
+        output: res.output,
+        outputRef: res.outputRef,
+        preview: res.preview,
+        aiUsed: res.aiUsed,
+        aiModel: res.aiModel,
+        durationMs,
+      });
+      this.recovery.saveSnapshot(ctx.config.id, snapshotKey, ctx.run.id, res.output);
+      if (res.stopWorkflow) this.skipRemaining(ctx.run.id, def.checklist, stepIndex);
+    });
+    templateContext.steps[step.id] = res.output;
+    if (step.output) templateContext.outputs[step.output] = res.output;
+    if (!res.stopWorkflow) return null;
+
+    const code = toDiagnosticCode(res.stopCode, "condition_not_met");
+    return {
+      outcome: { status: "succeeded", result: code },
+      notice: notifications.onSuccess && {
+        kind: "success",
+        automationId: ctx.config.id,
+        automationName: ctx.config.name,
+        runId: ctx.run.id,
+        stepId: step.id,
+        status: "succeeded",
+        code,
+        message: `Workflow "${ctx.config.name}" ended early at "${step.id}" (${code}).`,
+      },
+    };
+  }
+
+  /** Ends the run when only the owner can take a failed attempt further. Null leaves it to the retry and error policy. */
+  private stopFailedAttempt(
+    run: WorkflowRun,
+    { step, action }: BoundStep,
+    err: unknown,
+    norm: NormalizedStepError,
+    durationMs: number,
+  ): RunEnd | null {
+    const { ctx, notifications } = run;
+    if (norm.kind === "login_required") {
+      this.recovery.markStepWaiting(
+        ctx.run.id,
+        step.id,
+        "waiting_for_login",
+        { reason: norm.code },
+        durationMs,
+      );
+      return {
+        outcome: { status: "waiting_for_login", result: "login_required" },
+        notice: notifications.onIntervention && {
+          kind: "intervention",
+          automationId: ctx.config.id,
+          automationName: ctx.config.name,
+          runId: ctx.run.id,
+          stepId: step.id,
+          status: "waiting_for_login",
+          code: "login_required",
+          message: `Workflow "${ctx.config.name}" needs site sign-in on step "${step.id}".`,
+        },
+      };
+    }
+
+    if (norm.kind === "uncertain" || (externalEffect(action) && !(err instanceof WorkflowStepError))) {
+      const code = toDiagnosticCode(norm.code, "delivery_uncertain");
+      this.recovery.markStepFailed(ctx.run.id, step.id, {
+        status: "uncertain",
+        errorCode: code,
+        errorMessage: norm.message,
+        durationMs,
+      });
+      return {
+        outcome: { status: "uncertain", result: code },
+        notice: (notifications.onFailure || notifications.onIntervention) && {
+          kind: "intervention",
+          automationId: ctx.config.id,
+          automationName: ctx.config.name,
+          runId: ctx.run.id,
+          stepId: step.id,
+          status: "uncertain",
+          code,
+          message: `Step "${step.id}" ended with uncertain external outcome (${code}).`,
+        },
+      };
+    }
+
+    if (norm.kind === "input_required") {
+      this.recovery.markStepWaiting(
+        ctx.run.id,
+        step.id,
+        "waiting_for_input",
+        { question: norm.question ?? norm.message, options: norm.options ?? null },
+        durationMs,
+      );
+      return {
+        outcome: { status: "review", result: "owner_input_required" },
+        notice: notifications.onIntervention && {
+          kind: "intervention",
+          automationId: ctx.config.id,
+          automationName: ctx.config.name,
+          runId: ctx.run.id,
+          stepId: step.id,
+          status: "review",
+          code: "owner_input_required",
+          message: `Workflow "${ctx.config.name}" asks: ${norm.question ?? norm.message}`,
+        },
+      };
+    }
+    return null;
   }
 
   /**
@@ -1157,12 +1308,9 @@ export class WorkflowEngine {
   }
 
   private async handleAmbiguity(
-    ctx: Execution,
-    def: WorkflowDefinition,
+    { ctx, def, policy, notifications }: WorkflowRun,
     step: WorkflowStep,
-    policy: WorkflowDefinition["policy"],
-    notifications: WorkflowDefinition["notifications"],
-    norm: { code: string; message: string; question?: string; options?: string[] },
+    norm: NormalizedStepError,
     durationMs = 0,
   ): Promise<Outcome> {
     if (policy.onAmbiguity === "ask_owner") {
@@ -1221,13 +1369,9 @@ export class WorkflowEngine {
   }
 
   private async handleTerminalStepError(
-    ctx: Execution,
-    def: WorkflowDefinition,
+    { ctx, def, policy, notifications, templateContext }: WorkflowRun,
     step: WorkflowStep,
-    policy: WorkflowDefinition["policy"],
-    notifications: WorkflowDefinition["notifications"],
     err: { code: string; message: string; durationMs: number },
-    templateContext: WorkflowTemplateContext,
   ): Promise<Outcome | null> {
     const code = toDiagnosticCode(err.code, "step_failed");
     const effective = step.onError && step.onError !== "inherit" ? step.onError : policy.onError;
