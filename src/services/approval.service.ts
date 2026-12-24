@@ -189,48 +189,8 @@ const UNTOUCHED = "json_extract(payload_json, '$.autoDraft') IS NOT NULL AND jso
 
 const NOT_AUTOMATION = "requested_by != 'automation'";
 const AUTOMATION_DEDICATED_REVIEW = "Only Edoardo can confirm an automation action through its dedicated review.";
+const INTERRUPTED_APPROVAL_ERROR = "Interrupted by a restart; check before trying again.";
 export const WORKFLOW_DELIVERY_NAMESPACE = "workflow";
-export const INTERRUPTED_APPROVAL_ERROR = "Interrupted by a restart; check before trying again.";
-
-const MAX_INTERRUPTED_PREVIEW = 120;
-const MAX_INTERRUPTED_NOTICE_ITEMS = 10;
-
-export interface ApprovalStartupRecoveryHooks {
-  startDecisionServers: () => Promise<unknown>;
-  startNotifier: () => Promise<boolean | void>;
-  notifyOwner: (message: string) => Promise<void>;
-  onRecovery?: (actions: PendingActionRow[]) => void;
-  onNotifierStartError?: (err: unknown) => void;
-  onNotifyError?: (err: unknown) => void;
-}
-
-export function formatInterruptedApprovalsMessage(actions: PendingActionRow[]): string {
-  if (actions.length === 0) return "";
-  const count = actions.length;
-  const heading =
-    count === 1
-      ? "⚠️ **1 approved action was interrupted by a restart**"
-      : `⚠️ **${count} approved actions were interrupted by a restart**`;
-  const lines = actions.slice(0, MAX_INTERRUPTED_NOTICE_ITEMS).map((action) => {
-    const compact = action.previewText.replace(/\s+/g, " ").trim();
-    const preview =
-      compact.length > MAX_INTERRUPTED_PREVIEW
-        ? `${compact.slice(0, MAX_INTERRUPTED_PREVIEW - 1)}…`
-        : compact;
-    const safePreview = preview.replace(/[\\`*_~|[\]<>]/g, "\\$&");
-    return safePreview
-      ? `- \`${action.actionType}\` (\`${action.id}\`): ${safePreview}`
-      : `- \`${action.actionType}\` (\`${action.id}\`)`;
-  });
-  if (count > MAX_INTERRUPTED_NOTICE_ITEMS) {
-    lines.push(`- …and ${count - MAX_INTERRUPTED_NOTICE_ITEMS} more.`);
-  }
-  return [
-    heading,
-    "Marked as failed and not re-run automatically. Check whether each action already completed before trying again:",
-    ...lines,
-  ].join("\n");
-}
 
 export function isUntouchedDraft(row: Pick<PendingActionRow, "payloadJson">): boolean {
   const { autoDraft, text } = safeJsonParse<{ autoDraft?: unknown; text?: unknown }>(row.payloadJson, {});
@@ -826,57 +786,22 @@ export class ApprovalService {
    * Settles non-automation approvals left in `approved` by a crashed process before accepting decisions.
    * Never replays handlers: external actions may already have been sent, so the owner must check first.
    */
-  recoverInterruptedActions(): PendingActionRow[] {
-    const recovered = this.database.sqlite.transaction(() => {
-      const ts = nowIso();
-      const resultJson = JSON.stringify({
-        error: INTERRUPTED_APPROVAL_ERROR,
-        interrupted: true,
-      });
-      const candidates = this.database.sqlite.prepare(`
-        SELECT id FROM pending_actions
-        WHERE status = 'approved' AND ${NOT_AUTOMATION}
-        ORDER BY created_at ASC, id ASC
-      `).pluck().all() as string[];
-      const ids = candidates.filter((id) => !this.sending.has(id));
-      if (ids.length === 0) return [];
-      const stmt = this.database.sqlite.prepare(`
+  recoverInterruptedActions(): Array<{ id: string; actionType: PendingActionType }> {
+    const recovered = this.database.sqlite.transaction(() =>
+      this.database.sqlite.prepare(`
         UPDATE pending_actions
         SET status = 'failed', resolved_at = COALESCE(resolved_at, ?), result_json = ?
-        WHERE id = ? AND status = 'approved' AND ${NOT_AUTOMATION}
-      `);
-      return ids
-        .filter((id) => stmt.run(ts, resultJson, id).changes === 1)
-        .map((id) => this.getAction(id)!);
-    }).immediate();
-    for (const row of recovered) this.takeProposal(row.id);
+        WHERE status = 'approved' AND ${NOT_AUTOMATION}
+          AND id NOT IN (SELECT value FROM json_each(?))
+        RETURNING id, action_type AS actionType
+      `).all(
+        nowIso(),
+        JSON.stringify({ error: INTERRUPTED_APPROVAL_ERROR, interrupted: true }),
+        JSON.stringify([...this.sending])
+      ) as Array<{ id: string; actionType: PendingActionType }>
+    ).immediate();
+    for (const { id } of recovered) this.takeProposal(id);
     if (recovered.length > 0) this.emitChange();
-    return recovered;
-  }
-
-  /**
-   * Daemon startup sequence: settle leftover approved non-automation rows before opening any
-   * decision interface, then notify the owner once after the Telegram bot is running.
-   */
-  async recoverOnDaemonStart(hooks: ApprovalStartupRecoveryHooks): Promise<PendingActionRow[]> {
-    const recovered = this.recoverInterruptedActions();
-    if (recovered.length > 0) hooks.onRecovery?.(recovered);
-    await hooks.startDecisionServers();
-    let notifierStarted = true;
-    try {
-      const started = await hooks.startNotifier();
-      if (started === false) notifierStarted = false;
-    } catch (err) {
-      notifierStarted = false;
-      hooks.onNotifierStartError?.(err);
-    }
-    if (notifierStarted && recovered.length > 0) {
-      try {
-        await hooks.notifyOwner(formatInterruptedApprovalsMessage(recovered));
-      } catch (err) {
-        hooks.onNotifyError?.(err);
-      }
-    }
     return recovered;
   }
 
