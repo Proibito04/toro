@@ -7,16 +7,11 @@ import { StringSession } from "telegram/sessions/index.js";
 import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js";
 import qrcode from "qrcode-terminal";
 import { loadConfig } from "./config/env.js";
-import { createDatabase } from "./db/client.js";
+import { createCoreServices, createStyleServices } from "./services/core.js";
 import { shutdownServices } from "./utils/shutdown.js";
-import { createLogger } from "./utils/logger.js";
-import { ConversationService } from "./services/conversation.service.js";
-import { ApprovalService } from "./services/approval.service.js";
-import { EmailService } from "./services/email.service.js";
-import { CodexService, type CodexSandboxMode } from "./services/codex.service.js";
-import { MemoryService } from "./services/memory.service.js";
-import { CodexCliProvider } from "./providers/codex-cli-provider.js";
-import { TriageService } from "./services/triage.service.js";
+import { registerApprovalHandlers } from "./services/approval-handlers.js";
+import type { CodexSandboxMode } from "./services/codex.service.js";
+import type { TriageService } from "./services/triage.service.js";
 import { TriageQueueStore } from "./services/triage-queue.js";
 import { TelegramUserService } from "./services/telegram-user.service.js";
 import { WhatsAppService } from "./services/whatsapp.service.js";
@@ -36,10 +31,6 @@ import { collectionSlug } from "./services/calendar.service.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
 import { NoteService } from "./services/note.service.js";
 import { NoteSyncService } from "./services/note-sync.service.js";
-import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
-import { StyleStoreService } from "./services/style/style-store.service.js";
-import { StyleAnalyzerService } from "./services/style/style-analyzer.service.js";
-import { MessageHumanizerService } from "./services/style/message-humanizer.service.js";
 import {
   ensureStyleImportFolders,
   exportStyleJsonl,
@@ -91,36 +82,28 @@ async function main() {
   const [group, cmd, ...rest] = args;
 
   const config = loadConfig();
-  const logger = createLogger("warn");
-  const database = createDatabase(config.resolvedDbPath);
+  const core = createCoreServices(config);
+  const { database, logger, conversationService, memoryService, emailService, codexService } = core;
+  const triageQueue = new TriageQueueStore(database, config.TRIAGE_WINDOW_MS);
+  registerApprovalHandlers(core);
 
-  const conversationService = new ConversationService(database);
-  const memoryService = new MemoryService(database);
-  const approvalService = new ApprovalService(database);
-  const emailService = new EmailService(database, approvalService, logger);
-  const codexService = new CodexService(database, conversationService, config, logger);
-  const aiProvider = new CodexCliProvider(config, logger);
-  const triageService = new TriageService(
-    config,
-    aiProvider,
-    conversationService,
-    memoryService,
-    codexService,
-    approvalService,
-    logger,
-    new TriageQueueStore(database, config.TRIAGE_WINDOW_MS)
-  );
+  // Persist live messages received during CLI commands. The daemon adopts and evaluates them.
+  const monitoredMessages: Pick<TriageService, "enqueueMessage"> = {
+    enqueueMessage({ link, message }) {
+      triageQueue.enqueue(link.id, message.id);
+    },
+  };
   const telegramUserService = new TelegramUserService(
     config,
     database,
     conversationService,
-    triageService,
+    monitoredMessages,
     logger
   );
   const whatsappService = new WhatsAppService(
     config,
     conversationService,
-    triageService,
+    monitoredMessages,
     logger
   );
 
@@ -604,18 +587,7 @@ async function main() {
     }
 
     if (group === "style") {
-      const styleAiProvider = resolveStyleAiProvider(config, aiProvider, logger);
-      const styleStore = new StyleStoreService(database);
-      const styleAnalyzer = new StyleAnalyzerService(styleStore, styleAiProvider, logger, config.STYLE_MODEL);
-      const messageHumanizer = new MessageHumanizerService(
-        config,
-        styleStore,
-        styleAnalyzer,
-        conversationService,
-        styleAiProvider,
-        logger,
-        emailService
-      );
+      const { styleAiProvider, styleStore, styleAnalyzer, messageHumanizer } = createStyleServices(config, core);
 
       if (cmd === "init") {
         const dirs = ensureStyleImportFolders(config.resolvedStyleImportsDir);
