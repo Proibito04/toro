@@ -38,6 +38,7 @@ import type {
 import {
   buildChatContextView,
   type ChatContextService,
+  type ChatContextView,
   type ContextNotification,
 } from "../services/chat-context.service.js";
 import type { ImportanceRulesStore } from "../services/importance-rules.js";
@@ -2194,7 +2195,7 @@ export class TelegramBotService {
   private async showChatContext(
     chatId: number,
     conversationId: string,
-    options?: { force?: boolean; threadId?: number }
+    options?: { force?: boolean; threadId?: number; fromCommand?: boolean }
   ): Promise<void> {
     const threadId = options?.threadId;
     const conv = this.deps.conversationService.getConversationById(conversationId);
@@ -2211,12 +2212,20 @@ export class TelegramBotService {
       );
       return;
     }
-    const view = this.deps.chatContextService
-      ? await this.deps.chatContextService.refreshChat(conv.id, {
+    let view: ChatContextView | null = null;
+    if (this.deps.chatContextService) {
+      try {
+        view = await this.deps.chatContextService.refreshChat(conv.id, {
           syncLatest: true,
           force: options?.force ?? false,
-        })
-      : buildChatContextView(this.deps.conversationService, conv);
+        });
+      } catch (err) {
+        if (!options?.fromCommand) throw err; // Inline callbacks have their own error reply.
+        this.deps.logger.error({ err, conversationId }, "Failed to refresh chat context for /context");
+        await this.sendMarkdown(chatId, "Chat context refresh failed.", undefined, threadId);
+        return;
+      }
+    }
     const data = view ?? buildChatContextView(this.deps.conversationService, conv);
     const meta: string[] = [`${data.platform} · ${data.chatType}`];
     if (data.updatedAt) meta.push(`updated ${data.updatedAt}`);
@@ -2849,6 +2858,7 @@ export class TelegramBotService {
       if (pick) {
         await this.showChatContext(ctx.chat.id, pick.conversationId, {
           threadId: this.extractThreadId(ctx),
+          fromCommand: true,
         });
         return;
       }

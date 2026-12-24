@@ -13,6 +13,9 @@ import { ApprovalService } from "../src/services/approval.service.js";
 import { EmailPasswordLinks } from "../src/services/email-password-links.js";
 import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
+import { ChatContextService } from "../src/services/chat-context.service.js";
+import { ImportanceRulesStore } from "../src/services/importance-rules.js";
+import { LinkService } from "../src/services/link.service.js";
 import { AttachmentService } from "../src/services/attachment.service.js";
 import { ProjectModeService } from "../src/services/project-mode.service.js";
 import {
@@ -25,7 +28,7 @@ import {
   projectTopicKey,
   type TelegramTopicsApi,
 } from "../src/services/telegram-topics.service.js";
-import { TelegramBotService } from "../src/bot/telegram.bot.js";
+import { TelegramBotService, type TelegramBotDeps } from "../src/bot/telegram.bot.js";
 import { createWorkerProgressReporter, downloadTelegramFile } from "../src/bot/project-mode.helpers.js";
 import { TOPIC_BUTTONS } from "../src/bot/topic-keyboards.js";
 import { ToolRegistry } from "../src/tools/registry.js";
@@ -1264,6 +1267,40 @@ describe("TelegramBotService subtopics integration", () => {
     };
     return { ...s, errors, write };
   }
+
+  it.each(["/context", "ctx_view", "ctx_refresh"])("reports a failed context refresh once via %s", async (entry) => {
+    const s = await botRefusing(/never/);
+    const deps = (s.botService as unknown as { deps: TelegramBotDeps }).deps;
+    const completeStructured = vi.fn().mockRejectedValue(new Error("private provider details"));
+    deps.linkService = new LinkService(s.database, s.conversationService, s.codexService);
+    deps.chatContextService = new ChatContextService(
+      deps.config, s.database, s.conversationService,
+      { name: "test", healthCheck: vi.fn(), completeStructured },
+      s.approvalService, new ImportanceRulesStore(s.database), deps.logger
+    );
+    const { id } = s.conversationService.getOrCreateConversation({
+      source: "telegram_user", externalId: "555", title: "Launch", chatType: "group",
+    });
+    s.conversationService.setConversationContext(id, { context: "Stale summary" });
+    s.conversationService.appendMessage({ conversationId: id, role: "member", content: "News" });
+
+    if (entry === "/context") {
+      await s.write("/context Launch", 17);
+    } else {
+      await s.bot.handleUpdate({ update_id: 1, callback_query: {
+        id: "cb", from: { id: 42, is_bot: false, first_name: "Test" }, chat_instance: "x", data: `${entry}:${id}`,
+        message: { message_id: 5, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Context" },
+      } } as never);
+    }
+
+    expect(completeStructured).toHaveBeenCalledOnce();
+    const replies = s.calls.filter(isSendCall);
+    expect(replies.map(callText)).toEqual([
+      entry === "/context" ? "Chat context refresh failed." : "Action error: Chat context refresh failed.",
+    ]);
+    if (entry === "/context") expect(replies[0].payload.message_thread_id).toBe(17);
+    expect(JSON.stringify(replies)).not.toMatch(/Stale summary|private provider details/);
+  });
 
   it("logs a Codex or mail outcome it cannot deliver, instead of stopping Toro", async () => {
     const s = await botRefusing(/error/i);
