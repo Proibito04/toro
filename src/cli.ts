@@ -9,8 +9,9 @@ import qrcode from "qrcode-terminal";
 import { loadConfig } from "./config/env.js";
 import { createCoreServices, createStyleServices } from "./services/core.js";
 import { shutdownServices } from "./utils/shutdown.js";
+import { registerApprovalHandlers } from "./services/approval-handlers.js";
 import type { CodexSandboxMode } from "./services/codex.service.js";
-import { TriageService } from "./services/triage.service.js";
+import type { TriageService } from "./services/triage.service.js";
 import { TriageQueueStore } from "./services/triage-queue.js";
 import { TelegramUserService } from "./services/telegram-user.service.js";
 import { WhatsAppService } from "./services/whatsapp.service.js";
@@ -82,28 +83,27 @@ async function main() {
 
   const config = loadConfig();
   const core = createCoreServices(config);
-  const { database, logger, conversationService, memoryService, approvalService, emailService, codexService, aiProvider } = core;
-  const triageService = new TriageService(
-    config,
-    aiProvider,
-    conversationService,
-    memoryService,
-    codexService,
-    approvalService,
-    logger,
-    new TriageQueueStore(database, config.TRIAGE_WINDOW_MS)
-  );
+  const { database, logger, conversationService, memoryService, emailService, codexService } = core;
+  const triageQueue = new TriageQueueStore(database, config.TRIAGE_WINDOW_MS);
+  registerApprovalHandlers(core);
+
+  // Persist live messages received during CLI commands. The daemon adopts and evaluates them.
+  const monitoredMessages: Pick<TriageService, "enqueueMessage"> = {
+    enqueueMessage({ link, message }) {
+      triageQueue.enqueue(link.id, message.id);
+    },
+  };
   const telegramUserService = new TelegramUserService(
     config,
     database,
     conversationService,
-    triageService,
+    monitoredMessages,
     logger
   );
   const whatsappService = new WhatsAppService(
     config,
     conversationService,
-    triageService,
+    monitoredMessages,
     logger
   );
 
