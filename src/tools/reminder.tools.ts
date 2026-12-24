@@ -12,8 +12,7 @@ import {
   type ReminderSource,
   type ReminderStatusFilter,
 } from "../services/reminder.service.js";
-import { defineTool, projectIdOf, requireProjectId, type ToolDefinition } from "./define.js";
-import type { ToolExecutionContext } from "./registry.js";
+import { defineTool, projectIdOf, requireProjectId, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
 /**
  * Reminder (TODO) tools for the Telegram brain and MCP clients. They call the same

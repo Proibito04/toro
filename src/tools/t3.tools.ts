@@ -2,8 +2,7 @@ import type { ApprovalService } from "../services/approval.service.js";
 import { answers, identifier, launch, message, proposeThread, requestId, startInput } from "./t3.inputs.js";
 import { z } from "zod";
 import { T3_THREAD_STATUSES, type T3Service } from "../services/t3/t3.service.js";
-import { defineTool, type ToolDefinition } from "./define.js";
-import type { ToolExecutionContext } from "./registry.js";
+import { defineTool, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
 /** T3 Code runs the coding agents. These read it live; Toro keeps no copy of threads or messages. */
 export function buildT3Tools(t3: T3Service, approvals?: ApprovalService): ToolDefinition[] {

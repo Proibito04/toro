@@ -2,8 +2,7 @@ import { z } from "zod";
 import type { CodexService } from "../services/codex.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
 import { noteDisplayTitle, type Note, type NoteService, type NoteSource, type NoteStatusFilter } from "../services/note.service.js";
-import { defineTool, projectIdOf, requireProjectId, type ToolDefinition } from "./define.js";
-import type { ToolExecutionContext } from "./registry.js";
+import { defineTool, projectIdOf, requireProjectId, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
 /**
  * Note tools for the Telegram brain and MCP clients. They call the same NoteService as the
