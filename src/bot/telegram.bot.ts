@@ -5112,6 +5112,7 @@ export class TelegramBotService {
       pushStatus();
     }, 8000);
 
+    let brainCompleted = false;
     try {
       const senderName =
         [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(" ").trim() ||
@@ -5166,6 +5167,7 @@ export class TelegramBotService {
           pushStatus();
         },
       });
+      brainCompleted = true;
 
       clearInterval(heartbeatInterval);
       await clearStatus();
@@ -5217,7 +5219,7 @@ export class TelegramBotService {
         await ctx.reply("⏹ Request cancelled.").catch(() => undefined);
       } else {
         if (!job.isFinished()) job.fail(msg);
-        this.pendingAttachments.restore(scopeKey, attachments);
+        if (!brainCompleted) this.pendingAttachments.restore(scopeKey, attachments);
         this.deps.logger.error({ err }, "Failed handling Telegram text message");
         await ctx.reply(`Error: ${msg}`).catch(() => undefined);
       }

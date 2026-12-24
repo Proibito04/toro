@@ -1319,6 +1319,37 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.calls.filter(isSendCall).map(callText).join("\n")).toContain("all green");
   });
 
+  it.each(["brain", "send"])("restores attachments only after a brain failure (%s fails)", async (failure) => {
+    const s = await botRefusing(failure === "send" ? /^Handled: process/ : /never/);
+    if (failure === "brain") s.brainService.handleMessage.mockRejectedValueOnce(new Error("brain offline"));
+    s.bot.api.config.use(async (prev, method, payload, signal) =>
+      method === "getFile" ? { ok: true, result: { file_path: "documents/test.txt" } } as never
+        : prev(method, payload, signal));
+    const upload = (id: number, caption?: string) => s.bot.handleUpdate({
+      update_id: id, message: {
+        message_id: id, date: 1, caption, from: { id: 42, is_bot: false, first_name: "Test" },
+        chat: { id: 42, type: "private", first_name: "Test" },
+        document: { file_id: String(id), file_unique_id: String(id), file_name: `${id}.txt` },
+      },
+    });
+    vi.stubGlobal("fetch", async () => new Response("test file"));
+    try {
+      await upload(10);
+      await upload(11, "process");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    await vi.waitFor(() => expect(s.errors).toContain("Failed handling Telegram text message"));
+    await s.write("next");
+    const calls = s.brainService.handleMessage.mock.calls;
+    expect(calls).toHaveLength(2);
+    const attachments = calls[0][0].attachments;
+    expect(attachments?.map(a => a.fileName)).toEqual([
+      expect.stringMatching(/^\d{8}-\d{6}-10\.txt$/), expect.stringMatching(/^\d{8}-\d{6}-11\.txt$/),
+    ]);
+    expect(calls[1][0].attachments).toEqual(failure === "brain" ? attachments : []);
+  });
+
   it("goes on with the next message after one that could not even start", async () => {
     const s = await botRefusing(/never/);
     const inner = s.botService as unknown as { brainTurnTarget: () => unknown };
