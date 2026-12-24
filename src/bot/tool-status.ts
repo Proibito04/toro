@@ -8,6 +8,7 @@
  */
 
 import { clip } from "../utils/text.js";
+import { escapeHtml } from "./rich.js";
 
 /** [in progress, done] */
 const VERBS: Record<string, [string, string]> = {
@@ -99,10 +100,6 @@ const ICONS: Array<[string, string]> = [
 
 const DEFAULT_ICON = "⚙️";
 const EXTERNAL_ICON = "🧩";
-
-function escapeHtml(input: string): string {
-  return input.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
 
 function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);

@@ -34,6 +34,7 @@ import {
   type BoardProposal,
   type CardKind,
 } from "./reminder-board.view.js";
+import { escapeHtml as escapeText } from "./rich.js";
 
 /**
  * The ⏰ Reminders experience in Telegram, without AI in the loop:
@@ -808,8 +809,4 @@ export function splitTodoLines(text: string): string[] {
     .map((l) => l.replace(/^\s*(?:[-*•·]|\d+[.)]|\[[ xX]?\])\s+/, "").trim())
     .filter((l) => l.length > 0)
     .slice(0, 30);
-}
-
-function escapeText(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }

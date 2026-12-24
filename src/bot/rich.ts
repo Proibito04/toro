@@ -21,12 +21,14 @@ export function revealHidden(text: string): string {
     char === "\n" ? char : `⟦U+${char.codePointAt(0)!.toString(16).padStart(4, "0").toUpperCase()}⟧`);
 }
 
+/** Ordinary Telegram HTML text leaves quotes as written. */
+export function escapeHtml(input: string): string {
+  return input.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Rich HTML templates and double-quoted attributes also escape the double quote. */
 export function escapeRichHtml(input: string): string {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return escapeHtml(input).replace(/"/g, "&quot;");
 }
 
 /** HTML tags an LLM reply may use inside Rich Markdown. Anything else is shown as literal text. */

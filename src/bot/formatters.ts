@@ -1,15 +1,6 @@
+import { escapeHtml, escapeRichHtml as escapeHtmlAttr } from "./rich.js";
+
 const TELEGRAM_MAX_LEN = 3600;
-
-function escapeHtml(input: string): string {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-function escapeHtmlAttr(input: string): string {
-  return escapeHtml(input).replace(/"/g, "&quot;");
-}
 
 /**
  * Converts standard LLM Markdown into Telegram-compatible HTML (`parse_mode: "HTML"`).
