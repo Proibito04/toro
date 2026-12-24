@@ -14,7 +14,6 @@ import { LearningStop, registerProvider, type DocumentIdentity, type Provider } 
 import { NavigationStop } from "../src/automations/navigation/budget.js";
 import { BrowserPilot } from "../src/automations/navigation/pilot.js";
 import type { createAutomationRuntime } from "../src/automations/runtime.js";
-import { claimArtifact, markArtifactArchived } from "../src/automations/shared/dedup.js";
 import { sha256, writeAtomicPrivateFile } from "../src/automations/shared/files.js";
 import type { SiteCheckResult, SiteDescriptor, SiteSessionConfig } from "../src/automations/shared/sites.js";
 import { SupervisionStop } from "../src/automations/supervision/index.js";
@@ -446,6 +445,7 @@ export function prepareTestSiteHandler(options: {
   registerProvider(siteProvider(siteId));
 
   let boundRuntime: RuntimeInstance | undefined;
+  let workflow: Handler["execute"];
   let capturedPilot: BrowserPilot | undefined;
 
   const originalCallbacks = BrowserPilot.prototype.callbacks;
@@ -501,46 +501,37 @@ export function prepareTestSiteHandler(options: {
       if (doc.account !== params.account) return { status: "review", result: "account_mismatch" };
 
       ctx.checkpoint("archive");
-      const businessKey = `${params.siteId}:${params.account}:${doc.number}:${doc.period}`;
-      const claim = claimArtifact(options.database.sqlite, {
-        namespace: "site_doc",
-        businessKey,
-        contentHash: sha256(bytes),
-        runId: ctx.run.id,
-        metadata: { number: doc.number, period: doc.period },
-      });
-      if (claim.kind === "conflict") return { status: "review", result: "document_conflict" };
-      if (claim.kind === "duplicate" && claim.row.runId !== ctx.run.id) {
-        return { status: "succeeded", result: "duplicate_document" };
-      }
-      if (claim.kind === "claimed" || !claim.row.archivedAt) {
-        writeAtomicPrivateFile(options.archiveRoot, join(options.archiveRoot, `${claim.id}.pdf`), bytes);
-        markArtifactArchived(options.database.sqlite, claim.id);
-      }
+      const target = join(options.archiveRoot, `${sha256(bytes)}.pdf`);
+      if (!existsSync(target)) writeAtomicPrivateFile(options.archiveRoot, target, bytes);
 
       ctx.checkpoint("propose");
-      return runtime.approvals.propose(ctx, {
-        namespace: "site_doc",
-        businessKey,
-        actionType: "send_whatsapp_message",
-        payload: {
-          to: params.recipient ?? "390000000001@s.whatsapp.net",
-          text: `Document ${doc.number} (${doc.period}) archived.`,
-        },
-        previewText: `Document ${doc.number} (${doc.period})`,
-      });
+      const checklist = [{
+        id: "notify", action: "whatsapp.send", recipient: params.recipient ?? "390000000001@s.whatsapp.net",
+        text: `Document ${doc.number} (${doc.period}) archived.`,
+        dedupKey: `${params.siteId}:${params.account}:${doc.number}:${doc.period}`,
+      }];
+      const outcome = await workflow({ ...ctx, config: { ...ctx.config, handler: "workflow", parameters: { checklist } } });
+      if (outcome.status === "succeeded" && options.database.sqlite.prepare(`
+        SELECT 1 FROM automation_run_steps WHERE run_id = ? AND step_id = 'notify'
+          AND json_extract(preview_json, '$.deduplicated') = 1
+      `).get(ctx.run.id)) {
+        return { status: "succeeded", result: "duplicate_document" };
+      }
+      return outcome;
     },
   };
 
   const originalInstalledRegistry = handlersModule.installedRegistry;
   const registrySpy = vi
     .spyOn(handlersModule, "installedRegistry")
-    .mockImplementationOnce((services) =>
-      originalInstalledRegistry({
+    .mockImplementationOnce((services) => {
+      if (!services?.workflow) throw new Error("Missing runtime workflow handler");
+      workflow = services.workflow;
+      return originalInstalledRegistry({
         ...services,
-        handlers: [...(services?.handlers ?? []), handler],
-      }),
-    );
+        handlers: [...(services.handlers ?? []), handler],
+      });
+    });
 
   return {
     handler,

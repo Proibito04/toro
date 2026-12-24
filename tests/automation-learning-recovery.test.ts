@@ -2,20 +2,26 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { expect, test, vi } from "vitest";
 import { Learning, migrateLearning, type RecoveryRequest } from "../src/automations/learning/index.js";
-import { claimArtifact, getArtifactsForRun, markArtifactArchived } from "../src/automations/shared/dedup.js";
 import { sha256, writeAtomicPrivateFile } from "../src/automations/shared/files.js";
+import { AutomationStore } from "../src/automations/store.js";
 import { describeLive, open, signIn } from "./automation-browser-live.js";
 import {
   context, database, dir, documents, learned, noRecovery, NOVEMBER,
   numberOf, openDatabase, portal, recent, setup, workflow,
 } from "./automation-learning-harness.js";
-import { exampleCatalog, parseSiteDocument, SITE_ID } from "./automation-site-fixture.js";
+import { exampleCatalog } from "./automation-site-fixture.js";
 
 describeLive("interrupted document downloads", () => {
   test("a finished download survives the death of the process and is pressed once", async () => {
     const { learning, session } = await setup();
     await learned(learning, session);
-    const { ctx, guard } = context("run_1");
+    const store = new AutomationStore(database);
+    const { id } = store.create({
+      name: "Download", handler: "site_doc", version: 1, mode: "live", trigger: { kind: "manual" }, parameters: {},
+    }, null);
+    store.setState(id, 1, "resume");
+    const { id: runId } = store.admit(id, 1, "download");
+    const { ctx, guard } = context(runId);
     // The worker loses its lease between the download and the checkpoint
     const checkpoint = vi.spyOn(ctx, "checkpoint").mockImplementation((step) => {
       if (step.endsWith("download_requested_item")) throw new Error("killed");
@@ -30,26 +36,21 @@ describeLive("interrupted document downloads", () => {
     migrateLearning(database.sqlite);
 
     const restarted = new Learning(database, path.join(dir, "learning"));
-    const recoveredCtx = context("run_1").ctx;
+    const recoveredCtx = context(runId).ctx;
     // Recover from staged file without touching the closed browser or the remote portal
     const recovered = await restarted.download(recoveredCtx, session, noRecovery);
     expect(numberOf(recovered)).toBe("DOC-2026-0043");
     expect(documents()).toBe(1);
-    const identity = parseSiteDocument(recovered, SITE_ID);
-    const claim = claimArtifact(database.sqlite, {
-      namespace: "site_doc",
-      businessKey: `${SITE_ID}:${identity.account}:${identity.number}:${identity.period}`,
-      contentHash: sha256(recovered),
-      runId: "run_1",
-    });
-    expect(claim.kind).toBe("claimed");
-    if (claim.kind === "claimed") {
-      writeAtomicPrivateFile(path.join(dir, "archive"), path.join(dir, "archive", `${claim.id}.pdf`), recovered);
-      markArtifactArchived(database.sqlite, claim.id);
-    }
-    expect(getArtifactsForRun(database.sqlite, "run_1")).toHaveLength(1);
+    const archive = path.join(dir, "archive");
+    const target = path.join(archive, "recovered.pdf");
+    expect(writeAtomicPrivateFile(archive, target, recovered)).toBe(sha256(recovered));
+    expect(readFileSync(target)).toEqual(recovered);
     expect(guard).toHaveBeenCalled();
-    // The archive has it now; sweeping cleans up run_1's staged copy while keeping unarchived copies
+    // Only the finished run's copy can be swept. The learning run's file still has to stay.
+    const resumed = new AutomationStore(database);
+    resumed.finish(resumed.claim(resumed.due(1)[0], 60_000)!, { status: "succeeded", result: "archived" });
+    restarted.sweep();
+    expect(database.sqlite.prepare("SELECT state FROM automation_learning_downloads WHERE run_id=?").pluck().get(runId)).toBe("archived");
     await restarted.download(context("run_2").ctx, { download: async () => NOVEMBER.pdf } as never, noRecovery);
     await expect(restarted.download(context("run_3").ctx, session, noRecovery)).rejects.toThrow(/^browser_closed$/);
     expect(readdirSync(staged).filter((name) => readFileSync(path.join(staged, name)).equals(exampleCatalog().documents[1].pdf))).toHaveLength(1);
