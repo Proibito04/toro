@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { T3Service, T3StartInput } from "../services/t3/t3.service.js";
-import type { ToolExecutionContext } from "./registry.js";
+import type { ToolExecutionContext } from "./define.js";
 
 export const identifier = z.string().trim().min(1);
 export const message = identifier.max(120_000);

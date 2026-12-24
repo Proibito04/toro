@@ -1,5 +1,32 @@
 import { z, type ZodObject, type ZodRawShape } from "zod";
-import type { ToolExecutionContext } from "./registry.js";
+import type { PendingActionRow } from "../db/schema.js";
+import type { CodexExecutionResult } from "../services/codex.service.js";
+
+export interface SpawnedCodexTask {
+  label: string;
+  promise: Promise<CodexExecutionResult>;
+}
+
+export interface ToolExecutionContext {
+  source: "brain" | "mcp" | "api";
+  conversationId?: string;
+  createdPendingActions: PendingActionRow[];
+  /** Only proposals already pending at the start of this conversational turn. */
+  approvalVersions?: ReadonlyMap<string, string>;
+  spawnedCodexTasks: SpawnedCodexTask[];
+  /** Chat<->project link requests created or answered in this turn (the bot renders choice buttons) */
+  linkRequestIds?: string[];
+  /** Set in Telegram project mode: Codex and second-brain tools are pinned to this project. */
+  projectScope?: ProjectScope;
+  /** Live progress of background Codex workers started in this turn (label, e.g. "cmd: npm test"). */
+  onCodexProgress?: (label: string, update: string) => void;
+}
+
+export interface ProjectScope {
+  id: string;
+  slug: string;
+  rootPath: string;
+}
 
 type Projects = { getProjectBySlug(slug: string): { id: string } | null };
 
