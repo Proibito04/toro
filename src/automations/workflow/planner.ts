@@ -146,6 +146,349 @@ function extractLeadingCondition(
   return { body: rest };
 }
 
+/** What the deterministic matchers read from one checklist line. */
+interface ChecklistLine {
+  /** The instruction without its leading condition. */
+  body: string;
+  lastOutput: string | null;
+  parameters: Record<string, unknown>;
+  usedIds: Set<string>;
+}
+
+function planMessagingStep({ body, lastOutput, parameters, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\btelegram\b/i.test(body)) {
+    if (/\b(file|pdf|document|attachment)\b/i.test(body)) {
+      return {
+        id: uniqueStepId("send_telegram_file", usedIds),
+        action: "telegram.send_file",
+        title: body.slice(0, 140),
+        recipient: "owner",
+        fileRef: lastOutput ? `{{${lastOutput}.fileRef}}` : "document.pdf",
+      };
+    }
+    return {
+      id: uniqueStepId("notify_telegram", usedIds),
+      action: "message.send",
+      title: body.slice(0, 140),
+      channel: "telegram",
+      recipient: "owner",
+      text: lastOutput ? `{{${lastOutput}}}` : body,
+    };
+  }
+
+  if (/\bwhatsapp\b/i.test(body)) {
+    if (/\b(resolve|find|lookup)\b.*\bcontact\b/i.test(body)) {
+      const who = /(?:for|contact)\s+["']?([^"'.]+)["']?/i.exec(body)?.[1]?.trim() || "contact";
+      return {
+        id: uniqueStepId("resolve_whatsapp_contact", usedIds),
+        action: "whatsapp.resolve_contact",
+        title: body.slice(0, 140),
+        query: who,
+        output: "contact",
+      };
+    }
+    const toMatch = /\bto\s+([A-Z][\w\s-]{1,40})/.exec(body);
+    return {
+      id: uniqueStepId("send_whatsapp", usedIds),
+      action: "whatsapp.send",
+      title: body.slice(0, 140),
+      recipient: toMatch?.[1]?.trim() || (parameters.recipient ? "{{parameters.recipient}}" : "contact"),
+      text: lastOutput ? `{{${lastOutput}}}` : body,
+      requireApproval: true,
+    };
+  }
+
+  if (/\b(notify\s+me|send\s+me)\b/i.test(body)) {
+    return {
+      id: uniqueStepId("notify_owner", usedIds),
+      action: "message.send",
+      title: body.slice(0, 140),
+      channel: "telegram",
+      recipient: "owner",
+      text: lastOutput ? `{{${lastOutput}}}` : body,
+    };
+  }
+  return null;
+}
+
+function planEmailStep({ body, lastOutput, parameters, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\b(email|emails|inbox|mailbox|mail)\b/i.test(body)) {
+    if (/\b(attachment|attachments|pdf)\b/i.test(body) && /\b(extract|download|get|read|find|save)\b/i.test(body)) {
+      return {
+        id: uniqueStepId("email_attachments", usedIds),
+        action: "email.attachments",
+        title: body.slice(0, 140),
+        ...(lastOutput ? { email: `{{${lastOutput}}}` } : {}),
+        ...(parameters.mailbox ? { account: "{{parameters.mailbox}}" } : {}),
+        output: "attachments",
+      };
+    }
+    if (/\b(unanswered|replied|filter|identify|need(?:s)?\s+(?:a\s+)?reply|important|urgent)\b/i.test(body) && lastOutput) {
+      return {
+        id: uniqueStepId("filter_emails", usedIds),
+        action: "ai.filter",
+        title: body.slice(0, 140),
+        input: `{{${lastOutput}}}`,
+        instruction: body,
+        output: /\bunanswered\b/i.test(body) ? "unanswered" : "filtered_emails",
+      };
+    }
+    if (/\bsearch\b/i.test(body)) {
+      const qMatch = /(?:about|for|matching|containing)\s+["']?([^"'.]+)["']?/i.exec(body);
+      return {
+        id: uniqueStepId("search_emails", usedIds),
+        action: "email.search",
+        title: body.slice(0, 140),
+        query: qMatch?.[1]?.trim() || body,
+        ...(parameters.mailbox ? { account: "{{parameters.mailbox}}" } : {}),
+        output: "emails",
+      };
+    }
+    if (/\b(read|check|fetch|get|list|collect)\b/i.test(body)) {
+      const daysMatch = /\b(\d{1,3})\s+days?\b/i.exec(body);
+      return {
+        id: uniqueStepId("read_emails", usedIds),
+        action: "email.read",
+        title: body.slice(0, 140),
+        ...(parameters.mailbox ? { account: "{{parameters.mailbox}}" } : {}),
+        ...(daysMatch ? { days: Number(daysMatch[1]) } : {}),
+        instruction: body,
+        output: "emails",
+      };
+    }
+  }
+  return null;
+}
+
+function planAiStep({ body, lastOutput, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\b(summariz|summary|report|draft|compose|write\s+(?:a\s+)?(?:concise|short|weekly|daily|brief)?)\b/i.test(body)) {
+    return {
+      id: uniqueStepId("compose_report", usedIds),
+      action: "ai.compose",
+      title: body.slice(0, 140),
+      ...(lastOutput ? { input: `{{${lastOutput}}}` } : {}),
+      instruction: body,
+      output: "report",
+    };
+  }
+  if (/\b(identify|filter)\b/i.test(body) && lastOutput) {
+    return {
+      id: uniqueStepId("filter_items", usedIds),
+      action: "ai.filter",
+      title: body.slice(0, 140),
+      input: `{{${lastOutput}}}`,
+      instruction: body,
+      output: "filtered",
+    };
+  }
+  if (/\bextract\b/i.test(body) && !/\bpage\b/i.test(body)) {
+    return {
+      id: uniqueStepId("extract_data", usedIds),
+      action: "ai.extract",
+      title: body.slice(0, 140),
+      input: lastOutput ? `{{${lastOutput}}}` : body,
+      instruction: body,
+      output: "extracted",
+    };
+  }
+  if (/\b(analyz|analyse|inspect|review)\b/i.test(body)) {
+    return {
+      id: uniqueStepId("analyze_data", usedIds),
+      action: "ai.analyze",
+      title: body.slice(0, 140),
+      ...(lastOutput ? { input: `{{${lastOutput}}}` } : {}),
+      instruction: body,
+      output: "analysis",
+    };
+  }
+  if (/\b(select|pick|choose)\b/i.test(body) && lastOutput) {
+    return {
+      id: uniqueStepId("select_item", usedIds),
+      action: "ai.select",
+      title: body.slice(0, 140),
+      input: `{{${lastOutput}}}`,
+      instruction: body,
+      output: "selected",
+    };
+  }
+  return null;
+}
+
+function planFileStep({ body, lastOutput, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\b(save|archive|store)\b.*\b(file|pdf|document|report|attachment)\b/i.test(body)) {
+    const folderMatch = /\b(?:to|in|into)\s+(?:folder\s+)?["']?([a-zA-Z0-9._/-]+)["']?/i.exec(body);
+    return {
+      id: uniqueStepId("save_file", usedIds),
+      action: "files.save",
+      title: body.slice(0, 140),
+      folder: folderMatch?.[1]?.replace(/^\/+/, "") || "archive",
+      filename: "output.txt",
+      ...(lastOutput ? { content: `{{${lastOutput}}}` } : {}),
+      output: "saved_file",
+    };
+  }
+  if (/\brename\b.*\bfile\b/i.test(body)) {
+    return {
+      id: uniqueStepId("rename_file", usedIds),
+      action: "files.rename",
+      title: body.slice(0, 140),
+      fileRef: lastOutput ? `{{${lastOutput}.fileRef}}` : "file.txt",
+      newName: "renamed.txt",
+      output: "renamed_file",
+    };
+  }
+  if (/\borganize\b.*\bfiles?\b/i.test(body)) {
+    return {
+      id: uniqueStepId("organize_files", usedIds),
+      action: "files.organize",
+      title: body.slice(0, 140),
+      targetFolder: "organized",
+      output: "organized_files",
+    };
+  }
+  return null;
+}
+
+function planReminderStep({ body, lastOutput, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\breminder|todo|task\b/i.test(body)) {
+    if (/\b(complete|done|finish|mark)\b/i.test(body)) {
+      return {
+        id: uniqueStepId("complete_reminder", usedIds),
+        action: "reminders.complete",
+        title: body.slice(0, 140),
+        query: body,
+        output: "completed_reminder",
+      };
+    }
+    if (/\b(search|list|find|check)\b/i.test(body)) {
+      return {
+        id: uniqueStepId("search_reminders", usedIds),
+        action: "reminders.search",
+        title: body.slice(0, 140),
+        output: "reminders",
+      };
+    }
+    return {
+      id: uniqueStepId("create_reminder", usedIds),
+      action: "reminders.create",
+      title: body.slice(0, 140),
+      ...(lastOutput ? { notes: `{{${lastOutput}}}` } : {}),
+      output: "reminder",
+    };
+  }
+  return null;
+}
+
+function planCalendarStep({ body, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\bcalendar|event|schedule|meeting\b/i.test(body)) {
+    if (/\b(create|add|book)\b/i.test(body)) {
+      return {
+        id: uniqueStepId("create_event", usedIds),
+        action: "calendar.create",
+        title: body.slice(0, 140),
+        start: new Date(Date.now() + 24 * 3600_000).toISOString(),
+        output: "event",
+      };
+    }
+    if (/\bsearch\b/i.test(body)) {
+      return {
+        id: uniqueStepId("search_calendar", usedIds),
+        action: "calendar.search",
+        title: body.slice(0, 140),
+        query: body,
+        output: "events",
+      };
+    }
+    return {
+      id: uniqueStepId("read_calendar", usedIds),
+      action: "calendar.read",
+      title: body.slice(0, 140),
+      days: 7,
+      output: "events",
+    };
+  }
+  return null;
+}
+
+function planBrowserStep({ body, parameters, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\b(portal|site|website|browser)\b/i.test(body) && /\bopen|login|sign\s*in\b/i.test(body)) {
+    return {
+      id: uniqueStepId("open_site", usedIds),
+      action: "browser.open",
+      title: body.slice(0, 140),
+      siteId: parameters.siteId ? "{{parameters.siteId}}" : "site_id",
+      account: parameters.account ? "{{parameters.account}}" : "account",
+      output: "session",
+    };
+  }
+  if (/\bnavigate\b/i.test(body)) {
+    const routeMatch = /\bto\s+["']?([a-zA-Z0-9_-]+)["']?/i.exec(body);
+    return {
+      id: uniqueStepId("navigate_page", usedIds),
+      action: "browser.navigate",
+      title: body.slice(0, 140),
+      route: routeMatch?.[1] || "home",
+    };
+  }
+  if (/\bdownload\b/i.test(body)) {
+    return {
+      id: uniqueStepId("download_doc", usedIds),
+      action: "browser.download",
+      title: body.slice(0, 140),
+      output: "document",
+    };
+  }
+  return null;
+}
+
+function planControlStep({ body, lastOutput, usedIds }: ChecklistLine): WorkflowStep | null {
+  if (/\b(compare|diff|previous\s+run|changed\s+since)\b/i.test(body)) {
+    return {
+      id: uniqueStepId("compare_previous", usedIds),
+      action: "control.compare",
+      title: body.slice(0, 140),
+      input: lastOutput ? `{{${lastOutput}}}` : null,
+      output: "comparison",
+    };
+  }
+  if (/\b(ask\s+(?:me|owner)|confirm\s+with\s+me)\b/i.test(body)) {
+    return {
+      id: uniqueStepId("ask_owner", usedIds),
+      action: "control.ask_owner",
+      title: body.slice(0, 140),
+      question: body,
+      output: "owner_answer",
+    };
+  }
+  const lower = body.toLowerCase();
+  if (/\bwait\s+(\d+)\s*(s|sec|seconds|ms)\b/i.test(lower)) {
+    const wm = /\bwait\s+(\d+)\s*(s|sec|seconds|ms)\b/i.exec(lower)!;
+    const val = Number(wm[1]);
+    return {
+      id: uniqueStepId("wait", usedIds),
+      action: "control.wait",
+      title: body.slice(0, 140),
+      ...(wm[2] === "ms" ? { durationMs: val } : { seconds: val }),
+    };
+  }
+  return null;
+}
+
+/** The first match wins, so this order decides lines that mention more than one category. */
+function planBuiltinStep(line: ChecklistLine): WorkflowStep | null {
+  return (
+    // Checked before generic words like "summary" or "report"
+    planMessagingStep(line) ??
+    planEmailStep(line) ??
+    planAiStep(line) ??
+    planFileStep(line) ??
+    planReminderStep(line) ??
+    planCalendarStep(line) ??
+    planBrowserStep(line) ??
+    planControlStep(line)
+  );
+}
+
 function parseSingleLineDeterministic(
   rawLine: string,
   index: number,
@@ -156,7 +499,6 @@ function parseSingleLineDeterministic(
 ): { step?: WorkflowStep; unsupported?: UnsupportedStepInfo } {
   const trimmed = rawLine.trim();
   const { body, when } = extractLeadingCondition(trimmed, lastOutput);
-  const lower = body.toLowerCase();
 
   // Reject blatantly unsupported/unsafe requests (shell/code execution)
   if (/\b(bash|shell\s+script|run\s+command|execute\s+script|rm\s+-rf|sudo)\b/i.test(body)) {
@@ -171,384 +513,20 @@ function parseSingleLineDeterministic(
 
   // Check dynamically registered custom catalog actions first
   const customDef = matchCustomCatalogAction(body, catalog);
-  if (customDef) {
-    const step = buildCustomStep(customDef, body, index, lastOutput, usedIds);
-    if (when) step.when = when;
-    return { step };
-  }
-
-  const attachWhen = (step: WorkflowStep): WorkflowStep => {
-    if (when) step.when = when;
-    return step;
-  };
-
-  // 1. Messaging (Telegram & WhatsApp) — checked before generic words like "summary" or "report"
-  if (/\btelegram\b/i.test(body)) {
-    if (/\b(file|pdf|document|attachment)\b/i.test(body)) {
-      return {
-        step: attachWhen({
-          id: uniqueStepId("send_telegram_file", usedIds),
-          action: "telegram.send_file",
-          title: body.slice(0, 140),
-          recipient: "owner",
-          fileRef: lastOutput ? `{{${lastOutput}.fileRef}}` : "document.pdf",
-        }),
-      };
-    }
+  const step = customDef
+    ? buildCustomStep(customDef, body, index, lastOutput, usedIds)
+    : planBuiltinStep({ body, lastOutput, parameters, usedIds });
+  if (!step) {
     return {
-      step: attachWhen({
-        id: uniqueStepId("notify_telegram", usedIds),
-        action: "message.send",
-        title: body.slice(0, 140),
-        channel: "telegram",
-        recipient: "owner",
-        text: lastOutput ? `{{${lastOutput}}}` : body,
-      }),
+      unsupported: {
+        index,
+        text: trimmed,
+        reason: "No registered catalog action matches this instruction.",
+      },
     };
   }
-
-  if (/\bwhatsapp\b/i.test(body)) {
-    if (/\b(resolve|find|lookup)\b.*\bcontact\b/i.test(body)) {
-      const who = /(?:for|contact)\s+["']?([^"'.]+)["']?/i.exec(body)?.[1]?.trim() || "contact";
-      return {
-        step: attachWhen({
-          id: uniqueStepId("resolve_whatsapp_contact", usedIds),
-          action: "whatsapp.resolve_contact",
-          title: body.slice(0, 140),
-          query: who,
-          output: "contact",
-        }),
-      };
-    }
-    const toMatch = /\bto\s+([A-Z][\w\s-]{1,40})/.exec(body);
-    return {
-      step: attachWhen({
-        id: uniqueStepId("send_whatsapp", usedIds),
-        action: "whatsapp.send",
-        title: body.slice(0, 140),
-        recipient: toMatch?.[1]?.trim() || (parameters.recipient ? "{{parameters.recipient}}" : "contact"),
-        text: lastOutput ? `{{${lastOutput}}}` : body,
-        requireApproval: true,
-      }),
-    };
-  }
-
-  if (/\b(notify\s+me|send\s+me)\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("notify_owner", usedIds),
-        action: "message.send",
-        title: body.slice(0, 140),
-        channel: "telegram",
-        recipient: "owner",
-        text: lastOutput ? `{{${lastOutput}}}` : body,
-      }),
-    };
-  }
-
-  // 2. Email actions
-  if (/\b(email|emails|inbox|mailbox|mail)\b/i.test(body)) {
-    if (/\b(attachment|attachments|pdf)\b/i.test(body) && /\b(extract|download|get|read|find|save)\b/i.test(body)) {
-      return {
-        step: attachWhen({
-          id: uniqueStepId("email_attachments", usedIds),
-          action: "email.attachments",
-          title: body.slice(0, 140),
-          ...(lastOutput ? { email: `{{${lastOutput}}}` } : {}),
-          ...(parameters.mailbox ? { account: "{{parameters.mailbox}}" } : {}),
-          output: "attachments",
-        }),
-      };
-    }
-    if (/\b(unanswered|replied|filter|identify|need(?:s)?\s+(?:a\s+)?reply|important|urgent)\b/i.test(body) && lastOutput) {
-      return {
-        step: attachWhen({
-          id: uniqueStepId("filter_emails", usedIds),
-          action: "ai.filter",
-          title: body.slice(0, 140),
-          input: `{{${lastOutput}}}`,
-          instruction: body,
-          output: /\bunanswered\b/i.test(body) ? "unanswered" : "filtered_emails",
-        }),
-      };
-    }
-    if (/\bsearch\b/i.test(body)) {
-      const qMatch = /(?:about|for|matching|containing)\s+["']?([^"'.]+)["']?/i.exec(body);
-      return {
-        step: attachWhen({
-          id: uniqueStepId("search_emails", usedIds),
-          action: "email.search",
-          title: body.slice(0, 140),
-          query: qMatch?.[1]?.trim() || body,
-          ...(parameters.mailbox ? { account: "{{parameters.mailbox}}" } : {}),
-          output: "emails",
-        }),
-      };
-    }
-    if (/\b(read|check|fetch|get|list|collect)\b/i.test(body)) {
-      const daysMatch = /\b(\d{1,3})\s+days?\b/i.exec(body);
-      return {
-        step: attachWhen({
-          id: uniqueStepId("read_emails", usedIds),
-          action: "email.read",
-          title: body.slice(0, 140),
-          ...(parameters.mailbox ? { account: "{{parameters.mailbox}}" } : {}),
-          ...(daysMatch ? { days: Number(daysMatch[1]) } : {}),
-          instruction: body,
-          output: "emails",
-        }),
-      };
-    }
-  }
-
-  // 3. AI compose / summarize / analyze / extract / classify / select
-  if (/\b(summariz|summary|report|draft|compose|write\s+(?:a\s+)?(?:concise|short|weekly|daily|brief)?)\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("compose_report", usedIds),
-        action: "ai.compose",
-        title: body.slice(0, 140),
-        ...(lastOutput ? { input: `{{${lastOutput}}}` } : {}),
-        instruction: body,
-        output: "report",
-      }),
-    };
-  }
-  if (/\b(identify|filter)\b/i.test(body) && lastOutput) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("filter_items", usedIds),
-        action: "ai.filter",
-        title: body.slice(0, 140),
-        input: `{{${lastOutput}}}`,
-        instruction: body,
-        output: "filtered",
-      }),
-    };
-  }
-  if (/\bextract\b/i.test(body) && !/\bpage\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("extract_data", usedIds),
-        action: "ai.extract",
-        title: body.slice(0, 140),
-        input: lastOutput ? `{{${lastOutput}}}` : body,
-        instruction: body,
-        output: "extracted",
-      }),
-    };
-  }
-  if (/\b(analyz|analyse|inspect|review)\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("analyze_data", usedIds),
-        action: "ai.analyze",
-        title: body.slice(0, 140),
-        ...(lastOutput ? { input: `{{${lastOutput}}}` } : {}),
-        instruction: body,
-        output: "analysis",
-      }),
-    };
-  }
-  if (/\b(select|pick|choose)\b/i.test(body) && lastOutput) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("select_item", usedIds),
-        action: "ai.select",
-        title: body.slice(0, 140),
-        input: `{{${lastOutput}}}`,
-        instruction: body,
-        output: "selected",
-      }),
-    };
-  }
-
-  // 4. Files
-  if (/\b(save|archive|store)\b.*\b(file|pdf|document|report|attachment)\b/i.test(body)) {
-    const folderMatch = /\b(?:to|in|into)\s+(?:folder\s+)?["']?([a-zA-Z0-9._/-]+)["']?/i.exec(body);
-    return {
-      step: attachWhen({
-        id: uniqueStepId("save_file", usedIds),
-        action: "files.save",
-        title: body.slice(0, 140),
-        folder: folderMatch?.[1]?.replace(/^\/+/, "") || "archive",
-        filename: "output.txt",
-        ...(lastOutput ? { content: `{{${lastOutput}}}` } : {}),
-        output: "saved_file",
-      }),
-    };
-  }
-  if (/\brename\b.*\bfile\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("rename_file", usedIds),
-        action: "files.rename",
-        title: body.slice(0, 140),
-        fileRef: lastOutput ? `{{${lastOutput}.fileRef}}` : "file.txt",
-        newName: "renamed.txt",
-        output: "renamed_file",
-      }),
-    };
-  }
-  if (/\borganize\b.*\bfiles?\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("organize_files", usedIds),
-        action: "files.organize",
-        title: body.slice(0, 140),
-        targetFolder: "organized",
-        output: "organized_files",
-      }),
-    };
-  }
-
-  // 5. Reminders
-  if (/\breminder|todo|task\b/i.test(body)) {
-    if (/\b(complete|done|finish|mark)\b/i.test(body)) {
-      return {
-        step: attachWhen({
-          id: uniqueStepId("complete_reminder", usedIds),
-          action: "reminders.complete",
-          title: body.slice(0, 140),
-          query: body,
-          output: "completed_reminder",
-        }),
-      };
-    }
-    if (/\b(search|list|find|check)\b/i.test(body)) {
-      return {
-        step: attachWhen({
-          id: uniqueStepId("search_reminders", usedIds),
-          action: "reminders.search",
-          title: body.slice(0, 140),
-          output: "reminders",
-        }),
-      };
-    }
-    return {
-      step: attachWhen({
-        id: uniqueStepId("create_reminder", usedIds),
-        action: "reminders.create",
-        title: body.slice(0, 140),
-        ...(lastOutput ? { notes: `{{${lastOutput}}}` } : {}),
-        output: "reminder",
-      }),
-    };
-  }
-
-  // 6. Calendar
-  if (/\bcalendar|event|schedule|meeting\b/i.test(body)) {
-    if (/\b(create|add|book)\b/i.test(body)) {
-      return {
-        step: attachWhen({
-          id: uniqueStepId("create_event", usedIds),
-          action: "calendar.create",
-          title: body.slice(0, 140),
-          start: new Date(Date.now() + 24 * 3600_000).toISOString(),
-          output: "event",
-        }),
-      };
-    }
-    if (/\bsearch\b/i.test(body)) {
-      return {
-        step: attachWhen({
-          id: uniqueStepId("search_calendar", usedIds),
-          action: "calendar.search",
-          title: body.slice(0, 140),
-          query: body,
-          output: "events",
-        }),
-      };
-    }
-    return {
-      step: attachWhen({
-        id: uniqueStepId("read_calendar", usedIds),
-        action: "calendar.read",
-        title: body.slice(0, 140),
-        days: 7,
-        output: "events",
-      }),
-    };
-  }
-
-  // 7. Browser
-  if (/\b(portal|site|website|browser)\b/i.test(body) && /\bopen|login|sign\s*in\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("open_site", usedIds),
-        action: "browser.open",
-        title: body.slice(0, 140),
-        siteId: parameters.siteId ? "{{parameters.siteId}}" : "site_id",
-        account: parameters.account ? "{{parameters.account}}" : "account",
-        output: "session",
-      }),
-    };
-  }
-  if (/\bnavigate\b/i.test(body)) {
-    const routeMatch = /\bto\s+["']?([a-zA-Z0-9_-]+)["']?/i.exec(body);
-    return {
-      step: attachWhen({
-        id: uniqueStepId("navigate_page", usedIds),
-        action: "browser.navigate",
-        title: body.slice(0, 140),
-        route: routeMatch?.[1] || "home",
-      }),
-    };
-  }
-  if (/\bdownload\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("download_doc", usedIds),
-        action: "browser.download",
-        title: body.slice(0, 140),
-        output: "document",
-      }),
-    };
-  }
-
-  // 8. Control flow
-  if (/\b(compare|diff|previous\s+run|changed\s+since)\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("compare_previous", usedIds),
-        action: "control.compare",
-        title: body.slice(0, 140),
-        input: lastOutput ? `{{${lastOutput}}}` : null,
-        output: "comparison",
-      }),
-    };
-  }
-  if (/\b(ask\s+(?:me|owner)|confirm\s+with\s+me)\b/i.test(body)) {
-    return {
-      step: attachWhen({
-        id: uniqueStepId("ask_owner", usedIds),
-        action: "control.ask_owner",
-        title: body.slice(0, 140),
-        question: body,
-        output: "owner_answer",
-      }),
-    };
-  }
-  if (/\bwait\s+(\d+)\s*(s|sec|seconds|ms)\b/i.test(lower)) {
-    const wm = /\bwait\s+(\d+)\s*(s|sec|seconds|ms)\b/i.exec(lower)!;
-    const val = Number(wm[1]);
-    return {
-      step: attachWhen({
-        id: uniqueStepId("wait", usedIds),
-        action: "control.wait",
-        title: body.slice(0, 140),
-        ...(wm[2] === "ms" ? { durationMs: val } : { seconds: val }),
-      }),
-    };
-  }
-
-  return {
-    unsupported: {
-      index,
-      text: trimmed,
-      reason: "No registered catalog action matches this instruction.",
-    },
-  };
+  if (when) step.when = when;
+  return { step };
 }
 
 function collectMissingCapabilities(
