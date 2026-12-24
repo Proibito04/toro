@@ -2,22 +2,13 @@ import { Bot } from "grammy";
 import { createAutomationRuntime } from "./automations/runtime.js";
 import { targetsTelegramOwner } from "./automations/workflow/policy.js";
 import { loadConfig } from "./config/env.js";
+import { createCoreServices, createStyleServices } from "./services/core.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
 import { shutdownServices } from "./utils/shutdown.js";
-import { CodexCliProvider } from "./providers/codex-cli-provider.js";
-import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
-import { ConversationService } from "./services/conversation.service.js";
-import { StyleStoreService } from "./services/style/style-store.service.js";
-import { StyleAnalyzerService } from "./services/style/style-analyzer.service.js";
-import { MessageHumanizerService } from "./services/style/message-humanizer.service.js";
 import { ensureStyleImportFolders } from "./services/style/style-importers.js";
-import { SenderContactService } from "./services/sender-contact.service.js";
-import { MemoryService } from "./services/memory.service.js";
-import { ApprovalService } from "./services/approval.service.js";
+import type { ApprovalService } from "./services/approval.service.js";
 import { dismissDraftsWhenHandled } from "./services/answered-drafts.js";
-import { EmailService } from "./services/email.service.js";
-import { CodexService } from "./services/codex.service.js";
 import { TriageService } from "./services/triage.service.js";
 import { TriageQueueStore } from "./services/triage-queue.js";
 import { AttentionService } from "./services/attention.service.js";
@@ -44,7 +35,6 @@ import { JobTrackerService } from "./services/job-tracker.service.js";
 import { FirebaseClient, loadFirebaseSetup } from "./services/firebase.js";
 import { PushDeviceStore, PushService } from "./services/push.service.js";
 import { SchedulerService } from "./services/scheduler.service.js";
-import { createPersonalDataServices } from "./services/personal-data.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
 import { NoteService } from "./services/note.service.js";
@@ -63,17 +53,16 @@ async function main() {
   const database = createDatabase(config.resolvedDbPath);
 
   const jobTracker = new JobTrackerService();
-  const aiProvider = new CodexCliProvider(config, logger);
-  const approvalService = new ApprovalService(database);
-  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
-  const senderContacts = contactService && new SenderContactService(database, contactService, logger);
-  senderContacts?.start();
-  const conversationService = new ConversationService(database, senderContacts);
-  const memoryService = new MemoryService(database, senderContacts);
-  const emailService = new EmailService(database, approvalService, logger, undefined, {
-    retentionDays: config.RETENTION_DAYS,
+  const core = createCoreServices(config, {
+    database,
+    logger,
+    jobTracker,
+    startSenderContacts: (contacts) => contacts.start(),
   });
-  const codexService = new CodexService(database, conversationService, config, logger, jobTracker);
+  const {
+    aiProvider, approvalService, calendarService, contactService, senderContacts,
+    conversationService, memoryService, emailService, codexService,
+  } = core;
   const triageService = new TriageService(
     config,
     aiProvider,
@@ -101,18 +90,7 @@ async function main() {
   triageService.setImportanceRules(importanceRules);
   // Personal writing-style archive, analyzer & outgoing message humanizer (defaults to Codex CLI)
   ensureStyleImportFolders(config.resolvedStyleImportsDir);
-  const styleAiProvider = resolveStyleAiProvider(config, aiProvider, logger);
-  const styleStore = new StyleStoreService(database);
-  const styleAnalyzer = new StyleAnalyzerService(styleStore, styleAiProvider, logger, config.STYLE_MODEL);
-  const messageHumanizer = new MessageHumanizerService(
-    config,
-    styleStore,
-    styleAnalyzer,
-    conversationService,
-    styleAiProvider,
-    logger,
-    emailService
-  );
+  const { messageHumanizer } = createStyleServices(config, core);
   triageService.setMessageHumanizer(messageHumanizer);
   attentionService.setMessageHumanizer(messageHumanizer);
   // Running context of every tracked chat (alerts + reminder proposals by the rule)
