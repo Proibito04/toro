@@ -2,6 +2,7 @@ import { InlineKeyboard } from "grammy";
 import type { Automation, Definition, Run, RunStatus } from "../automations/contracts.js";
 import { describeMailFilter } from "../automations/mail-filter.js";
 import { escapeRichHtml as esc } from "./rich.js";
+import { describeTrigger, isObject, showValue, stepName, type ActionLookup } from "./workflow-changes.js";
 
 /** The `/automations` messages. Every value comes from saved data, so everything is escaped here. */
 
@@ -14,19 +15,21 @@ export interface AutomationDetails {
   warning?: string;
   next: string[];
   last: Run | null;
+  /** Set for a workflow whose runs, versions and drafts have their own screens here */
+  actions?: ActionLookup;
 }
 export type ConfirmKind = "resume" | "run" | "retire";
 
 const MAX_LISTED = 40;
 const MAX_HISTORY = 10;
 
-const RUN_STATUS: Record<RunStatus, { label: string; hint?: string }> = {
+export const RUN_STATUS: Record<RunStatus, { label: string; hint?: string }> = {
   queued: { label: "⏳ Queued" },
   running: { label: "🔄 Running" },
   waiting_for_login: { label: "🔑 Waiting for sign-in", hint: "Open the Toro app on Android to sign in. The run then continues by itself." },
   waiting_for_approval: { label: "✋ Waiting for approval", hint: "Decide on its card. /pending shows it again." },
   review: { label: "🔎 Needs review", hint: "Check the reason first, then retry." },
-  uncertain: { label: "⚠️ Outcome unknown", hint: "It may have gone through and cannot be retried. Check the chat or provider. For a bill, record the verified outcome via the owner API." },
+  uncertain: { label: "⚠️ Outcome unknown", hint: "It may have gone through and cannot be retried. Verify the external outcome and settle this run from the dashboard or owner API." },
   failed: { label: "❌ Failed", hint: "Nothing more happens until you retry." },
   cancelled: { label: "⏹ Cancelled" },
   succeeded: { label: "✅ Done" },
@@ -37,17 +40,17 @@ const RUN_STATUS: Record<RunStatus, { label: string; hint?: string }> = {
 const CANCELLABLE: RunStatus[] = ["queued", "running", "waiting_for_login", "waiting_for_approval"];
 const RETRYABLE: RunStatus[] = ["failed", "review"];
 
-export function canCancel(run: Run): boolean {
+export function canCancel(run: Pick<Run, "status">): boolean {
   return CANCELLABLE.includes(run.status);
 }
 
 /** A preview is started again, not retried, and an uncertain run may already have had its effect. */
-export function canRetry(run: Run, config: Automation): boolean {
+export function canRetry(run: Pick<Run, "status" | "preview" | "revision">, config: Automation): boolean {
   return RETRYABLE.includes(run.status) && !run.preview && config.enabled && !config.retired
     && config.revision === run.revision;
 }
 
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
@@ -74,27 +77,44 @@ function modeLabel(mode: Definition["mode"]): string {
 }
 
 function triggerLabel({ trigger }: Definition): string {
-  if (trigger.kind === "manual") return "Only when you start it";
-  if (trigger.kind === "email") return `New email from ${trigger.provider} in ${trigger.account}`;
-  if (trigger.kind === "mail") {
-    return `${trigger.filter ? "New" : "Every new"} email in ${trigger.account}${trigger.filter ? ` where ${describeMailFilter(trigger.filter)}` : ""}`;
+  switch (trigger.kind) {
+    case "manual":
+      return "Only when you start it";
+    case "mail":
+      return `${trigger.filter ? "New" : "Every new"} email in ${trigger.account}${trigger.filter ? ` where ${describeMailFilter(trigger.filter)}` : ""}`;
+    case "cron":
+      return `${trigger.expression} (${trigger.timezone}), ${
+        trigger.misfire === "once" ? "one catch-up run after downtime" : "missed runs are skipped"}`;
+    default:
+      return "Unknown trigger";
   }
-  return `${trigger.expression} (${trigger.timezone}), ${
-    trigger.misfire === "once" ? "one catch-up run after downtime" : "missed runs are skipped"}`;
 }
 
 /** Everything a configuration can do. The review, the details and the list of changes all use it. */
-export function configRows(def: Definition): Array<[label: string, value: string]> {
+export function configRows(def: Definition, actions?: ActionLookup): Array<[label: string, value: string]> {
+  const rows = (values: object): Array<[string, string]> => Object.entries(values).map(([key, value]) => [
+    key,
+    typeof value === "string" ? value : JSON.stringify(value),
+  ]);
+  if (def.handler === "workflow") {
+    const { description, checklist, parameters } = def.parameters;
+    return [
+      ["Name", def.name],
+      ...(description ? rows({ Description: description }) : []),
+      ["Mode", modeLabel(def.mode)],
+      ["When", describeTrigger(def.trigger)],
+      ...(Array.isArray(checklist) ? checklist : []).map((step, index): [string, string] => [
+        `Step ${index + 1}`, isObject(step) ? stepName(step, actions) : showValue(step),
+      ]),
+      ...(isObject(parameters) ? rows(parameters) : []),
+    ];
+  }
   return [
     ["Name", def.name],
     ["Runs", `${def.handler} v${def.version}`],
     ["Mode", modeLabel(def.mode)],
     ["When", triggerLabel(def)],
-    ...Object.entries(def.parameters).map(([key, value]): [string, string] => [
-      key,
-      key === "shareBps" && typeof value === "number" ? `${value / 100}% (${value} bps)`
-        : typeof value === "string" ? value : JSON.stringify(value),
-    ]),
+    ...rows(def.parameters),
   ];
 }
 
@@ -112,8 +132,8 @@ export function definitionJson({ name, handler, version, mode, trigger, paramete
   return JSON.stringify({ name, handler, version, mode, trigger, parameters }, null, 2);
 }
 
-function configList(def: Definition): string {
-  return `<ul>${configRows(def).map(([label, value]) => `<li>${esc(label)}: <b>${esc(value)}</b></li>`).join("")}</ul>`;
+function configList(def: Definition, actions?: ActionLookup): string {
+  return `<ul>${configRows(def, actions).map(([label, value]) => `<li>${esc(label)}: <b>${esc(value)}</b></li>`).join("")}</ul>`;
 }
 
 function nextList({ config, next }: AutomationDetails, timeZone: string): string {
@@ -142,18 +162,23 @@ function runLines(run: Run, config: Automation, timeZone: string): string {
   return `<b>${label}</b>${run.preview ? " · 🧪 Preview" : ""}<br>${facts.map(esc).join(" · ")}${held ? `<br><i>${esc(held)}</i>` : ""}`;
 }
 
-function runButtons(keyboard: InlineKeyboard, run: Run, config: Automation, suffix = ""): void {
+function runButtons(keyboard: InlineKeyboard, run: Run, { config, actions }: Pick<AutomationDetails, "config" | "actions">, suffix = ""): void {
+  if (actions) {
+    keyboard.text(`☰ Open run${suffix}`, `wr:o:${run.id}`).row();
+    return;
+  }
   if (canCancel(run)) keyboard.text(`⏹ Cancel run${suffix}`, `au:c:${run.id}`).row();
   // The attempt count ties the button to the failure it was shown for
   if (canRetry(run, config)) keyboard.text(`🔁 Retry run${suffix}`, `au:y:${run.id}:${run.attempts}`).row();
 }
 
-export function renderList(items: AutomationDetails[], timeZone: string, retired = false): AutomationView {
+/** `drafts`: how many workflow drafts there are, where they can be edited. */
+export function renderList(items: AutomationDetails[], timeZone: string, retired = false, drafts?: number): AutomationView {
   const shown = items.filter(({ config }) => config.retired === retired);
   const retiredCount = items.filter(({ config }) => config.retired).length;
   const blocks = [`<h3>${retired ? "🗄 Retired automations" : "🔁 Automations"}</h3>`];
   if (shown.length === 0) {
-    blocks.push(retired ? "<p>None.</p>" : "<p>No automation yet. A new one starts paused and in preview.</p>");
+    blocks.push(retired ? "<p>None.</p>" : `<p>No automation yet.${drafts === undefined ? " A new one starts paused and in preview." : ""}</p>`);
   } else {
     blocks.push(`<ul>${shown.slice(0, MAX_LISTED).map(({ config, next, last }) => {
       const parts = [stateLabel(config), modeLabel(config.mode)];
@@ -167,7 +192,9 @@ export function renderList(items: AutomationDetails[], timeZone: string, retired
   for (const { config } of shown.slice(0, MAX_LISTED)) keyboard.text(clip(config.name, 40), `au:o:${config.id}`).row();
   if (retired) keyboard.text("‹ All automations", "au:l");
   else {
-    keyboard.text("➕ New", "au:n").text("🔄 Refresh", "au:l");
+    keyboard.text("➕ New", drafts === undefined ? "au:n" : "wf:n");
+    if (drafts) keyboard.text(`📝 Drafts (${drafts})`, "wf:l");
+    keyboard.text("🔄 Refresh", "au:l");
     if (retiredCount > 0) keyboard.row().text(`🗄 Retired (${retiredCount})`, "au:z");
   }
   return { html: blocks.join("\n"), keyboard };
@@ -179,14 +206,14 @@ export function renderDetails(
   timeZone: string,
   saved?: { heading: string; changes?: string[] }
 ): AutomationView {
-  const { config, last } = details;
+  const { config, last, actions } = details;
   const blocks: string[] = [];
   if (saved) blocks.push(`<p>${esc(saved.heading)}</p>`);
   if (saved?.changes?.length) blocks.push(`<ul>${saved.changes.map((line) => `<li>${esc(line)}</li>`).join("")}</ul>`);
   blocks.push(
     `<h3>${esc(config.name)}</h3>`,
     `<p>${stateLabel(config)} · revision ${config.revision} · <code>${esc(config.id)}</code></p>`,
-    configList(config),
+    configList(config, actions),
     details.warning ? `<p>⚠️ ${esc(details.warning)}</p>` : "",
     config.retired ? "" : nextList(details, timeZone),
     last ? `<h4>Last run</h4><p>${runLines(last, config, timeZone)}</p>` : "<p>It has not run yet.</p>"
@@ -194,14 +221,16 @@ export function renderDetails(
 
   const keyboard = new InlineKeyboard();
   const ref = `${config.id}:${config.revision}`;
-  if (last) runButtons(keyboard, last, config);
+  if (last) runButtons(keyboard, last, details);
   if (!config.retired) {
     if (config.enabled) keyboard.text("⏸ Pause", `au:p:${ref}`);
     else keyboard.text("▶️ Review and activate", `au:r:${ref}`);
     keyboard.text("🧪 Preview", `au:t:${ref}`).row();
     // In preview mode every run is a preview, and a paused automation takes no new work
     if (config.enabled && config.mode === "live") keyboard.text("⚡ Run now", `au:g:${ref}`).row();
-    keyboard.text("✏️ Edit", `au:e:${ref}`).text("🗄 Retire", `au:x:${ref}`).row();
+    if (actions) keyboard.text("✏️ Edit", `wf:e:${config.id}`).text("🗂 Versions", `wf:v:${config.id}`);
+    else keyboard.text("✏️ Edit", `au:e:${ref}`);
+    keyboard.text("🗄 Retire", `au:x:${ref}`).row();
   }
   keyboard.text("🕓 History", `au:h:${config.id}`).text("🔄 Refresh", `au:o:${config.id}`).row()
     .text("‹ All automations", "au:l");
@@ -216,16 +245,17 @@ const CONFIRM: Record<ConfirmKind, { title: string; button: string }> = {
 
 /** What exactly is about to happen, for one revision. `token` is the single-use confirmation. */
 export function renderConfirm(kind: ConfirmKind, details: AutomationDetails, timeZone: string, token: string): AutomationView {
-  const { config } = details;
+  const { config, actions } = details;
   const { title, button } = CONFIRM[kind];
   const keyboard = new InlineKeyboard();
-  const blocks = [`<h3>${title}</h3>`, `<p>Revision ${config.revision}</p>`, configList(config)];
+  const blocks = [`<h3>${title}</h3>`, `<p>Revision ${config.revision}</p>`, configList(config, actions)];
   if (details.warning) blocks.push(`<p>⚠️ ${esc(details.warning)}</p>`);
   if (kind === "retire") {
     blocks.push("<p>It stops for good, and its queued runs and open approvals can no longer act. The history stays.</p>");
   } else {
     blocks.push(config.mode === "live"
-      ? "<p>🔴 <b>Live</b>: it works with real accounts and documents. A message still needs your approval each time.</p>"
+      ? `<p>🔴 <b>Live</b>: it works with real accounts and documents. ${config.handler === "workflow"
+          ? "It asks you before every step that needs your approval." : "A message still needs your approval each time."}</p>`
       : "<p>🧪 <b>Preview</b>: it only reports what it would do.</p>");
     if (kind === "resume") blocks.push(nextList(details, timeZone));
   }
@@ -235,10 +265,11 @@ export function renderConfirm(kind: ConfirmKind, details: AutomationDetails, tim
   return { html: blocks.filter(Boolean).join("\n"), keyboard };
 }
 
-export function renderHistory(config: Automation, runs: Run[], timeZone: string): AutomationView {
+export function renderHistory(details: Pick<AutomationDetails, "config" | "actions">, runs: Run[], timeZone: string): AutomationView {
+  const { config } = details;
   const shown = [...runs].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, MAX_HISTORY);
   const keyboard = new InlineKeyboard();
-  shown.forEach((run, index) => runButtons(keyboard, run, config, ` ${index + 1}`));
+  shown.forEach((run, index) => runButtons(keyboard, run, details, ` ${index + 1}`));
   keyboard.text("🔄 Refresh", `au:h:${config.id}`).text("‹ Back", `au:o:${config.id}`);
   return {
     html: `<h3>🕓 ${esc(config.name)}</h3>\n${shown.length
@@ -261,16 +292,16 @@ const EXAMPLES: Definition[] = [
       filter: {
         and: [
           { field: "from", op: "is", value: "someone@example.com" },
-          { or: [{ field: "subject", op: "is", value: "Invoice" }, { field: "subject", op: "contains", value: "receipt" }] },
+          { or: [{ field: "subject", op: "is", value: "Update" }, { field: "subject", op: "contains", value: "notice" }] },
         ],
       },
     },
     parameters: {},
   },
   {
-    name: "Electricity bill", handler: "bill", version: 1, mode: "preview",
+    name: "Manual check", handler: "heartbeat", version: 1, mode: "preview",
     trigger: { kind: "manual" },
-    parameters: { provider: "PROVIDER", account: "ACCOUNT", recipient: "WHATSAPP_CONTACT_ID", shareBps: 5000 },
+    parameters: {},
   },
 ];
 

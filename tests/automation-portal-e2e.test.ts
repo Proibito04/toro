@@ -8,29 +8,34 @@ import { setTimeout as sleep } from "node:timers/promises";
 import Fastify from "fastify";
 import { WebSocket } from "ws";
 import { expect, test, vi } from "vitest";
+import { SiteSession } from "../src/automations/browser/session.js";
 import { createAutomationRuntime } from "../src/automations/runtime.js";
-import { PortalSession } from "../src/automations/browser/session.js";
-import * as browser from "../src/automations/browser/index.js";
-import { FIXTURE_LOGIN } from "../src/automations/browser/index.js";
+import { loadConfig } from "../src/config/env.js";
 import { createDatabase } from "../src/db/client.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { JobTrackerService } from "../src/services/job-tracker.service.js";
-import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
 import { closers, describeLive, root } from "./automation-browser-live.js";
+import {
+  prepareTestSiteHandler,
+  SITE_ID,
+  SITE_LOGIN,
+  sitePdf,
+  startSiteFixture,
+} from "./automation-site-fixture.js";
 
 describeLive("daemon handoff to a private Android-protocol viewer", () => {
   test.each([false, true])("MFA reconnect preserves one session and never approves delivery (temporary 503: %s)", async transient => {
-    const serve = browser.startFixture;
     let requests = 0;
-    vi.spyOn(browser, "startFixture").mockImplementation(pdf => serve(pdf, (req, res) => {
-      if (req.url !== "/invoice.pdf") return false;
+    const siteServer = await startSiteFixture(sitePdf(), (req, res) => {
+      if (req.url !== "/document.pdf") return false;
       requests++;
       if (!transient || requests > 1) return false;
       res.writeHead(503).end();
       return true;
-    }));
+    });
+    closers.push(() => siteServer.close());
     const key = join(root, "key.pem");
     const cert = join(root, "cert.pem");
     execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -50,28 +55,34 @@ describeLive("daemon handoff to a private Android-protocol viewer", () => {
     const send = vi.fn();
     const card = vi.fn(async () => {});
     approvalService.registerHandler("send_whatsapp_message", send);
+    const testSite = prepareTestSiteHandler({
+      database,
+      archiveRoot: join(root, "private", "archive"),
+      useLearning: false,
+    });
     const runtime = await createAutomationRuntime({ database, approvalService, emailService, config, logger, whatsAppReady: () => false }, new JobTrackerService());
+    testSite.bind(runtime, siteServer.origin);
     closers.push(() => app.close(), () => runtime.stop(), () => vi.restoreAllMocks());
-    const launches = vi.spyOn(PortalSession.prototype, "start");
-    const input = vi.spyOn(PortalSession.prototype, "input");
-    const originalView = PortalSession.prototype.view;
+    const launches = vi.spyOn(SiteSession.prototype, "start");
+    const input = vi.spyOn(SiteSession.prototype, "input");
+    const originalView = SiteSession.prototype.view;
     const steps: string[] = [];
-    vi.spyOn(PortalSession.prototype, "view").mockImplementation(async function (this: PortalSession, send) {
+    vi.spyOn(SiteSession.prototype, "view").mockImplementation(async function (this: SiteSession, send) {
       const stop = await originalView.call(this, send);
       return async () => { await stop(); steps.push("viewer_stopped"); };
     });
-    const originalDownload = PortalSession.prototype.download;
-    const downloads = vi.spyOn(PortalSession.prototype, "download").mockImplementation(function (this: PortalSession, signal) {
+    const originalAutomate = SiteSession.prototype.automate;
+    const downloads = vi.spyOn(SiteSession.prototype, "automate").mockImplementation(function (this: SiteSession, signal, work) {
       steps.push("download");
-      return originalDownload.call(this, signal);
+      return originalAutomate.call(this, signal, work);
     });
-    runtime.register(app, card);
+    runtime.register(app, { notifyApproval: card });
     const base = await app.listen({ host: "127.0.0.1", port: 0 });
     runtime.start();
     const { controls } = runtime;
     const draft = controls.create({
-      name: "Synthetic portal", handler: "bill", mode: "live", trigger: { kind: "manual" },
-      parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+      name: "Synthetic portal", handler: "site_doc", mode: "live", trigger: { kind: "manual" },
+      parameters: { siteId: SITE_ID, account: "DEMO-001", recipient: "390000000001@s.whatsapp.net" },
     });
     controls.change(draft.id, 1, "resume");
     const run = controls.submit(draft.id, 1, false);
@@ -103,8 +114,8 @@ describeLive("daemon handoff to a private Android-protocol viewer", () => {
       return ws;
     };
     const first = await connect();
-    for (const event of [{ type: "text", text: FIXTURE_LOGIN.user }, { type: "key", key: "Tab" },
-      { type: "text", text: FIXTURE_LOGIN.password }, { type: "key", key: "Enter" }]) first.send(JSON.stringify(event));
+    for (const event of [{ type: "text", text: SITE_LOGIN.user }, { type: "key", key: "Tab" },
+      { type: "text", text: SITE_LOGIN.password }, { type: "key", key: "Enter" }]) first.send(JSON.stringify(event));
     await vi.waitFor(() => expect(input).toHaveBeenCalledTimes(4), 5000);
     await sleep(500);
     first.close();
@@ -112,7 +123,7 @@ describeLive("daemon handoff to a private Android-protocol viewer", () => {
     expect(downloads).not.toHaveBeenCalled();
     const second = await connect();
     const closed = once(second, "close", { signal: AbortSignal.timeout(12000) });
-    second.send(JSON.stringify({ type: "text", text: FIXTURE_LOGIN.code }));
+    second.send(JSON.stringify({ type: "text", text: SITE_LOGIN.code }));
     second.send(JSON.stringify({ type: "key", key: "Enter" }));
     expect((await closed)[0]).toBe(1000);
     if (transient) {

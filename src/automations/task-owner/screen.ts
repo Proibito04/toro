@@ -168,7 +168,7 @@ export class TaskScreens {
 
   private attach(opening: Opening, client: WebSocket): void {
     const viewer: Viewer = new Viewer(
-      // The viewer only looks and types. A task's browser has no bill to download
+      // The viewer only needs the screen and input controls.
       client, opening.browser satisfies Pick<BrowserSession, "view" | "input"> as unknown as BrowserSession,
       () => this.refusal(opening) === null,
       () => {

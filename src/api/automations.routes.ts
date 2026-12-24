@@ -25,7 +25,7 @@ import type { Logger } from "../utils/logger.js";
  *   GET   /api/automations/runs/:runId         run and attempt history
  *   POST  /api/automations/runs/:runId/cancel
  *   POST  /api/automations/runs/:runId/retry    the review + automationId
- *   POST  /api/automations/runs/:runId/reconcile  owner-checked WhatsApp decision (registerReconciliation)
+ *   POST  /api/automations/runs/:runId/reconcile  owner-checked delivery decision (registerReconciliation)
  *
  * /api/automations/logins and /api/automations/viewer belong to the sign-in broker.
  */
@@ -50,7 +50,7 @@ const ownerRun = ({ eventKey: _eventKey, ...run }: Run) => run;
 export function registerAutomationRoutes(
   app: FastifyInstance,
   controls: Controls,
-  options: { requireOwner: onRequestAsyncHookHandler; logger: Logger }
+  options: { requireOwner: onRequestAsyncHookHandler; logger: Logger; monitor?: import("../automations/workflow/monitor.js").WorkflowMonitor }
 ): void {
   const base = "/api/automations";
   const guarded = {
@@ -98,6 +98,29 @@ export function registerAutomationRoutes(
   };
 
   app.get(base, guarded, async () => controls.list());
+
+  const { monitor } = options;
+  if (monitor) {
+    const run = base + "/runs/:runId/";
+    app.get<RunItem>(run + "checklist", guarded, async req => monitor.inspect(idOf(req.params.runId)));
+    app.get<{ Params: { runId: string; id: string; version: string } }>(
+      run + "attachment/:id/:version", guarded, async (req, reply) => {
+        const { runId, id, version } = req.params;
+        const file = monitor.attachment(idOf(runId), { id, version });
+        return reply.type("application/octet-stream")
+          .header("Content-Disposition", "attachment; filename*=UTF-8''" + encodeURIComponent(file.filename).replace(/'/g, "%27"))
+          .header("X-Content-Type-Options", "nosniff")
+          .header("Content-Security-Policy", "default-src 'none'; sandbox")
+          .send(file.content);
+      },
+    );
+    for (const op of ["pause", "resume"] as const) {
+      app.post<RunItem>(run + op, guarded, async req => monitor[op](idOf(req.params.runId)));
+    }
+    for (const op of ["answer", "approve", "reject"] as const) {
+      app.post<RunItem>(run + op, guarded, async req => monitor[op](idOf(req.params.runId), req.body));
+    }
+  }
 
   app.post(base, guarded, async (req, reply) => {
     const saved = keepDisabled(controls, controls.create(definitionInput.parse(req.body)));
@@ -169,8 +192,8 @@ export function registerAutomationRoutes(
     const config = reviewed(owner, seen);
     const run = controls.inspectRun?.(runId).run ?? controls.history(config.id).find((item) => item.id === runId);
     if (run?.automationId !== config.id) throw new AutomationError(404, "Run not found in this automation.");
-    // A send may have gone out: only Edoardo can tell, by looking at the chat
-    if (run.status === "uncertain") conflict("The outcome is uncertain, so it cannot be retried. Check the chat first.");
+    // An external action may have gone out: only Edoardo can verify the target directly
+    if (run.status === "uncertain") conflict("The outcome is uncertain, so it cannot be retried. Verify the external target first.");
     if (run.revision !== config.revision) conflict("This run used an older configuration. Start a new run instead.");
     if (run.preview) conflict("Start a fresh preview instead of retrying.");
     if (!config.enabled) conflict("This automation is not active. Review and resume it first.");

@@ -1,47 +1,72 @@
-import { InvoiceReview, invoiceParser } from "../billing/parser.js";
 import { BrowserError } from "../browser/errors.js";
-import type { Invoice } from "../contracts.js";
 import { LearningStop } from "./stop.js";
 import type { Param, Wanted } from "./workflow.js";
 
-/** What reviewed code knows about one portal. A learned workflow can use it but never change it. */
+/** Parsed identity fields of a downloaded document verified by an approved provider adapter. */
+export interface DocumentIdentity {
+  provider: string;
+  account: string;
+  number: string;
+  period: string;
+}
+
+/** What reviewed code knows about one approved site adapter. A learned workflow can use it but never change it. */
 export interface Provider {
   name: string;
   /** Part of the key of every workflow: a new revision starts without the old ones. */
   revision: string;
-  /** Where every page shows the account */
+  /** Named routes approved for this adapter (routeName -> pathname). */
+  routes: Readonly<Record<string, string>>;
+  /** Default starting route for teaching/discovery (defaults to the first key in `routes`). */
+  entryRoute?: string;
+  /** Default shortcut route for automated discovery (defaults to `entryRoute`). */
+  discoveryRoute?: string;
+  /** Optional query-string regex allowlist per named route. */
+  routeQueryPatterns?: Readonly<Record<string, RegExp>>;
+  /** Optional pathname regex for downloadable documents on this origin. */
+  documentPattern?: RegExp;
+  /** CSS selector where every page shows the account identifier. */
   account: string;
-  /** An attribute that identifies a control when its name cannot */
+  /** HTML attribute that identifies a control when its accessible name cannot. */
   identifier: string;
   number: RegExp;
   period: RegExp;
-  /** Form fields that only narrow the list, by their name */
+  /** Form fields that only narrow the list, by their HTML name attribute. */
   filters: Partial<Record<string, Param>>;
+  /** Parses and returns verified document identity fields, or throws `LearningStop` on invalid content. */
+  parseDocument?: (bytes: Buffer, signal: AbortSignal) => Promise<DocumentIdentity>;
 }
 
-const FIXTURE: Provider = {
-  name: "fixture",
-  revision: "fixture-1",
-  account: "[data-account]",
-  identifier: "data-action",
-  number: /(?<![\w-])FX-\d{4}-\d{4}(?![\w-])/g,
-  period: /(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])(?![\w-])/g,
-  filters: { period: "billingPeriod", number: "invoiceNumber" },
-};
+const providers = new Map<string, Provider>();
 
-export const providerFor = (name: string): Provider | null => name === FIXTURE.name ? FIXTURE : null;
-
-/** Why this document is not the bill, or null when it is. */
-export function identityProblem(invoice: Invoice, provider: string, account: string, wanted: Wanted): "account_mismatch" | "wrong_bill" | null {
-  if (invoice.provider !== provider || invoice.account !== account) return "account_mismatch";
-  return invoice.number === wanted.number && invoice.period === wanted.period ? null : "wrong_bill";
+/** Registers an audited workflow provider adapter in code. No persisted setting can register one. */
+export function registerProvider(provider: Provider): void {
+  providers.set(provider.name, provider);
 }
 
-export async function verifyDocument(bytes: Buffer, provider: string, account: string, wanted: Wanted, signal: AbortSignal): Promise<void> {
-  const invoice = await invoiceParser.parse(bytes, signal).catch((error) => {
-    throw error instanceof InvoiceReview ? new LearningStop(error.code) : error;
-  });
-  const problem = identityProblem(invoice, provider, account, wanted);
+export const providerFor = (name: string): Provider | null => providers.get(name) ?? null;
+
+/** Why this document does not match the expected item, or null when it does. */
+export function identityProblem(
+  doc: DocumentIdentity,
+  provider: string,
+  account: string,
+  wanted: Wanted,
+): "account_mismatch" | "wrong_document" | null {
+  if (doc.provider !== provider || doc.account !== account) return "account_mismatch";
+  return doc.number === wanted.number && doc.period === wanted.period ? null : "wrong_document";
+}
+
+export async function verifyDocument(
+  bytes: Buffer,
+  provider: Provider,
+  account: string,
+  wanted: Wanted,
+  signal: AbortSignal,
+): Promise<void> {
+  if (!provider.parseDocument) throw new LearningStop("verifier_unavailable");
+  const doc = await provider.parseDocument(bytes, signal);
+  const problem = identityProblem(doc, provider.name, account, wanted);
   if (problem === "account_mismatch") throw new BrowserError(problem);
   if (problem) throw new LearningStop(problem);
 }

@@ -28,6 +28,7 @@ fun JobsSheet(
     onCancelJob: (String) -> Unit,
     onOpenSession: (String) -> Unit,
     onOpenRun: (String) -> Unit,
+    onOpenAutomations: (() -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val ext = ToroThemeTokens.colors
@@ -57,6 +58,13 @@ fun JobsSheet(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.heightIn(max = 560.dp),
             ) {
+                if (onOpenAutomations != null) item {
+                    FilledTonalButton(onClick = onOpenAutomations, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.Checklist, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Automazioni")
+                    }
+                }
                 if (runs.isDegraded) {
                     item { Text("Mancano alcuni aggiornamenti delle attività.", color = MaterialTheme.colorScheme.error) }
                 }

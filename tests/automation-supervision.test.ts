@@ -43,7 +43,7 @@ async function busy(options: DeskOptions = {}, more: Record<string, null> = { va
   const session = new FakeSession();
   const first = gate();
   const made: string[] = [];
-  const id = desk.add("Bolletta luce", visit(session, { browser_click: first.passed, ...more }, made));
+  const id = desk.add("Rapporto", visit(session, { browser_click: first.passed, ...more }, made));
   desk.dispatcher.start();
   await vi.waitFor(() => expect(made).toEqual(["browser_click"]));
   return { desk, session, first, made, id };
@@ -56,8 +56,8 @@ describe("what the owner sees", () => {
     });
     const session = new FakeSession();
     const first = gate();
-    const id = desk.add("Bolletta luce", visit(session, { browser_click: first.passed }));
-    expect(desk.card(id)).toMatchObject({ state: "queued", goal: "Bolletta luce", mode: "live", page: null, allowed: ["pause", "cancel"] });
+    const id = desk.add("Rapporto", visit(session, { browser_click: first.passed }));
+    expect(desk.card(id)).toMatchObject({ state: "queued", goal: "Rapporto", mode: "live", page: null, allowed: ["pause", "cancel"] });
     expect(desk.supervision.snapshot().active.map((run) => run.id)).toEqual([id]);
 
     desk.dispatcher.start();
@@ -112,14 +112,14 @@ describe("what the owner sees", () => {
   it("keeps simultaneous tasks visible to one owner even with a full queue", async () => {
     const desk = new Desk({ workers: 2 });
     const hold = gate();
-    const bill = desk.add("Bolletta", visit(new FakeSession(), { browser_click: hold.passed }), "DEMO-002");
+    const report = desk.add("Rapporto", visit(new FakeSession(), { browser_click: hold.passed }), "DEMO-002");
     const request = desk.request("Visita", visit(new FakeSession(), { browser_click: hold.passed }));
     desk.dispatcher.start();
     try {
-      for (const id of [bill, request]) {
+      for (const id of [report, request]) {
         await desk.until(id, (run) => expect(run.allowed).toContain("watch"));
       }
-      const first = await desk.view(bill, "watch");
+      const first = await desk.view(report, "watch");
       const second = await desk.view(request, "watch");
       await vi.waitFor(() => {
         expect(first.frames[0]).toEqual(JPEG);
@@ -127,7 +127,7 @@ describe("what the owner sees", () => {
       });
       for (let i = 0; i < 51; i++) desk.add(`In coda ${i}`, async () => done);
       const visible = desk.supervision.snapshot().active.filter((item) => item.allowed.includes("watch"));
-      expect(visible.map((item) => item.id).sort()).toEqual([bill, request].sort());
+      expect(visible.map((item) => item.id).sort()).toEqual([report, request].sort());
       expect(first.socket.readyState).toBe(first.socket.OPEN);
       expect(second.socket.readyState).toBe(second.socket.OPEN);
     } finally {
@@ -213,7 +213,7 @@ describe("what the owner sees", () => {
   it("sees a loop of one failing action before any deadline", async () => {
     const desk = new Desk();
     const hold = gate();
-    const id = desk.add("Bolletta luce", async (ctx, { supervision }) => {
+    const id = desk.add("Rapporto", async (ctx, { supervision }) => {
       for (let i = 0; i < 3; i++) {
         supervision.event(ctx.run.id, "browser_click", "attempted", "agent");
         supervision.event(ctx.run.id, "browser_click", "blocked", "agent");
@@ -229,7 +229,7 @@ describe("what the owner sees", () => {
   it("never calls a slow sign-in stalled and hides its page", async () => {
     const desk = new Desk();
     const session = new FakeSession();
-    const id = desk.add("Bolletta luce", async (ctx, { supervision }) => {
+    const id = desk.add("Rapporto", async (ctx, { supervision }) => {
       supervision.lifecycle(ctx.run.id, session, "open");
       ctx.checkpoint("waiting_for_login");
       supervision.lifecycle(ctx.run.id, session, "login");
@@ -256,14 +256,14 @@ describe("what the owner sees", () => {
     await desk.app();
     const wait: Work = async () => ({ status, result });
     const task = desk.request("Biglietto", wait);
-    const bill = desk.add("Bolletta luce", wait);
+    const report = desk.add("Rapporto", wait);
     desk.dispatcher.start();
-    await desk.until(bill, (run) => expect(run.status).toBe(status));
+    await desk.until(report, (run) => expect(run.status).toBe(status));
     expect(desk.card(task)).toMatchObject({ state: "owner", need: { kind } });
     const notices = desk.supervision.attention();
     expect(notices.filter((notice) => notice.runId === task)).toEqual([{ runId: task, key: expect.stringContaining(`:${kind}:`) }]);
-    // The bill announces its sign-in and its approval itself
-    expect(notices.some((notice) => notice.runId === bill)).toBe(kind !== "approval" && kind !== "login");
+    // The report announces its sign-in and its approval itself
+    expect(notices.some((notice) => notice.runId === report)).toBe(kind !== "approval" && kind !== "login");
     expect(desk.supervision.attention()).toEqual(notices);
   });
 
@@ -272,11 +272,11 @@ describe("what the owner sees", () => {
       const desk = new Desk({ page: withPage ? "/richieste" : undefined });
       await desk.app();
       const waits: Work = async () => ({ status: "waiting_for_approval", result: "needs_payment" });
-      return { desk, task: desk.request("Biglietto", waits), bill: desk.add("Bolletta luce", waits) };
+      return { desk, task: desk.request("Biglietto", waits), report: desk.add("Rapporto", waits) };
     };
-    const { desk, task, bill } = await register(true);
+    const { desk, task, report } = await register(true);
     expect(desk.card(task).request).toBe(`https://toro.fixture.test/richieste#${task}`);
-    expect(desk.card(bill).request).toBeNull();
+    expect(desk.card(report).request).toBeNull();
     const other = await register(false);
     expect(other.desk.card(other.task)).toMatchObject({ task: true, request: null });
   });
@@ -330,7 +330,7 @@ describe("what the owner sees", () => {
 
   it("shows a scheduled retry with its time and its reason", async () => {
     const desk = new Desk();
-    const id = desk.add("Bolletta luce", async () => ({ status: "transient", result: "portal_unavailable" }));
+    const id = desk.add("Rapporto", async () => ({ status: "transient", result: "portal_unavailable" }));
     desk.dispatcher.start();
     await desk.until(id, (run) => expect(run.state).toBe("retry"));
     expect(desk.card(id).wait).toMatchObject({ reason: "retry", label: "Il sito non risponde", until: expect.any(String) });
@@ -466,7 +466,7 @@ describe("pause, takeover and return", () => {
   it("stops a queued run before its first action", async () => {
     const desk = new Desk();
     const work = vi.fn(async () => done);
-    const id = desk.add("Bolletta luce", work);
+    const id = desk.add("Rapporto", work);
     await desk.control(id, "pause");
     desk.dispatcher.start();
     await desk.until(id, (run) => expect(run.state).toBe("paused"));
@@ -619,8 +619,8 @@ describe("restart and history", () => {
 
   it("shows runs that no worker holds in the jobs list and cancels them there", async () => {
     const desk = new Desk();
-    const id = desk.add("Bolletta luce", async () => done);
-    expect(desk.jobs.getJob(id)).toMatchObject({ id, kind: "automation", status: "queued", title: "Bolletta luce", canCancel: true });
+    const id = desk.add("Rapporto", async () => done);
+    expect(desk.jobs.getJob(id)).toMatchObject({ id, kind: "automation", status: "queued", title: "Rapporto", canCancel: true });
     expect(desk.jobs.cancelJob(id)).toBeTruthy();
     expect(desk.store.run(id).status).toBe("cancelled");
     expect(desk.jobs.getJob(id)).toMatchObject({ status: "cancelled", canCancel: false });

@@ -5,23 +5,24 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createBrowserFactory, FIXTURE_LOGIN, startFixture, VIEW } from "../src/automations/browser/index.js";
+import { createBrowserFactory, VIEW } from "../src/automations/browser/index.js";
 import { screencast } from "../src/automations/live/screencast.js";
 import { startDisplay } from "../src/automations/browser/display.js";
 import { platform } from "../src/automations/browser/preflight.js";
 import { openProfile } from "../src/automations/browser/profile.js";
+import { SiteRegistry } from "../src/automations/shared/sites.js";
+import { SITE_ID, SITE_LOGIN, siteDescriptor, siteSessionConfig, startSiteFixture } from "./automation-site-fixture.js";
 
 /** Everything here runs without Chromium or Xvfb. */
 
 const PDF = Buffer.from("%PDF-1.4\nsynthetic\n%%EOF");
-const bill = { provider: "fixture", account: "DEMO-001", recipient: "", shareBps: 0 };
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "toro-browser-unit-")); });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-describe("portal fixture", () => {
-  test("serves the bill only after both factors, with a cookie that ends with the browser", async () => {
-    const fixture = await startFixture(PDF);
+describe("test site fixture", () => {
+  test("serves the document only after both factors, with a cookie that ends with the browser", async () => {
+    const fixture = await startSiteFixture(PDF);
     try {
       expect(fixture.origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
       let cookie = "";
@@ -31,10 +32,10 @@ describe("portal fixture", () => {
         headers: { cookie, ...(fields && { origin }) },
         ...(fields && { body: new URLSearchParams(fields) }),
       });
-      const { user, password, code } = FIXTURE_LOGIN;
+      const { user, password, code } = SITE_LOGIN;
 
       expect((await call("/session")).status).toBe(401);
-      expect((await call("/invoice.pdf")).headers.get("location")).toBe("/login");
+      expect((await call("/document.pdf")).headers.get("location")).toBe("/login");
       expect((await call("/login", { user, password }, "http://evil.test")).status).toBe(403);
       expect((await call("/login", { user, password: "wrong" })).headers.get("set-cookie")).toBeNull();
 
@@ -44,11 +45,11 @@ describe("portal fixture", () => {
       cookie = first.split(";")[0];
       // The password alone is not a session.
       expect((await call("/session")).status).toBe(401);
-      expect((await call("/invoice.pdf")).headers.get("location")).toBe("/login");
+      expect((await call("/document.pdf")).headers.get("location")).toBe("/login");
 
       cookie = ((await call("/mfa", { code })).headers.get("set-cookie") ?? "").split(";")[0];
       expect(await (await call("/session")).json()).toEqual({ account: "DEMO-001" });
-      expect(Buffer.from(await (await call("/invoice.pdf")).arrayBuffer())).toEqual(PDF);
+      expect(Buffer.from(await (await call("/document.pdf")).arrayBuffer())).toEqual(PDF);
       // The token from before the second factor no longer works.
       cookie = first.split(";")[0];
       expect((await call("/session")).status).toBe(401);
@@ -59,7 +60,7 @@ describe("portal fixture", () => {
   });
 
   test("refuses another host name", async () => {
-    const fixture = await startFixture(PDF);
+    const fixture = await startSiteFixture(PDF);
     try {
       const status = await new Promise((resolve, reject) => {
         request(`${fixture.origin}/login`, { headers: { host: "evil.test" } }, (r) => { r.resume(); resolve(r.statusCode); })
@@ -72,27 +73,41 @@ describe("portal fixture", () => {
   });
 });
 
-describe("browser factory", () => {
+describe("browser factory and site registry", () => {
   test.each([
-    ["provider", { ...bill, provider: "acme" }, "http://127.0.0.1:4000"],
-    ["account", { ...bill, account: "DEMO-002" }, "http://127.0.0.1:4000"],
-    ["public origin", bill, "https://example.com"],
-    ["private network", bill, "http://192.168.1.1:80"],
-    ["host name", bill, "http://localhost:4000"],
-    ["missing port", bill, "http://127.0.0.1"],
-    ["path", bill, "http://127.0.0.1:4000/login"],
-    ["scheme", bill, "file:///etc/passwd"],
-    ["empty origin", bill, ""],
-  ])("refuses an unreviewed %s before touching the disk", async (_, parameters, origin) => {
+    ["blank siteId", { siteId: "  ", account: "DEMO-001", origin: "http://127.0.0.1:4000" }],
+    ["blank account", { siteId: SITE_ID, account: "  ", origin: "http://127.0.0.1:4000" }],
+    ["public plain HTTP", { siteId: SITE_ID, account: "DEMO-001", origin: "http://example.com" }],
+    ["private network HTTP", { siteId: SITE_ID, account: "DEMO-001", origin: "http://192.168.1.1:80" }],
+    ["host name HTTP", { siteId: SITE_ID, account: "DEMO-001", origin: "http://localhost:4000" }],
+    ["loopback missing port", { siteId: SITE_ID, account: "DEMO-001", origin: "http://127.0.0.1" }],
+    ["origin with path", { siteId: SITE_ID, account: "DEMO-001", origin: "http://127.0.0.1:4000/login" }],
+    ["origin with credentials", { siteId: SITE_ID, account: "DEMO-001", origin: "https://user:pass@example.com" }],
+    ["file scheme", { siteId: SITE_ID, account: "DEMO-001", origin: "file:///etc/passwd" }],
+    ["empty origin", { siteId: SITE_ID, account: "DEMO-001", origin: "" }],
+  ])("refuses an invalid %s before touching the disk", async (_, site) => {
     const root = join(dir, "profiles");
-    await expect(createBrowserFactory(root, origin)(parameters, new AbortController().signal))
+    await expect(createBrowserFactory(root)(site, new AbortController().signal))
       .rejects.toThrow(/^unsupported_provider$/);
     expect(existsSync(root)).toBe(false);
   });
 
+  test("site registry separates production HTTPS sites from loopback test sites and refuses unknown ids", () => {
+    const sites = new SiteRegistry();
+    expect(() => sites.register({ siteId: "bad", origin: "http://127.0.0.1:4000" })).toThrow(/^unsupported_provider$/);
+    expect(() => sites.registerTestSite({ siteId: "bad", origin: "https://example.com" })).toThrow();
+    sites.registerTestSite(siteDescriptor("http://127.0.0.1:4000"));
+    expect(sites.sessionConfig(SITE_ID, "DEMO-001")).toMatchObject({
+      siteId: SITE_ID, account: "DEMO-001", origin: "http://127.0.0.1:4000",
+    });
+    expect(() => sites.sessionConfig("unregistered", "DEMO-001")).toThrow(/^unsupported_provider$/);
+    expect(() => sites.sessionConfig(SITE_ID, " ")).toThrow(/^account_mismatch$/);
+  });
+
   test("starts nothing for a cancelled job", async () => {
     const root = join(dir, "profiles");
-    await expect(createBrowserFactory(root, "http://127.0.0.1:4000")(bill, AbortSignal.abort())).rejects.toThrow(/^aborted$/);
+    await expect(createBrowserFactory(root)(siteSessionConfig("http://127.0.0.1:4000"), AbortSignal.abort()))
+      .rejects.toThrow(/^aborted$/);
     expect(existsSync(root)).toBe(false);
   });
 });
@@ -100,22 +115,22 @@ describe("browser factory", () => {
 describe("profiles", () => {
   test("are private, separate per account and locked together", async () => {
     const root = join(dir, "profiles");
-    const first = await openProfile(root, "fixture", "DEMO-001");
+    const first = await openProfile(root, SITE_ID, "DEMO-001");
     for (const path of [root, first.data, first.runtime]) expect(statSync(path).mode & 0o777).toBe(0o700);
     expect(first.data).not.toContain("DEMO");
     // One browser at a time, whichever account asks.
-    await expect(openProfile(root, "fixture", "DEMO-001")).rejects.toThrow(/^browser_busy$/);
-    await expect(openProfile(root, "fixture", "DEMO-002")).rejects.toThrow(/^browser_busy$/);
+    await expect(openProfile(root, SITE_ID, "DEMO-001")).rejects.toThrow(/^browser_busy$/);
+    await expect(openProfile(root, SITE_ID, "DEMO-002")).rejects.toThrow(/^browser_busy$/);
     await first.release();
     expect(existsSync(first.runtime)).toBe(false);
-    const second = await openProfile(root, "fixture", "DEMO-002");
+    const second = await openProfile(root, SITE_ID, "DEMO-002");
     expect(second.data).not.toBe(first.data);
     await second.release();
   });
 
   test("refuse a symbolic link as their root", async () => {
     symlinkSync(tmpdir(), join(dir, "link"));
-    await expect(openProfile(join(dir, "link"), "fixture", "DEMO-001")).rejects.toThrow(/^unsafe_profile$/);
+    await expect(openProfile(join(dir, "link"), SITE_ID, "DEMO-001")).rejects.toThrow(/^unsafe_profile$/);
   });
 });
 

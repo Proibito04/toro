@@ -1,4 +1,5 @@
 import { createAutomationRuntime } from "./automations/runtime.js";
+import { targetsTelegramOwner } from "./automations/workflow/policy.js";
 import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
@@ -166,14 +167,20 @@ async function main() {
   const mcpHub = new McpHubService(config.resolvedMcpServersPath, logger, approvalService);
 
   // Register permission-gated personal Telegram & WhatsApp sending handlers
-  approvalService.registerHandler("send_telegram_message", async (payload) => {
+  approvalService.registerHandler("send_telegram_message", async (payload, action) => {
     return telegramUserService.sendMessage({
       externalChatId: String(payload.externalChatId ?? ""),
       text: String(payload.text ?? ""),
+      literal: action.requestedBy === "automation",
       replyToMsgId: typeof payload.replyToMsgId === "string" ? payload.replyToMsgId : undefined,
     });
   });
-  approvalService.registerHandler("send_whatsapp_message", async (payload) => {
+  approvalService.registerHandler("send_whatsapp_message", async (payload, action) => {
+    const file = approvalService.getWhatsAppAttachment(action.id);
+    if (file) return whatsappService.sendDocument({
+      jid: String(payload.jid), document: file.content, fileName: file.filename,
+      mimetype: file.contentType, caption: String(payload.text ?? ""),
+    });
     return whatsappService.sendMessage({
       jid: String(payload.jid ?? ""),
       text: String(payload.text ?? ""),
@@ -207,6 +214,9 @@ async function main() {
   });
 
   let telegramBotServiceRef: TelegramBotService | null = null;
+  // A group ID or a chat remembered from /start cannot receive private workflow output.
+  const privateAutomationOwner = /^[1-9]\d*$/.test(config.TELEGRAM_OWNER_CHAT_ID ?? "");
+  let telegramBotReady = false;
 
   const reminderService = memoryService.reminders;
   const reminderLists = new ReminderListCatalog(reminderService);
@@ -249,6 +259,29 @@ async function main() {
   const automations = config.TORO_AUTOMATIONS_ENABLED
     ? await createAutomationRuntime({
         config, database, approvalService, emailService, logger, whatsAppReady: () => whatsappService.isConnected(),
+        telegramReady: () => telegramUserService.isConnected(),
+        integrations: {
+          aiProvider: (await aiProvider.healthCheck().catch(() => ({ ok: false }))).ok ? aiProvider : undefined,
+          calendar: calendarService, contacts: contactService, reminders: reminderService, whatsapp: whatsappService,
+          telegram: {
+            isConfigured: () => privateAutomationOwner && telegramBotReady,
+            canSendExternal: () => telegramUserService.isConnected(),
+            sendMessage: ({ chatId, text }) => telegramUserService.sendMessage({ externalChatId: chatId, text, literal: true }),
+            async sendOwnerMessage(text) {
+              if (!telegramBotServiceRef) throw new Error("Telegram is unavailable.");
+              return telegramBotServiceRef.sendWorkflowText(text);
+            },
+            async sendFile({ bytes, filename, caption, recipient, chatId }) {
+              if (!bytes) throw new Error("A Telegram document requires verified file bytes.");
+              const target = chatId ?? recipient ?? "owner";
+              if (!targetsTelegramOwner({ chatId, recipient })) return telegramUserService.sendDocument(target, bytes, filename, caption);
+              if (!privateAutomationOwner || !telegramBotReady || !telegramBotServiceRef) throw new Error("Telegram is unavailable.");
+              const receipt = await telegramBotServiceRef.sendOwnerDocument({ data: bytes, fileName: filename, caption });
+              if (!receipt.sent || receipt.messageId === null) throw new Error("No Telegram receipt.");
+              return { sent: true, messageId: receipt.messageId };
+            },
+          },
+        },
       }, jobTracker)
         .catch(() => {
           logger.error("Automations disabled. Check private directory permissions and queue storage.");
@@ -308,6 +341,8 @@ async function main() {
 
   const telegramBotService = new TelegramBotService({
     automations: automations?.controls,
+    workflowStudio: automations?.workflowStudio,
+    workflowMonitor: automations?.workflowMonitor,
     browserChat: automations?.browserChat,
     config,
     database,
@@ -401,7 +436,8 @@ async function main() {
         firebase.setup.app,
         new FirebaseClient(firebase.setup),
         new PushDeviceStore(database),
-        { attentionService, approvalService, reminders: reminderService, logins: automations?.logins, supervision:automations?.supervision },
+        { attentionService, approvalService, reminders: reminderService, logins: automations?.logins,
+          supervision: automations?.supervision, workflowMonitor: automations?.workflowMonitor },
         logger
       )
     : undefined;
@@ -417,6 +453,8 @@ async function main() {
   );
 
   const apiServer = createApiServer({
+    workflowStudio: automations?.workflowStudio,
+    workflowMonitor: automations?.workflowMonitor,
     automations: automations?.controls,
     browserChat: automations?.browserChat,
     logins: automations?.logins,
@@ -455,16 +493,18 @@ async function main() {
     pushService,
   });
 
-  automations?.register(apiServer, id => telegramBotService.sendBillApproval(id),
-    config.TELEGRAM_OWNER_CHAT_ID ? text => telegramBotService.sendOwnerMessage(text) : undefined);
+  automations?.register(apiServer, {
+    notify: privateAutomationOwner ? (message) => telegramBotService.sendOwnerMessage(message) : undefined,
+  });
   await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
   logger.info(
     { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
     "Toro local API + MCP server listening"
   );
 
-  await telegramBotService.start().catch((err) => {
+  telegramBotReady = await telegramBotService.start().catch((err) => {
     logger.error({ err }, "Failed starting Telegram bot");
+    return false;
   });
 
   await telegramUserService.start().catch((err) => {

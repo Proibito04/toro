@@ -1,6 +1,3 @@
-import { ApprovalService, actionVersion } from "../src/services/approval.service.js";
-import { BillApprovals } from "../src/automations/approvals.js";
-import { createBillHandler, fixturePdf } from "../src/automations/billing/index.js";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -16,6 +13,8 @@ import { AutomationStore } from "../src/automations/store.js";
 import { LitequeQueue } from "../src/automations/queue.js";
 import { Dispatcher } from "../src/automations/dispatcher.js";
 import { HandlerRegistry, heartbeat } from "../src/automations/registry.js";
+import { ExternalActionApprovals, type ExternalActionProposal } from "../src/automations/shared/action-approvals.js";
+import { ApprovalService, actionVersion } from "../src/services/approval.service.js";
 
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const isolatedEnv = (root: string) => ({
@@ -24,8 +23,8 @@ const isolatedEnv = (root: string) => ({
   TORO_AUTOMATION_DIR: join(root, "private"), WHATSAPP_ENABLED: "false",
 });
 
-async function killAt(root: string, point: string) {
-  const child = fork(resolve(point === "transport_accepted" ? "tests/fixtures/automation-send-crash.ts" : "tests/fixtures/automation-crash.ts"), [root, point], {
+async function killAt(root: string, point: string, proposal?: ExternalActionProposal) {
+  const child = fork(resolve("tests/fixtures/automation-crash.ts"), [root, point, ...(proposal ? [JSON.stringify(proposal)] : [])], {
     execArgv: ["--import", loader], env: isolatedEnv(root), cwd: root,
   });
   const exit = once(child, "exit");
@@ -102,35 +101,52 @@ test("two actual stdio MCP clients open persisted state without starting the que
 
 test("SIGKILL after mocked acceptance requires manual reconciliation even on another copy", async () => {
   const root = mkdtempSync(join(tmpdir(), "toro-uncertain-"));
+  const proposal: ExternalActionProposal = {
+    namespace: "reminder", businessKey: "2026/0042", actionType: "send_whatsapp_message",
+    payload: { jid: "390000000001@s.whatsapp.net", text: "The meeting moved to 10:00." }, previewText: "The meeting moved to 10:00.",
+  };
   try {
-    const id = await killAt(root, "transport_accepted");
+    const id = await killAt(root, "transport_accepted", proposal);
     const db = createDatabase(join(root, "toro.db"));
+    let now = Date.now();
+    const store = new AutomationStore(db, () => now);
+    const service = new ApprovalService(db);
+    const send = vi.fn();
+    service.registerHandler("send_whatsapp_message", send);
+    const approvals = new ExternalActionApprovals(db, store, service, () => true);
+    const executed: string[] = [];
+    const registry = new HandlerRegistry([{
+      ...heartbeat, async execute(ctx) {
+        executed.push(ctx.run.id);
+        return approvals.propose(ctx, proposal);
+      },
+    }]);
+    const dispatcher = new Dispatcher(store, registry, new LitequeQueue(join(root, "automation-queue.db")));
     try {
-      const store = new AutomationStore(db);
-      const service = new ApprovalService(db);
-      const send = vi.fn();
-      service.registerHandler("send_whatsapp_message", send);
-      const approvals = new BillApprovals(db, store, service, () => true);
       // A stale cancel during the interruption must not hide an unknown outcome.
       expect(store.cancel(id).status).toBe("waiting_for_approval");
       approvals.reconcile();
       expect(store.run(id)).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
       expect(() => store.retry(id)).toThrow();
-      const actionId = db.sqlite.prepare("SELECT action_id FROM automation_bill_approvals").pluck().get() as string;
-      expect((await service.approveBill(actionId, actionVersion(service.getAction(actionId)!))).executed).toBe(false);
-      const next = store.admit(store.run(id).automationId, 1, "mail:another-copy");
-      const claim = store.claim(store.due(1)[0]!, 60_000)!;
-      const handler = createBillHandler({
-        database: db, approvals, archiveRoot: join(root, "archive"), attachment: async () => fixturePdf(),
-      });
-      store.finish(claim, await handler.execute({
-        ...claim, signal: new AbortController().signal, guard: () => expect(store.owns(claim)).toBe(true),
-        checkpoint: step => store.checkpoint(claim, step),
-      }));
-      expect(store.run(next.id)).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
+      const actionId = db.sqlite.prepare("SELECT action_id FROM automation_deliveries").pluck().get() as string;
+      expect((await approvals.approve(actionId, actionVersion(service.getAction(actionId)!))).executed).toBe(false);
+
+      // The killed worker never acknowledged its delivery. The queue hands it out again, together with a new copy.
+      const next = store.admit(store.run(id).automationId, 1, "event-2");
+      dispatcher.start();
+      await vi.waitFor(async () => {
+        now += 60_000;
+        await dispatcher.tick();
+        expect(store.run(next.id)).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
+      }, { interval: 100, timeout: 5000 });
+      expect(executed).toEqual([next.id]);
+      expect(store.run(id)).toMatchObject({ status: "uncertain", attempts: 1 });
       expect(service.listPendingActions()).toEqual([]);
       expect(send).not.toHaveBeenCalled();
-      expect(db.sqlite.prepare("SELECT id FROM deliveries").pluck().all()).toEqual([id]);
-    } finally { db.close(); }
+      expect(db.sqlite.prepare("SELECT run_id FROM effects").pluck().all()).toEqual([id]);
+    } finally {
+      await dispatcher.stop();
+      db.close();
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 30_000);

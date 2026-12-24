@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import { isStableName } from "../learning/workflow.js";
+import { isStableName } from "../shared/names.js";
 import { digest } from "../tasks/ledger.js";
 import { isConsequential, safeLabel } from "../tasks/policy.js";
 import { mask, normalize } from "../tasks/text.js";
@@ -65,9 +65,7 @@ function validate(raw: unknown) {
   return paths;
 }
 
-/** The M9 owner review surface can also approve newly discovered support menus.
- * Bill definitions remain a separate typed schema, so neither kind can run as the other.
- */
+/** The owner review surface can also approve newly discovered support menus. */
 export class SupportProcedures implements Procedures {
   constructor(
     private db: Database.Database,

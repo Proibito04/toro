@@ -50,7 +50,7 @@ describe("setting names", () => {
     "description", "jobDescription", "job_description", "subscriptionId", "subscription_id", "subscriptionid",
     "userSubscriptionId", "preSubscription", "unsubscription", "prescription", "transcript", "manuscriptTitle", "descriptor",
     "shippingAddress", "shipping", "opinion", "pinned", "footprint", "obsession", "possession", "largest", "programme",
-    "postalCode", "countryCode", "provider", "account", "recipient", "shareBps", "author",
+    "postalCode", "countryCode", "provider", "account", "recipient", "reminderMinutes", "author",
   ])("accepts %s, also nested", (key) => {
     expect(accepted({ parameters: { [key]: "x" } })).toEqual(both);
     expect(accepted({ parameters: { list: [{ [key]: 1 }] } })).toEqual(both);
@@ -94,7 +94,7 @@ describe("setting values", () => {
 
 describe("automation names", () => {
   it.each([
-    "Bolletta dell'acqua", "Bolletta dell’acqua", "Luce/gas: quota d'Anna", "Casa: 1/2 (affitto)", "Perché no?".slice(0, -1),
+    "Rapporto dell'acqua", "Rapporto dell’acqua", "Arte/storia: mostra d'Anna", "Casa: 1/2 (affitto)", "Perché no?".slice(0, -1),
     "S.p.A./luce", "Profile: home", "x".repeat(80),
   ])("accepts %j unchanged", (name) => {
     expect(accepted({ name })).toEqual(both);
@@ -133,7 +133,7 @@ test("an AI client can propose a described subscription, but not a script or an 
   }));
   const controls = { create, list: vi.fn(), inspect: vi.fn(), history: vi.fn(), change: vi.fn() } as unknown as Controls;
   const propose = buildAutomationTools(controls).find((tool) => tool.name === "propose_automation")!;
-  const args = { ...base, name: "Luce/gas: quota d'Anna", parameters: { description: "Quota", subscriptionId: "A-1" } };
+  const args = { ...base, name: "Arte/storia: mostra d'Anna", parameters: { description: "Quota", subscriptionId: "A-1" } };
   expect(await propose.execute(args as never, {} as never)).toMatchObject({ status: "saved_disabled", automation: { name: args.name } });
 
   create.mockClear();

@@ -15,10 +15,10 @@ import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 const START = Date.parse("2026-12-23T08:00:00.000Z");
 const LEASE = 60_000;
 const def: Definition = {
-  name: "Bolletta luce",
-  handler: "bill",
+  name: "Daily check",
+  handler: "heartbeat",
   version: 1,
-  parameters: { provider: "fixture", shareBps: 5000 },
+  parameters: { note: "first", limit: 5 },
   trigger: { kind: "cron", expression: "0 9 * * *", timezone: "Europe/Rome", misfire: "once" },
   mode: "live",
 };
@@ -193,15 +193,15 @@ describe("configurations", () => {
   it("keep every revision unchanged and refuse a stale edit", () => {
     const config = active();
     const run = store.admit(config.id, 1, "event");
-    const edited = store.update(config.id, 1, { ...def, parameters: { shareBps: 4000 } }, null);
-    expect(edited).toMatchObject({ id: config.id, revision: 2, enabled: false, parameters: { shareBps: 4000 } });
+    const edited = store.update(config.id, 1, { ...def, parameters: { limit: 4 } }, null);
+    expect(edited).toMatchObject({ id: config.id, revision: 2, enabled: false, parameters: { limit: 4 } });
     expect(() => store.update(config.id, 1, def, null)).toThrow(AutomationConflictError);
     expect(() => store.setState(config.id, 1, "resume")).toThrow(AutomationConflictError);
     expect(() => store.admit(config.id, 1, "other", { preview: true })).toThrow(AutomationConflictError);
 
     expect(store.run(run.id).revision).toBe(1);
     expect(database.sqlite.prepare("SELECT revision, parameters_json FROM automation_revisions ORDER BY revision").raw().all())
-      .toEqual([[1, JSON.stringify(def.parameters)], [2, '{"shareBps":4000}']]);
+      .toEqual([[1, JSON.stringify(def.parameters)], [2, '{"limit":4}']]);
     expect(() => database.sqlite.exec("UPDATE automation_revisions SET mode = 'preview'")).toThrow(/immutable/);
     expect(() => database.sqlite.exec("DELETE FROM automation_revisions")).toThrow(/immutable/);
   });
@@ -631,7 +631,7 @@ describe("pause, cancel and edit", () => {
     const [item] = store.due(10);
 
     if (reason === "edited") {
-      store.update(id, 1, { ...def, parameters: { shareBps: 1 } }, null);
+      store.update(id, 1, { ...def, parameters: { limit: 1 } }, null);
       store.setState(id, 2, "resume");
     } else {
       store.setState(id, 1, "retire");

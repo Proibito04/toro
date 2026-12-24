@@ -24,8 +24,8 @@ export interface TaskBrowserOptions {
 }
 
 /**
- * The same isolated Chromium as the bill portal: private display, one profile per provider account and one lock on
- * `root`. Pass the daemon's profile root, so bills and tasks take turns.
+ * Shared isolated Chromium: private display, one profile per provider account and one lock on
+ * `root`. Pass the daemon's profile root, so workflows and tasks take turns.
  */
 export function createTaskBrowser(root: string, options: TaskBrowserOptions = {}): TaskBrowserFactory {
   return (provider, signal) => open(root, provider, options.local ?? new Map(), signal);

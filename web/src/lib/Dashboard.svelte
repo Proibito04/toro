@@ -24,6 +24,8 @@
 	let current = $state(pages[0]);
 	let section = $derived(current.id);
 	let focusId = $state<string>();
+	/** A page can move its own address, such as a new draft that was saved. Every navigation still opens a fresh page. */
+	let visit = $state(0);
 	let results = $derived(pages.filter(p => (p.label + ' ' + p.group).toLowerCase().includes(query.toLowerCase())));
 	let privatePage = $derived(section === 'tasks' || section === 'procedures');
 	let unavailable = $derived(data.info && (
@@ -36,6 +38,7 @@
 		const [name, id] = location.hash.slice(2).split('/');
 		current = pages.find(p => p.id === name) ?? pages[0];
 		try { focusId = id ? decodeURIComponent(id) : undefined; } catch { focusId = undefined; }
+		visit++;
 		mobile = search = false;
 		query = '';
 		window.scrollTo(0, 0);
@@ -144,7 +147,7 @@
 				{/if}
 			</div>
 		{:else}
-			{#key section + '/' + (focusId ?? '')}
+			{#key visit}
 				{#if section === 'overview'}<Overview {data} />
 				{:else if section === 'runs'}<Activity {data} {focusId} />
 				{:else if section === 'approvals'}<Approvals {data} {focusId} />

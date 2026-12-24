@@ -2,7 +2,6 @@ import { Bot } from "grammy";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Automation, Controls, Definition, Run, RunStatus } from "../src/automations/contracts.js";
 import { AutomationBoardController } from "../src/bot/automation-board.js";
-import type { BillApprovals } from "../src/bot/bill-card.js";
 import { TelegramBotService, type TelegramBotDeps } from "../src/bot/telegram.bot.js";
 import { loadConfig } from "../src/config/env.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
@@ -21,9 +20,12 @@ const cron = (over: Partial<Definition> = {}): Definition => ({
   name: "Daily check", handler: "heartbeat", version: 1, mode: "preview", parameters: {},
   trigger: { kind: "cron", expression: "0 9 * * *", timezone: "Europe/Rome", misfire: "once" }, ...over,
 });
-const bill = (over: Partial<Definition> = {}): Definition => cron({
-  name: "Power bill", handler: "bill", mode: "live", trigger: { kind: "manual" },
-  parameters: { provider: "fixture", account: "home", recipient: "39333@s.whatsapp.net", shareBps: 5000 }, ...over,
+const manual = (over: Partial<Definition> = {}): Definition => cron({
+  name: "Manual check", mode: "live", trigger: { kind: "manual" },
+  parameters: { recipient: "39333@s.whatsapp.net", reminderMinutes: 30, days: ["mon", "fri"] }, ...over,
+});
+const mail = (over: Partial<Definition> = {}): Definition => cron({
+  name: "Mail check", trigger: { kind: "mail", account: "home", filter: { field: "subject", op: "contains", value: "<order>" } }, ...over,
 });
 
 /** The rules of the real Controls that matter here: revisions are compared, and edits disable. */
@@ -49,7 +51,7 @@ function fakeControls() {
   };
   const check = (input: unknown) => {
     const def = input as Definition;
-    if (!["heartbeat", "bill"].includes(def.handler)) throw new Error("Unknown automation handler version");
+    if (def.handler !== "heartbeat") throw new Error("Unknown automation handler version");
     return def;
   };
   const controls = {
@@ -83,8 +85,8 @@ afterEach(async () => {
   database.close();
 });
 
-async function setup(options: { owner?: string; automations?: boolean; bills?: boolean } = {}) {
-  const { owner = String(OWNER), automations = true, bills = true } = options;
+async function setup(options: { owner?: string; automations?: boolean } = {}) {
+  const { owner = String(OWNER), automations = true } = options;
   const calls: Call[] = [];
   let messageId = 1000;
   const info = { id: 999, is_bot: true, first_name: "Toro", username: "toro_test_bot" };
@@ -99,15 +101,6 @@ async function setup(options: { owner?: string; automations?: boolean; bills?: b
   });
 
   const approvals = new ApprovalService(database);
-  const billIds = new Set<string>();
-  // The real one claims a bill that approveAction refuses, so the id is an ordinary one while it is claimed
-  const approveBill = vi.fn((id: string, version: string) => {
-    billIds.delete(id);
-    const result = approvals.approveAction(id, version);
-    billIds.add(id);
-    return result;
-  });
-  if (bills) Object.assign(approvals, { isBill: (id: string) => billIds.has(id), approveBill } satisfies BillApprovals);
   const send = vi.fn(async (): Promise<unknown> => ({ ok: true }));
   approvals.registerHandler("send_whatsapp_message", send);
 
@@ -160,16 +153,12 @@ async function setup(options: { owner?: string; automations?: boolean; bills?: b
     return found.callback_data;
   };
   const toast = () => String(calls.find((c) => c.method === "answerCallbackQuery")?.payload.text ?? "");
-  const propose = (over: { text?: string } = {}) => {
-    const action = approvals.createPendingAction({
-      actionType: "send_whatsapp_message",
-      payload: { jid: "39333@s.whatsapp.net", text: over.text ?? "La tua parte è EUR 41.70 <di 83.41>" },
-      previewText: `Provider: fixture\nPeriod: 2026-11\nTotal: EUR 83.41\nShare: EUR 41.70\n"${over.text ?? "La tua parte è EUR 41.70 <di 83.41>"}"`,
-    });
-    billIds.add(action.id);
-    return action;
-  };
-  return { approvals, approveBill, send, controls, addRun, brain, calls, say, tap, screen, buttons, button, toast, propose, shown };
+  /** What an automation leaves for the owner to confirm. */
+  const propose = () => approvals.createPendingAction({
+    actionType: "send_whatsapp_message", requestedBy: "automation",
+    payload: { jid: "39333@s.whatsapp.net", text: "The meeting moved to 10:00." }, previewText: "The meeting moved to 10:00.",
+  });
+  return { approvals, send, controls, addRun, brain, calls, say, tap, screen, buttons, button, toast, propose, shown };
 }
 
 describe("/automations", () => {
@@ -227,12 +216,12 @@ describe("/automations", () => {
     await t.tap(`rp_edit:${reply.id}`); // waits for the text of a reply
     await t.say("/automations");
     await t.tap(t.button("New"));
-    expect(t.screen()).toContain("heartbeat");
-    expect(t.screen()).toContain("shareBps");
+    for (const example of ["Daily check", "Mail check", "Manual check"]) expect(t.screen()).toContain(example);
+    expect(t.screen()).not.toMatch(/bill|shareBps|&quot;email&quot;/i);
     await t.say("{ nope");
     expect(t.screen()).toContain("Correct the JSON");
-    await t.say(JSON.stringify(bill()));
-    expect(t.controls.create).toHaveBeenCalledExactlyOnceWith(bill());
+    await t.say(JSON.stringify(manual()));
+    expect(t.controls.create).toHaveBeenCalledExactlyOnceWith(manual());
     expect(t.send).not.toHaveBeenCalled();
     expect(t.approvals.getAction(reply.id)?.status).toBe("pending");
     expect(t.brain).not.toHaveBeenCalled();
@@ -247,20 +236,22 @@ describe("/automations", () => {
 
   it("shows what an edit changes, pauses it, and refuses an edit of an older revision", async () => {
     const t = await setup();
-    const { id } = t.controls.create(bill({ mode: "preview" }));
+    const { id } = t.controls.create(manual({ mode: "preview" }));
     t.controls.change(id, 1, "resume");
     await t.tap(`au:e:${id}:1`);
-    expect(t.screen()).toContain("&quot;shareBps&quot;: 5000");
-    await t.say(JSON.stringify(bill({ parameters: { ...bill().parameters, recipient: "other@s.whatsapp.net", shareBps: 6000 } })));
+    expect(t.screen()).toContain("&quot;reminderMinutes&quot;: 30");
+    await t.say(JSON.stringify(manual({ parameters: { recipient: "other@s.whatsapp.net", days: ["mon"], note: "new" } })));
     expect(t.controls.update).toHaveBeenCalledOnce();
     expect(t.screen()).toContain("Mode: 🧪 Preview → 🔴 Live");
     expect(t.screen()).toContain("recipient: 39333@s.whatsapp.net → other@s.whatsapp.net");
-    expect(t.screen()).toContain("shareBps: 50% (5000 bps) → 60% (6000 bps)");
+    expect(t.screen()).toContain("reminderMinutes: 30 → none");
+    expect(t.screen()).toContain("days: [&quot;mon&quot;,&quot;fri&quot;] → [&quot;mon&quot;]");
+    expect(t.screen()).toContain("note: none → new");
     expect(t.screen()).toContain("⏸ Paused · revision 2");
 
     await t.tap(`au:e:${id}:1`);
     expect(t.toast()).toContain("The automation changed");
-    await t.say(`/automations update ${id} 1 ${JSON.stringify(bill())}`);
+    await t.say(`/automations update ${id} 1 ${JSON.stringify(manual())}`);
     expect(t.screen()).toContain("Nothing was changed");
     expect(t.controls.update).toHaveBeenCalledOnce();
   });
@@ -306,9 +297,32 @@ describe("/automations", () => {
     expect(t.buttons().map((b) => b.text)).toEqual(["Cancel"]);
   });
 
+  it("shows an automation started by email with its filter, and changes to it", async () => {
+    const t = await setup();
+    await t.say(`/automations create ${JSON.stringify(mail())}`);
+    expect(t.screen()).toContain("When: <b>New email in home where subject contains &quot;&lt;order&gt;&quot;</b>");
+    expect(t.screen()).not.toContain("Next runs");
+    const [{ id }] = t.controls.list();
+    await t.tap(`au:r:${id}:1`);
+    expect(t.buttons().map((b) => b.text)).toEqual(["✅ Activate revision 1", "Cancel"]); // no schedule to wait for
+    await t.say(`/automations update ${id} 1 ${JSON.stringify(mail({ trigger: { kind: "mail", account: "work" } }))}`);
+    expect(t.screen()).toContain("When: New email in home where subject contains &quot;&lt;order&gt;&quot; → Every new email in work");
+  });
+
+  it("does not offer to activate what cannot start, and says why", async () => {
+    const t = await setup();
+    const { id } = t.controls.create(mail());
+    t.controls.inspect.mockImplementation(() => ({
+      config: t.controls.list()[0]!, next: [], last: null, warning: "Enable listening on the configured mailbox before activation.",
+    }));
+    await t.tap(`au:r:${id}:1`);
+    expect(t.screen()).toContain("⚠️ Enable listening on the configured mailbox");
+    expect(t.buttons().map((b) => b.text)).toEqual(["Cancel"]);
+  });
+
   it("previews freely, but runs live only when active and after a single-use confirmation", async () => {
     const t = await setup();
-    const { id } = t.controls.create(bill());
+    const { id } = t.controls.create(manual());
     await t.tap(`au:t:${id}:1`);
     expect(t.controls.submit).toHaveBeenLastCalledWith(id, 1, true);
     await t.tap(`au:g:${id}:1`);
@@ -344,7 +358,7 @@ describe("/automations", () => {
 
   it("offers the safe next step for each run, and retries only the failure it showed", async () => {
     const t = await setup();
-    const { id } = t.controls.create(bill());
+    const { id } = t.controls.create(manual());
     const offers = async (status: RunStatus, over: Partial<Run> = {}) => {
       const run = t.addRun(id, { status, attempts: 2, step: "download", result: "code", ...over });
       await t.tap(`au:o:${id}`);
@@ -359,6 +373,7 @@ describe("/automations", () => {
     const uncertain = await offers("uncertain");
     expect(uncertain.labels).toEqual([]);
     expect(uncertain.text).toContain("cannot be retried");
+    expect(uncertain.text).toContain("settle this run from the dashboard or owner API");
     await t.tap(`au:y:${uncertain.run.id}:2`);
     expect(t.controls.retry).not.toHaveBeenCalled();
 
@@ -395,7 +410,7 @@ describe("/automations", () => {
 
   it("keeps every button within Telegram's 64 bytes", async () => {
     const t = await setup();
-    const { id } = t.controls.create(bill());
+    const { id } = t.controls.create(manual());
     t.controls.change(id, 1, "resume");
     t.addRun(id, { status: "failed", attempts: 12 });
     const seen: string[] = [];
@@ -438,164 +453,45 @@ describe("/automations", () => {
   });
 });
 
-describe("bill shares in Telegram", () => {
-  const tracked = (id: string) =>
-    database.sqlite.prepare("SELECT message_id FROM action_cards WHERE action_id = ?").pluck().get(id) as number | undefined;
-
-  it("shows the owner the exact stored bill with only Approve and Reject", async () => {
+describe("proposals in Telegram", () => {
+  it("lets the owner decide an ordinary one", async () => {
     const t = await setup();
-    const action = t.propose();
-    t.calls.length = 0;
-    await service.sendBillApproval(action.id);
-    expect(t.shown()).toHaveLength(1);
-    expect(t.shown()[0]!.payload.chat_id).toBe(String(OWNER));
-    for (const part of ["fixture", "2026-11", "EUR 83.41", "EUR 41.70", "39333@s.whatsapp.net", "&lt;di 83.41&gt;"]) {
-      expect(t.screen()).toContain(part);
-    }
-    expect(t.screen().split("La tua parte")).toHaveLength(2); // the message once, not also in the summary
-    expect(t.screen()).not.toMatch(/reply naturally/i);
-    expect(t.buttons().map((b) => b.text)).toEqual(["✅ Approve and send", "❌ Reject"]);
-    for (const { callback_data } of t.buttons()) expect(Buffer.byteLength(callback_data)).toBeLessThanOrEqual(64);
-    expect(tracked(action.id)).toBeGreaterThan(0);
-
-    t.calls.length = 0;
-    const other = t.approvals.createPendingAction({ actionType: "save_memory", payload: {}, previewText: "x" });
-    await service.sendBillApproval(other.id);
-    await service.sendBillApproval("act_missing");
-    t.approvals.rejectAction(action.id);
-    await service.sendBillApproval(action.id);
-    expect(t.shown()).toEqual([]);
-  });
-
-  it("needs the configured owner", async () => {
-    const t = await setup({ owner: "" });
-    const action = t.propose();
+    t.approvals.createPendingAction({
+      actionType: "send_whatsapp_message", payload: { jid: "1@g.us", text: "Ciao" }, previewText: "Ciao",
+    });
     await t.say("/pending");
-    expect(t.screen()).toContain("set TELEGRAM_OWNER_CHAT_ID");
-    expect(t.buttons()).toEqual([]);
-    t.calls.length = 0;
-    await expect(service.sendBillApproval(action.id)).rejects.toThrow("TELEGRAM_OWNER_CHAT_ID"); // so it is tried again
-    expect(t.calls).toEqual([]);
-    await t.tap(`bl:ok:${action.id}:${actionVersion(action).slice(0, 20)}`);
-    expect(t.toast()).toBe("Not available");
-    expect(t.approveBill).not.toHaveBeenCalled();
-  });
-
-  it("sends once for the version on the card, however often it is tapped", async () => {
-    const t = await setup();
-    const action = t.propose();
-    await service.sendBillApproval(action.id);
-    const card = tracked(action.id)!;
-    const ok = t.button("Approve");
-    const no = t.button("Reject");
-    await t.tap(ok, card);
-    expect(t.approveBill).toHaveBeenCalledExactlyOnceWith(action.id, actionVersion(action));
-    expect(t.screen()).toContain("Approved and sent");
-    expect(t.buttons()).toEqual([]);
-    await t.tap(ok, card);
-    await t.tap(no, card);
-    expect(t.toast()).toBe("Already executed");
+    expect(t.buttons().map((b) => b.text)).toEqual(["✅ Approve", "❌ Reject", "✏️ Edit"]);
+    await t.tap(t.button("Approve"));
     expect(t.send).toHaveBeenCalledOnce();
-    expect(t.approvals.getAction(action.id)?.status).toBe("executed");
-    expect(tracked(action.id)).toBeUndefined();
   });
 
-  it("refuses both decisions when the bill changed, and shows the new version", async () => {
+  it("sends or rewrites nothing an automation proposed, whichever button points at it", async () => {
     const t = await setup();
     const action = t.propose();
-    await service.sendBillApproval(action.id);
-    const card = tracked(action.id)!;
-    const stale = [t.button("Approve"), t.button("Reject")];
-    database.sqlite.prepare("UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ?")
-      .run(JSON.stringify({ jid: "39333@s.whatsapp.net", text: "EUR 50.00" }), "Share: EUR 50.00", action.id);
-    for (const data of [...stale, `bl:ok:${action.id}`, `bl:ok:${action.id}:x`]) {
-      await t.tap(data, card);
-      expect(t.toast()).toContain("changed");
-      expect(t.screen()).toContain("EUR 50.00");
-    }
-    expect(t.approveBill).not.toHaveBeenCalled();
-    expect(t.approvals.getAction(action.id)?.status).toBe("pending");
-    expect(tracked(action.id)).toBe(card);
-    await t.tap(t.button("Reject"), card);
-    expect(t.screen()).toContain("Rejected.");
-    expect(t.approvals.getAction(action.id)?.status).toBe("rejected");
-    expect(t.send).not.toHaveBeenCalled();
-  });
-
-  it("does not claim an outcome it does not know, and never offers a second send", async () => {
-    const t = await setup();
-    const action = t.propose();
-    t.send.mockRejectedValueOnce(new Error("socket closed"));
-    await service.sendBillApproval(action.id);
-    const ok = t.button("Approve");
-    await t.tap(ok);
-    expect(t.screen()).toContain("socket closed");
-    expect(t.screen()).toContain("not confirmed");
-    expect(t.buttons()).toEqual([]);
-    await t.tap(ok);
-    expect(t.send).toHaveBeenCalledOnce();
-
-    const refused = t.propose({ text: "EUR 10.00" });
-    t.approveBill.mockResolvedValueOnce({ action: refused, executed: false, error: "The automation changed" });
-    await service.sendBillApproval(refused.id);
-    const card = tracked(refused.id)!;
-    await t.tap(t.buttons().at(-2)!.callback_data, card);
-    expect(tracked(refused.id)).toBe(card);
-    expect(t.screen()).toContain("The automation changed");
-    expect(t.approvals.getAction(refused.id)?.status).toBe("pending");
-  });
-
-  it("cannot be decided or rewritten with the buttons of ordinary proposals", async () => {
-    const t = await setup();
-    const action = t.propose();
-    const note = t.approvals.createPendingAction({ actionType: "save_memory", payload: {}, previewText: "x" });
-    const group = t.approvals.assignGroupToActions([action.id, note.id]);
+    // Even if it had come into a group with something else
+    database.sqlite.prepare("UPDATE pending_actions SET group_id = 'grp_x'").run();
     const version = actionVersion(t.approvals.getAction(action.id)!).slice(0, 20);
-    const direct = ["act_ok", "act_no", "rp_send", "rp_edit", "rp_restyle", "rp_orig", "cx_go", "cx_edit", "gpt"]
+    const saved = { payloadJson: action.payloadJson, previewText: action.previewText };
+    const direct = ["act_ok", "rp_send", "rp_edit", "rp_restyle", "rp_orig", "cx_go", "cx_edit", "jobs:ok", "rp:ok"]
       .map((prefix) => `${prefix}:${action.id}:${version}`);
-    const grouped = ["grp_all", "grp_info", "grp_codex", "grp_no"].map((prefix) => `${prefix}:${group}`);
-    for (const data of [...direct, ...grouped, `jobs:ok:${action.id}:${version}`, `jobs:no:${action.id}`, `rp:ok:${action.id}`]) {
+    for (const data of [...direct, "grp_all:grp_x"]) {
       await t.tap(data);
-      expect(t.toast(), data).toContain("own card");
-      expect(t.buttons().map((b) => b.text), data).toEqual(["✅ Approve and send", "❌ Reject"]);
+      await t.say("Another text"); // an edit that a button opened would take it
+      expect(t.approvals.getAction(action.id), data).toMatchObject({ status: "pending", ...saved });
     }
-    await t.say("EUR 1.00"); // no edit is waiting for a text
-    await vi.waitFor(() => expect(t.brain).toHaveBeenCalledOnce());
-    expect(t.approvals.getAction(action.id)).toMatchObject({ status: "pending", payloadJson: action.payloadJson });
-    expect(t.approvals.getAction(note.id)?.status).toBe("pending");
+    // These take some kinds from a group and dismiss the rest
+    for (const data of ["grp_info:grp_x", "grp_codex:grp_x"]) await t.tap(data);
+    expect(t.approvals.getAction(action.id)).toMatchObject({ status: "rejected", ...saved });
     expect(t.send).not.toHaveBeenCalled();
   });
 
-  it("opens its card from /pending and /jobs, and goes away once it is decided elsewhere", async () => {
+  it("has no card for bills any more: an old button does nothing", async () => {
     const t = await setup();
     const action = t.propose();
-    await t.say("/jobs");
-    expect(t.screen()).toContain("Toro activity");
-    expect(JSON.stringify(t.buttons())).not.toContain("jobs:ok");
-    await t.tap(t.button("Review bill share"));
-    expect(t.button("Approve")).toContain(`bl:ok:${action.id}`);
-    await t.say("/pending");
-    expect(t.buttons().map((b) => b.text)).toEqual(["✅ Approve and send", "❌ Reject"]);
-    const card = tracked(action.id)!;
-    t.approvals.rejectAction(action.id);
-    await vi.waitFor(
-      () => expect(t.calls.some((c) => c.method === "deleteMessage" && c.payload.message_id === card)).toBe(true),
-      { timeout: 3000 }
-    );
-  });
-
-  it("leaves ordinary proposals as they are, also without bill support in the service", async () => {
-    for (const bills of [true, false]) {
-      const t = await setup({ bills });
-      const reply = t.approvals.createPendingAction({
-        actionType: "send_whatsapp_message", payload: { jid: "1@g.us", text: "Ciao" }, previewText: "Ciao",
-      });
-      await t.say("/pending");
-      expect(t.buttons().map((b) => b.text)).toEqual(["✅ Approve", "❌ Reject", "✏️ Edit"]);
-      await service.sendBillApproval(reply.id);
-      await t.tap(t.button("Approve"));
-      expect(t.send).toHaveBeenCalledOnce();
-      await service.stop();
-    }
+    for (const verb of ["ok", "no", "show"]) await t.tap(`bl:${verb}:${action.id}:${actionVersion(action).slice(0, 20)}`);
+    expect(t.shown()).toEqual([]);
+    expect(t.approvals.getAction(action.id)?.status).toBe("pending");
+    expect(t.send).not.toHaveBeenCalled();
+    expect(service).not.toHaveProperty("sendBillApproval");
   });
 });

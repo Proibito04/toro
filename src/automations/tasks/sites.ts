@@ -212,7 +212,7 @@ export async function startTaskSites(initial: Partial<SiteBehaviour> = {}): Prom
 
     if (site.startsWith("support")) {
       const nav = `<nav>${(en ? [link("/cases/new", "Contact us"), link("/cases", "My requests")] : [link("/cases", "Le mie richieste"), link("/cases/new", "Nuova richiesta")]).join(" ")}</nav>`;
-      if (route === "GET /") return page(say("Portale clienti", "Customer portal"), `${account}<nav>${link("/bills", say("Bollette", "Bills"))} ${link("/help", say("Aiuto", "Help centre"))}</nav>`);
+      if (route === "GET /") return page(say("Portale clienti", "Customer portal"), `${account}<nav>${link("/documents", say("Documenti", "Documents"))} ${link("/help", say("Aiuto", "Help centre"))}</nav>`);
       if (route === "GET /help") return page(say("Aiuto", "Help centre"), account + (behaviour.wordless ? link("/cases/new", "•••") : nav));
       if (route === "GET /cases") {
         const list = cases.map((entry) => [entry.reference, escape(entry.subject), entry.closed ? say("Chiusa", "Closed") : say("Aperta", "Open"), link(`/cases/${entry.reference}`, say("Vedi", "View"))]);

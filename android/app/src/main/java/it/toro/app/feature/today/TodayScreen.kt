@@ -58,6 +58,8 @@ fun TodayScreen(
     logins: List<LoginRequest> = emptyList(),
     onOpenLogin: (String) -> Unit = {},
     onOpenRun: (String) -> Unit = {},
+    workflowRequests: Map<String, String> = emptyMap(),
+    onOpenWorkflow: (String) -> Unit = {},
     bottomInset: Dp = 0.dp,
 ) {
     val listState = rememberLazyListState()
@@ -74,13 +76,14 @@ fun TodayScreen(
     }
 
     // Partition single decisions vs multi-item groups while preserving urgent-first order
-    val decisions = state.openDecisions
+    val decisions = state.decisionsWithoutWorkflows(workflowRequests)
     val runs = state.jobs.runs
+    val browserRequests = runs.asking.filterNot { it.id in workflowRequests }
     val (singleDecisions, groupedDecisions) = remember(decisions) {
-        val byGroup = decisions.filter { it.groupId != null }.groupBy { it.groupId!! }
+        val byGroup = decisions.filter { it.groupId != null && !it.locked }.groupBy { it.groupId!! }
         val multiGroupIds = byGroup.filterValues { it.size > 1 }.keys
         val singles = decisions
-            .filter { it.groupId == null || it.groupId !in multiGroupIds }
+            .filter { it.locked || it.groupId == null || it.groupId !in multiGroupIds }
             .sortedByDescending { it.isUrgent }
         val groups = multiGroupIds.map { gid -> gid to byGroup[gid].orEmpty() }
         singles to groups
@@ -157,11 +160,29 @@ fun TodayScreen(
                     }
                 }
 
-                if (runs.asking.isNotEmpty()) {
-                    item(key = "runsHeader") {
-                        ToroSectionHeader(title = "Il browser aspetta te", count = runs.asking.size, modifier = Modifier.animateItem())
+                if (workflowRequests.isNotEmpty()) {
+                    item(key = "workflowsHeader") {
+                        ToroSectionHeader("Automazioni in attesa", count = workflowRequests.size, modifier = Modifier.animateItem())
                     }
-                    items(runs.asking, key = { "run-${it.id}" }, contentType = { "run" }) { run ->
+                    items(workflowRequests.keys.toList(), key = { "workflow-$it" }) { id ->
+                        val run = runs.active.find { it.id == id } ?: runs.history.find { it.id == id }
+                        ToroCard(
+                            modifier = Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp)
+                                .fillMaxWidth().testTag("workflowRequest-$id"),
+                            borderColor = ToroThemeTokens.colors.filetto,
+                            onClick = { haptics.tap(); onOpenWorkflow(id) },
+                        ) {
+                            Text(run?.goal ?: "Automazione · $id", style = MaterialTheme.typography.titleSmall)
+                            Text("Apri la checklist per verificare la richiesta", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+
+                if (browserRequests.isNotEmpty()) {
+                    item(key = "runsHeader") {
+                        ToroSectionHeader(title = "Il browser aspetta te", count = browserRequests.size, modifier = Modifier.animateItem())
+                    }
+                    items(browserRequests, key = { "run-${it.id}" }, contentType = { "run" }) { run ->
                         val now by rememberRunsTime(runs)
                         RunCard(
                             run, now, onOpen = { haptics.tap(); onOpenRun(run.id) },
@@ -339,7 +360,8 @@ fun TodayScreen(
                 }
 
                 // Calm All-Clear Hero when both Decisions & Alerts are empty
-                if (state.hasLoaded && decisions.isEmpty() && state.alerts.waiting.isEmpty() && logins.isEmpty() && runs.asking.isEmpty()) {
+                if (state.hasLoaded && decisions.isEmpty() && state.alerts.waiting.isEmpty() && logins.isEmpty() &&
+                    runs.asking.isEmpty() && workflowRequests.isEmpty()) {
                     item(key = "allClear") {
                         AllClearCard(
                             modifier = Modifier.animateItem(),
@@ -421,9 +443,13 @@ fun TodayScreen(
             onDismiss = { model.setShowJobs(false) },
             onRefresh = model::refresh,
             onCancelJob = model::cancelJob,
+            onOpenAutomations = {
+                model.setShowJobs(false)
+                onOpenHub("automations")
+            },
             onOpenRun = { id ->
                 model.setShowJobs(false)
-                onOpenRun(id)
+                if (id in workflowRequests) onOpenWorkflow(id) else onOpenRun(id)
             },
             onOpenSession = { sid ->
                 model.setShowJobs(false)
@@ -663,7 +689,7 @@ private fun DecisionPreviewCard(
                     textAlign = TextAlign.Center,
                 )
             }
-            if (!decision.isOutgoing) {
+            if (!decision.isOutgoing && !decision.locked) {
                 FilledTonalIconButton(
                     onClick = { if (!busy) { acting = true; onQuickApprove() } },
                     shape = RoundedCornerShape(14.dp),
@@ -672,7 +698,7 @@ private fun DecisionPreviewCard(
                     Icon(Icons.Rounded.Check, contentDescription = "Approva ${decision.typeLabel}")
                 }
             }
-            OutlinedIconButton(
+            if (!decision.locked) OutlinedIconButton(
                 onClick = { if (!busy) { acting = true; onQuickReject() } },
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, ext.subtleBorder),
@@ -1041,6 +1067,7 @@ private fun BriefingSection(
 private fun QuickToolsRow(onOpenHub: (String?) -> Unit, modifier: Modifier = Modifier) {
     val chips = listOf(
         Triple("emails", "Email", Icons.Rounded.MailOutline),
+        Triple("automations", "Automazioni", Icons.Rounded.Checklist),
         Triple("notes", "Note", Icons.Rounded.EditNote),
         Triple("memories", "Memorie", Icons.Rounded.Psychology),
         Triple("goals", "Obiettivi", Icons.Rounded.Flag),

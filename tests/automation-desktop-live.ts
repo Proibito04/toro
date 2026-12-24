@@ -10,9 +10,9 @@ import { chromium, type BrowserContext, type Page } from "playwright";
 import { expect, vi } from "vitest";
 import { WebSocket as NodeWebSocket } from "ws";
 import { dashboardSessions } from "../src/api/dashboard-session.js";
-import * as portal from "../src/automations/browser/index.js";
+import { VIEW } from "../src/automations/browser/index.js";
 import { chromiumEnvironment } from "../src/automations/browser/sandbox.js";
-import { PortalSession } from "../src/automations/browser/session.js";
+import { SiteSession } from "../src/automations/browser/session.js";
 import type { ViewerInput } from "../src/automations/contracts.js";
 import { createAutomationRuntime } from "../src/automations/runtime.js";
 import { loadConfig } from "../src/config/env.js";
@@ -22,6 +22,13 @@ import { EmailService } from "../src/services/email.service.js";
 import { JobTrackerService } from "../src/services/job-tracker.service.js";
 import { createLogger } from "../src/utils/logger.js";
 import { closers, root } from "./automation-browser-live.js";
+import {
+  prepareTestSiteHandler,
+  SITE_ID,
+  SITE_LOGIN,
+  sitePdf,
+  startSiteFixture,
+} from "./automation-site-fixture.js";
 
 /** The private HTTPS address with a certificate made for the test. */
 export function certificate() {
@@ -90,20 +97,20 @@ export async function computer(name = "pc"): Promise<BrowserContext & { profile:
   return Object.assign(context, { profile });
 }
 
-/** Toro's own daemon parts with the synthetic portal, a mocked Telegram card and no messaging. */
+/** Toro's own daemon parts with the neutral test site, a mocked approval notification and no messaging. */
 export async function daemon(net: Awaited<ReturnType<typeof wire>>, tls: ReturnType<typeof certificate>, hold?: () => Promise<void>) {
   const calls: string[] = [];
-  const serve = portal.startFixture;
-  const fixture = vi.spyOn(portal, "startFixture").mockImplementation((pdf, override, ...rest) => serve(pdf, (req, res) => {
+  const docPdf = sitePdf();
+  const siteServer = await startSiteFixture(docPdf, (req, res) => {
     calls.push(`${req.method} ${req.url}`);
-    if (hold && req.url === "/invoice.pdf") {
-      const { hold: wait } = { hold };
+    if (hold && req.url === "/document.pdf") {
+      const wait = hold;
       hold = undefined;
-      void wait().then(() => res.writeHead(200, { "Content-Type": "application/pdf" }).end(pdf));
+      void wait().then(() => res.writeHead(200, { "Content-Type": "application/pdf" }).end(docPdf));
       return true;
     }
-    return override?.(req, res) ?? false;
-  }, ...rest));
+    return false;
+  });
   const config = loadConfig({
     TORO_DB_PATH: join(root, "toro.db"), TORO_AUTOMATIONS_ENABLED: "true", TORO_AUTOMATION_BROWSER: "true",
     TORO_AUTOMATION_LEARNING: "false", TORO_PRIVATE_URL: net.origin, TORO_API_KEY: "owner-key-marker", TORO_AUTOMATION_DIR: join(root, "private"),
@@ -116,20 +123,35 @@ export async function daemon(net: Awaited<ReturnType<typeof wire>>, tls: ReturnT
   const send = vi.fn();
   const card = vi.fn(async () => {});
   approvals.registerHandler("send_whatsapp_message", send);
-  const runtime = await createAutomationRuntime(
-    { database, approvalService: approvals, emailService, config, logger, whatsAppReady: () => false }, new JobTrackerService());
-  fixture.mockRestore();
+  const testSite = prepareTestSiteHandler({
+    database,
+    archiveRoot: join(root, "private", "archive"),
+    useLearning: false,
+  });
+  let runtime: Awaited<ReturnType<typeof createAutomationRuntime>>;
+  try {
+    runtime = await createAutomationRuntime(
+      { database, approvalService: approvals, emailService, config, logger, whatsAppReady: () => false },
+      new JobTrackerService(),
+    );
+  } catch (error) {
+    testSite.restore();
+    await siteServer.close();
+    throw error;
+  }
+  testSite.bind(runtime, siteServer.origin);
   const app = secureApp(tls);
   // The dashboard mounts its session first, before any of the automation routes.
   dashboardSessions(app, config.TORO_API_KEY!, net.origin);
   // Same HTTPS origin as the dashboard, without relying on a previously built frontend.
   app.get("/harness", (_req, reply) => reply.type("text/html").send("<!doctype html><title>Toro</title>"));
-  runtime.register(app, card);
+  runtime.register(app, { notifyApproval: card });
   await net.lead(app);
   runtime.start();
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= (async () => {
     await runtime.stop();
+    await siteServer.close();
     await app.close();
     database.close();
   })();
@@ -138,12 +160,12 @@ export async function daemon(net: Awaited<ReturnType<typeof wire>>, tls: ReturnT
   const { controls } = runtime;
   return {
     app, runtime, controls, database, config, approvals, send, card, calls, logs, stop,
-    downloads: () => calls.filter((call) => call === "GET /invoice.pdf").length,
-    /** A bill that needs the portal. Resolves once it waits for its owner. */
-    async bill() {
+    downloads: () => calls.filter((call) => call === "GET /document.pdf").length,
+    /** A site sync run that needs sign-in. Resolves once it waits for its owner. */
+    async sync() {
       const draft = controls.create({
-        name: "Test bolletta", handler: "bill", mode: "live", trigger: { kind: "manual" },
-        parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+        name: "Test document sync", handler: "site_doc", mode: "live", trigger: { kind: "manual" },
+        parameters: { siteId: SITE_ID, account: "DEMO-001", recipient: "390000000001@s.whatsapp.net" },
       });
       controls.change(draft.id, 1, "resume");
       const { id } = controls.submit(draft.id, 1, false);
@@ -186,12 +208,12 @@ export type Daemon = Awaited<ReturnType<typeof daemon>>;
 
 /** What the test may look at inside the portal's browser: counts, input and the real page. */
 export function spies() {
-  const start = vi.spyOn(PortalSession.prototype, "start");
-  const input = vi.spyOn(PortalSession.prototype, "input");
-  const download = vi.spyOn(PortalSession.prototype, "download");
+  const start = vi.spyOn(SiteSession.prototype, "start");
+  const input = vi.spyOn(SiteSession.prototype, "input");
+  const automate = vi.spyOn(SiteSession.prototype, "automate");
   closers.push(() => vi.restoreAllMocks());
   return {
-    start, input, download,
+    start, input, automate,
     page: () => (start.mock.instances.at(-1) as unknown as { page: Page }).page,
     typed: () => input.mock.calls.map(([event]) => event),
   };
@@ -237,8 +259,8 @@ export async function tab(pc: BrowserContext, origin: string) {
   const closed = (code: number) => expect.poll(() => stream.evaluate((s) => s.closed), { timeout: 15_000 }).toBe(code);
   const click = async (remote: Page, selector: string) => {
     const box = (await remote.locator(selector).boundingBox())!;
-    const x = (box.x + box.width / 2) / portal.VIEW.width;
-    const y = (box.y + box.height / 2) / portal.VIEW.height;
+    const x = (box.x + box.width / 2) / VIEW.width;
+    const y = (box.y + box.height / 2) / VIEW.height;
     await send({ type: "move", x, y }, { type: "tap", x, y });
   };
   return {
@@ -264,14 +286,14 @@ export async function tab(pc: BrowserContext, origin: string) {
     close: () => stream.evaluate(({ socket }) => socket.close(1000)),
     progress: async () => (await request(path())).data,
     cancel: (confirmed: boolean) => request(path() + "/cancel", "POST", { confirmed }),
-    async credentials(remote: Page, user: string = portal.FIXTURE_LOGIN.user) {
+    async credentials(remote: Page, user: string = SITE_LOGIN.user) {
       await click(remote, "input[name=user]");
       await send({ type: "text", text: user }, { type: "key", key: "Tab" },
-        { type: "text", text: portal.FIXTURE_LOGIN.password }, { type: "key", key: "Enter" });
+        { type: "text", text: SITE_LOGIN.password }, { type: "key", key: "Enter" });
       await remote.waitForURL("**/mfa", { timeout: 8_000 });
       await remote.locator("input[name=code]:focus").waitFor({ timeout: 5_000 });
     },
-    secondFactor: () => send({ type: "text", text: portal.FIXTURE_LOGIN.code }, { type: "key", key: "Enter" }),
+    secondFactor: () => send({ type: "text", text: SITE_LOGIN.code }, { type: "key", key: "Enter" }),
   };
 }
 
@@ -279,7 +301,7 @@ export const files = (dir: string): string[] => existsSync(dir)
   ? readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)) : [];
 export const pdfs = () => files(join(root, "private", "archive")).filter((file) => readFileSync(file).subarray(0, 5).toString() === "%PDF-");
 
-/** Two signed-in halves of one bill: the document is there once, and nothing was sent. */
+/** Verifies the document was archived once and proposed for approval without sending any message. */
 export async function finished(toro: Daemon, run: () => { status: string }) {
   await vi.waitFor(() => expect(run().status).toBe("waiting_for_approval"), 15_000);
   await vi.waitFor(() => expect(toro.card).toHaveBeenCalledTimes(1), 5_000);

@@ -194,7 +194,7 @@ describeTasks("support limits", () => {
     await b.restart();
     const view = await b.ask(ITALIAN);
     expect(view).toMatchObject({ status: "review", result: "no_progress" });
-    expect(asked[0]).toEqual(["Bollette"]);
+    expect(asked[0]).toEqual(["Documenti"]);
     expect(b.sites.hits).toEqual(["assistenza.demo.test GET /"]);
   });
 

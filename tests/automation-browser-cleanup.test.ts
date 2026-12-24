@@ -21,14 +21,14 @@ describeLive("browser cleanup", () => {
     await expect(pending).rejects.toThrow(/^aborted$/);
     expect(ours()).toEqual([]);
 
-    stalled = "/invoice.pdf";
+    stalled = "/document.pdf";
     const session = await open(origin);
     await signIn(session);
     const downloading = new AbortController();
-    const bill = session.download(downloading.signal);
+    const doc = session.download(downloading.signal);
     await vi.waitFor(() => expect(stall).toHaveLength(2), 5_000);
     downloading.abort();
-    await expect(bill).rejects.toThrow(/^aborted$/);
+    await expect(doc).rejects.toThrow(/^aborted$/);
     expect(ours()).toEqual([]);
     await (await open(origin)).close();
   });
@@ -46,8 +46,10 @@ describeLive("browser cleanup", () => {
     const origin = await portal();
     const toro = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
       const { createBrowserFactory } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), "src/automations/browser/index.ts")).href)});
-      const session = await createBrowserFactory(process.argv[1], process.argv[2])(
-        { provider: "fixture", account: "DEMO-001", recipient: "", shareBps: 0 }, new AbortController().signal);
+      const session = await createBrowserFactory(process.argv[1])(
+        { siteId: "test-site", account: "DEMO-001", origin: process.argv[2], allowedPaths: ["GET /", "GET /login"] },
+        new AbortController().signal,
+      );
       await session.view(() => {});
       console.log("open");
       setInterval(() => {}, 1000);

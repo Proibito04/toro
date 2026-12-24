@@ -4,11 +4,14 @@ import type {
   Automation, BrowserFactory, BrowserSession, Execution, Run, RunStatus, RunStore, ViewerInput,
 } from "../src/automations/contracts.js";
 import { LoginBroker } from "../src/automations/login/index.js";
+import type { SiteSessionConfig } from "../src/automations/shared/sites.js";
 import { loginSql } from "../src/db/automation-login.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 
 export const API_KEY = "fixture-key";
 export const PRIVATE_URL = "https://toro.fixture.test";
+export const PORTAL_ORIGIN = "https://portal.fixture.test";
+export const SITE_ID = "test-site";
 export const DEVICE = "0b0e7c1e-6a51-4c39-9d5e-2f6f6b1f7a01";
 export const OTHER_DEVICE = "5d1c1f0a-93b7-4a55-8d0c-7c3d1a9be202";
 export const PDF = Buffer.from("%PDF-1.7 synthetic");
@@ -27,8 +30,8 @@ export class FakeStore {
 
   add(id: string, account = "IT-004471902"): Run {
     this.configs.set(`auto-${id}`, {
-      id: `auto-${id}`, name: `Bill ${id}`, handler: "bill", version: 1, mode: "live", trigger: { kind: "manual" },
-      parameters: { provider: "fixture", account, recipient: "391234567890@s.whatsapp.net", shareBps: 5000 },
+      id: `auto-${id}`, name: `Sync ${id}`, handler: "site_doc", version: 1, mode: "live", trigger: { kind: "manual" },
+      parameters: { siteId: SITE_ID, account },
       revision: 1, enabled: true, retired: false, nextAt: null,
     });
     const run: Run = {
@@ -62,7 +65,7 @@ export class FakeStore {
 
 /** One browser. `signedIn` is its session-only cookie: a new instance starts without it. */
 export class FakeBrowser implements BrowserSession {
-  readonly origin = "https://portal.fixture.test";
+  origin: string;
   state: "signed_in" | "login" | "mismatch";
   readonly inputs: ViewerInput[] = [];
   downloads = 0;
@@ -83,8 +86,9 @@ export class FakeBrowser implements BrowserSession {
     this.closed = true;
   });
 
-  constructor(state: FakeBrowser["state"], private readonly log: string[]) {
+  constructor(state: FakeBrowser["state"], private readonly log: string[], origin = PORTAL_ORIGIN) {
     this.state = state;
+    this.origin = origin;
   }
   async view(send: (jpeg: Buffer) => void) {
     this.views++;
@@ -107,10 +111,15 @@ export interface Fixture {
   log: string[];
   /** What the next browsers show first; "login" when empty */
   first: FakeBrowser["state"][];
+  site(runId: string, origin?: string): SiteSessionConfig;
   restart(reviewedOrigin?: string): LoginBroker;
   execution(runId: string, signal?: AbortSignal): Execution & { steps: string[] };
   /** The worker: runs open() and stores a wait like the dispatcher does */
-  work(runId: string, signal?: AbortSignal): Promise<Buffer | "waiting_for_login">;
+  work(
+    runId: string,
+    signal?: AbortSignal,
+    action?: (session: BrowserSession) => Promise<Buffer>,
+  ): Promise<Buffer | "waiting_for_login">;
   /** Moves the clock and lets the broker look */
   tick(ms?: number): Promise<void>;
 }
@@ -121,6 +130,14 @@ export async function cleanUp(): Promise<void> {
 }
 export const later = (undo: () => unknown) => void cleanup.push(undo);
 
+export function siteResolver(origin = PORTAL_ORIGIN) {
+  return ({ config }: { config: Automation }): SiteSessionConfig | null => {
+    const siteId = typeof config.parameters.siteId === "string" ? config.parameters.siteId : null;
+    const account = typeof config.parameters.account === "string" ? config.parameters.account : null;
+    return siteId && account ? { siteId, account, origin } : null;
+  };
+}
+
 export function fixture(): Fixture {
   const database = createDatabase(":memory:");
   database.sqlite.exec(loginSql);
@@ -128,13 +145,14 @@ export function fixture(): Fixture {
   const browsers: FakeBrowser[] = [];
   const log: string[] = [];
   const first: FakeBrowser["state"][] = [];
+  let browserOrigin = PORTAL_ORIGIN;
   const factory = vi.fn<BrowserFactory>(async () => {
-    const browser = new FakeBrowser(first.shift() ?? "login", log);
+    const browser = new FakeBrowser(first.shift() ?? "login", log, browserOrigin);
     browsers.push(browser);
     return browser;
   });
-  const start = (reviewedOrigin?: string) => {
-    const broker = new LoginBroker(database, store as unknown as RunStore, factory, reviewedOrigin);
+  const start = (reviewedOrigin = PORTAL_ORIGIN) => {
+    const broker = new LoginBroker(database, store as unknown as RunStore, factory, siteResolver(reviewedOrigin));
     later(() => broker.close());
     return broker;
   };
@@ -142,7 +160,15 @@ export function fixture(): Fixture {
   const self: Fixture = {
     database, store, browsers, factory, log, first,
     broker: start(),
-    restart: (origin) => (self.broker = start(origin)),
+    site(runId, origin = PORTAL_ORIGIN) {
+      const config = store.get(store.run(runId).automationId);
+      return {
+        siteId: String(config.parameters.siteId),
+        account: String(config.parameters.account),
+        origin,
+      };
+    },
+    restart: (origin = PORTAL_ORIGIN) => (self.broker = start(origin)),
     execution(runId, signal = new AbortController().signal) {
       const run = store.run(runId);
       const steps: string[] = [];
@@ -158,11 +184,19 @@ export function fixture(): Fixture {
         },
       };
     },
-    async work(runId, signal) {
+    async work(runId, signal, action) {
       store.set(runId, "running");
-      const result = await self.broker.open(self.execution(runId, signal));
-      if (result === "waiting_for_login") store.set(runId, "waiting_for_login");
-      return result;
+      const ctx = self.execution(runId, signal);
+      const result = await self.broker.open(
+        ctx,
+        self.site(runId, browserOrigin),
+        action ?? ((session) => session.download!(ctx.signal)),
+      );
+      if (result.status === "waiting_for_login") {
+        store.set(runId, "waiting_for_login");
+        return "waiting_for_login";
+      }
+      return result.value;
     },
     async tick(ms = 2_000) {
       vi.setSystemTime(Date.now() + ms);

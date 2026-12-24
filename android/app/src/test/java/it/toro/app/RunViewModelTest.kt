@@ -26,7 +26,7 @@ private val frame = "ffd8ff01".decodeHex()
 private fun detail(revision: Int = 2, mine: Boolean = false): RunDetail {
     val controls = if (mine) """["return","cancel"]""" else """["pause","takeover","watch","cancel","unknown"]"""
     return RunDetail.read(JSONObject("""{
-      "id":"$ID","browser":true,"goal":"Bolletta","revision":$revision,"seq":${revision * 3},
+      "id":"$ID","browser":true,"goal":"Recupero documento","revision":$revision,"seq":${revision * 3},
       "state":"running","status":"running","allowed":$controls,
       "control":{"state":"${if (mine) "owner" else "toro"}","mine":$mine},
       "page":{"origin":"https://demo.test","label":"Area clienti"},
@@ -112,6 +112,22 @@ class RunViewModelTest {
         assertEquals(listOf("run_2", "run_4"), jobs.runs.asking.map { it.id })
         assertEquals("unverified", jobs.runs.browserHistory.single().outcome)
         assertEquals(1, JobsSnapshot.read(JSONObject("""{"active":[{"id":"legacy"}]}""")).activeCount)
+    }
+
+    @Test fun nonTaskApprovalWaitSurfacesInAskingWhileLoginUsesItsOwnCard() {
+        val runs = RunsSnapshot.read(JSONObject("""{
+          "active":[
+            {"id":"run_login","browser":true,"need":{"kind":"login"}},
+            {"id":"run_approval","browser":true,"need":{"kind":"approval"}},
+            {"id":"run_preview","browser":true,"mode":"preview","need":{"kind":"approval"}}
+          ]
+        }"""))
+        assertTrue(runs.active[0].waitsForLogin)
+        assertFalse(runs.active[0].asks)
+        assertFalse(runs.active[1].waitsForLogin)
+        assertTrue(runs.active[1].asks)
+        assertFalse(runs.active[2].asks)
+        assertEquals(listOf("run_approval"), runs.asking.map { it.id })
     }
 
     @Test fun aGenericNotificationRingsOnceAndClearsWhenResolved() {

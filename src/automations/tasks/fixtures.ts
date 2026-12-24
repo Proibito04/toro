@@ -90,7 +90,7 @@ export interface TaskFixtures {
 }
 /**
  * Real isolated Chromium and the synthetic travel, support and invoicing sites. `root` holds the browser profiles:
- * pass the daemon's own profile root, so that one lock covers bills and tasks.
+ * pass the daemon's own profile root, so that one lock covers workflows and tasks.
  */
 export async function createTaskFixtures(root: string, behaviour: Partial<SiteBehaviour> = {}): Promise<TaskFixtures> {
   const sites = await startTaskSites(behaviour);

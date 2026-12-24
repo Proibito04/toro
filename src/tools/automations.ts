@@ -6,7 +6,7 @@ import type { PendingActionRow } from "../db/schema.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
 /** /api/automations/<word> routes, so never an automation ID. The sign-in broker owns logins and viewer. */
-export const RESERVED_AUTOMATION_IDS = new Set(["runs", "logins", "viewer"]);
+export const RESERVED_AUTOMATION_IDS = new Set(["runs", "logins", "viewer", "workflows"]);
 export const automationId = z.string()
   .regex(/^[A-Za-z0-9_-]{1,128}$/, "Invalid ID")
   .refine((id) => !RESERVED_AUTOMATION_IDS.has(id), "Reserved ID");
@@ -27,11 +27,6 @@ const trigger = z.union([
     misfire: z.enum(["once", "skip"]).default("once"),
   }).strict(),
   z.object({
-    kind: z.enum(["email"]),
-    account: z.string().trim().min(1).max(200),
-    provider: z.string().trim().min(1).max(200),
-  }).strict(),
-  z.object({
     kind: z.enum(["mail"]),
     account: z.string().trim().min(1).max(200),
     filter: mailFilter.optional(),
@@ -44,7 +39,7 @@ const definitionShape = {
   version: z.number().int().min(1).describe("Handler version"),
   parameters: parameters.describe("Handler settings (object). Never credentials, scripts or commands"),
   trigger: trigger.describe(
-    '{"kind":"manual"} or {"kind":"cron","expression":"0 9 * * 1","timezone":"Europe/Rome","misfire":"once"|"skip"} or {"kind":"email","account":"<account slug>","provider":"<provider>"} for bills, or {"kind":"mail","account":"<account slug>","filter":<filter>} for any new email. ' +
+    '{"kind":"manual"} or {"kind":"cron","expression":"0 9 * * 1","timezone":"Europe/Rome","misfire":"once"|"skip"} or {"kind":"mail","account":"<account slug>","filter":<filter>} for any new email. ' +
     'A filter is {"field":"from"|"to"|"cc"|"subject"|"body","op":"is"|"is_not"|"contains"|"not_contains"|"starts_with"|"ends_with","value":"<text>"}, or {"and":[…]} or {"or":[…]} of those, with at most one more and/or group inside. Without a filter every new email matches'
   ),
 };
@@ -116,11 +111,9 @@ export function automationSummary(config: Automation) {
     enabled: config.enabled,
     retired: config.retired,
     nextAt: config.nextAt,
-    trigger: source.kind === "email"
-      ? { kind: source.kind, provider: source.provider, account }
-      : source.kind === "mail"
-        ? { kind: source.kind, account, filterFields: mailFilterFields(source.filter) }
-        : source,
+    trigger: source.kind === "mail"
+      ? { kind: source.kind, account, filterFields: mailFilterFields(source.filter) }
+      : source,
     parameterNames: Object.keys(config.parameters),
   };
 }
@@ -145,10 +138,10 @@ export function isAutomationAction(row: Pick<PendingActionRow, "requestedBy"> | 
   return row?.requestedBy === "automation";
 }
 
-/** The amount and recipient are for Edoardo's review, not for an AI client. */
+/** Automation approval payloads stay private for Edoardo's direct review, not for an AI client. */
 export function withoutAutomationDetails(row: PendingActionRow): PendingActionRow {
   return isAutomationAction(row)
-    ? { ...row, payloadJson: "{}", resultJson: null, previewText: "Automation approval. Edoardo reviews it himself in Telegram." }
+    ? { ...row, payloadJson: "{}", resultJson: null, previewText: "Automation approval. Edoardo reviews it himself." }
     : row;
 }
 

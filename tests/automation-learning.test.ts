@@ -1,39 +1,37 @@
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { fixturePdf } from "../src/automations/billing/index.js";
 import { StagedDownloads } from "../src/automations/learning/downloads.js";
 import { Learning, migrateLearning } from "../src/automations/learning/index.js";
 import { outline, pageState, resolve, savePage, type Control, type PageModel, type SavedPage } from "../src/automations/learning/page.js";
 import { providerFor } from "../src/automations/learning/provider.js";
 import { LearningStore } from "../src/automations/learning/store.js";
 import { preview, validate } from "../src/automations/learning/validate.js";
-import { buildStep, isStableName, withTarget, workflowSchema, type ControlStep, type Target, type Workflow } from "../src/automations/learning/workflow.js";
+import { buildStep, isStableName, TASK, withTarget, workflowSchema, type ControlStep, type Target, type Workflow } from "../src/automations/learning/workflow.js";
 import { AutomationStore } from "../src/automations/store.js";
-import { context, database, dir, openDatabase, parameters } from "./automation-billing-harness.js";
+import { context, database, dir, openDatabase, parameters } from "./automation-learning-harness.js";
+import { SITE_ID, sitePdf, siteProvider } from "./automation-site-fixture.js";
 
 /** Everything here runs without a browser. */
 
 const PDF: Target = { role: "button", name: "Download PDF", exact: true };
-const LINK: Target = { role: "link", name: "Scarica fattura", exact: true };
-const open = buildStep("open_bill_history", "bill_history", { action: "navigate" });
-const download = (target = PDF) => buildStep("download_requested_bill", "bill_history", { action: "download", target, role: "row" }) as ControlStep;
-const workflow = (step = download()): Workflow => ({ schema: 1, task: "download_bill", selection: "latest", steps: [open, step] });
+const LINK: Target = { role: "link", name: "Scarica documento", exact: true };
+const open = buildStep("open_documents", "documents", { action: "navigate" });
+const download = (target = PDF) => buildStep("download_requested_item", "documents", { action: "download", target, role: "row" }) as ControlStep;
+const workflow = (step = download()): Workflow => ({ schema: 1, task: TASK, selection: "latest", steps: [open, step] });
 
 let ref = 0;
 const control = (target: Target, over: Partial<Control> = {}): Control => ({
   ref: `e${++ref}`, role: target.role, name: "name" in target ? target.name : null, identifier: null, action: "download", disabled: false, ...over,
 });
 const page = (targets: Target[] = [PDF], numbers = ["2026-0041", "2026-0043", "2026-0042"]): PageModel => ({
-  route: "bill_history", accounts: ["DEMO-001"], controls: [],
-  bills: numbers.map((number) => ({
-    role: "row", number: `FX-${number}`, period: `2026-${Number(number.slice(-2)) - 31}`, controls: targets.map((target) => control(target)),
+  route: "documents", accounts: ["DEMO-001"], controls: [],
+  items: numbers.map((number) => ({
+    role: "row", number: `DOC-${number}`, period: `2026-${Number(number.slice(-2)) - 31}`, controls: targets.map((target) => control(target)),
   })),
 });
-const WANTED = { number: "FX-2026-0043", period: "2026-12" };
-const saved = (targets?: Target[]): SavedPage[] => [savePage("download_requested_bill", page(targets), WANTED)];
-
-beforeEach(() => migrateLearning(database.sqlite));
+const WANTED = { number: "DOC-2026-0043", period: "2026-12" };
+const saved = (targets?: Target[]): SavedPage[] => [savePage("download_requested_item", page(targets), WANTED)];
 
 describe("workflow schema", () => {
   test("accepts what the recorder writes and survives storage", () => {
@@ -48,9 +46,9 @@ describe("workflow schema", () => {
     ["an unknown route", { ...workflow(), steps: [open, { ...step, route: "https://example.com" }] }],
     ["a missing check of the result", { ...workflow(), steps: [open, { ...step, requiresAfter: ["verified_pdf"] }] }],
     ["an invented condition", { ...workflow(), steps: [open, { ...step, requires: ["anything_goes"] }] }],
-    ["the first of several bills", { ...workflow(), steps: [open, { ...step, scope: { ...(step.scope as object), expectedMatches: 3 } }] }],
-    ["a bill matched by its number only", { ...workflow(), steps: [open, { ...step, scope: { role: "row", match: { invoice_number: { param: "invoiceNumber" } }, expectedMatches: 1 } }] }],
-    ["a stored value", { ...workflow(), steps: [open, { ...step, target: { ...PDF, name: "Scarica FX-2026-0043" } }] }],
+    ["the first of several items", { ...workflow(), steps: [open, { ...step, scope: { ...(step.scope as object), expectedMatches: 3 } }] }],
+    ["an item matched by its number only", { ...workflow(), steps: [open, { ...step, scope: { role: "row", match: { invoice_number: { param: "invoiceNumber" } }, expectedMatches: 1 } }] }],
+    ["a stored value", { ...workflow(), steps: [open, { ...step, target: { ...PDF, name: "Download DOC-2026-0043" } }] }],
     ["a partial name", { ...workflow(), steps: [open, { ...step, target: { ...PDF, exact: false } }] }],
     ["another action after the download", { ...workflow(), steps: [download(), open] }],
     ["no download", { ...workflow(), steps: [open] }],
@@ -60,33 +58,33 @@ describe("workflow schema", () => {
   });
 
   test("a name is stable only without values, amounts and addresses", () => {
-    for (const name of ["Download PDF", "Scarica la bolletta", "Scarica {invoiceNumber}", "Copia 2"]) expect(isStableName(name), name).toBe(true);
-    for (const name of ["", "42", "Bolletta 2026", "Paga € 83", "Totale 83,41", "rudy@example.com", "x".repeat(81), "{account}", "a\nb"]) {
+    for (const name of ["Download PDF", "Download document", "Download {invoiceNumber}", "Copy 2"]) expect(isStableName(name), name).toBe(true);
+    for (const name of ["", "42", "Statement 2026", "Pay € 83", "Total 83,41", "rudy@example.com", "x".repeat(81), "{account}", "a\nb"]) {
       expect(isStableName(name), name).toBe(false);
     }
   });
 });
 
 describe("reading a page", () => {
-  const provider = providerFor("fixture")!;
+  const provider = siteProvider();
   const cell = (...children: unknown[]) => ({ role: "cell", children });
-  const link = (name: string, id: string) => ({ role: "link", name, ref: id, url: "/bills/x.pdf" });
+  const link = (name: string, id: string) => ({ role: "link", name, ref: id, url: "/documents/x.pdf" });
 
-  test("keeps each control with its own bill, whatever holds it, and ignores the rest of the page", () => {
-    const { bills, controls } = outline([{ role: "generic", children: [
-      { role: "complementary", children: [link("Pubblicità", "a1")] },
+  test("keeps each control with its own item, whatever holds it, and ignores the rest of the page", () => {
+    const { items, controls } = outline([{ role: "generic", children: [
+      { role: "complementary", children: [link("Banner", "a1")] },
       { role: "main", children: [
-        link("Bollette", "m1"),
-        { role: "row", children: [{ role: "columnheader", name: "Numero" }, { role: "columnheader", name: "Periodo" }] },
-        { role: "row", children: [cell("FX-2026-0042"), cell("2026-11"), cell(link("PDF", "r1"))] },
-        { role: "listitem", children: ["FX-2026-0041 2026-10", link("PDF", "l1")] },
-        { role: "article", children: [{ role: "listitem", children: ["FX-2026-0040"] }, { role: "listitem", children: ["2026-09"] }, link("PDF", "c1")] },
-        // Two numbers: nobody can say which bill this is
-        { role: "row", children: [cell("FX-2026-0039"), cell("FX-2026-0038"), cell("2026-08"), cell(link("PDF", "x1"))] },
+        link("Documents", "m1"),
+        { role: "row", children: [{ role: "columnheader", name: "Number" }, { role: "columnheader", name: "Period" }] },
+        { role: "row", children: [cell("DOC-2026-0042"), cell("2026-11"), cell(link("PDF", "r1"))] },
+        { role: "listitem", children: ["DOC-2026-0041 2026-10", link("PDF", "l1")] },
+        { role: "article", children: [{ role: "listitem", children: ["DOC-2026-0040"] }, { role: "listitem", children: ["2026-09"] }, link("PDF", "c1")] },
+        // Two numbers: nobody can say which item this is
+        { role: "row", children: [cell("DOC-2026-0039"), cell("DOC-2026-0038"), cell("2026-08"), cell(link("PDF", "x1"))] },
       ] },
     ] }], provider);
-    expect(bills.map((bill) => [bill.role, bill.number, bill.period, bill.controls.map((item) => item.ref)])).toEqual([
-      ["row", "FX-2026-0042", "2026-11", ["r1"]], ["listitem", "FX-2026-0041", "2026-10", ["l1"]], ["article", "FX-2026-0040", "2026-09", ["c1"]],
+    expect(items.map((item) => [item.role, item.number, item.period, item.controls.map((c) => c.ref)])).toEqual([
+      ["row", "DOC-2026-0042", "2026-11", ["r1"]], ["listitem", "DOC-2026-0041", "2026-10", ["l1"]], ["article", "DOC-2026-0040", "2026-09", ["c1"]],
     ]);
     expect(controls.map((item) => item.ref)).toEqual(["m1", "x1"]);
   });
@@ -95,29 +93,29 @@ describe("reading a page", () => {
     const step = { ...download(), alternatives: [LINK] } as ControlStep;
     expect(resolve(step, page(), WANTED)).toMatchObject({ kind: "found", used: 0 });
     expect(resolve(step, page([LINK]), WANTED)).toMatchObject({ kind: "found", used: 1 });
-    expect(resolve(step, page([{ ...PDF, name: "Altro" }]), WANTED)).toEqual({ kind: "missing" });
+    expect(resolve(step, page([{ ...PDF, name: "Other" }]), WANTED)).toEqual({ kind: "missing" });
     expect(resolve(step, page([PDF, PDF]), WANTED)).toEqual({ kind: "ambiguous_control" });
-    expect(resolve(step, page([PDF], ["2026-0043", "2026-0043"]), WANTED)).toEqual({ kind: "ambiguous_bill" });
-    expect(resolve(step, page(), { ...WANTED, period: "2026-11" })).toEqual({ kind: "ambiguous_bill" });
-    expect(resolve(step, page(), { ...WANTED, number: "FX-2026-0099" })).toEqual({ kind: "bill_not_found" });
+    expect(resolve(step, page([PDF], ["2026-0043", "2026-0043"]), WANTED)).toEqual({ kind: "ambiguous_item" });
+    expect(resolve(step, page(), { ...WANTED, period: "2026-11" })).toEqual({ kind: "ambiguous_item" });
+    expect(resolve(step, page(), { ...WANTED, number: "DOC-2026-0099" })).toEqual({ kind: "item_not_found" });
     const forbidden = page();
-    forbidden.bills[1].controls = [control(PDF, { action: null })];
+    forbidden.items[1].controls = [control(PDF, { action: null })];
     expect(resolve(step, forbidden, WANTED)).toEqual({ kind: "navigation_blocked" });
-    forbidden.bills[1].controls = [control(PDF, { disabled: true })];
+    forbidden.items[1].controls = [control(PDF, { disabled: true })];
     expect(resolve(step, forbidden, WANTED)).toEqual({ kind: "control_disabled" });
   });
 
   test("a redraw or another order is the same state, a new label is not", () => {
     const state = pageState(page(), WANTED);
-    expect(pageState({ ...page(), bills: page().bills.reverse() }, WANTED)).toBe(state);
+    expect(pageState({ ...page(), items: page().items.reverse() }, WANTED)).toBe(state);
     expect(pageState(page([LINK]), WANTED)).not.toBe(state);
   });
 
-  test("what is saved for later tests has no bill, reference or private label", () => {
+  test("what is saved for later tests has no item number, reference or private label", () => {
     const model = page();
     model.controls = [control({ role: "link", name: "Rossi Rodolfo", exact: true }, { action: null })];
-    const text = JSON.stringify(savePage("download_requested_bill", model, WANTED));
-    expect(text).not.toMatch(/FX-|2026|DEMO|Rossi|"e\d+"/);
+    const text = JSON.stringify(savePage("download_requested_item", model, WANTED));
+    expect(text).not.toMatch(/DOC-|2026|DEMO|Rossi|"e\d+"/);
     expect(text).toContain("Download PDF");
   });
 });
@@ -127,11 +125,11 @@ describe("offline validation", () => {
     const result = validate(workflow(), saved(), null);
     expect(result).toMatchObject({ passed: true, compatible: null });
     expect(result.checks.map((check) => check.name)).toEqual([
-      "changed_page", "next_bill_reordered", "duplicate_bill", "duplicate_control", "wrong_account_page", "wrong_account_document",
+      "changed_page", "next_item_reordered", "duplicate_item", "duplicate_control", "wrong_account_page", "wrong_account_document",
     ]);
     expect(preview(workflow(), saved())).toEqual({ stopped: null, steps: [
-      { step: "open_bill_history", action: "navigate", target: null, alternative: null },
-      { step: "download_requested_bill", action: "download", target: 'button "Download PDF"', alternative: null },
+      { step: "open_documents", action: "navigate", target: null, alternative: null },
+      { step: "download_requested_item", action: "download", target: 'button "Download PDF"', alternative: null },
     ] });
   });
 
@@ -145,7 +143,7 @@ describe("offline validation", () => {
 });
 
 describe("versions", () => {
-  const account = { provider: "fixture", account: "DEMO-001" };
+  const account = { siteId: SITE_ID, account: "DEMO-001" };
   let store: LearningStore;
   let learning: Learning;
   let id: string;
@@ -156,7 +154,7 @@ describe("versions", () => {
   beforeEach(() => {
     store = new LearningStore(database);
     learning = new Learning(database, path.join(dir, "learning"));
-    id = store.workflowFor(providerFor("fixture")!, account.account).id;
+    id = store.workflowFor(providerFor(SITE_ID)!, account.account).id;
   });
   const approveFirst = () => {
     const first = candidate(workflow(), [PDF], null, "discovery");
@@ -166,8 +164,8 @@ describe("versions", () => {
 
   test("belong to one account and one adapter revision, and cannot be edited or deleted", () => {
     const first = candidate(workflow(), [PDF], null, "discovery");
-    expect(store.workflowFor({ ...providerFor("fixture")!, revision: "fixture-2" }, account.account).id).not.toBe(id);
-    expect(store.workflowFor(providerFor("fixture")!, "DEMO-002").id).not.toBe(id);
+    expect(store.workflowFor({ ...providerFor(SITE_ID)!, revision: "site-2" }, account.account).id).not.toBe(id);
+    expect(store.workflowFor(providerFor(SITE_ID)!, "DEMO-002").id).not.toBe(id);
     for (const table of ["automation_workflow_versions", "automation_workflow_decisions"]) {
       expect(() => database.sqlite.exec(`UPDATE ${table} SET created_at = ''`)).toThrow("immutable");
       expect(() => database.sqlite.exec(`DELETE FROM ${table}`)).toThrow("immutable");
@@ -214,9 +212,9 @@ describe("versions", () => {
     learning.command("policy", { workflowId: id, autoPromote: true });
     expect(store.mayPromote(row(), repair)).toBe(true);
     expect(store.mayPromote(row(), candidate(workflow(download(LINK)), [LINK]))).toBe(false);
-    const moved = { ...workflow(), steps: [buildStep("open_menu", "account", { action: "click", target: { ...LINK, name: "Bollette" }, to: "bill_history" }), download()] };
+    const moved = { ...workflow(), steps: [buildStep("open_menu", "account", { action: "click", target: { ...LINK, name: "Documents" }, to: "documents" }), download()] };
     expect(candidate(moved, [PDF])).toMatchObject({ change: "workflow" });
-    const proposal = learning.command("propose", { workflowId: id, definition: workflow(withTarget(download(), { ...LINK, name: "Copia" })) }) as { id: string };
+    const proposal = learning.command("propose", { workflowId: id, definition: workflow(withTarget(download(), { ...LINK, name: "Copy" })) }) as { id: string };
     expect(store.mayPromote(row(), store.version(proposal.id))).toBe(false);
   });
 
@@ -232,23 +230,23 @@ describe("versions", () => {
     const first = approveFirst();
     const next = candidate(workflow(withTarget(download(), LINK)), [LINK]);
     expect(learning.command("compare", { from: first.id, to: next.id })).toMatchObject({ changes: [
-      { step: "download_requested_bill", kind: "target", from: 'button "Download PDF"', to: 'link "Scarica fattura"' },
-      { step: "download_requested_bill", kind: "alternatives", from: null, to: 'button "Download PDF"' },
+      { step: "download_requested_item", kind: "target", from: 'button "Download PDF"', to: 'link "Scarica documento"' },
+      { step: "download_requested_item", kind: "alternatives", from: null, to: 'button "Download PDF"' },
     ] });
     expect(learning.command("preview", { versionId: next.id })).toMatchObject({ live: false, stopped: null });
     const everything = JSON.stringify([
       learning.command("list", {}), learning.command("inspect", { workflowId: id }), learning.command("inspect", { versionId: next.id }), learning.command("metrics", {}),
     ]);
     expect(everything).toContain("••••-001");
-    expect(everything).not.toMatch(/DEMO|FX-/);
+    expect(everything).not.toMatch(/DEMO|DOC-/);
     expect(() => learning.command("purge", {})).toThrow();
     expect(() => learning.command("approve", { versionId: next.id, force: true })).toThrow();
     expect(() => learning.command("inspect", { versionId: "wfv_000000000000" })).toThrow(expect.objectContaining({ statusCode: 404 }));
   });
 
-  test("teaching belongs to a saved bill automation", () => {
+  test("teaching belongs to a saved site automation", () => {
     const automations = new AutomationStore(database);
-    const { id: automationId } = automations.create({ name: "Bill", handler: "bill", version: 1, parameters, trigger: { kind: "manual" }, mode: "live" }, null);
+    const { id: automationId } = automations.create({ name: "Document sync", handler: "site_doc", version: 1, parameters, trigger: { kind: "manual" }, mode: "live" }, null);
     expect(learning.command("teach", { automationId, selection: "latest" })).toMatchObject({ id, pending: "teach" });
     expect(learning.command("cancel", { workflowId: id })).toMatchObject({ pending: null });
     expect(() => learning.command("learn", { automationId: "auto_unknown" })).toThrow(expect.objectContaining({ statusCode: 404 }));
@@ -261,14 +259,14 @@ describe("versions", () => {
     learning.command("approve", { versionId: first.id });
     for (let run = 0; run < 3; run++) {
       store.saveRun(`run_${run}`, id, first.id, "replay");
-      store.located(id, "download_requested_bill", 'button "Download PDF"', false);
-      store.located(id, "download_requested_bill", 'link "Scarica fattura"', true);
+      store.located(id, "download_requested_item", 'button "Download PDF"', false);
+      store.located(id, "download_requested_item", 'link "Scarica documento"', true);
       store.finishRun(`run_${run}`, run === 2 ? "portal_unavailable" : null, 40);
     }
     store.updateRun("run_1", { modelCalls: null, tokens: null });
     const [metrics] = learning.command("metrics", { workflowId: id }) as Record<string, unknown>[];
     expect(metrics).toMatchObject({
-      runs: 3, succeeded: 2, successRate: 2 / 3, suggestions: [{ step: "download_requested_bill", first: 'link "Scarica fattura"' }],
+      runs: 3, succeeded: 2, successRate: 2 / 3, suggestions: [{ step: "download_requested_item", first: 'link "Scarica documento"' }],
       recent: [{ failure: "portal_unavailable", nextAction: "retry" }, { modelCalls: null, tokens: null, nextAction: "none" }, { modelCalls: 0, durationMs: 40 }],
     });
   });
@@ -276,30 +274,32 @@ describe("versions", () => {
 
 describe("staged downloads", () => {
   test("a press that asked nobody may be repeated, one that may have been answered may not", () => {
-    const downloads = new StagedDownloads(database.sqlite, dir);
+    const samplePdf = sitePdf();
+    const downloads = new StagedDownloads(database.sqlite, dir, { extension: ".pdf" });
     mkdirSync(path.join(dir, "staged"), { mode: 0o700 });
     downloads.arm("run_1");
     expect(() => downloads.arm("run_1")).toThrow("UNIQUE");
     expect(downloads.open("run_1")).toBeNull();
     const second = downloads.arm("run_1");
     downloads.settle(second, "requested");
-    writeFileSync(path.join(dir, "staged", `${second}.pdf.part`), "half a bill");
+    writeFileSync(path.join(dir, "staged", `${second}.pdf.part`), "half a file");
     expect(() => downloads.open("run_1")).toThrow("unverified");
     expect(readdirSync(path.join(dir, "staged"))).toEqual([]);
 
     // Toro died after the file was complete and before it noted that
     const third = downloads.arm("run_2");
-    downloads.stage(third, fixturePdf());
+    downloads.stage(third, samplePdf);
     downloads.settle(third, "requested");
-    expect(downloads.open("run_2")?.bytes).toEqual(fixturePdf());
+    expect(downloads.open("run_2")?.bytes).toEqual(samplePdf);
     downloads.settle(third, "archived");
     expect(readdirSync(path.join(dir, "staged"))).toEqual([]);
   });
 
   test("a session without a learned page keeps its own download", async () => {
+    const samplePdf = sitePdf();
     const learning = new Learning(database, dir);
-    const session = { download: vi.fn(async () => fixturePdf()) };
-    expect(await learning.download(context().ctx, session as never, async () => {})).toEqual(fixturePdf());
+    const session = { download: vi.fn(async () => samplePdf) };
+    expect(await learning.download(context().ctx, session as never, async () => {})).toEqual(samplePdf);
     expect(session.download).toHaveBeenCalledOnce();
     expect(learning.command("list", {})).toEqual([]);
   });

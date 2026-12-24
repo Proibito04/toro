@@ -1,3 +1,4 @@
+import { siteAccountOf } from "../navigation/owner.js";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
@@ -240,7 +241,7 @@ export class Supervision implements RunSource {
       .filter((row) => !row.preview && Date.parse(row.updatedAt) > since)
       .flatMap((row) => {
         const { state, control, need } = this.card(row);
-        // The sign-in and the approval of a bill have their own notice. Those of a task do not.
+        // Sign-in and external-action approvals have their own notices. Task waits do not.
         const elsewhere = row.handler !== TASK_HANDLER && (need?.kind === "login" || need?.kind === "approval");
         const asks = need && control.state === "toro" && !elsewhere;
         // A stop counts once tick() has written it down
@@ -753,7 +754,9 @@ export class Supervision implements RunSource {
       link: this.origin && `${this.origin}/attivita#${encodeURIComponent(row.id)}`,
       request: row.handler === TASK_HANDLER && this.app?.hasRoute({ method: "GET", url: REQUEST_PATH })
         ? `${this.origin}${REQUEST_PATH}#${encodeURIComponent(row.id)}` : null,
-      usesBrowser: (this.options.usesBrowser ?? ((handler) => handler !== "heartbeat"))(row.handler),
+      usesBrowser: row.handler === "workflow"
+        ? Boolean(this.siteAccount(row.id))
+        : (this.options.usesBrowser ?? ((handler) => handler !== "heartbeat"))(row.handler),
     };
   }
 
@@ -764,11 +767,16 @@ export class Supervision implements RunSource {
     return !!last && last.outcome !== "verified" && last.outcome !== "blocked" && SENSITIVE_STEP.test(last.code);
   }
 
-  /** Provider and account, only to compare them. */
+  /** Site and account, only to compare them. */
   private account(runId: string): string {
-    return this.get<string>(`SELECT json_extract(v.parameters_json, '$.provider') || '/' || json_extract(v.parameters_json, '$.account')
-      FROM automation_runs r JOIN automation_revisions v ON v.automation_id = r.automation_id AND v.revision = r.revision
-      WHERE r.id = ?`, runId) ?? runId;
+    const ref = this.siteAccount(runId);
+    return ref ? JSON.stringify([ref.siteId, ref.account]) : runId;
+  }
+
+  private siteAccount(runId: string) {
+    const json = this.get<string>(`SELECT v.parameters_json FROM automation_runs r JOIN automation_revisions v
+      ON v.automation_id = r.automation_id AND v.revision = r.revision WHERE r.id = ?`, runId);
+    return json && siteAccountOf(JSON.parse(json));
   }
 
   private working(): Set<string> {

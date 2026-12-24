@@ -70,11 +70,17 @@ fun formatBytes(bytes: Long?): String {
 data class DecisionAttachment(
     val filename: String,
     val sizeBytes: Long? = null,
+    val sha256: String? = null,
+    val contentType: String? = null,
 ) {
+    val verifiedIdentity: Boolean get() = filename.isNotBlank() && sha256?.matches(Regex("[a-fA-F0-9]{64}")) == true
+
     companion object {
         fun read(obj: JSONObject) = DecisionAttachment(
             filename = obj.str("filename"),
             sizeBytes = if (obj.has("sizeBytes") && !obj.isNull("sizeBytes")) obj.optLong("sizeBytes") else null,
+            sha256 = obj.optStr("sha256"),
+            contentType = obj.optStr("contentType"),
         )
     }
 }
@@ -87,6 +93,7 @@ internal fun decisionLabel(actionType: String, phase: String?): String = when (a
     "send_whatsapp_message" -> if (phase == "ack") "Primo riscontro WhatsApp" else "Risposta WhatsApp"
     "send_telegram_message" -> if (phase == "ack") "Primo riscontro Telegram" else "Risposta Telegram"
     "send_email" -> "Invia Email"
+    "workflow_step" -> "Passaggio dell’automazione"
     "create_reminder" -> "Nuovo promemoria"
     "save_memory" -> "Salva memoria"
     "create_goal" -> "Nuovo obiettivo"
@@ -132,13 +139,24 @@ data class DecisionItem(
     val proposalId: String?,
     val ackActionId: String?,
     val replyActionId: String?,
+    val locked: Boolean = false,
 ) {
     val isUrgent: Boolean get() = priority == "urgent"
     val isPending: Boolean get() = status == "pending"
     val isCodex: Boolean get() = actionType == "start_codex_session" || actionType == "continue_codex_session"
-    val isOutgoing: Boolean get() = actionType in setOf("send_whatsapp_message", "send_telegram_message", "send_email")
+    val isOutgoing: Boolean get() = actionType in setOf("send_whatsapp_message", "send_telegram_message", "send_email") ||
+        actionType == "workflow_step" && channel in setOf("whatsapp", "telegram")
     val isReminder: Boolean get() = actionType == "create_reminder"
-    val isEditableText: Boolean get() = isCodex || isOutgoing || isReminder
+    val authorizesStep: Boolean get() = actionType == "workflow_step"
+    val executionLabel: String get() = when {
+        authorizesStep -> "Passaggio autorizzato. Esecuzione rimessa in coda."
+        isOutgoing -> "Inviato correttamente."
+        else -> "Confermato ed eseguito."
+    }
+    val isEditableText: Boolean get() = !locked && (isCodex || isOutgoing || isReminder)
+    val canApprove: Boolean get() = isPending && version.isNotBlank() && (!locked ||
+        (if (isOutgoing) !recipient.isNullOrBlank() && (text != null || attachments.isNotEmpty()) else previewText.isNotBlank()) &&
+        attachments.all { it.verifiedIdentity })
 
     val typeLabel: String get() = decisionLabel(actionType, phase)
 
@@ -172,13 +190,14 @@ data class DecisionItem(
             text = o.optStr("text"),
             originalText = o.optStr("originalText"),
             dueAt = o.optStr("dueAt"),
-            canRestyle = o.optBoolean("canRestyle", false),
+            canRestyle = !o.optBoolean("locked") && o.optBoolean("canRestyle", false),
             attachments = o.optJSONArray("attachments")?.rows()?.map(DecisionAttachment::read).orEmpty(),
             sessionId = o.optStr("sessionId"),
             phase = o.optStr("phase"),
             proposalId = o.optStr("proposalId"),
             ackActionId = o.optStr("ackActionId"),
             replyActionId = o.optStr("replyActionId"),
+            locked = o.optBoolean("locked"),
         )
     }
 }
@@ -294,12 +313,20 @@ data class PhoneNotification(
     val title: String,
     val body: String,
 ) {
+    /** A single request may also be in Today as a decision or a supervised run. */
+    val workflowRequest: String? get() {
+        val prefix = "workflow:$id:"
+        if (kind != "workflow" || !isAutomationId(id) || !key.startsWith(prefix)) return null
+        return key.removePrefix(prefix).takeIf { it.isNotBlank() }
+    }
+
     companion object {
         fun read(o: JSONObject): PhoneNotification {
             // The lock screen shows these: which site, account or job they are about stays inside Toro
             val privateText = when (o.str("kind")) {
                 "login" -> "Accesso richiesto" to "Un lavoro aspetta che tu acceda. Apri Toro per continuare."
                 "run" -> "Attività nel browser" to "Toro ha bisogno di te. Apri l'app per continuare."
+                "workflow" -> "Automazione in attesa" to "Apri Toro per controllare la richiesta e continuare."
                 else -> null
             }
             return PhoneNotification(

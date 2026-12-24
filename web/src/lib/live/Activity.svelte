@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { ArrowLeft, ArrowUpRight, CircleCheck, MonitorPlay, Timer, X } from '@lucide/svelte';
 	import { Button } from '../components/ui/button/index.js';
 	import { Input } from '../components/ui/input/index.js';
@@ -7,6 +8,8 @@
 	import * as Alert from '../components/ui/alert/index.js';
 	import { api, date, href, humanize, message } from '../api.js';
 	import type { Dashboard } from '../data.svelte.js';
+	import { checklistPath } from '../automation/builder/builder.svelte.js';
+	import RunChecklist from '../automation/builder/RunChecklist.svelte';
 	import Paged from '../personal/Paged.svelte';
 	import Run from './Run.svelte';
 
@@ -21,6 +24,12 @@
 	let filtered = $derived(items.filter(i => (filter === 'all' || (filter === 'active') === i.active) &&
 		(i.title + ' ' + i.status + ' ' + i.id).toLowerCase().includes(query.toLowerCase())));
 	let job = $derived(data.jobs.find(j => j.id === focusId));
+	/** A checklist can be followed without the private connection that a live browser needs. */
+	let checklist = $state(false);
+	onMount(() => {
+		if (!focusId || job || !data.info?.checklists || data.runs.some(run => run.id === focusId && run.task)) return;
+		api(checklistPath(focusId) + '/checklist').then(() => checklist = true, () => {});
+	});
 	async function cancel() {
 		if (!job || !confirm('Cancel this job?')) return;
 		try { await api('/api/jobs/' + encodeURIComponent(job.id) + '/cancel','POST',{}); await data.refresh(); }
@@ -69,7 +78,12 @@
 		</div>
 	</div>
 {:else if focusId && data.canView}
-	<Run {data} id={focusId} />
+	<Run {data} id={focusId} {checklist} />
+{:else if focusId && checklist}
+	<div class="stack">
+		<div><Button variant="ghost" href={href('runs')}><ArrowLeft data-icon="inline-start" />All activity</Button></div>
+		<section class="panel"><RunChecklist runId={focusId} /></section>
+	</div>
 {:else}
 	<div class="stack">
 		{#if data.liveError}<Alert.Root variant="destructive"><Alert.Description>{data.liveError}</Alert.Description></Alert.Root>{/if}

@@ -35,7 +35,7 @@ export const OWNER_DECISIONS = ["approve", "accept_review"] as const;
 
 const FLOWS: Record<TaskKind, (run: TaskRun) => Promise<Outcome>> = { travel, support, invoice };
 
-/** Same limits as a sign-in for a bill */
+/** Shared browser sign-in limits */
 const HANDOFF_MS = 30 * 60_000;
 const TICK_MS = 1_000;
 /** Looks at the provider's history before Toro says that it cannot know */

@@ -1,11 +1,10 @@
 import type { ZodTypeAny } from "zod";
 import type { MailFilter } from "./mail-filter.js";
+import type { SiteSessionConfig } from "./shared/sites.js";
 
 export type Trigger =
   | { kind: "manual" }
   | { kind: "cron"; expression: string; timezone: string; misfire: "once" | "skip" }
-  /** An invoice from an audited provider. */
-  | { kind: "email"; account: string; provider: string }
   /** Any new inbox email that passes the owner's filter. */
   | { kind: "mail"; account: string; filter?: MailFilter };
 
@@ -64,6 +63,8 @@ export interface Handler {
   version: number;
   schema: ZodTypeAny;
   triggers: Trigger["kind"][];
+  /** True for handlers that launch a browser session and need the extended browser timeout and lease. */
+  usesBrowser?: boolean;
   execute(context: Execution): Promise<Outcome>;
 }
 export interface Registry {
@@ -86,7 +87,12 @@ export interface RunStore {
   recover(): void;
   due(limit: number): Dispatch[];
   dispatched(item: Dispatch): void;
-  claim(item: Dispatch, leaseMs: number, browserLeaseMs?: number): Claim | null;
+  claim(
+    item: Dispatch,
+    leaseMs: number,
+    browserLeaseMs?: number,
+    usesBrowser?: (handler: string, version: number, parameters: Automation["parameters"]) => boolean
+  ): Claim | null;
   owns(claim: Claim): boolean;
   checkpoint(claim: Claim, step: string): void;
   finish(claim: Claim, outcome: Outcome): void;
@@ -111,30 +117,6 @@ export interface Controls {
   retry(runId: string): Run;
 }
 
-export interface BillParameters {
-  provider: string;
-  account: string;
-  recipient: string;
-  shareBps: number;
-}
-export interface Invoice {
-  provider: string;
-  account: string;
-  number: string;
-  period: string;
-  due: string;
-  currency: "EUR";
-  totalCents: number;
-}
-export interface InvoiceParser { parse(bytes: Buffer): Promise<Invoice> }
-export interface ApprovalBridge {
-  propose(ctx: Execution, invoiceId: string, invoice: Invoice, shareCents: number): Outcome;
-  reconcile(): void;
-}
-export interface Portal {
-  open(ctx: Execution): Promise<Buffer | "waiting_for_login">;
-  close(): Promise<void>;
-}
 export interface LoginInfo { runId: string; provider: string; origin: string; maskedAccount: string; job: string }
 /** Normalized coordinates measured from the top left of the visible frame. */
 export type PointerMotion =
@@ -145,13 +127,14 @@ export type ViewerInput =
   | { type: "tap"; x: number; y: number }
   | { type: "text"; text: string }
   | { type: "key"; key: "Enter" | "Tab" | "Backspace" | "ArrowUp" | "ArrowDown" };
-/** A single dedicated display and the same persistent browser throughout login and retrieval. */
+/** A single dedicated display and persistent browser session for an approved site. */
 export interface BrowserSession {
   readonly origin: string;
   check(): Promise<"signed_in" | "login" | "mismatch">;
-  download(signal: AbortSignal): Promise<Buffer>;
+  download?(signal: AbortSignal): Promise<Buffer>;
   view(send: (jpeg: Buffer) => void): Promise<() => Promise<void>>;
   input(event: ViewerInput): Promise<void>;
+  control?(who: "owner" | "toro"): Promise<void>;
   close(): Promise<void>;
 }
-export type BrowserFactory = (parameters: BillParameters, signal: AbortSignal) => Promise<BrowserSession>;
+export type BrowserFactory = (site: SiteSessionConfig, signal: AbortSignal) => Promise<BrowserSession>;

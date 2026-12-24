@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { BrowserError } from "../src/automations/browser/errors.js";
 import type { BrowserSession, RunStore } from "../src/automations/contracts.js";
 import { LoginBroker, type LoginCallbacks } from "../src/automations/login/index.js";
-import { cleanUp, FakeBrowser, fixture, later, PDF, serve } from "./automation-login-fixture.js";
+import { cleanUp, FakeBrowser, fixture, later, PDF, PORTAL_ORIGIN, serve, SITE_ID, siteResolver } from "./automation-login-fixture.js";
 
 // What the learning and supervision layers use of the broker, with fake browsers
 
@@ -25,7 +25,7 @@ function watched(callbacks: LoginCallbacks = {}) {
     phases.push(`${runId}:${phase}`);
     sessions.add(session);
   });
-  f.broker = new LoginBroker(f.database, f.store as unknown as RunStore, f.factory, undefined, { lifecycle, ...callbacks });
+  f.broker = new LoginBroker(f.database, f.store as unknown as RunStore, f.factory, siteResolver(PORTAL_ORIGIN), { lifecycle, ...callbacks });
   later(() => f.broker.close());
   f.store.add("a");
   return { ...f, f, phases, sessions, lifecycle, work: f.work, tick: f.tick };
@@ -142,15 +142,14 @@ describe("a sign-in asked for in the middle of a download", () => {
   });
 });
 
-describe("callbacks", () => {
-  test("a replacement download gets the run and the checked session, and the standard one stays unused", async () => {
+describe("callbacks and work execution", () => {
+  test("a custom work callback gets the checked session, and the default download stays unused", async () => {
     const document = Buffer.from("%PDF-learned");
-    const download = vi.fn<NonNullable<LoginCallbacks["download"]>>(async () => document);
-    const w = watched({ download });
+    const customWork = vi.fn(async (_session: BrowserSession) => document);
+    const w = watched();
     w.first.push("signed_in");
-    expect(await w.work("a")).toBe(document);
-    expect(download.mock.calls[0][0].run.id).toBe("a");
-    expect(download.mock.calls[0][1]).toBe(w.browsers[0]);
+    expect(await w.work("a", undefined, customWork)).toBe(document);
+    expect(customWork.mock.calls[0][0]).toBe(w.browsers[0]);
     expect(w.browsers[0]).toMatchObject({ downloads: 0, closed: true });
     expect(w.phases).toEqual(["a:open", "a:working", "a:closed"]);
   });
@@ -158,31 +157,31 @@ describe("callbacks", () => {
   test("it can stop for the owner halfway and find its session again", async () => {
     let step = 0;
     const seen: BrowserSession[] = [];
-    const w = watched({ download: async (_ctx, session) => {
+    const customWork = async (session: BrowserSession) => {
       seen.push(session);
       if (++step === 1) {
         w.browsers[0].state = "login";
         throw signedOut();
       }
       return PDF;
-    } });
+    };
+    const w = watched();
     w.first.push("signed_in");
-    expect(await w.work("a")).toBe("waiting_for_login");
+    expect(await w.work("a", undefined, customWork)).toBe("waiting_for_login");
     await w.tick();
     w.browsers[0].state = "signed_in";
     await w.tick();
-    expect(await w.work("a")).toEqual(PDF);
+    expect(await w.work("a", undefined, customWork)).toEqual(PDF);
     expect(seen).toEqual([w.browsers[0], w.browsers[0]]);
   });
 
-  test("the replacement has its own time limit; the standard download keeps five minutes", async () => {
+  test("workTimeoutMs overrides the default five-minute limit", async () => {
     const slow = async (callbacks: LoginCallbacks, limit: number) => {
       const w = watched(callbacks);
       const browser = new FakeBrowser("signed_in", w.log);
-      browser.download.mockImplementation(() => new Promise(() => undefined));
       w.factory.mockResolvedValueOnce(browser);
       let failed = false;
-      const work = w.work("a").catch((error: Error) => {
+      const work = w.work("a", undefined, () => new Promise<Buffer>(() => undefined)).catch((error: Error) => {
         failed = true;
         return error.message;
       });
@@ -192,10 +191,8 @@ describe("callbacks", () => {
       expect(await work).toBe("timeout");
       expect(browser.closed).toBe(true);
     };
-    const download = () => new Promise<Buffer>(() => undefined);
-    await slow({ download, downloadTimeoutMs: 25 * MINUTE }, 25 * MINUTE);
-    await slow({ download }, 5 * MINUTE);
-    await slow({ downloadTimeoutMs: 25 * MINUTE }, 5 * MINUTE);
+    await slow({ workTimeoutMs: 25 * MINUTE }, 25 * MINUTE);
+    await slow({}, 5 * MINUTE);
   });
 
   test("a watcher that throws changes nothing", async () => {
@@ -230,10 +227,10 @@ describe("stopping one account", () => {
     const w = watched();
     await w.work("a");
     await w.tick();
-    await w.f.broker.stopAccount("fixture", "another");
+    await w.f.broker.stopAccount(SITE_ID, "another");
     await w.f.broker.stopAccount("another", "IT-004471902");
     expect(w.browsers[0].closed).toBe(false);
-    await w.f.broker.stopAccount("fixture", "IT-004471902");
+    await w.f.broker.stopAccount(SITE_ID, "IT-004471902");
     expect(w.browsers[0].closed).toBe(true);
     expect(w.f.broker.list()).toHaveLength(1);
     expect((await serve(w.f).grant("a")).json()).toHaveProperty("grant");
@@ -241,11 +238,12 @@ describe("stopping one account", () => {
   });
 
   test("ends a download that would not notice", async () => {
-    const w = watched({ download: () => new Promise(() => undefined), downloadTimeoutMs: 25 * MINUTE });
+    const w = watched({ workTimeoutMs: 25 * MINUTE });
     w.first.push("signed_in");
-    const failed = expect(w.work("a")).rejects.toMatchObject({ code: "browser_closed" });
+    const failed = expect(w.work("a", undefined, () => new Promise<Buffer>(() => undefined)))
+      .rejects.toMatchObject({ code: "browser_closed" });
     await vi.waitFor(() => expect(w.phases).toContain("a:working"));
-    await w.f.broker.stopAccount("fixture", "IT-004471902");
+    await w.f.broker.stopAccount(SITE_ID, "IT-004471902");
     await failed;
     expect(w.phases.at(-1)).toBe("a:closed");
   });
@@ -259,7 +257,7 @@ describe("stopping one account", () => {
     const failed = expect(w.work("a")).rejects.toThrow();
     await vi.waitFor(() => expect(w.factory).toHaveBeenCalled());
     let stopped = false;
-    const stop = w.f.broker.stopAccount("fixture", "IT-004471902").then(() => {
+    const stop = w.f.broker.stopAccount(SITE_ID, "IT-004471902").then(() => {
       stopped = true;
     });
     await failed;
@@ -276,7 +274,7 @@ describe("stopping one account", () => {
     const w = watched();
     await w.work("a");
     w.browsers[0].close.mockImplementationOnce(() => new Promise(() => undefined));
-    const failed = expect(w.f.broker.stopAccount("fixture", "IT-004471902")).rejects.toThrow("timeout");
+    const failed = expect(w.f.broker.stopAccount(SITE_ID, "IT-004471902")).rejects.toThrow("timeout");
     await vi.advanceTimersByTimeAsync(9_000);
     await failed;
   });

@@ -151,7 +151,7 @@ describe("requests", () => {
   test("are listed with a masked account, and only the ones that were shown can be asked about", async () => {
     const d = await waiting();
     expect((await d.pc.get("/requests")).json()).toEqual({ items: [{
-      runId: "a", provider: "fixture", origin: "https://portal.fixture.test", maskedAccount: "••••1902", job: "Bill a",
+      runId: "a", provider: "test-site", origin: "https://portal.fixture.test", maskedAccount: "••••1902", job: "Sync a",
     }] });
     expect((await d.pc.get("/requests/a")).json()).toEqual({
       reference: "a", signIn: "waiting", automation: "waiting_for_login", browserLeftMs: expect.any(Number),

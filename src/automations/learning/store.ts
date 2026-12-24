@@ -3,6 +3,8 @@ import type { ToroDatabase } from "../../db/client.js";
 import { newId, nowIso } from "../../utils/ids.js";
 import { maskAccount } from "../login/index.js";
 import { AutomationConflictError, AutomationNotFoundError } from "../store.js";
+import { siteAccountOf } from "../navigation/owner.js";
+import { documentObjective, type DocumentObjective } from "./objective.js";
 import type { SavedPage } from "./page.js";
 import type { Provider } from "./provider.js";
 import { validate, type Validation } from "./validate.js";
@@ -17,6 +19,7 @@ export interface WorkflowRow {
   provider: string;
   account: string;
   adapter: string;
+  task: string;
   activeVersion: string | null;
   paused: number;
   recovery: number;
@@ -48,7 +51,7 @@ export interface RunRow {
   draft: string | null;
 }
 
-const WORKFLOW_SQL = `SELECT id, provider, account, adapter, active_version AS activeVersion, paused, recovery,
+const WORKFLOW_SQL = `SELECT id, provider, account, adapter, task, active_version AS activeVersion, paused, recovery,
   auto_promote AS autoPromote, pending, pending_automation AS pendingAutomation, pending_selection AS pendingSelection
   FROM automation_workflows`;
 const VERSION_SQL = `SELECT v.id, v.workflow_id AS workflowId, v.number, v.parent_id AS parentId, v.source, v.change,
@@ -79,13 +82,13 @@ export class LearningStore {
   // ---- Workflows ----
 
   /** One per account, task and adapter revision. A new adapter starts without what the old one learned. */
-  workflowFor(provider: Provider, account: string): WorkflowRow {
+  workflowFor(provider: Provider, account: string, task: string = TASK): WorkflowRow {
     return this.write(() => {
       const ts = nowIso();
       this.sqlite.prepare(`INSERT INTO automation_workflows (id, provider, account, task, adapter, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(newId("wfl"), provider.name, account, TASK, provider.revision, ts, ts);
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(newId("wfl"), provider.name, account, task, provider.revision, ts, ts);
       return this.sqlite.prepare(`${WORKFLOW_SQL} WHERE owner = 'owner' AND provider = ? AND account = ? AND task = ? AND adapter = ?`)
-        .get(provider.name, account, TASK, provider.revision) as WorkflowRow;
+        .get(provider.name, account, task, provider.revision) as WorkflowRow;
     });
   }
 
@@ -99,13 +102,16 @@ export class LearningStore {
     return this.sqlite.prepare(`${WORKFLOW_SQL} ORDER BY rowid`).all() as WorkflowRow[];
   }
 
-  /** The bill account of a saved automation. The owner's page only knows a masked one. */
-  automationAccount(automationId: string): { provider: string; account: string } {
+  /** The site/account of a saved automation. The owner's page only knows a masked one. */
+  automationAccount(automationId: string): { provider: string; account: string; objective: DocumentObjective | null } {
     const json = this.sqlite.prepare(`SELECT v.parameters_json FROM automations a
       JOIN automation_revisions v ON v.automation_id = a.id AND v.revision = a.revision
-      WHERE a.id = ? AND a.retired = 0 AND v.handler = 'bill'`).pluck().get(automationId) as string | undefined;
-    if (!json) throw new AutomationNotFoundError("Bill automation not found");
-    return JSON.parse(json) as { provider: string; account: string };
+      WHERE a.id = ? AND a.retired = 0`).pluck().get(automationId) as string | undefined;
+    if (!json) throw new AutomationNotFoundError("Automation not found");
+    const params = JSON.parse(json);
+    const ref = siteAccountOf(params);
+    if (!ref) throw new AutomationNotFoundError("Automation has no configured site account");
+    return { provider: ref.siteId, account: ref.account, objective: documentObjective(params) };
   }
 
   setFlag(id: string, flag: "paused" | "recovery" | "auto_promote", on: boolean): void {
@@ -147,7 +153,7 @@ export class LearningStore {
 
   /**
    * Saves a new version for review. The same steps that already wait, or that are active, are not saved twice, so a
-   * portal that changed shows up once however many bills it affects.
+   * portal that changed shows up once however many documents it affects.
    */
   addCandidate(workflowId: string, input: {
     parentId: string | null; source: Source; definition: Workflow; pages: SavedPage[]; runId: string | null;
@@ -185,6 +191,9 @@ export class LearningStore {
       const workflow = this.workflow(version.workflowId);
       if (version.status !== "candidate") throw conflict("not_a_candidate");
       if (version.definition.selection === null) throw conflict("open_question");
+      if (workflow.task.includes(":") && !workflow.task.endsWith(":" + version.definition.selection)) {
+        throw conflict("selection_changed");
+      }
       if (!version.validation.passed) throw conflict("validation_failed");
       if (workflow.activeVersion !== version.parentId) {
         this.decide(versionId, "stale", "toro");
@@ -285,7 +294,7 @@ export class LearningStore {
     const versions = this.versions(row.id);
     const active = versions.find((version) => version.id === row.activeVersion);
     return {
-      id: row.id, provider: row.provider, maskedAccount: maskAccount(row.account), task: TASK, adapter: row.adapter,
+      id: row.id, provider: row.provider, maskedAccount: maskAccount(row.account), task: row.task, adapter: row.adapter,
       paused: row.paused === 1, recovery: row.recovery === 1, autoPromote: row.autoPromote === 1, pending: row.pending,
       active: active ? { id: active.id, number: active.number } : null,
       candidates: versions.filter(({ status }) => status === "candidate" || status === "stale").length,

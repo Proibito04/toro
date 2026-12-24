@@ -1,16 +1,16 @@
 import { vi } from "vitest";
-import { BillApprovals } from "../src/automations/approvals.js";
-import type { Automation, Execution, Invoice, Outcome, Run, RunStatus, RunStore } from "../src/automations/contracts.js";
+import type { Automation, Execution, Outcome, Run, RunStatus, RunStore } from "../src/automations/contracts.js";
+import { ExternalActionApprovals, type ExternalActionProposal } from "../src/automations/shared/action-approvals.js";
 import { createDatabase } from "../src/db/client.js";
-import { approvalSql } from "../src/db/automation-approvals.js";
 import { actionVersion, ApprovalService } from "../src/services/approval.service.js";
 
 export const CONTACT = "393330000001@s.whatsapp.net";
-export const INVOICE: Invoice = {
-  provider: "Luce Finta", account: "ACC-1", number: "2026/0042", period: "nov 2026", due: "2027-01-15",
-  currency: "EUR", totalCents: 8341,
+export const PROPOSAL: ExternalActionProposal = {
+  namespace: "reminder", businessKey: "2026/0042", actionType: "send_whatsapp_message",
+  payload: { jid: CONTACT, text: "The meeting moved to 10:00." }, previewText: `Message to ${CONTACT}\n"The meeting moved to 10:00."`,
 };
-export const SHARE = 4170;
+/** The same key with another message. */
+export const CHANGED = { payload: { jid: CONTACT, text: "The meeting moved to 11:00." } };
 
 /** Only what the bridge may use. It outlives a restart, like the real one. */
 export class FakeRunStore {
@@ -19,9 +19,8 @@ export class FakeRunStore {
 
   automation(id = "auto_1", patch: Partial<Automation> = {}): Automation {
     const config: Automation = {
-      id, name: id, handler: "bill", version: 1, revision: 1, enabled: true, retired: false, nextAt: null,
-      mode: "live", trigger: { kind: "manual" },
-      parameters: { provider: INVOICE.provider, account: INVOICE.account, recipient: CONTACT, shareBps: 5000 }, ...patch,
+      id, name: id, handler: "heartbeat", version: 1, revision: 1, enabled: true, retired: false, nextAt: null,
+      mode: "live", trigger: { kind: "manual" }, parameters: {}, ...patch,
     };
     this.automations.set(id, config);
     return config;
@@ -62,14 +61,15 @@ export class FakeRunStore {
 /** One Toro process. Give the same path and store to a second one to restart it. */
 export function boot({ path = ":memory:", store = new FakeRunStore(), handler = true } = {}) {
   const database = createDatabase(path);
-  database.sqlite.exec(approvalSql);
   const approvals = new ApprovalService(database);
   const send = vi.fn(async (_payload: Record<string, unknown>): Promise<unknown> => ({ sent: true }));
   if (handler) approvals.registerHandler("send_whatsapp_message", send);
-  const flags = { enabled: true };
-  const bills = new BillApprovals(database, store as unknown as RunStore, approvals, () => flags.enabled);
+  const flags = { enabled: true, online: true };
+  const bridge = new ExternalActionApprovals(
+    database, store as unknown as RunStore, approvals, () => flags.enabled, () => flags.online,
+  );
   const cards: string[] = [];
-  bills.onProposed((id) => { cards.push(id); });
+  bridge.onProposed((id) => { cards.push(id); });
 
   const execution = (runId: string, guard = () => {}): Execution => {
     const run = store.run(runId);
@@ -79,21 +79,21 @@ export function boot({ path = ":memory:", store = new FakeRunStore(), handler = 
     };
   };
   /** What the worker does: execute, then record the outcome. */
-  const work = (runId: string, invoice: Partial<Invoice> = {}, { invoiceId = "inv_1", share = SHARE } = {}): Outcome => {
-    const outcome = bills.propose(execution(runId), invoiceId, { ...INVOICE, ...invoice }, share);
+  const work = (runId: string, over: Partial<ExternalActionProposal> = {}): Outcome => {
+    const outcome = bridge.propose(execution(runId), { ...PROPOSAL, ...over });
     store.set(runId, outcome.status as RunStatus, outcome.result);
     return outcome;
   };
   const actions = () => database.sqlite.prepare("SELECT id, status FROM pending_actions ORDER BY rowid").all() as
     { id: string; status: string }[];
   const version = (id: string) => actionVersion(approvals.getAction(id)!);
-  /** A bill waiting for the owner. */
+  /** An action waiting for the owner. */
   const waiting = (runId = "run_1") => {
     if (!store.automations.has("auto_1")) store.automation();
     store.start(runId);
     work(runId);
     return actions().at(-1)!.id;
   };
-  const confirm = (id: string) => approvals.approveBill(id, version(id).slice(0, 20));
-  return { database, approvals, bills, store, send, flags, cards, execution, work, actions, version, waiting, confirm };
+  const confirm = (id: string) => bridge.approve(id, version(id).slice(0, 20));
+  return { database, approvals, bridge, store, send, flags, cards, execution, work, actions, version, waiting, confirm };
 }

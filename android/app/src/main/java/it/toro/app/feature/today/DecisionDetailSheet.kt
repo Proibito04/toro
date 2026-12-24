@@ -48,7 +48,9 @@ fun DecisionDetailSheet(
     val haptics = rememberToroHaptics()
     val ext = ToroThemeTokens.colors
 
-    var draftText by rememberSaveable(decision.id, decision.version) { mutableStateOf(decision.text.orEmpty()) }
+    var draftText by rememberSaveable(decision.id, decision.version) {
+        mutableStateOf(if (decision.isEditableText) decision.text.orEmpty() else "")
+    }
     var showingOriginal by rememberSaveable(decision.id, decision.version) { mutableStateOf(false) }
     var showContext by rememberSaveable(decision.id) { mutableStateOf(false) }
 
@@ -118,7 +120,7 @@ fun DecisionDetailSheet(
                 // Status pill when already resolved (executed/failed/rejected/expired)
                 if (!decision.isPending) {
                     val (bg, fg, label) = when (decision.status) {
-                        "executed" -> Triple(ext.successContainer, ext.success, if (decision.isCodex) "Codex avviato" else "Operazione eseguita")
+                        "executed" -> Triple(ext.successContainer, ext.success, if (decision.isCodex) "Codex avviato" else decision.executionLabel)
                         "approved" -> Triple(ext.accentContainer, ext.onAccentContainer, "Conferma registrata · verifica esito")
                         "failed" -> Triple(MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "Esito negativo o incerto · controlla prima di riprovare")
                         "expired" -> Triple(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant, "Proposta scaduta")
@@ -248,18 +250,7 @@ fun DecisionDetailSheet(
                         }
                         if (decision.attachments.isNotEmpty()) {
                             Spacer(Modifier.height(6.dp))
-                            decision.attachments.forEach { att ->
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.padding(vertical = 3.dp),
-                                ) {
-                                    Icon(Icons.Rounded.AttachFile, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                                    Text(att.filename, style = ToroMonoBody, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    val sz = formatBytes(att.sizeBytes)
-                                    if (sz.isNotEmpty()) Text(sz, style = ToroMonoLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
+                            decision.attachments.forEach { ReviewAttachment(it) }
                         }
                     }
                 }
@@ -323,7 +314,14 @@ fun DecisionDetailSheet(
                     }
                 } else {
                     ToroCard(contentPadding = PaddingValues(14.dp)) {
-                        Text(decision.previewText, style = MaterialTheme.typography.bodyLarge)
+                        if (decision.locked) {
+                            ToroCaption("Automazione · contenuto non modificabile")
+                            if (decision.isPending && !decision.canApprove) {
+                                Text("Dati incompleti. Aggiorna la proposta.", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        Text(if (decision.locked) decision.text ?: decision.previewText else decision.previewText,
+                            style = MaterialTheme.typography.bodyLarge)
                     }
                 }
             }
@@ -336,7 +334,7 @@ fun DecisionDetailSheet(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (decision.isOutgoing) {
+                        if (decision.isOutgoing && !decision.locked) {
                             AskChatgptButton(
                                 onClick = {
                                     haptics.tap()
@@ -380,14 +378,14 @@ fun DecisionDetailSheet(
                                         false,
                                     )
                                 },
-                                enabled = !isWorking && (!decision.isEditableText || displayedText.isNotBlank()),
+                                enabled = !isWorking && decision.canApprove && (!decision.isEditableText || displayedText.isNotBlank()),
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.weight(1f).heightIn(min = 50.dp).testTag("decisionApproveButton"),
                             ) {
                                 Icon(
                                     when {
                                         decision.isCodex -> Icons.Rounded.PlayArrow
-                                        decision.isOutgoing -> Icons.AutoMirrored.Rounded.Send
+                                        decision.isOutgoing && !decision.authorizesStep -> Icons.AutoMirrored.Rounded.Send
                                         else -> Icons.Rounded.Check
                                     },
                                     null,
@@ -397,6 +395,7 @@ fun DecisionDetailSheet(
                                 Text(
                                     when {
                                         decision.isCodex -> "Avvia Codex"
+                                        decision.authorizesStep -> "Autorizza passaggio"
                                         decision.isOutgoing -> "Conferma e invia"
                                         else -> "Conferma"
                                     }

@@ -52,10 +52,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import it.toro.app.R
+import it.toro.app.core.theme.ToroMonoBody
 import it.toro.app.core.theme.ToroMonoLabel
 import it.toro.app.core.theme.ToroMotion
 import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.theme.rememberReducedMotion
+import it.toro.app.data.DecisionAttachment
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlinx.coroutines.delay
@@ -255,6 +257,21 @@ fun ToroCard(
         border = BorderStroke(1.dp, borderColor),
     ) {
         Column(Modifier.padding(contentPadding), content = content)
+    }
+}
+
+/** A filename can be shared by two different files. Show the entire identity under review. */
+@Composable
+internal fun ReviewAttachment(file: DecisionAttachment) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        ToroCaption("Allegato")
+        Text(file.filename, style = ToroMonoBody)
+        val metadata = listOfNotNull(file.contentType, file.sizeBytes?.let { "$it byte" }).joinToString(" · ")
+        if (metadata.isNotBlank()) Text(metadata, style = MaterialTheme.typography.bodyMedium)
+        file.sha256?.let {
+            ToroCaption("SHA-256")
+            Text(it, style = ToroMonoLabel)
+        }
     }
 }
 

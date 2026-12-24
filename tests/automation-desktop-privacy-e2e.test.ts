@@ -2,40 +2,40 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test, vi } from "vitest";
-import { FIXTURE_LOGIN } from "../src/automations/browser/index.js";
-import { PortalSession } from "../src/automations/browser/session.js";
+import { SiteSession } from "../src/automations/browser/session.js";
 import { closers, describeLive, root } from "./automation-browser-live.js";
 import { files, finished, pdfs, secureApp, setup, tab } from "./automation-desktop-live.js";
+import { SITE_LOGIN } from "./automation-site-fixture.js";
 
 describeLive("what a PC may not do or keep, with a real browser over private HTTPS", () => {
   test("D05: the wrong account downloads nothing, and cancelling asks first and leads to review", async () => {
     const { net, watch, toro, pc } = await setup();
-    const bill = await toro.bill();
+    const job = await toro.sync();
     const page = await tab(pc, net.origin);
     await page.login(toro.config.TORO_API_KEY!);
     await page.choose();
     await page.open();
-    await page.credentials(watch.page(), FIXTURE_LOGIN.otherUser);
+    await page.credentials(watch.page(), SITE_LOGIN.otherUser);
     await page.secondFactor();
     await page.closed(4003);
-    expect(bill.run().status).toBe("waiting_for_login");
+    expect(job.run().status).toBe("waiting_for_login");
     expect(toro.downloads()).toBe(0);
 
     await page.open();
     await page.close();
     await sleep(500);
-    expect(bill.run().status).toBe("waiting_for_login");
+    expect(job.run().status).toBe("waiting_for_login");
     expect((await page.cancel(false)).status).toBe(409);
-    expect(bill.run().status).toBe("waiting_for_login");
+    expect(job.run().status).toBe("waiting_for_login");
     expect((await page.cancel(true)).data.cancelled).toBe(true);
     expect((await page.progress()).signIn).toBe("cancelled");
-    expect(bill.run()).toMatchObject({ status: "review", result: "login_cancelled" });
+    expect(job.run()).toMatchObject({ status: "review", result: "login_cancelled" });
     expect([toro.downloads(), pdfs().length, toro.approvals.listPendingActions().length]).toEqual([0, 0, 0]);
   });
 
   test("D06: a page on another origin of the same machine gets no answer, no socket and no frame", async () => {
     const { net, tls, toro, pc } = await setup();
-    await toro.bill();
+    await toro.sync();
     const page = await tab(pc, net.origin);
     await page.login(toro.config.TORO_API_KEY!);
     // Another port on the same address is the same site, so the strict cookie does travel
@@ -70,7 +70,7 @@ describeLive("what a PC may not do or keep, with a real browser over private HTT
 
   test("D07: nothing private stays in the page, the browser's profile, Toro's log or its database", async () => {
     const { net, watch, toro, pc } = await setup();
-    const bill = await toro.bill();
+    const job = await toro.sync();
     const grants: string[] = [];
     const openWeb = toro.runtime.logins!.openWeb.bind(toro.runtime.logins);
     vi.spyOn(toro.runtime.logins!, "openWeb").mockImplementation(async (...args) => {
@@ -79,8 +79,8 @@ describeLive("what a PC may not do or keep, with a real browser over private HTT
       return result;
     });
     const pictures: Buffer[] = [];
-    const view = PortalSession.prototype.view;
-    vi.spyOn(PortalSession.prototype, "view").mockImplementation(function (this: PortalSession, send) {
+    const view = SiteSession.prototype.view;
+    vi.spyOn(SiteSession.prototype, "view").mockImplementation(function (this: SiteSession, send) {
       return view.call(this, (jpeg) => {
         pictures.push(jpeg);
         send(jpeg);
@@ -107,7 +107,7 @@ describeLive("what a PC may not do or keep, with a real browser over private HTT
     await page.credentials(remote);
     await page.secondFactor();
     await page.closed(1000);
-    await finished(toro, bill.run);
+    await finished(toro, job.run);
 
     const cookie = (await pc.cookies()).find(({ name }) => name === "__Host-toro")!;
     const kept = await page.page.evaluate(async () => ({
@@ -150,7 +150,7 @@ describeLive("what a PC may not do or keep, with a real browser over private HTT
 
   test("D08: dashboard logout closes a live portal and the phone can still sign in", async () => {
     const { net, watch, toro, pc } = await setup();
-    const bill = await toro.bill();
+    const job = await toro.sync();
     const page = await tab(pc, net.origin);
     await page.login(toro.config.TORO_API_KEY!);
     await page.choose();
@@ -161,15 +161,15 @@ describeLive("what a PC may not do or keep, with a real browser over private HTT
     await page.logout();
     await page.closed(4007);
     expect((await page.request("/accessi/api/requests")).status).toBe(401);
-    expect(bill.run().status).toBe("waiting_for_login");
+    expect(job.run().status).toBe("waiting_for_login");
 
-    const phone = await toro.phone(bill.id, randomUUID()).open();
-    phone.send({ type: "key", key: "Backspace" }, { type: "text", text: FIXTURE_LOGIN.user }, { type: "key", key: "Tab" },
-      { type: "text", text: FIXTURE_LOGIN.password }, { type: "key", key: "Enter" });
+    const phone = await toro.phone(job.id, randomUUID()).open();
+    phone.send({ type: "key", key: "Backspace" }, { type: "text", text: SITE_LOGIN.user }, { type: "key", key: "Tab" },
+      { type: "text", text: SITE_LOGIN.password }, { type: "key", key: "Enter" });
     await watch.page().waitForURL("**/mfa");
-    phone.send({ type: "text", text: FIXTURE_LOGIN.code }, { type: "key", key: "Enter" });
+    phone.send({ type: "text", text: SITE_LOGIN.code }, { type: "key", key: "Enter" });
     expect(await phone.closed).toBe(1000);
-    await finished(toro, bill.run);
+    await finished(toro, job.run);
     expect([watch.start.mock.calls.length, toro.downloads()]).toEqual([1, 1]);
   });
 });

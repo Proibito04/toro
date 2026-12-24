@@ -10,10 +10,8 @@ test("the shared handler list validates stdio proposals without granting executi
   const client = installedRegistry();
   for (const input of [
     base,
-    {
-      name: "Example", handler: "bill", trigger: { kind: "manual" },
-      parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
-    },
+    { ...base, name: "Manual check", trigger: { kind: "manual" } },
+    { ...base, name: "Mail check", trigger: { kind: "mail", account: "home", filter: { field: "subject", op: "contains", value: "order" } } },
   ]) {
     const saved = client.validate(input);
     expect(saved.mode).toBe("preview");
@@ -32,6 +30,18 @@ test("only known handlers with a stable version and valid schema can be saved", 
     { parameters: { extra: 1 } }, { trigger: { kind: "email", account: "test", provider: "example" } },
     { trigger: { ...base.trigger, run: "echo" } },
   ]) expect(() => registry.validate({ ...base, ...patch })).toThrow();
+});
+
+test("the installed list has no bill handler and no email trigger any more", () => {
+  const client = installedRegistry();
+  const bill = {
+    name: "Example", trigger: { kind: "manual" },
+    parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+  };
+  expect(() => client.validate({ ...bill, handler: "bill" })).toThrow();
+  expect(() => client.get("bill", 1)).toThrow();
+  expect(() => client.validate({ ...base, parameters: bill.parameters })).toThrow();
+  expect(() => client.validate({ ...base, trigger: { kind: "email", account: "home", provider: "fixture" } })).toThrow();
 });
 
 test("unsafe parameters fail even for a permissive schema", () => {

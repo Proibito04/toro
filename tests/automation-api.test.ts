@@ -23,8 +23,8 @@ const NEXT = ["2027-01-04T08:00:00.000Z", "2027-01-11T08:00:00.000Z", "2027-01-1
 const RECIPIENT = "393330001111@s.whatsapp.net";
 const ACCOUNT = "household-mail";
 const definition: Definition = {
-  name: "Weekly bill", handler: "bill", version: 1, mode: "live",
-  parameters: { recipient: RECIPIENT, shareBps: 5000 },
+  name: "Weekly check", handler: "heartbeat", version: 1, mode: "live",
+  parameters: { recipient: RECIPIENT, limit: 5000 },
   trigger: { kind: "cron", expression: "0 9 * * 1", timezone: "Europe/Rome", misfire: "once" },
 };
 
@@ -216,12 +216,15 @@ describe("/api/automations access", () => {
   it("only exposes delivery reconciliation to the owner, with no tool shortcut", async () => {
     const s = setup();
     const path = "/runs/run_1/reconcile";
-    const payload = { decision: "sent", checkedWhatsApp: true };
+    const payload = { decision: "sent", verified: true };
+    const old = { decision: "sent", checkedWhatsApp: true };
     const request = { method: "POST" as const, url: "/api/automations" + path, payload };
     expect((await s.app.inject(request)).statusCode).toBe(401);
     expect((await s.app.inject({ ...request, url: request.url + "?api_key=" + KEY })).statusCode).toBe(401);
-    expect((await s.send(path, { ...payload, checkedWhatsApp: false })).statusCode).toBe(400);
-    expect((await s.send(path, payload)).json()).toEqual({ error: "Run not found." });
+    for (const body of [{ ...payload, verified: false }, { ...old, checkedWhatsApp: false }, { ...payload, ...old }, { decision: "sent" }]) {
+      expect((await s.send(path, body)).statusCode).toBe(400);
+    }
+    for (const body of [payload, old]) expect((await s.send(path, body)).json()).toEqual({ error: "Run not found." });
     s.automations.expectNoEffects();
   });
 
@@ -268,6 +271,7 @@ describe("managing automations over REST", () => {
       { ...definition, parameters: { apiKey: "x" } },
       { ...definition, parameters: { note: "x".repeat(20_000) } },
       { ...definition, trigger: { kind: "webhook" } },
+      { ...definition, trigger: { kind: "email", account: ACCOUNT, provider: "fixture" } }, // no longer a trigger
       { ...definition, trigger: { ...definition.trigger, code: "x" } },
       {},
     ];
@@ -388,7 +392,9 @@ describe("automation tools for AI clients", () => {
     const paths = Object.keys(spec.paths).filter((path) => path.includes("automation"));
     expect(paths.sort()).toEqual(names.map((name) => `/api/tools/${name}`));
     const schema = spec.paths["/api/tools/propose_automation"].post.requestBody.content["application/json"].schema;
-    expect(schema.properties.trigger.anyOf).toHaveLength(4);
+    const kinds = schema.properties.trigger.anyOf.map((option: { properties: { kind: { const?: string; enum?: string[] } } }) =>
+      option.properties.kind.const ?? option.properties.kind.enum?.[0]);
+    expect(kinds.sort()).toEqual(["cron", "mail", "manual"]);
     expect(schema.properties.mode.enum).toEqual(["preview"]);
     // Without the service there are no tools
     expect(new ToolRegistry({ ...s, automations: undefined }).listTools().some((tool) => tool.name.includes("automation"))).toBe(false);
@@ -397,16 +403,18 @@ describe("automation tools for AI clients", () => {
   it("reads without parameter values, account names, event keys or free text results", async () => {
     const s = setup();
     const { call } = await mcpClient(s);
-    const { id } = s.automations.seed({ trigger: { kind: "email", account: ACCOUNT, provider: "energy" } });
+    const { id } = s.automations.seed({
+      trigger: { kind: "mail", account: ACCOUNT, filter: { field: "from", op: "is", value: "someone@private.example" } },
+    });
     s.automations.seedRun(id, "failed", { result: `Sent to ${RECIPIENT}`, step: "393330001111" });
     s.automations.seedRun(id, "succeeded");
     const one = await call("get_automation", { automation_id: id });
     expect(JSON.parse(one.text)).toMatchObject({
-      parameterNames: ["recipient", "shareBps"], trigger: { provider: "energy", account: "h***" },
+      parameterNames: ["recipient", "limit"], trigger: { kind: "mail", account: "h***", filterFields: ["from"] },
       last: { status: "succeeded", result: "archived" }, history: [{ result: "hidden", step: "hidden" }, { step: "archive" }],
     });
     for (const text of [one.text, (await call("list_automations")).text]) {
-      for (const secret of [RECIPIENT, "393330001111", "5000", ACCOUNT, "private@id"]) expect(text).not.toContain(secret);
+      for (const secret of [RECIPIENT, "393330001111", "5000", ACCOUNT, "private@id", "private.example"]) expect(text).not.toContain(secret);
     }
     expect(await call("get_automation", { automation_id: "auto_404" })).toEqual({ isError: true, text: "Automation not found: auto_404" });
   });
@@ -442,46 +450,45 @@ describe("decisions on what an automation proposes", () => {
   function propose(s: ReturnType<typeof setup>) {
     const execute = vi.fn(async () => ({ ok: true }));
     s.approvalService.registerHandler("send_whatsapp_message", execute);
-    const input = { actionType: "send_whatsapp_message" as const, previewText: `EUR 41.70 to ${RECIPIENT}` };
+    const input = { actionType: "send_whatsapp_message" as const, previewText: `The code is 4170, to ${RECIPIENT}` };
     const { groupId, actions } = s.approvalService.createActionBatch([
-      { ...input, payload: { jid: RECIPIENT, text: "Bill" }, requestedBy: "automation",
-        bill: { invoiceId: "inv_1", runId: "run_1", automationId: "auto_1", revision: 1 } },
+      { ...input, payload: { jid: RECIPIENT, text: "The code is 4170" }, requestedBy: "automation" },
     ]);
     const ordinary = s.approvalService.createPendingAction({ ...input, payload: { jid: RECIPIENT, text: "Hi" } });
-    return { execute, groupId, bill: actions[0], ordinary };
+    return { execute, groupId, proposed: actions[0], ordinary };
   }
 
   it("are not the model's, even when it says Edoardo agreed", async () => {
     const s = setup();
-    const { execute, groupId, bill, ordinary } = propose(s);
+    const { execute, groupId, proposed, ordinary } = propose(s);
     for (const name of ["approve_pending_action", "reject_pending_action"]) {
-      for (const args of [{ action_id: bill.id }, { group_id: groupId }]) {
+      for (const args of [{ action_id: proposed.id }, { group_id: groupId }]) {
         expect(await s.invoke(name, args, "brain")).toMatchObject({ ok: false, error: expect.stringContaining("himself") });
       }
     }
     expect(execute).not.toHaveBeenCalled();
-    expect(s.approvalService.getAction(bill.id)!.status).toBe("pending");
+    expect(s.approvalService.getAction(proposed.id)!.status).toBe("pending");
     const listed = (await s.invoke("list_pending_actions", {}, "mcp")) as { data: Array<{ id: string }> };
-    expect(JSON.stringify(listed.data.find((row) => row.id === bill.id))).not.toMatch(/41\.70|whatsapp\.net/);
+    expect(JSON.stringify(listed.data.find((row) => row.id === proposed.id))).not.toMatch(/4170|whatsapp\.net/);
     expect((await s.invoke("approve_pending_action", { action_id: ordinary.id }, "brain")).ok).toBe(true);
   });
 
   it("need the owner's key, also on an API without one", async () => {
     const open = setup({});
-    const { execute, groupId, bill, ordinary } = propose(open);
+    const { execute, groupId, proposed, ordinary } = propose(open);
     const post = (s: typeof open, url: string, headers = {}) => s.app.inject({ method: "POST", url, payload: { version: "x" }, headers });
     for (const url of [
-      `/api/actions/${bill.id}/approve`, `/api/actions/${bill.id}/reject`, `/api/actions/groups/${groupId}/approve`,
-      `/api/mobile/decisions/${bill.id}/approve`, `/api/mobile/decisions/groups/${groupId}/approve`,
+      `/api/actions/${proposed.id}/approve`, `/api/actions/${proposed.id}/reject`, `/api/actions/groups/${groupId}/approve`,
+      `/api/mobile/decisions/${proposed.id}/approve`, `/api/mobile/decisions/groups/${groupId}/approve`,
     ]) expect((await post(open, url)).statusCode).toBe(403);
     expect(execute).not.toHaveBeenCalled();
     expect((await post(open, `/api/actions/${ordinary.id}/approve`)).statusCode).toBe(200);
 
     const keyed = setup();
     const own = propose(keyed);
-    expect((await post(keyed, `/api/actions/${own.bill.id}/approve?api_key=${KEY}`)).statusCode).toBe(401);
-    expect((await post(keyed, `/api/actions/${own.bill.id}/approve`, owner)).statusCode).toBe(200);
+    expect((await post(keyed, `/api/actions/${own.proposed.id}/approve?api_key=${KEY}`)).statusCode).toBe(401);
+    expect((await post(keyed, `/api/actions/${own.proposed.id}/approve`, owner)).statusCode).toBe(200);
     expect(own.execute).not.toHaveBeenCalled();
-    expect(keyed.approvalService.getAction(own.bill.id)?.status).toBe("pending");
+    expect(keyed.approvalService.getAction(own.proposed.id)?.status).toBe("pending");
   });
 });

@@ -1,16 +1,30 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { BrowserError } from "../browser/errors.js";
-import type { Automation, RouteName } from "../browser/session.js";
+import type { SiteAutomation } from "../browser/session.js";
 import type { Execution } from "../contracts.js";
 import { NavigationStop } from "../navigation/budget.js";
+import { selectLatest } from "../shared/selection.js";
 import type { StagedDownloads } from "./downloads.js";
-import { latest, locate, readPage, resolve, savePage, type Control, type PageModel, type SavedPage } from "./page.js";
+import { documentCriteria, type DocumentObjective } from "./objective.js";
+import { findItem, latest, locate, readPage, resolve, savePage, type Control, type PageModel, type SavedPage } from "./page.js";
 import { verifyDocument, type Provider } from "./provider.js";
-import { LearningStop } from "./stop.js";
+import { DocumentAmbiguity, LearningStop } from "./stop.js";
 import type { LearningStore } from "./store.js";
-import { describe, leadsTo, type ControlStep, type Param, type Selection, type Step, type Wanted } from "./workflow.js";
+import {
+  describe,
+  leadsTo,
+  numberParam,
+  type ControlStep,
+  type Param,
+  type RouteName,
+  type Selection,
+  type Step,
+  type Wanted,
+} from "./workflow.js";
 
 export interface Hooks {
+  /** One authenticated owner choice for a previous tie on this exact run and step. */
+  documentChoice?: string;
   /** Awaited before every step, for example while the owner has paused the run */
   boundary?: () => Promise<void>;
   event?: (step: string, outcome: "attempted" | "verified" | "blocked") => void;
@@ -18,7 +32,7 @@ export interface Hooks {
 
 export interface Job {
   ctx: Execution;
-  page: Automation;
+  page: SiteAutomation;
   provider: Provider;
   account: string;
   workflowId: string;
@@ -27,29 +41,28 @@ export interface Job {
   store: LearningStore;
   downloads: StagedDownloads;
   hooks: Hooks;
-  /** Null = the owner has not said which bill a workflow like this one is about */
+  /** Null = the owner has not said which item a workflow like this one targets */
   selection: Selection | null;
   requested: Wanted | null;
+  objective?: DocumentObjective | null;
 }
 
 const CLICK_MS = 5_000;
-/** A page may draw its rows a moment after it has loaded. Only then is a control really missing. */
 const APPEAR_MS = 2_000;
 const POLL_MS = 100;
 
 export const hasCode = (error: unknown, ...codes: string[]) => error instanceof BrowserError && codes.includes(error.code);
 
-/** One attempt to get one bill: reads the page, acts once and checks what came of it. */
-export class BillRun {
+/** One attempt to retrieve one document: reads the page, acts once and verifies what came of it. */
+export class WorkflowRun {
   wanted: Wanted | null;
   selection: Selection | null;
   readonly pages: SavedPage[] = [];
-  /** Set once the document has been checked */
+  /** Set once the document has been verified */
   document: Buffer | null = null;
 
   constructor(readonly job: Job) {
     this.wanted = job.store.run(job.ctx.run.id)?.wanted ?? null;
-    // Without a named bill there is nothing to ask the owner
     this.selection = job.selection ?? (job.requested ? null : "latest");
   }
 
@@ -66,23 +79,43 @@ export class BillRun {
     if (state !== "signed_in") throw new BrowserError(state === "login" ? "login_required" : "account_mismatch");
   }
 
-  /** The page once it has loaded and shows this account. Without a route, whichever reviewed page is open. */
+  /** The page once it has loaded and shows this account. Without a route, whichever approved page is open. */
   async settle(route?: RouteName, timeoutMs = 15_000): Promise<PageModel> {
     const { page, provider, account } = this.job;
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       this.assertActive();
       page.assertHealthy();
-      // Both fail while the page is being replaced, and half a list would show the wrong bill as the newest
-      const model = await page.page.waitForLoadState("domcontentloaded", { timeout: Math.max(1, deadline - Date.now()) })
-        .then(() => readPage(page, provider)).catch(() => null);
+      const model = await page.page
+        .waitForLoadState("domcontentloaded", { timeout: Math.max(1, deadline - Date.now()) })
+        .then(() => readPage(page, provider))
+        .catch(() => null);
       if (model?.route && (!route || model.route === route) && model.accounts.length > 0) {
         if (model.accounts.some((shown) => shown !== account)) throw new BrowserError("account_mismatch");
+        if (this.job.objective) {
+          await this.assertSignedIn();
+          this.assertActive();
+          if (model.controls.some((control) => control.action === "download")) throw new LearningStop("ambiguous_item");
+          if (provider.discoveryRoute && model.route !== provider.discoveryRoute) {
+            // Menus can be taught, but a different page cannot supply candidates for this objective.
+            model.items = [];
+          }
+        }
         this.choose(model);
+        if (this.job.objective && model.items.length && this.wanted) {
+          const item = findItem(model, this.wanted);
+          if (typeof item === "string") throw new LearningStop(item);
+          const target = this.job.objective.target;
+          if (target) item.controls = item.controls.filter((control) => control.name === target);
+          const downloads = item.controls.filter((control) => control.action === "download");
+          if (downloads.length > 1 && new Set(downloads.map((control) => control.name)).size !== downloads.length) {
+            throw new LearningStop("ambiguous_control");
+          }
+          if (target && downloads.length !== 1) throw new BrowserError("layout_changed");
+        }
         return model;
       }
       const late = Date.now() >= deadline;
-      // A sign-in page is none of the reviewed ones, and nothing but the owner gets past it
       if (!model?.route || late) await this.assertSignedIn();
       if (late) throw new LearningStop("unexpected_page");
       await sleep(POLL_MS);
@@ -94,22 +127,34 @@ export class BillRun {
     return this.settle(route);
   }
 
-  /** Trusted code decides which bill this is, once per run, and before anything depends on it. */
+  /** Trusted code decides which item to target, once per run, before anything depends on it. */
   private choose(model: PageModel): void {
     if (this.wanted) return;
     const { requested, store, ctx } = this.job;
     if (this.selection === "latest") {
-      if (model.bills.length === 0) return;
-      this.wanted = latest(model);
-      if (!this.wanted) throw new LearningStop("ambiguous_bill");
+      const found = selectLatest(model.items, (item) => item.period);
+      if (found.kind === "not_found") return;
+      const choice = this.job.objective && this.job.hooks.documentChoice;
+      const label = (item: Wanted) => item.number + " (" + item.period + ")";
+      if (found.kind === "selected") {
+        if (choice && label(found.item) !== choice) throw new LearningStop("ambiguous_item");
+        this.wanted = { number: found.item.number, period: found.item.period };
+      } else {
+        const tied = found.candidates;
+        if (!this.job.objective || tied.length > 12 || tied.some((item) =>
+          !documentCriteria.number.safeParse(item.number).success || !documentCriteria.period.safeParse(item.period).success ||
+          typeof findItem(model, item) === "string")) throw new LearningStop("ambiguous_item");
+        const selected = tied.find((item) => label(item) === choice);
+        if (!selected) throw new DocumentAmbiguity(tied.map(label).sort());
+        this.wanted = { number: selected.number, period: selected.period };
+      }
     } else {
-      if (!requested) throw new LearningStop("missing_bill_reference");
+      if (!requested) throw new LearningStop("missing_item_reference");
       this.wanted = requested;
     }
     store.updateRun(ctx.run.id, { wanted: this.wanted });
   }
 
-  /** The control of a step on the page as it is now, or null when nothing on the page matches it. */
   private async find(step: ControlStep): Promise<{ page: PageModel; control: Control | null }> {
     const { store, workflowId, ctx } = this.job;
     await this.assertSignedIn();
@@ -124,7 +169,7 @@ export class BillRun {
         if (found.used) store.updateRun(ctx.run.id, { alternative: targets[found.used] });
         return { page, control: found.control };
       }
-      if (["missing", "bill_not_found"].includes(found.kind) && Date.now() < deadline) {
+      if (["missing", "item_not_found"].includes(found.kind) && Date.now() < deadline) {
         await sleep(POLL_MS);
         continue;
       }
@@ -134,10 +179,6 @@ export class BillRun {
     }
   }
 
-  /**
-   * Repeats known steps in order and returns them. `repair` is asked for a step whose control is gone; it must
-   * also carry the step out, and returns what to do from now on.
-   */
   async replay(steps: Step[], repair?: (step: ControlStep) => Promise<ControlStep>): Promise<Step[]> {
     const done: Step[] = [];
     if (steps[0].action !== "navigate") await this.goto(steps[0].route);
@@ -170,31 +211,37 @@ export class BillRun {
     return step;
   }
 
-  /** Only a verified outcome moves the checkpoint. */
   verified(step: Step): void {
     const { ctx, store, hooks } = this.job;
-    ctx.checkpoint(`learning:${step.step}`);
+    ctx.checkpoint("learning:" + step.step.replace(/\d{4,}/g, "num"));
     store.updateRun(ctx.run.id, { lastStep: step.step });
     hooks.event?.(step.step, "verified");
   }
 
-  /** Does one step with a control of `page`, and returns only when its outcome is verified. */
   async perform(step: ControlStep, control: Control, page: PageModel): Promise<void> {
     const { job } = this;
     const { page: browser } = job;
     this.assertActive();
     this.pages.push(savePage(step.step, page, this.wanted));
     const element = locate(browser, control);
-    // Playwright presses only what is visible, still and not covered, so a refusal means nothing was pressed
-    const press = () => element.click({ timeout: CLICK_MS }).catch(() => { throw new LearningStop("control_not_ready"); });
+    const press = () =>
+      element.click({ timeout: CLICK_MS }).catch(() => {
+        throw new LearningStop("control_not_ready");
+      });
     switch (step.action) {
       case "click": {
-        const moved = browser.page.waitForEvent("framenavigated", {
-          predicate: (frame) => frame === browser.page.mainFrame(), timeout: step.timeoutMs,
-        }).then(() => true, () => false);
+        const moved = browser.page
+          .waitForEvent("framenavigated", {
+            predicate: (frame) => frame === browser.page.mainFrame(),
+            timeout: step.timeoutMs,
+          })
+          .then(
+            () => true,
+            () => false,
+          );
         await browser.act(press);
-        for (let result: boolean | undefined; result === undefined;) {
-          result = await Promise.race([moved, sleep(POLL_MS)]) as boolean | undefined;
+        for (let result: boolean | undefined; result === undefined; ) {
+          result = (await Promise.race([moved, sleep(POLL_MS)])) as boolean | undefined;
           browser.assertHealthy();
           if (result === false) throw new LearningStop("unexpected_page");
         }
@@ -205,23 +252,26 @@ export class BillRun {
       case "fill": {
         const value = this.value(step.input.param);
         await browser.act(async () => {
-          const accepted = step.action === "select"
-            ? element.selectOption(value, { timeout: CLICK_MS }).then((chosen) => chosen.includes(value))
-            : element.fill(value, { timeout: CLICK_MS }).then(() => element.inputValue({ timeout: CLICK_MS })).then((shown) => shown === value);
-          if (!await accepted.catch(() => false)) throw new LearningStop("input_rejected");
+          const accepted =
+            step.action === "select"
+              ? element.selectOption(value, { timeout: CLICK_MS }).then((chosen) => chosen.includes(value))
+              : element
+                  .fill(value, { timeout: CLICK_MS })
+                  .then(() => element.inputValue({ timeout: CLICK_MS }))
+                  .then((shown) => shown === value);
+          if (!(await accepted.catch(() => false))) throw new LearningStop("input_rejected");
         });
         return;
       }
       case "download":
-        // It was the named bill and not the newest one, so the owner needs no question
         if (this.selection === null && latest(page)?.number !== this.wanted?.number) this.selection = "requested";
         return this.download(step, press);
     }
   }
 
   private value(param: Param): string {
-    if (!this.wanted) throw new LearningStop("missing_bill_reference");
-    return param === "invoiceNumber" ? this.wanted.number : this.wanted.period;
+    if (!this.wanted) throw new LearningStop("missing_item_reference");
+    return numberParam(param) ? this.wanted.number : this.wanted.period;
   }
 
   private async download(step: ControlStep, press: () => Promise<void>): Promise<void> {
@@ -230,15 +280,22 @@ export class BillRun {
     let asked = false;
     let bytes: Buffer | null;
     try {
-      bytes = await page.document(press, step.timeoutMs, () => {
+      bytes = await page.document(press, this.job.objective?.timeoutMs ?? step.timeoutMs, () => {
         this.assertActive();
         downloads.settle(id, "requested");
         asked = true;
       });
     } catch (error) {
+      if (this.job.objective && asked && !ctx.signal.aborted && !hasCode(error, "download_rejected")) {
+        // A transport failure after the request left the browser cannot prove that the site did nothing.
+        throw new NavigationStop("unverified");
+      }
       const answered = !asked || (error instanceof BrowserError && !hasCode(error, "browser_closed", "aborted"));
-      if (answered && !(asked && ctx.signal.aborted)) downloads.settle(id, hasCode(error, "download_rejected") ? "rejected" : "no_effect");
-      else if (!ctx.signal.aborted && !(error instanceof BrowserError)) throw new NavigationStop("unverified");
+      if (answered && !(asked && ctx.signal.aborted)) {
+        downloads.settle(id, hasCode(error, "download_rejected") ? "rejected" : "no_effect");
+      } else if (!ctx.signal.aborted && !(error instanceof BrowserError)) {
+        throw new NavigationStop("unverified");
+      }
       throw error;
     }
     if (!bytes) {
@@ -250,13 +307,14 @@ export class BillRun {
   }
 }
 
-/** The document counts only when trusted code has read its account, number and period. */
+/** The document counts only when trusted code has verified its account, number and period. */
 export async function acceptDocument(
   { ctx, provider, account, downloads }: Pick<Job, "ctx" | "provider" | "account" | "downloads">,
-  { id, bytes }: { id: string; bytes: Buffer }, wanted: Wanted,
+  { id, bytes }: { id: string; bytes: Buffer },
+  wanted: Wanted,
 ): Promise<Buffer> {
   try {
-    await verifyDocument(bytes, provider.name, account, wanted, ctx.signal);
+    await verifyDocument(bytes, provider, account, wanted, ctx.signal);
   } catch (error) {
     if (error instanceof BrowserError) downloads.settle(id, "rejected");
     throw error;

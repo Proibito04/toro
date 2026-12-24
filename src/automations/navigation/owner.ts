@@ -2,16 +2,23 @@ import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { ToroDatabase } from "../../db/client.js";
+import { forgetProfile } from "../browser/profile.js";
+import type { BrowserFactory, Controls } from "../contracts.js";
 import { PrivateAccess } from "../login/access.js";
 import { maskAccount } from "../login/index.js";
-import type { BillParameters, BrowserFactory, Controls } from "../contracts.js";
-import { forgetProfile } from "../browser/profile.js";
-import { allowance, accountKey, NavigationBudget, NavigationStop } from "./budget.js";
-import type { Teaching } from "./teaching.js";
-import type { SupportProcedures } from "./procedures.js";
+import { browserPlan } from "../workflow/browser-scope.js";
+import type { SiteRegistry } from "../shared/sites.js";
+import { accountKey, allowance, NavigationBudget, NavigationStop } from "./budget.js";
 import type { BrowserChat } from "./chat.js";
+import type { SupportProcedures } from "./procedures.js";
+import type { Teaching } from "./teaching.js";
 
-interface OwnerServices {
+export interface SiteAccountRef {
+  siteId: string;
+  account: string;
+}
+
+export interface OwnerServices {
   controls: Controls;
   database: ToroDatabase;
   budget: NavigationBudget;
@@ -20,17 +27,36 @@ interface OwnerServices {
   chat?: BrowserChat;
   procedures?: SupportProcedures;
   learning?: { command(action: string, input: unknown): unknown };
-  factory: BrowserFactory;
-  stopAccount: (provider: string, account: string) => Promise<void>;
+  sites?: SiteRegistry;
+  factory?: BrowserFactory;
+  stopAccount?: (siteId: string, account: string) => Promise<void>;
 }
-export function verifiedAccount(database: ToroDatabase, bill: BillParameters) {
+
+/** Extracts `(siteId, account)` from automation parameters when present. */
+export function siteAccountOf(parameters: Record<string, unknown>): SiteAccountRef | null {
+  if (Object.hasOwn(parameters, "checklist")) {
+    const plan = browserPlan(parameters);
+    return plan && { siteId: plan.siteId, account: plan.account };
+  }
+  const siteId = typeof parameters.siteId === "string"
+    ? parameters.siteId
+    : typeof parameters.provider === "string"
+      ? parameters.provider
+      : null;
+  const account = typeof parameters.account === "string" ? parameters.account : null;
+  if (!siteId?.trim() || !account?.trim()) return null;
+  return { siteId, account };
+}
+
+export function verifiedAccount(database: ToroDatabase, ref: SiteAccountRef) {
   database.sqlite
     .prepare(
       `INSERT INTO browser_accounts VALUES(?,?)
     ON CONFLICT(scope) DO UPDATE SET verified_at=excluded.verified_at`,
     )
-    .run(accountKey(bill.provider, bill.account), Date.now());
+    .run(accountKey(ref.siteId, ref.account), Date.now());
 }
+
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 const base = z.object({ automationId: id, revision: z.number().int().positive() });
 const request = z.discriminatedUnion("op", [
@@ -95,32 +121,35 @@ export function registerNavigation(app: FastifyInstance, svc: OwnerServices, key
         const accounts = learning
           ? controls
               .list()
-              .filter((a) => a.handler === "bill" && !a.retired)
-              .map((a) => {
-                const bill = a.parameters as unknown as BillParameters;
-                const scope = accountKey(bill.provider, bill.account);
+              .filter((a) => !a.retired && a.handler !== "heartbeat" && a.handler !== "browser_task")
+              .flatMap((a) => {
+                const ref = siteAccountOf(a.parameters);
+                if (!ref) return [];
+                const scope = accountKey(ref.siteId, ref.account);
                 const verifiedAt =
                   db.prepare("SELECT verified_at FROM browser_accounts WHERE scope=?").pluck().get(scope) ?? null;
-                return {
-                  automationId: a.id,
-                  revision: a.revision,
-                  name: a.name,
-                  provider: bill.provider,
-                  maskedAccount: maskAccount(bill.account),
-                  verifiedAt,
-                  suspended: budget.suspended(scope),
-                  runs: controls
-                    .history(a.id)
-                    .slice(0, 10)
-                    .map((r) => ({
-                      id: r.id,
-                      status: r.status,
-                      step: r.step,
-                      result: r.result,
-                      demo: teaching.view(r.id),
-                      usage: budget.usage(r.id),
-                    })),
-                };
+                return [
+                  {
+                    automationId: a.id,
+                    revision: a.revision,
+                    name: a.name,
+                    provider: ref.siteId,
+                    maskedAccount: maskAccount(ref.account),
+                    verifiedAt,
+                    suspended: budget.suspended(scope),
+                    runs: controls
+                      .history(a.id)
+                      .slice(0, 10)
+                      .map((r) => ({
+                        id: r.id,
+                        status: r.status,
+                        step: r.step,
+                        result: r.result,
+                        demo: teaching.view(r.id),
+                        usage: budget.usage(r.id),
+                      })),
+                  },
+                ];
               })
           : [];
         const taskStops = chat
@@ -168,10 +197,9 @@ export function registerNavigation(app: FastifyInstance, svc: OwnerServices, key
       if (body.op === "teach") return { demo: await teaching.control(body.runId, body.input) };
       if (!("automationId" in body)) throw new NavigationStop("blocked");
       const config = controls.inspect(body.automationId).config;
-      if (config.revision !== body.revision || config.retired || config.handler !== "bill")
-        throw new NavigationStop("blocked");
-      const bill = config.parameters as unknown as BillParameters;
-      const scope = accountKey(bill.provider, bill.account);
+      const ref = siteAccountOf(config.parameters);
+      if (config.revision !== body.revision || config.retired || !ref) throw new NavigationStop("blocked");
+      const scope = accountKey(ref.siteId, ref.account);
       if (body.op === "start") {
         return db
           .transaction(() => {
@@ -185,28 +213,31 @@ export function registerNavigation(app: FastifyInstance, svc: OwnerServices, key
         return { enabled: true };
       }
       if (body.op === "check") {
-        const session = await svc.factory(bill, AbortSignal.timeout(90_000));
+        if (!svc.factory || !svc.sites) throw new NavigationStop("blocked");
+        const site = svc.sites.sessionConfig(ref.siteId, ref.account);
+        const session = await svc.factory(site, AbortSignal.timeout(90_000));
         try {
           const status = await session.check();
-          if (status === "signed_in") verifiedAccount(database, bill);
+          if (status === "signed_in") verifiedAccount(database, ref);
           return { status };
         } finally {
           await session.close();
         }
       }
-      // Cancel only live, unfinished work for this account, under its ledger fence.
+      // Cancel only live, unfinished work for this site/account, under its ledger fence.
       const affected = db
         .prepare(
-          `SELECT r.id FROM automation_runs r JOIN automation_revisions v
-      ON r.automation_id=v.automation_id AND r.revision=v.revision WHERE v.handler='bill'
-      AND r.status IN ('queued','running','waiting_for_login') AND r.preview=0
-      AND json_extract(v.parameters_json,'$.provider')=? AND json_extract(v.parameters_json,'$.account')=?`,
+          `SELECT r.id, v.parameters_json AS parameters FROM automation_runs r JOIN automation_revisions v
+      ON r.automation_id=v.automation_id AND r.revision=v.revision
+      WHERE r.status IN ('queued','running','waiting_for_login') AND r.preview=0`,
         )
-        .pluck()
-        .all(bill.provider, bill.account) as string[];
-      for (const runId of affected) controls.cancel(runId);
-      await svc.stopAccount(bill.provider, bill.account);
-      await forgetProfile(join(root, "profiles"), bill.provider, bill.account);
+        .all() as { id: string; parameters: string }[];
+      for (const row of affected) {
+        const scope = siteAccountOf(JSON.parse(row.parameters));
+        if (scope?.siteId === ref.siteId && scope.account === ref.account) controls.cancel(row.id);
+      }
+      await svc.stopAccount?.(ref.siteId, ref.account);
+      await forgetProfile(join(root, "profiles"), ref.siteId, ref.account);
       db.prepare("DELETE FROM browser_accounts WHERE scope=?").run(scope);
       return { forgotten: true };
     },

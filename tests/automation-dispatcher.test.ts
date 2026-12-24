@@ -280,6 +280,44 @@ describe("Dispatcher", () => {
     expect(store.run("run-1")).toMatchObject({ status: "queued", result: "timeout" });
   });
 
+  it.each([
+    ["a handler that uses a browser", "visit", true, 10 * 60_000],
+    ["the browser task", "browser_task", undefined, 10 * 60_000],
+    ["a workflow with a browser", "workflow", true, 10 * 60_000, "browser.open"],
+    ["a workflow without a browser", "workflow", true, TIMING.timeoutMs, "calendar.read"],
+    ["any other handler", "report", undefined, TIMING.timeoutMs],
+  ])("gives %s its own time limit, inside a lease that outlives it", async (_name, handler, usesBrowser, limit, action) => {
+    const database = createDatabase(":memory:");
+    try {
+      const real = new AutomationStore(database);
+      const { nextAt: _nextAt, id: _id, revision: _revision, enabled: _enabled, retired: _retired, ...definition } = config;
+      const parameters = action ? { checklist: [{ id: "first", action }] } : definition.parameters;
+      const { id } = real.create({ ...definition, handler, parameters }, null);
+      real.setState(id, 1, "resume");
+      const run = real.admit(id, 1, "event-1");
+      execute.mockImplementation(({ signal }) => untilAborted(signal));
+      dispatcher = new Dispatcher(real, {
+        get: () => ({ name: handler, version: 1, schema: z.object({}), triggers: ["manual"], usesBrowser, execute }),
+      } as unknown as Registry, queue, jobs, { ...TIMING, browserTimeoutMs: 10 * 60_000 });
+      const started = Date.now();
+      dispatcher.start();
+      await advance(0);
+      const [{ signal }] = execute.mock.calls[0];
+      const lease = database.sqlite.prepare("SELECT lease_until FROM automation_runs WHERE id = ?").pluck().get(run.id) as string;
+      expect(Date.parse(lease) - started).toBeGreaterThan(limit + TIMING.graceMs);
+      await advance(limit - 1);
+      expect(signal.aborted).toBe(false);
+      await advance(1);
+      expect(signal.aborted).toBe(true);
+      expect(real.run(run.id)).toMatchObject({ status: "queued", result: "timeout" });
+      const stopped = dispatcher.stop();
+      await advance(TIMING.graceMs);
+      await stopped;
+    } finally {
+      database.close();
+    }
+  });
+
   it("keeps the outcome of work that completed during the abort", async () => {
     execute.mockImplementation(({ signal }) => untilAborted(signal).catch(() => ok));
     await running();

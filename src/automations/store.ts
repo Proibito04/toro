@@ -209,6 +209,14 @@ export class AutomationStore implements RunStore {
     });
   }
 
+  /** Remove the dispatch inside the same transaction used to claim it. */
+  pauseQueued(runId: string): void {
+    this.write(() => {
+      if (this.run(runId).status !== "queued") throw new AutomationConflictError("Run already started.");
+      this.settle(runId, "review", "workflow_paused");
+    });
+  }
+
   /** Puts the same run back in the queue from its last checkpoint. Never one whose effect may have happened. */
   retry(runId: string): Run {
     return this.write(() => {
@@ -218,6 +226,10 @@ export class AutomationStore implements RunStore {
       }
       const config = this.get(run.automationId);
       this.checkRevision(config, run.revision);
+      if (config.handler === "workflow" && this.hasTable("automation_run_inputs") &&
+        this.prepare("SELECT 1 FROM automation_run_inputs WHERE run_id=? AND status='pending'").get(runId)) {
+        throw new AutomationConflictError("Answer the pending workflow question before continuing.");
+      }
       this.checkOpen(config, this.prepare(`SELECT while_disabled FROM automation_runs WHERE id = ?`)
         .pluck().get(runId) === 1);
       this.prepare(`UPDATE automation_runs SET retries = 0 WHERE id = ?`).run(runId);
@@ -231,7 +243,9 @@ export class AutomationStore implements RunStore {
     this.write(() => {
       const expired = this.prepare(`SELECT id FROM automation_runs WHERE status = 'running' AND lease_until <= ?`)
         .pluck().all(this.iso()) as string[];
-      for (const id of expired) this.retryLater(id, "lease_expired", "lease_expired");
+      for (const id of expired) {
+        if (!this.stopWorkflowEffect(id)) this.retryLater(id, "lease_expired", "lease_expired");
+      }
     });
   }
 
@@ -254,7 +268,12 @@ export class AutomationStore implements RunStore {
    * Null for a duplicate delivery or work that must not start now. The lease is fixed, so the
    * runner's timeout must be shorter.
    */
-  claim(item: Dispatch, leaseMs: number, browserLeaseMs?: number): Claim | null {
+  claim(
+    item: Dispatch,
+    leaseMs: number,
+    browserLeaseMs?: number,
+    usesBrowser?: (handler: string, version: number, parameters: Automation["parameters"]) => boolean
+  ): Claim | null {
     return this.write(() => {
       const found = this.prepare(`
         SELECT r.automation_id FROM automation_dispatches d
@@ -264,7 +283,8 @@ export class AutomationStore implements RunStore {
       if (found === undefined) return null;
 
       const config = this.get(found);
-      const duration = ["bill", "browser_task"].includes(config.handler) ? browserLeaseMs ?? leaseMs : leaseMs;
+      const browser = usesBrowser ? usesBrowser(config.handler, config.version, config.parameters) : config.handler === "browser_task";
+      const duration = browser ? browserLeaseMs ?? leaseMs : leaseMs;
       const token = crypto.randomUUID();
       const ts = this.iso();
       this.prepare(`DELETE FROM automation_dispatches WHERE run_id = ?`).run(item.runId);
@@ -297,6 +317,7 @@ export class AutomationStore implements RunStore {
     this.write(() => {
       if (!this.owns(claim)) throw new ClaimLostError(claim.run.id);
       const result = outcome.result.slice(0, MAX_NOTE_LENGTH);
+      if ((outcome.status === "transient" || outcome.status === "uncertain") && this.stopWorkflowEffect(claim.run.id)) return;
       if (outcome.status === "transient") this.retryLater(claim.run.id, "transient", result);
       else this.settle(claim.run.id, outcome.status, result);
     });
@@ -334,6 +355,9 @@ export class AutomationStore implements RunStore {
     `).run(status, result, ts, runId);
     if (status === "queued") this.enqueue(runId, delayMs);
     else this.prepare(`DELETE FROM automation_dispatches WHERE run_id = ?`).run(runId);
+    if (status === "cancelled" && this.hasTable("automation_run_inputs")) {
+      this.prepare("UPDATE automation_run_inputs SET status='cancelled' WHERE run_id=? AND status='pending'").run(runId);
+    }
   }
 
   private retryLater(runId: string, attempt: string, result: string): void {
@@ -359,7 +383,9 @@ export class AutomationStore implements RunStore {
     const running = this.prepare(`
       SELECT id FROM automation_runs WHERE automation_id = ? AND status = 'running' AND while_disabled = 0
     `).pluck().all(id) as string[];
-    for (const runId of running) this.settle(runId, "queued", "paused", { attempt: "paused" });
+    for (const runId of running) {
+      if (!this.stopWorkflowEffect(runId)) this.settle(runId, "queued", "paused", { attempt: "paused" });
+    }
   }
 
   /** Resume: the queue may have dropped deliveries refused during the pause. Pending backoffs keep their time. */
@@ -372,6 +398,12 @@ export class AutomationStore implements RunStore {
   }
 
   private invalidate(id: string, reason: "edited" | "retired"): void {
+    if (this.hasTable("automation_run_inputs")) {
+      const reviews = this.prepare(`SELECT r.id FROM automation_runs r JOIN automation_revisions v
+        ON v.automation_id=r.automation_id AND v.revision=r.revision
+        WHERE r.automation_id=? AND r.status='review' AND v.handler='workflow'`).pluck().all(id) as string[];
+      for (const runId of reviews) this.settle(runId, "cancelled", reason);
+    }
     const active = this.prepare(`
       SELECT id FROM automation_runs WHERE automation_id = ? AND status IN (SELECT value FROM json_each(?))
     `).pluck().all(id, JSON.stringify(ACTIVE)) as string[];
@@ -381,7 +413,19 @@ export class AutomationStore implements RunStore {
   }
 
   /** A cancellation fences the worker. It cannot say that the provider never received an in-flight action. */
+  private stopWorkflowEffect(runId: string): boolean {
+    if (!this.hasTable("automation_workflow_reconciliations")) return false;
+    const interrupted = this.prepare(`UPDATE automation_run_steps SET status='uncertain', finished_at=?,
+      error_code='delivery_uncertain', error_message='Check the destination before taking further action.'
+      WHERE run_id=? AND external_effect=1 AND status='running'`).run(this.iso(), runId);
+    if (!interrupted.changes) return false;
+    this.settle(runId, "uncertain", "delivery_uncertain");
+    return true;
+  }
+
   private stopTaskEffect(runId: string): boolean {
+    if (this.stopWorkflowEffect(runId)) return true;
+    if (!this.hasTable("automation_task_effects")) return false;
     const ts = this.iso();
     this.prepare(`UPDATE automation_task_effects SET state='superseded', settled_at=?
       WHERE run_id=? AND state IN ('proposed','approved')`).run(ts,runId);
@@ -394,8 +438,34 @@ export class AutomationStore implements RunStore {
 
   /** After handoff only the transport or restart reconciliation can say how it ended. */
   private transmissionStarted(runId: string): boolean {
-    return !!this.prepare(`SELECT 1 FROM automation_bill_approvals l LEFT JOIN pending_actions a ON a.id = l.action_id
-      WHERE l.run_id = ? AND l.outcome IS NULL AND (a.id IS NULL OR a.status IN ('approved','executed','failed'))`).get(runId);
+    if (this.hasTable("automation_deliveries")) {
+      const generic = this.prepare(`
+        SELECT 1 FROM automation_deliveries d LEFT JOIN pending_actions a ON a.id = d.action_id
+        WHERE d.run_id = ? AND (
+          d.state IN ('sending', 'uncertain')
+          OR (d.state = 'proposed' AND d.action_id IS NOT NULL AND (a.id IS NULL OR a.status IN ('approved', 'executed', 'failed')))
+        )
+      `).get(runId);
+      if (generic) return true;
+    }
+    if (this.hasTable("automation_bill_approvals")) {
+      const legacy = this.prepare(`
+        SELECT 1 FROM automation_bill_approvals l LEFT JOIN pending_actions a ON a.id = l.action_id
+        WHERE l.run_id = ? AND l.outcome IS NULL AND (a.id IS NULL OR a.status IN ('approved', 'executed', 'failed'))
+      `).get(runId);
+      if (legacy) return true;
+    }
+    if (this.hasTable("automation_task_effects")) {
+      const taskEffect = this.prepare(`
+        SELECT 1 FROM automation_task_effects WHERE run_id = ? AND state = 'uncertain'
+      `).get(runId);
+      if (taskEffect) return true;
+    }
+    return false;
+  }
+
+  private hasTable(name: string): boolean {
+    return this.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
   }
 
   private insertRevision(id: string, revision: number, def: Definition): void {

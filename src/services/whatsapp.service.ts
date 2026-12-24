@@ -18,7 +18,10 @@ import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
-import type { SenderContact } from "./sender-contact.service.js";
+import type { SenderContact, SenderContactService } from "./sender-contact.service.js";
+import type { ContactService } from "./contact.service.js";
+import { checkWhatsAppDocument } from "./approval.service.js";
+import { phoneDigits } from "./dav/icalendar.js";
 import {
   extractWhatsAppMedia,
   whatsAppAttachmentSummary,
@@ -142,6 +145,139 @@ function jidUser(jid: string | null | undefined): string | null {
 
 function jidToFallbackTitle(jid: string): string {
   return jid.replace(/@s\.whatsapp\.net$|@g\.us$|@lid$/i, "");
+}
+
+export type WhatsAppContactCandidate = {
+  jid: string;
+  displayName: string;
+  source: "jid" | "conversation" | "contact" | "sender_contact";
+  phone?: string;
+};
+
+export type WhatsAppContactResolution =
+  | { kind: "resolved"; candidate: WhatsAppContactCandidate }
+  | { kind: "not_found" }
+  | { kind: "ambiguous"; candidates: WhatsAppContactCandidate[] };
+
+export interface WhatsAppContactSources {
+  whatsappService?: Pick<WhatsAppService, "listChats">;
+  contactService?: Pick<ContactService, "search">;
+  /** Defaults to the one of `conversationService` */
+  senderContacts?: Pick<SenderContactService, "resolve">;
+  conversationService?: Pick<ConversationService, "listConversations" | "senderContacts">;
+}
+
+/** A shorter list could hide the second match and make the first look unique. */
+const EVERY_MATCH = 100_000;
+
+/** A chat Toro can write to: a phone number, a LID or a group, without the device. Null for anything else. */
+function sendableJid(value: string): { jid: string; user: string; phone?: string } | null {
+  const match = /^(\d+)(?::\d+)?@(s\.whatsapp\.net|lid)$|^(\d+(?:-\d+)?)@g\.us$/i.exec(value.trim());
+  if (!match) return null;
+  const [, user, server, group] = match;
+  if (group) return { jid: `${group}@g.us`, user: group };
+  const jid = `${user}@${server.toLowerCase()}`;
+  return jid.endsWith("@lid") ? { jid, user } : { jid, user, phone: `+${user}` };
+}
+
+/** The digits of a whole phone number; null for extensions, short codes and a "(0)" that may not be dialled. */
+function wholeNumber(value: string): string | null {
+  const text = value.trim().replace(/^tel:/i, "");
+  if (!/^\+?[\d\s()./-]+$/.test(text) || /\(0\)/.test(text)) return null;
+  const digits = phoneDigits(text);
+  return /^[1-9]\d{6,14}$/.test(digits) ? digits : null;
+}
+
+const hasCountryCode = (value: string) => /^\s*(?:tel:)?\s*(?:\+|00)/i.test(value);
+
+function plainName(text: string): string {
+  return text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+const wordsOf = (text: string) => plainName(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+
+/** Whole words only: "Ann" is not "Giovanni", and "Mario Rossi" is not "Mario Bianchi". */
+function compareName(query: string, name: string, otherNames = ""): "exact" | "partial" | null {
+  if (plainName(name) === plainName(query)) return "exact";
+  const wanted = wordsOf(query);
+  const words = new Set(wordsOf(`${name} ${otherNames}`));
+  return wanted.length > 0 && wanted.every((word) => words.has(word)) ? "partial" : null;
+}
+
+/**
+ * Finds the WhatsApp chat of a person or a group by JID, name or whole phone number. It never picks between
+ * chats: `resolved` means one chat matched, or only one matched the full name or number exactly.
+ * A contact's number without a country code counts only if that chat exists already, because its digits
+ * could belong to a stranger abroad. If the address book cannot be read this throws: a second person with the
+ * same name could be in there.
+ */
+export async function resolveWhatsAppContact(
+  query: string,
+  deps: WhatsAppContactSources
+): Promise<WhatsAppContactResolution> {
+  const directory = deps.senderContacts ?? deps.conversationService?.senderContacts;
+  const rows = deps.conversationService?.listConversations({ source: "whatsapp", limit: EVERY_MATCH })
+    ?? deps.whatsappService?.listChats(EVERY_MATCH) ?? [];
+  const chats = rows.flatMap(({ externalId, title }) => {
+    const chat = sendableJid(externalId);
+    return chat ? [{ ...chat, title: title.trim() || chat.user }] : [];
+  });
+
+  const direct = sendableJid(query);
+  if (direct) {
+    const { jid, user, phone } = direct;
+    const displayName = chats.find((chat) => chat.jid === jid)?.title ?? user;
+    return { kind: "resolved", candidate: { jid, displayName, source: "jid", ...(phone ? { phone } : {}) } };
+  }
+  if (!query.trim()) return { kind: "not_found" };
+
+  const matches = new Map<string, { candidate: WhatsAppContactCandidate; exact: boolean }>();
+  const add = (
+    chat: { jid: string; phone?: string }, displayName: string, source: WhatsAppContactCandidate["source"], exact: boolean
+  ) => {
+    const known = matches.get(chat.jid);
+    if (known && (known.exact || !exact)) return;
+    const { jid, phone } = chat;
+    matches.set(jid, { candidate: { jid, displayName, source, ...(phone ? { phone } : {}) }, exact });
+  };
+
+  const number = wholeNumber(query);
+  /** Chats of each address book card, including those that only show a LID */
+  const chatsOf = new Map<string, typeof chats>();
+  for (const chat of chats) {
+    const contact = directory?.resolve("whatsapp", { role: "member", senderId: chat.jid });
+    if (contact) chatsOf.set(contact.id, [...(chatsOf.get(contact.id) ?? []), chat]);
+    if (number) {
+      if (chat.phone === `+${number}`) add(chat, chat.title, "conversation", true);
+      continue;
+    }
+    const title = compareName(query, chat.title);
+    if (title) add(chat, chat.title, "conversation", title === "exact");
+    const name = contact && compareName(query, contact.name);
+    if (name) add(chat, contact.name, "sender_contact", name === "exact");
+  }
+
+  for (const card of await deps.contactService?.search(query, { limit: EVERY_MATCH }) ?? []) {
+    const name = number ? null : compareName(query, card.fullName, `${card.givenName} ${card.familyName}`);
+    if (!number && !name) continue; // the search also looks at emails and organizations
+    const numbers = card.phones.flatMap(({ value }) => {
+      const digits = wholeNumber(value);
+      return digits && (!number || digits === number) ? [{ digits, international: hasCountryCode(value) }] : [];
+    });
+    const known = new Set([
+      ...chats.filter((chat) => numbers.some(({ digits }) => chat.phone === `+${digits}`)),
+      ...(number ? [] : chatsOf.get(card.id) ?? []),
+    ]);
+    // Of someone's numbers, the ones they already write from are on WhatsApp
+    const targets = known.size > 0 ? [...known] : numbers.filter(({ international }) => international)
+      .map(({ digits }) => ({ jid: `${digits}@s.whatsapp.net`, phone: `+${digits}` }));
+    for (const target of targets) add(target, card.fullName, "contact", number !== null || name === "exact");
+  }
+
+  const found = [...matches.values()].sort((a, b) => Number(b.exact) - Number(a.exact));
+  if (found.length === 0) return { kind: "not_found" };
+  if (found.length === 1 || (found[0].exact && !found[1].exact)) return { kind: "resolved", candidate: found[0].candidate };
+  return { kind: "ambiguous", candidates: found.map(({ candidate }) => candidate) };
 }
 
 export class WhatsAppService {
@@ -376,19 +512,56 @@ export class WhatsAppService {
     jid: string;
     text: string;
   }): Promise<{ jid: string; messageId: string; sent: true }> {
+    const result = await this.connectedSocket().sendMessage(input.jid, { text: input.text });
+    const msgId = result?.key?.id;
+    if (!msgId) throw new Error("No WhatsApp message receipt.");
+    this.recordSent(input.jid, msgId, input.text);
+    this.logger.info({ jid: input.jid, msgId }, "Sent approved message via WhatsApp");
+    return { jid: input.jid, messageId: msgId, sent: true };
+  }
+
+  /** Sends one document from memory. Baileys would also read a path or a URL, so only bytes get through. */
+  async sendDocument(input: {
+    jid: string;
+    document: Buffer;
+    mimetype: string;
+    fileName: string;
+    caption?: string;
+  }): Promise<{ jid: string; messageId: string; fileName: string; sent: true }> {
+    const jid = sendableJid(input.jid)?.jid;
+    if (!jid) throw new Error("Expected the JID of a WhatsApp person or group");
+    const { filename: fileName, contentType: mimetype, content: document } = checkWhatsAppDocument({
+      filename: input.fileName, contentType: input.mimetype, content: input.document,
+    });
+    const caption = input.caption?.trim();
+    const result = await this.connectedSocket().sendMessage(jid, {
+      document, mimetype, fileName, ...(caption ? { caption } : {}),
+    });
+    const msgId = result?.key?.id;
+    if (!msgId) throw new Error("No WhatsApp document receipt.");
+    this.recordSent(jid, msgId, caption ? `${caption}\n[file: ${fileName}]` : `[file: ${fileName}]`, {
+      attachmentName: fileName, attachmentMimeType: mimetype,
+    });
+    this.logger.info({ jid, msgId, sizeBytes: document.length }, "Sent approved document via WhatsApp");
+    return { jid, messageId: msgId, fileName, sent: true };
+  }
+
+  private connectedSocket(): WASocket {
     if (!this.sock || !this.connected) {
       throw new Error(
         "WhatsApp is not connected. Run `npm run cli -- whatsapp login` and ensure Toro daemon is running."
       );
     }
+    return this.sock;
+  }
 
-    const result = await this.sock.sendMessage(input.jid, { text: input.text });
-    const msgId = result?.key?.id ?? "";
-    const resolvedTitle = this.resolveChatTitle(input.jid);
+  /** Stores what Toro just sent, and tells the alerts that the chat has its answer. */
+  private recordSent(jid: string, msgId: string, content: string, metadata: Record<string, unknown> = {}): void {
+    const resolvedTitle = this.resolveChatTitle(jid);
     const conv = this.conversationService.getOrCreateConversation({
       source: "whatsapp",
-      externalId: input.jid,
-      chatType: isJidGroup(input.jid) ? "group" : "dm",
+      externalId: jid,
+      chatType: isJidGroup(jid) ? "group" : "dm",
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
     });
 
@@ -397,8 +570,8 @@ export class WhatsAppService {
       externalMsgId: msgId || null,
       role: "user",
       senderName: "Me",
-      content: input.text,
-      metadata: { sentByToroApproved: true },
+      content,
+      metadata: { sentByToroApproved: true, ...metadata },
     });
     this.attentionService?.onIncoming({
       platform: "whatsapp",
@@ -408,9 +581,6 @@ export class WhatsAppService {
       mentionsMe: false,
       monitored: false,
     });
-
-    this.logger.info({ jid: input.jid, msgId }, "Sent approved message via WhatsApp");
-    return { jid: input.jid, messageId: msgId, sent: true };
   }
 
   /**

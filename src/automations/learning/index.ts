@@ -1,25 +1,37 @@
 import { z } from "zod";
 import type { ToroDatabase } from "../../db/client.js";
 import { BrowserError } from "../browser/errors.js";
-import type { Automation as Page, PortalSession } from "../browser/session.js";
-import type { BillParameters, BrowserSession, Execution } from "../contracts.js";
+import type { SiteAutomation, SiteSession } from "../browser/session.js";
+import type { BrowserSession, Execution } from "../contracts.js";
 import { NavigationStop } from "../navigation/budget.js";
+import { siteAccountOf } from "../navigation/owner.js";
 import { AutomationConflictError } from "../store.js";
 import { StagedDownloads } from "./downloads.js";
-import { providerFor } from "./provider.js";
+import { documentObjective } from "./objective.js";
+import { providerFor, type Provider } from "./provider.js";
 import { Recovery, type Choice, type RecoveryRequest } from "./recovery.js";
-import { acceptDocument, BillRun, hasCode, type Hooks } from "./run.js";
+import { acceptDocument, hasCode, WorkflowRun, type Hooks } from "./run.js";
 import { LearningStop } from "./stop.js";
 import { LearningStore, type Path, type Source, type WorkflowRow } from "./store.js";
 import { preview } from "./validate.js";
-import { buildStep, compare, TASK, workflowSchema, type ControlStep, type Selection, type Step, type Wanted } from "./workflow.js";
+import {
+  buildStep,
+  compare,
+  TASK,
+  workflowSchema,
+  type ControlStep,
+  type Selection,
+  type Step,
+  type Wanted,
+} from "./workflow.js";
 
 export { migrateLearning } from "./schema.js";
 export { LearningStop } from "./stop.js";
+export { registerProvider, type DocumentIdentity, type Provider } from "./provider.js";
 export type { Choice, Hooks, RecoveryRequest };
 
 export interface LearningOptions {
-  /** The bill that a trusted source named for this run, for example its email. Null = none */
+  /** The target item that a trusted source named for this run. Null = none. */
   requested?: (ctx: Execution) => Wanted | null;
 }
 type Recover = (request: RecoveryRequest) => Promise<void>;
@@ -52,36 +64,51 @@ const inputs = {
 };
 
 /**
- * Gets a bill from the portal. The reviewed adapter comes first. Once the owner has approved a learned workflow,
- * that one runs instead, with no model. An agent or the owner is asked only when neither can find the way.
+ * Executes and manages learned browser workflows for registered site adapters.
+ * Replays approved workflows deterministically with no model; invokes recovery or owner teaching only on drift.
  */
 export class Learning {
   private readonly store: LearningStore;
   private readonly downloads: StagedDownloads;
+  private readonly providers = new Map<string, Provider>();
+
+  /** Scope deployment adapters to this instance. Never leak a configured portal across runtimes. */
+  registerSite(provider: Provider): void {
+    this.providers.set(provider.name, provider);
+  }
+
+  provider(siteId: string): Provider | null {
+    return this.providers.get(siteId) ?? providerFor(siteId);
+  }
 
   constructor(database: ToroDatabase, root: string, private readonly options: LearningOptions = {}) {
     this.store = new LearningStore(database);
-    this.downloads = new StagedDownloads(database.sqlite, root);
+    this.downloads = new StagedDownloads(database.sqlite, root, { extension: ".pdf" });
   }
 
-  /** Use it instead of `session.download()`. Resolves only with this account's own bill. */
+  /** Resolves only with a document verified against this account and target reference. */
   async download(ctx: Execution, session: BrowserSession, recover: Recover, hooks: Hooks = {}): Promise<Buffer> {
-    const bill = ctx.config.parameters as unknown as BillParameters;
-    const provider = providerFor(bill.provider);
-    if (!provider || !isScriptable(session)) return session.download(ctx.signal);
+    const ref = siteAccountOf(ctx.config.parameters);
+    const provider = ref ? this.provider(ref.siteId) : null;
+    const objective = documentObjective(ctx.config.parameters);
+    if (!ref || !provider || !isScriptable(session)) {
+      if (objective || !session.download) throw new BrowserError("unsupported_provider");
+      return session.download(ctx.signal);
+    }
     this.sweep();
     const saved = await this.staged(ctx);
     if (saved) return saved;
 
-    const row = this.store.workflowFor(provider, bill.account);
+    const row = this.store.workflowFor(provider, ref.account, objective?.task);
+    if (objective && row.paused) throw new LearningStop("workflow_paused");
     const { path, versionId } = this.plan(row, ctx);
     const runId = ctx.run.id;
     this.store.saveRun(runId, row.id, versionId, path);
     const started = performance.now();
     try {
-      const pdf = await this.retrieve(ctx, session, row, path, versionId, recover, hooks);
+      const doc = await this.retrieve(ctx, session, provider, row, path, versionId, recover, hooks);
       this.store.finishRun(runId, null, performance.now() - started);
-      return pdf;
+      return doc;
     } catch (error) {
       const failure = reasonOf(error);
       if (failure === "login_required") this.store.intervened(runId);
@@ -91,41 +118,48 @@ export class Learning {
   }
 
   /**
-   * The document that an earlier attempt of this run already has, checked again, or null. Needs no browser. Throws
-   * NavigationStop "unverified" when that attempt may have asked the portal and nobody knows what came of it.
+   * Returns the verified document staged by an earlier attempt of this run, or null.
+   * Throws `NavigationStop("unverified")` when an earlier request may have reached the site without saving.
    */
   async staged(ctx: Execution): Promise<Buffer | null> {
     const known = this.store.run(ctx.run.id);
-    const bill = ctx.config.parameters as unknown as BillParameters;
-    const provider = providerFor(bill.provider);
-    if (!known?.wanted || !provider) return null;
+    const ref = siteAccountOf(ctx.config.parameters);
+    const provider = ref ? this.provider(ref.siteId) : null;
+    if (!known || !provider) return null;
+    const objective = documentObjective(ctx.config.parameters);
+    const row = this.store.workflow(known.workflowId);
+    if (row.provider !== provider.name || row.account !== ref?.account || row.adapter !== provider.revision ||
+        row.task !== (objective?.task ?? TASK)) throw new BrowserError("account_mismatch");
+    if (!known.wanted) return null;
+    if (objective?.requested && (known.wanted.number !== objective.requested.number ||
+        known.wanted.period !== objective.requested.period)) throw new LearningStop("wrong_document");
+    if (row.paused && objective) throw new LearningStop("workflow_paused");
+    if (known.versionId && this.store.isRevoked(known.versionId)) throw new LearningStop("version_revoked");
     const document = this.downloads.open(ctx.run.id);
     if (!document) return null;
-    const { account } = this.store.workflow(known.workflowId);
-    const pdf = await acceptDocument({ ctx, provider, account, downloads: this.downloads }, document, known.wanted);
+    const { account } = row;
+    const doc = await acceptDocument({ ctx, provider, account, downloads: this.downloads }, document, known.wanted);
     ctx.guard();
     this.store.finishRun(ctx.run.id, null, 0);
-    return pdf;
+    return doc;
   }
 
-  /** Deletes staged documents that the archive has or that no run needs any more. Every download does it too. */
+  /** Deletes staged documents whose run has finished or whose artifact is archived. */
   sweep(): void {
     this.downloads.sweep();
   }
 
-  /** What the agent of a run used, from the budget. Until this is called the metrics say unknown. */
+  /** Records model/token usage from NavigationBudget for learning metrics. */
   report(runId: string, usage: { modelCalls: number; tokens?: number | null }): void {
     this.store.updateRun(runId, { modelCalls: usage.modelCalls, tokens: usage.tokens ?? null });
   }
 
   private plan(row: WorkflowRow, ctx: Execution): { path: Path; versionId: string | null } {
     const before = this.store.run(ctx.run.id);
-    // A run keeps its version across restarts, unless the owner withdrew it
     const pinned = before?.versionId && !this.store.isRevoked(before.versionId) ? before.versionId : row.activeVersion;
     if (row.paused) return { path: "adapter", versionId: null };
     if (row.pending && row.pendingAutomation === ctx.config.id) {
       if (row.pending === "learn") return { path: "discovery", versionId: null };
-      // A scheduled run must not wait for an owner who is not there
       if (ctx.run.eventKey.startsWith("manual")) return { path: "teach", versionId: null };
     }
     if (pinned) return { path: "replay", versionId: pinned };
@@ -133,38 +167,70 @@ export class Learning {
   }
 
   private async retrieve(
-    ctx: Execution, session: PortalSession, row: WorkflowRow, path: Path, versionId: string | null, recover: Recover, hooks: Hooks,
+    ctx: Execution,
+    session: SiteSession,
+    provider: Provider,
+    row: WorkflowRow,
+    path: Path,
+    versionId: string | null,
+    recover: Recover,
+    hooks: Hooks,
   ): Promise<Buffer> {
     if (path === "adapter") {
-      try {
-        return await session.download(ctx.signal);
-      } catch (error) {
-        if (!hasCode(error, "layout_changed") || row.paused || !row.recovery) throw error;
+      if (ctx.config.handler !== "workflow" && typeof (session as BrowserSession).download === "function") {
+        try {
+          return await (session as BrowserSession).download!(ctx.signal);
+        } catch (error) {
+          if (!hasCode(error, "layout_changed") || row.paused || !row.recovery) throw error;
+          path = "discovery";
+          this.store.updateRun(ctx.run.id, { path });
+        }
+      } else {
+        if (row.paused || !row.recovery) throw new BrowserError("layout_changed");
         path = "discovery";
         this.store.updateRun(ctx.run.id, { path });
       }
     }
     return session.automate(ctx.signal, async (page) => {
-      const run = this.billRun(ctx, page, row, versionId, hooks);
-      await (versionId ? this.replay(run, row, versionId, recover) : this.discover(run, row, path === "teach", recover));
+      const run = this.workflowRun(ctx, page, provider, row, versionId, hooks);
+      await (versionId ? this.replay(run, row, versionId, recover) : this.discover(run, provider, row, path === "teach", recover));
       return run.document!;
     });
   }
 
-  private billRun(ctx: Execution, page: Page, row: WorkflowRow, versionId: string | null, hooks: Hooks): BillRun {
+  private workflowRun(
+    ctx: Execution,
+    page: SiteAutomation,
+    provider: Provider,
+    row: WorkflowRow,
+    versionId: string | null,
+    hooks: Hooks,
+  ): WorkflowRun {
+    const objective = documentObjective(ctx.config.parameters);
     const learned = versionId ? this.store.version(versionId).definition.selection : row.pendingSelection;
-    return new BillRun({
-      ctx, page, provider: providerFor(row.provider)!, account: row.account, workflowId: row.id, versionId,
-      store: this.store, downloads: this.downloads, hooks, selection: learned, requested: this.options.requested?.(ctx) ?? null,
+    if (objective && learned && objective.selection !== learned) throw new LearningStop("selection_changed");
+    return new WorkflowRun({
+      ctx,
+      page,
+      provider,
+      account: row.account,
+      workflowId: row.id,
+      versionId,
+      store: this.store,
+      downloads: this.downloads,
+      hooks,
+      selection: objective?.selection ?? learned,
+      objective,
+      requested: objective ? objective.requested : this.options.requested?.(ctx) ?? null,
     });
   }
 
-  private async replay(run: BillRun, row: WorkflowRow, versionId: string, recover: Recover): Promise<void> {
+  private async replay(run: WorkflowRun, row: WorkflowRow, versionId: string, recover: Recover): Promise<void> {
     const { definition } = this.store.version(versionId);
     let repaired = false;
     const repair = async (step: ControlStep) => {
       const request = new Recovery(run, false, [], step);
-      if (!await request.hasChoices()) throw new BrowserError("layout_changed");
+      if (!(await request.hasChoices())) throw new BrowserError("layout_changed");
       this.store.updateRun(run.job.ctx.run.id, { path: "repair" });
       await this.ask(run, request, recover);
       repaired = true;
@@ -174,12 +240,23 @@ export class Learning {
     if (repaired) this.learn(run, row, versionId, "repair", steps, definition.selection);
   }
 
-  private async discover(run: BillRun, row: WorkflowRow, manual: boolean, recover: Recover): Promise<void> {
+  private async discover(
+    run: WorkflowRun,
+    provider: Provider,
+    row: WorkflowRow,
+    manual: boolean,
+    recover: Recover,
+  ): Promise<void> {
     const runId = run.job.ctx.run.id;
     const draft = manual ? null : this.store.run(runId)?.draft;
-    // In a demonstration the owner shows us how to reach the bills. Discovery may take the shortcut.
-    const first = manual ? "account" : "bill_history";
-    const known = [...(draft ? [JSON.parse(draft) as Step[]] : []), [buildStep(`open_${first}`, first, { action: "navigate" })]];
+    const routeNames = Object.keys(provider.routes);
+    const entry = provider.entryRoute ?? routeNames[0];
+    const first = manual ? entry : provider.discoveryRoute ?? entry;
+    if (!first || !entry) throw new BrowserError("navigation_blocked");
+    const known = [
+      ...(draft ? [JSON.parse(draft) as Step[]] : []),
+      [buildStep(`open_${first}`, first, { action: "navigate" })],
+    ];
     let steps: Step[] = [];
     for (const start of known) {
       if (steps.length) break;
@@ -188,19 +265,21 @@ export class Learning {
         throw error;
       });
     }
-    if (!steps.length) await run.goto("account");
+    if (!steps.length) await run.goto(entry);
     const request = new Recovery(run, manual, steps);
     await this.ask(run, request, recover);
     this.store.updateRun(runId, { draft: null });
     this.learn(run, row, row.activeVersion, request.manual ? "teach" : "discovery", request.steps, run.selection);
   }
 
-  private async ask(run: BillRun, request: Recovery, recover: Recover): Promise<void> {
+  private async ask(run: WorkflowRun, request: Recovery, recover: Recover): Promise<void> {
     const { ctx } = run.job;
     if (request.manual) this.store.intervened(ctx.run.id);
-    // Unknown until report(): a model may be asked from here on
     else this.store.updateRun(ctx.run.id, { modelCalls: null, tokens: null });
-    const refused = await recover(request).then(() => null, (error: unknown) => ({ error }));
+    const refused = await recover(request).then(
+      () => null,
+      (error: unknown) => ({ error }),
+    );
     await request.close();
     run.assertActive();
     if (request.done()) return;
@@ -208,15 +287,23 @@ export class Learning {
     throw refused ? refused.error : new LearningStop("recovery_unresolved");
   }
 
-  /** The bill is already safe. A problem here must not lose it, so it only shows as a missing candidate. */
-  private learn(run: BillRun, row: WorkflowRow, parentId: string | null, source: Source, steps: Step[], chosen: Selection | null): void {
+  private learn(
+    run: WorkflowRun,
+    row: WorkflowRow,
+    parentId: string | null,
+    source: Source,
+    steps: Step[],
+    chosen: Selection | null,
+  ): void {
     run.assertActive();
     try {
       const version = this.store.addCandidate(row.id, {
-        parentId, source, runId: run.job.ctx.run.id, definition: { schema: 1, task: TASK, selection: chosen, steps },
+        parentId,
+        source,
+        runId: run.job.ctx.run.id,
+        definition: { schema: 1, task: TASK, selection: chosen, steps },
         pages: run.pages.filter((page) => steps.some((step) => step.step === page.step)),
       });
-      // A scheduled run may learn something while the owner's own demonstration is still to come
       if (source === "teach") this.store.endTeaching(row.id, run.job.ctx.config.id);
       else if (source === "discovery" && row.pending === "learn") this.store.setPending(row.id, null, null, null);
       if (this.store.mayPromote(row, version)) this.store.activate(version.id, "toro");
@@ -226,7 +313,7 @@ export class Learning {
     }
   }
 
-  /** For authenticated owner surfaces. docs/learning.md lists every action, its input and its result. */
+  /** For authenticated owner surfaces. */
   command(action: string, input: unknown): unknown {
     const name = z.enum(Object.keys(inputs) as [keyof typeof inputs, ...(keyof typeof inputs)[]]).parse(action);
     const { store } = this;
@@ -238,13 +325,20 @@ export class Learning {
         return store.workflows().map((row) => store.view(row));
       case "inspect": {
         const target = inputs.inspect.parse(input);
-        if ("versionId" in target) return { ...showVersion(target.versionId), definition: store.version(target.versionId).definition };
-        return { ...show(target.workflowId), versions: store.versions(target.workflowId).map((row) => store.versionView(row)) };
+        if ("versionId" in target) {
+          return { ...showVersion(target.versionId), definition: store.version(target.versionId).definition };
+        }
+        return {
+          ...show(target.workflowId),
+          versions: store.versions(target.workflowId).map((row) => store.versionView(row)),
+        };
       }
       case "review": {
         const { workflowId } = inputs.review.parse(input);
         const rows = workflowId ? [store.workflow(workflowId)] : store.workflows();
-        return rows.flatMap((row) => store.versions(row.id)).filter(({ status }) => status === "candidate" || status === "stale")
+        return rows
+          .flatMap((row) => store.versions(row.id))
+          .filter(({ status }) => status === "candidate" || status === "stale")
           .map((row) => store.versionView(row));
       }
       case "compare": {
@@ -260,12 +354,13 @@ export class Learning {
       case "teach":
       case "learn": {
         const { automationId, selection: chosen } = inputs[name].parse(input);
-        const { provider: portal, account } = store.automationAccount(automationId);
-        const provider = providerFor(portal);
+        const { provider: siteId, account, objective } = store.automationAccount(automationId);
+        if (objective && chosen && objective.selection !== chosen) throw new AutomationConflictError("selection_changed");
+        const provider = this.provider(siteId);
         if (!provider) throw new AutomationConflictError("unsupported_provider");
-        const row = store.workflowFor(provider, account);
+        const row = store.workflowFor(provider, account, objective?.task);
         if (row.paused) throw new AutomationConflictError("workflow_paused");
-        store.setPending(row.id, name, automationId, chosen ?? null);
+        store.setPending(row.id, name, automationId, objective?.selection ?? chosen ?? null);
         return show(row.id);
       }
       case "cancel": {
@@ -276,8 +371,14 @@ export class Learning {
       case "answer": {
         const { versionId, selection: chosen } = inputs.answer.parse(input);
         const old = store.version(versionId);
-        if (old.status !== "candidate" || old.definition.selection !== null) throw new AutomationConflictError("no_open_question");
-        const next = store.addCandidate(old.workflowId, { ...old, source: "answer", definition: { ...old.definition, selection: chosen } });
+        if (old.status !== "candidate" || old.definition.selection !== null) {
+          throw new AutomationConflictError("no_open_question");
+        }
+        const next = store.addCandidate(old.workflowId, {
+          ...old,
+          source: "answer",
+          definition: { ...old.definition, selection: chosen },
+        });
         store.supersede(versionId);
         return showVersion(next.id);
       }
@@ -314,10 +415,19 @@ export class Learning {
       case "propose": {
         const { workflowId, definition } = inputs.propose.parse(input);
         const { activeVersion } = store.workflow(workflowId);
-        // Tested on the pages that this same definition was learned from, or on those of the active version
-        const known = store.versions(workflowId).find((row) => JSON.stringify(row.definition) === JSON.stringify(definition));
+        const known = store
+          .versions(workflowId)
+          .find((row) => JSON.stringify(row.definition) === JSON.stringify(definition));
         const pages = known?.pages ?? (activeVersion ? store.version(activeVersion).pages : []);
-        return store.versionView(store.addCandidate(workflowId, { parentId: activeVersion, source: "proposal", definition, pages, runId: null }));
+        return store.versionView(
+          store.addCandidate(workflowId, {
+            parentId: activeVersion,
+            source: "proposal",
+            definition,
+            pages,
+            runId: null,
+          }),
+        );
       }
       case "metrics": {
         const { workflowId } = inputs.metrics.parse(input);
@@ -327,10 +437,9 @@ export class Learning {
   }
 }
 
-/** Test doubles and other portals have only the original download. */
-const isScriptable = (session: BrowserSession): session is PortalSession => typeof (session as Partial<PortalSession>).automate === "function";
+const isScriptable = (session: BrowserSession): session is SiteSession =>
+  typeof (session as Partial<SiteSession>).automate === "function";
 
-/** A short code for the metrics, never a message. */
 function reasonOf(error: unknown): string {
   if (error instanceof BrowserError) return error.code;
   if (error instanceof NavigationStop) return `navigation_${error.reason}`;

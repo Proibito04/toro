@@ -1,0 +1,34 @@
+{
+  "name": "Retrieve latest monthly report",
+  "handler": "workflow",
+  "version": 1,
+  "mode": "preview",
+  "trigger": {
+    "kind": "manual"
+  },
+  "parameters": {
+    "portal": "records",
+    "member": "MEMBER-01"
+  },
+  "checklist": [
+    {
+      "id": "open",
+      "action": "browser.open",
+      "siteId": "{{parameters.portal}}",
+      "account": "{{parameters.member}}"
+    },
+    {
+      "id": "reports",
+      "action": "browser.navigate",
+      "route": "reports"
+    },
+    {
+      "id": "download",
+      "action": "browser.download",
+      "objective": "monthly",
+      "selection": "latest",
+      "saveToFolder": "reports",
+      "output": "document"
+    }
+  ]
+}

@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @custom-variant dark (&:is(.dark *));
+/* The tabs are styled through data-active, but bits-ui only sets data-state. */
+@custom-variant data-active (&[data-state='active']);
 
 @font-face { font-family: 'Manrope'; src: url('/brand/Manrope-Variable.woff2') format('woff2'); font-weight: 200 800; font-display: swap; }
 @font-face { font-family: 'Instrument Sans'; src: url('/brand/InstrumentSans-Variable.woff2') format('woff2'); font-weight: 400 700; font-display: swap; }

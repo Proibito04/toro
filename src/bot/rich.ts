@@ -10,6 +10,14 @@
 
 /** Rich messages allow 32,768 characters; keep headroom for escapes. */
 export const RICH_MAX_LEN = 30_000;
+/** An ordinary message, which is also what replaces a refused rich one. */
+export const PLAIN_MAX_LEN = 4096;
+
+/** Shows the characters that could disguise a name, an address or a file extension. As in the web app. */
+export function revealHidden(text: string): string {
+  return text.replace(/[\p{Cf}\p{Cc}]/gu, (char) =>
+    char === "\n" ? char : `⟦U+${char.codePointAt(0)!.toString(16).padStart(4, "0").toUpperCase()}⟧`);
+}
 
 export function escapeRichHtml(input: string): string {
   return input

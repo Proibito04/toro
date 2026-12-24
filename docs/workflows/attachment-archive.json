@@ -1,0 +1,37 @@
+{
+  "name": "Archive signed PDF reports",
+  "handler": "workflow",
+  "version": 1,
+  "mode": "preview",
+  "trigger": {
+    "kind": "mail",
+    "account": "personal",
+    "filter": {
+      "and": [
+        {
+          "field": "from",
+          "op": "is",
+          "value": "reports@example.org"
+        },
+        {
+          "field": "subject",
+          "op": "contains",
+          "value": "signed"
+        }
+      ]
+    }
+  },
+  "parameters": {
+    "folder": "reports/signed"
+  },
+  "checklist": [
+    {
+      "id": "archive",
+      "action": "email.attachments",
+      "filenamePattern": ".pdf",
+      "contentType": "application/pdf",
+      "saveToFolder": "{{parameters.folder}}",
+      "output": "documents"
+    }
+  ]
+}

@@ -19,7 +19,7 @@ async function busy(options: DeskOptions = {}) {
   const desk = new Desk(options);
   const session = new FakeSession();
   const step = gate();
-  const id = desk.add("Bolletta luce", async (ctx, { supervision }) => {
+  const id = desk.add("Rapporto mensile", async (ctx, { supervision }) => {
     for (const phase of ["open", "verified", "working"] as const) supervision.lifecycle(ctx.run.id, session, phase);
     supervision.event(ctx.run.id, "browser_click", "attempted", "worker");
     await step.passed;
@@ -68,7 +68,7 @@ describe("who may ask", () => {
   it("answers the owner without opening itself to other pages or caches", async () => {
     const { desk, step, id } = await busy();
     const answer = await desk.ask("GET", `${API}/runs/${id}`);
-    expect(answer.json()).toMatchObject({ id, goal: "Bolletta luce" });
+    expect(answer.json()).toMatchObject({ id, goal: "Rapporto mensile" });
     expect(answer.headers).toMatchObject({ "cache-control": "no-store", "x-content-type-options": "nosniff" });
     expect(answer.headers["access-control-allow-origin"]).toBeUndefined();
     expect((await desk.ask("GET", `${API}/runs?api_key=fixture-key`)).json()).toEqual({ error: "query_refused" });

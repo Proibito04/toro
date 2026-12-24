@@ -11,10 +11,14 @@ import {
   renderHistory,
   renderList,
   renderNewHelp,
+  type AutomationDetails,
   type AutomationView,
   type ConfirmKind,
 } from "./automation-board.view.js";
 import { escapeRichHtml as esc } from "./rich.js";
+import type { ActionLookup } from "./workflow-changes.js";
+import type { WorkflowDraftsController } from "./workflow-drafts.js";
+import type { WorkflowRunsController } from "./workflow-runs.js";
 
 /** What the bot lends the board. The bot has already checked that the owner is asking. */
 export interface AutomationBoardPort {
@@ -41,15 +45,34 @@ interface Confirmation {
 
 const INPUT_TTL_MS = 15 * 60_000;
 const CONFIRM_TTL_MS = 10 * 60_000;
+/** Workflows have their own screens for drafts and runs. The board leads to them. */
+export interface WorkflowScreens {
+  drafts: Pick<WorkflowDraftsController, "count" | "describe" | "importNew" | "sendMenu" | "sendList">;
+  runs: Pick<WorkflowRunsController, "showRun">;
+  actions: ActionLookup;
+}
+
+const WORKFLOW_USAGE =
+  "<p><code>/automations new</code> followed by what it should do starts a draft, <code>/automations drafts</code> lists them.</p>";
 const USAGE = [
   "<p><code>/automations</code> lists them, <code>/automations ID</code> opens one.</p>",
   "<p><code>/automations create {JSON}</code><br><code>/automations update ID REVISION {JSON}</code></p>",
 ].join("\n");
 
+/** A complete workflow or a plain checklist. Other handlers keep their own strict JSON. */
+function isWorkflow(json: string): boolean {
+  try {
+    const { handler } = JSON.parse(json) as { handler?: unknown };
+    return handler === undefined || handler === "workflow";
+  } catch {
+    return false;
+  }
+}
+
 /** An old button or a changed configuration: nothing was done, and the current state is shown instead. */
 class StaleControl extends Error {}
 
-function reasonOf(err: unknown): string {
+export function reasonOf(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
   return text.length > 300 ? `${text.slice(0, 299)}…` : text;
 }
@@ -69,6 +92,7 @@ export class AutomationBoardController {
       controls: Controls;
       port: AutomationBoardPort;
       timeZone: string;
+      workflows?: WorkflowScreens;
       now?: () => number;
     }
   ) {}
@@ -82,12 +106,17 @@ export class AutomationBoardController {
   }
 
   private list(retired = false): AutomationView {
-    const { controls, timeZone } = this.deps;
-    return renderList(controls.list().map(({ id }) => controls.inspect(id)), timeZone, retired);
+    const { controls, timeZone, workflows } = this.deps;
+    return renderList(controls.list().map(({ id }) => controls.inspect(id)), timeZone, retired, workflows?.drafts.count());
+  }
+
+  private inspect(id: string): AutomationDetails {
+    const details = this.deps.controls.inspect(id);
+    return details.config.handler === "workflow" ? { ...details, actions: this.deps.workflows?.actions } : details;
   }
 
   private details(id: string, saved?: { heading: string; changes?: string[] }): AutomationView {
-    return renderDetails(this.deps.controls.inspect(id), this.deps.timeZone, saved);
+    return renderDetails(this.inspect(id), this.deps.timeZone, saved);
   }
 
   /** The automation as it is now, if the button still speaks about this revision of it. */
@@ -108,20 +137,27 @@ export class AutomationBoardController {
 
   // ------------------------------------------------------------------ command
 
-  /** `/automations`, `/automations ID`, `/automations create {…}`, `/automations update ID REVISION {…}` */
+  /** `/automations`, `/automations ID`, `/automations create {…}`, `/automations update ID REVISION {…}` and those for workflows */
   async handleCommand(chatId: number | string, threadId: number | undefined, args: string): Promise<void> {
+    const drafts = this.deps.workflows?.drafts;
+    const usage = drafts ? `${USAGE}\n${WORKFLOW_USAGE}` : USAGE;
     const send = (view: AutomationView) => this.deps.port.sendHtml(chatId, view.html, view.keyboard, threadId);
     const update = /^update\s+(\S+)\s+(\d+)\s+(\{[\s\S]*)$/.exec(args);
     const create = /^create\s+(\{[\s\S]*)$/.exec(args);
+    const described = /^new\s+(\S[\s\S]*)$/.exec(args);
     try {
       if (!args) await send(this.list());
+      else if (drafts && /^(new|create)$/.test(args)) await drafts.sendMenu({ chatId, threadId });
+      else if (drafts && args === "drafts") await drafts.sendList({ chatId, threadId });
+      else if (drafts && described) drafts.describe({ chatId, threadId }, described[1]!);
+      else if (drafts && create && isWorkflow(create[1]!)) await drafts.importNew({ chatId, threadId }, create[1]!);
       else if (create) await send(this.save(null, create[1]!));
       else if (update) await send(this.save({ id: update[1]!, revision: Number(update[2]) }, update[3]!));
       else if (args === "create") await this.ask(chatId, threadId, null);
       else if (/^\S+$/.test(args)) await send(this.details(args));
-      else await this.deps.port.sendHtml(chatId, USAGE, undefined, threadId);
+      else await this.deps.port.sendHtml(chatId, usage, undefined, threadId);
     } catch (err) {
-      await this.deps.port.sendHtml(chatId, `<p>⚠️ Nothing was changed: ${esc(reasonOf(err))}</p>\n${USAGE}`, undefined, threadId);
+      await this.deps.port.sendHtml(chatId, `<p>⚠️ Nothing was changed: ${esc(reasonOf(err))}</p>\n${usage}`, undefined, threadId);
     }
   }
 
@@ -210,8 +246,12 @@ export class AutomationBoardController {
         return;
       }
       const done = this.act(act, arg, extra, { chatId, messageId });
-      view = done.view;
       await toast(done.toast);
+      if (done.run && this.deps.workflows && this.inspect(done.run.automationId).actions) {
+        await this.deps.workflows.runs.showRun({ chatId, threadId }, messageId, done.run.id);
+        return;
+      }
+      view = done.view;
     } catch (err) {
       await toast(`Nothing was done. ${reasonOf(err)}`, true);
       view = this.fallbackView(act, arg, extra);
@@ -233,22 +273,23 @@ export class AutomationBoardController {
 
   private act(
     act: string, arg: string, extra: string, card: { chatId: number | string; messageId: number }
-  ): { view: AutomationView; toast?: string } {
+  ): { view: AutomationView; toast?: string; run?: Run } {
     const { controls, timeZone } = this.deps;
     const revision = Number(extra);
     switch (act) {
       case "l": return { view: this.list() };
       case "z": return { view: this.list(true) };
       case "o": return { view: this.details(arg) };
-      case "h": return { view: renderHistory(controls.inspect(arg).config, controls.history(arg), timeZone) };
+      case "h": return { view: renderHistory(this.inspect(arg), controls.history(arg), timeZone) };
       case "p":
         this.current(arg, revision);
         controls.change(arg, revision, "pause");
         return { view: this.details(arg), toast: "⏸ Paused" };
-      case "t":
+      case "t": {
         this.current(arg, revision);
-        controls.submit(arg, revision, true);
-        return { view: this.details(arg), toast: "🧪 Preview started" };
+        const run = controls.submit(arg, revision, true);
+        return { view: this.details(arg), toast: "🧪 Preview started", run };
+      }
       case "r": return { view: this.confirm("resume", arg, revision, card) };
       case "g": return { view: this.confirm("run", arg, revision, card) };
       case "x": return { view: this.confirm("retire", arg, revision, card) };
@@ -281,12 +322,12 @@ export class AutomationBoardController {
       if (entry.id === id || entry.expiresAt < now) this.confirmations.delete(token);
     }
     const token = randomBytes(9).toString("base64url");
-    const details = this.deps.controls.inspect(id);
+    const details = this.inspect(id);
     this.confirmations.set(token, { kind, id, revision, next: details.next, ...card, expiresAt: now + CONFIRM_TTL_MS });
     return renderConfirm(kind, details, this.deps.timeZone, token);
   }
 
-  private confirmed(token: string, card: { chatId: number | string; messageId: number }): { view: AutomationView; toast: string } {
+  private confirmed(token: string, card: { chatId: number | string; messageId: number }): { view: AutomationView; toast: string; run?: Run } {
     const entry = this.confirmations.get(token);
     this.confirmations.delete(token);
     if (!entry || entry.expiresAt < this.now() || entry.chatId !== card.chatId || entry.messageId !== card.messageId) {
@@ -297,8 +338,8 @@ export class AutomationBoardController {
     if (kind === "resume" && (config.enabled || JSON.stringify(entry.next) !== JSON.stringify(this.deps.controls.inspect(id).next))) {
       throw new StaleControl("Review the current schedule again.");
     }
-    if (kind === "run") this.deps.controls.submit(id, revision, false);
-    else this.deps.controls.change(id, revision, kind);
-    return { view: this.details(id), toast: { resume: "✅ Active", run: "⚡ Started", retire: "🗄 Retired" }[kind] };
+    const run = kind === "run" ? this.deps.controls.submit(id, revision, false) : undefined;
+    if (kind !== "run") this.deps.controls.change(id, revision, kind);
+    return { view: this.details(id), toast: { resume: "✅ Active", run: "⚡ Started", retire: "🗄 Retired" }[kind], run };
   }
 }

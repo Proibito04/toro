@@ -40,6 +40,7 @@ import { createToroMcpServer } from "../mcp/server.js";
 import { withoutMediaKeys } from "../services/whatsapp-media.js";
 import { registerReconciliation } from "../automations/reconciliation.js";
 import { registerAutomationRoutes } from "./automations.routes.js";
+import { registerWorkflowRoutes } from "./workflows.routes.js";
 import { registerOAuthRoutes, resolvePublicOrigin } from "./oauth.routes.js";
 import { registerEmailPasswordRoutes } from "./email-password.routes.js";
 import { registerNoteRoutes } from "./notes.routes.js";
@@ -80,6 +81,8 @@ export interface ApiServerDeps {
   t3Service?: T3Service;
   /** Absent = no /api/automations routes */
   automations?: Controls;
+  workflowStudio?: import("../automations/workflow/studio.js").WorkflowStudio;
+  workflowMonitor?: import("../automations/workflow/monitor.js").WorkflowMonitor;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -937,7 +940,9 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
 
   // ---- Automations ----
   if (deps.automations) {
-    registerAutomationRoutes(app, deps.automations, { requireOwner, logger: deps.logger });
+    const options = { requireOwner, logger: deps.logger };
+    registerAutomationRoutes(app, deps.automations, { ...options, monitor: deps.workflowMonitor });
+    if (deps.workflowStudio) registerWorkflowRoutes(app, deps.workflowStudio, options);
     if (deps.database) registerReconciliation(app, deps.database, requireOwner);
   }
 

@@ -1,54 +1,52 @@
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { automationMail } from "../db/automation-mail.js";
 import type { ToroDatabase } from "../db/client.js";
-import type { EmailAccountRow } from "../db/schema.js";
+import { emailCache, type EmailAccountRow } from "../db/schema.js";
 import { emailAddresses, senderCheckFailed } from "../services/email-headers.js";
-import { MailRefused, type EmailService, type FetchedImapMessage, type IntakeMail } from "../services/email.service.js";
+import {
+  MailRefused, type EmailService, type FetchedImapMessage, type IntakeMail, type OriginalMail,
+} from "../services/email.service.js";
 import { newId, nowIso } from "../utils/ids.js";
 import type { Automation, Execution, RunStore } from "./contracts.js";
 import { matchesMail } from "./mail-filter.js";
 
-/** The only audited sender so far. A real provider needs its own reviewed entry, receiving server included. */
-const PROVIDER = { name: "fixture", sender: "invoices@provider.example", receiver: "mx.example.test" };
 const EVENT = "mail:";
+const INBOX = "INBOX";
 const REFETCH_MS = 60_000;
-
-/**
- * The receiving server confirms that the provider's domain wrote this. Only DMARC speaks about the From
- * address. mx.example.test puts its verdict above its own Received line, so one found lower, or under
- * another server's name, may have come with the email.
- */
-function isVerified(mail: FetchedImapMessage): boolean {
-  const from = emailAddresses(mail.fromAddr);
-  if (from.length !== 1 || from[0] !== PROVIDER.sender || mail.authBelowReceived) return false;
-  // Comments and quoted text can repeat what the sender wrote: drop them, and refuse what does not parse
-  const results = (mail.headers?.authenticationResults ?? "").toLowerCase()
-    .replace(/"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)/g, (part) => (part[0] === "(" ? " " : "?"))
-    .replace(/\s*=\s*/g, "=");
-  if (/["()\\]/.test(results)) return false;
-  const [server, ...checks] = results.split(";").map((part) => part.trim().split(/\s+/));
-  const dmarc = checks.filter(([method]) => method.startsWith("dmarc"));
-  const domains = dmarc.flat().filter((property) => property.startsWith("header.from="));
-  return [PROVIDER.receiver, `${PROVIDER.receiver} 1`].includes(server.join(" "))
-    && dmarc.length === 1 && dmarc[0][0] === "dmarc=pass"
-    && domains.length === 1 && domains[0] === `header.from=${PROVIDER.sender.split("@")[1]}`;
-}
 
 function mailboxKey(account: EmailAccountRow): string {
   return createHash("sha256").update(JSON.stringify([account.imapHost.toLowerCase(), account.username])).digest("hex");
 }
 
-const isPdf = (content: Buffer) => content.subarray(0, 5).toString("latin1") === "%PDF-";
+/** The email that started a run, from Toro's own copy. Nothing about how to log in to the account. */
+export interface TriggerMailRecord {
+  mailRefId: string;
+  accountSlug: string;
+  accountId: string;
+  mailbox: string;
+  uidValidity: string;
+  uid: number;
+  messageId: string;
+  from: string;
+  to: string;
+  /** Always null for now: the local copy does not keep Cc. fetchTriggerOriginal() returns it as `ccAddrs`. */
+  cc: string | null;
+  subject: string;
+  date: string;
+  textBody: string;
+  snippet: string;
+  emailCacheId: string;
+}
 
-/** Starts automations from new inbox mail, and later reads the PDF of the email behind a bill. */
+/** Starts automations configured with a `mail` trigger from new inbox mail. */
 export class AutomationMail {
   private detach: (() => void) | null = null;
 
   constructor(
     private readonly database: ToroDatabase,
     private readonly store: RunStore,
-    private readonly email: EmailService
+    private readonly email: EmailService,
   ) {}
 
   start(): void {
@@ -60,88 +58,141 @@ export class AutomationMail {
     this.detach = null;
   }
 
-  /** The mail account a bill automation watches. Its `parameters.account` is the customer account at the provider. */
-  private accountOf({ handler, trigger, parameters }: Automation): EmailAccountRow | null {
-    if (handler !== "bill" || trigger.kind !== "email") return null;
-    if (trigger.provider !== PROVIDER.name || parameters.provider !== PROVIDER.name) return null;
-    return this.email.getAccountBySlug(trigger.account);
-  }
-
   warning(config: Automation): string | undefined {
-    const { kind } = config.trigger;
-    if ((kind !== "email" && kind !== "mail") || config.retired) return;
-    const account = this.watchedAccount(config);
+    if (config.trigger.kind !== "mail" || config.retired) return;
+    const account = this.email.getAccountBySlug(config.trigger.account);
     if (!account?.enabled || !this.email.isListening(account.id)) {
-      return `${kind === "email" ? "Check the provider and enable" : "Enable"} listening on the configured mailbox before activation.`;
+      return "Enable listening on the configured mailbox before activation.";
     }
   }
 
   private watchedAccount(config: Automation): EmailAccountRow | null {
-    return config.trigger.kind === "mail" ? this.email.getAccountBySlug(config.trigger.account) : this.accountOf(config);
+    return config.trigger.kind === "mail" ? this.email.getAccountBySlug(config.trigger.account) : null;
   }
 
   private startedBy({ trigger }: Automation, mail: FetchedImapMessage): boolean {
-    if (trigger.kind === "mail") return matchesMail(mail, trigger.filter);
-    return emailAddresses(mail.fromAddr).includes(PROVIDER.sender);
+    return trigger.kind === "mail" && matchesMail(mail, trigger.filter);
   }
 
-  /** Why the owner must look before this email starts anything. Bills need proof of the sender, the rest no sign of forgery. */
-  private reviewReason({ trigger }: Automation, mail: FetchedImapMessage): string | undefined {
-    if (trigger.kind === "mail") {
-      return emailAddresses(mail.fromAddr).length !== 1 || senderCheckFailed(mail.headers ?? {}) ? "unverified_sender" : undefined;
-    }
-    return !isVerified(mail) ? "unverified_sender" : !mail.messageId ? "unidentified_mail" : undefined;
+  /** Why the owner must inspect before this email starts work: missing/forged sender checks. */
+  private reviewReason(mail: FetchedImapMessage): string | undefined {
+    return emailAddresses(mail.fromAddr).length !== 1 || senderCheckFailed(mail.headers ?? {})
+      ? "unverified_sender"
+      : undefined;
   }
 
-  /** Runs inside the intake transaction: the email, its reference and the runs are saved together or not at all. */
+  /** Runs inside the intake transaction: the email, its reference and the runs commit together. */
   private capture({ account, uidValidity, mail }: IntakeMail): void {
-    const watching = this.store.list().filter((config) => config.enabled && !config.retired
-      && this.watchedAccount(config)?.id === account.id && this.startedBy(config, mail));
+    const watching = this.store.list().filter(
+      (config) =>
+        config.enabled &&
+        !config.retired &&
+        this.watchedAccount(config)?.id === account.id &&
+        this.startedBy(config, mail),
+    );
     if (watching.length === 0) return;
 
     const id = newId("mailref");
-    const { changes } = this.database.db.insert(automationMail).values({
-      id, accountId: account.id, mailboxKey: mailboxKey(account), uidValidity, uid: mail.uid,
-      messageId: mail.messageId || null, createdAt: nowIso(),
-    }).onConflictDoNothing().run();
+    const { changes } = this.database.db
+      .insert(automationMail)
+      .values({
+        id,
+        accountId: account.id,
+        mailboxKey: mailboxKey(account),
+        uidValidity,
+        uid: mail.uid,
+        messageId: mail.messageId || null,
+        createdAt: nowIso(),
+      })
+      .onConflictDoNothing()
+      .run();
     if (changes === 0) return;
 
     for (const config of watching) {
       // The store derives preview mode from the revision. Only a manual preview can bypass pause.
-      this.store.admit(config.id, config.revision, EVENT + id, { review: this.reviewReason(config, mail) });
+      this.store.admit(config.id, config.revision, EVENT + id, { review: this.reviewReason(mail) });
     }
   }
 
-  /**
-   * The PDF of the email that started this run; null when no email did, or it carries none. Throws
-   * MailRefused when the email cannot be trusted: that needs a person, trying again does not help.
-   */
-  async attachment(ctx: Execution): Promise<Buffer | null> {
+  /** Where the email that started `ctx` is, or null if no email did. Refuses a mailbox that is no longer the same one. */
+  private triggerRef(ctx: Execution) {
     if (!ctx.run.eventKey.startsWith(EVENT)) return null;
-    if (ctx.run.preview) throw new MailRefused("preview_reads_no_mail");
-    const ref = this.database.db.select().from(automationMail)
-      .where(eq(automationMail.id, ctx.run.eventKey.slice(EVENT.length))).get();
-    const account = this.accountOf(ctx.config);
+    const ref = this.database.db
+      .select()
+      .from(automationMail)
+      .where(eq(automationMail.id, ctx.run.eventKey.slice(EVENT.length)))
+      .get();
+    const account = this.watchedAccount(ctx.config);
     if (!ref || !account?.enabled || account.id !== ref.accountId || mailboxKey(account) !== ref.mailboxKey) {
       throw new MailRefused("mailbox_changed");
     }
-    const { uid, uidValidity, messageId } = ref;
+    const { messageId } = ref;
     if (!messageId) throw new MailRefused("unidentified_mail");
+    return { account, ref: { ...ref, messageId } };
+  }
+
+  /**
+   * The email that triggered `ctx` as Toro stored it, or null if this run was not mail-triggered. It opens
+   * no mailbox, so previews can use it too. Throws MailRefused("mail_missing") once retention deleted the
+   * copy or another email took its place; fetchTriggerOriginal() may still find the email then.
+   */
+  readTriggerMail(ctx: Execution): TriggerMailRecord | null {
+    const found = this.triggerRef(ctx);
+    if (!found) return null;
+    const { account, ref } = found;
+    const cached = this.database.db
+      .select()
+      .from(emailCache)
+      .where(and(eq(emailCache.accountId, account.id), eq(emailCache.mailbox, INBOX), eq(emailCache.uid, ref.uid)))
+      .get();
+    // A rebuilt mailbox gives the UID to another email. The cache then replaces the text but keeps the old
+    // message_id, while thread_refs always ends with the ID of the email that is stored now.
+    const storedId = cached?.threadRefs?.split(" ").at(-1) ?? cached?.messageId;
+    if (!cached || storedId !== ref.messageId) throw new MailRefused("mail_missing");
+    return {
+      mailRefId: ref.id,
+      accountSlug: account.slug,
+      accountId: account.id,
+      mailbox: INBOX,
+      uidValidity: ref.uidValidity,
+      uid: ref.uid,
+      messageId: ref.messageId,
+      from: cached.fromAddr,
+      to: cached.toAddrs,
+      cc: null,
+      subject: cached.subject,
+      date: cached.sentAt,
+      textBody: cached.textBody,
+      snippet: cached.snippet,
+      emailCacheId: cached.id,
+    };
+  }
+
+  /**
+   * Fetches the original IMAP email that triggered `ctx`, whole and with its attachments, or null if this run
+   * was not mail-triggered. Throws MailRefused when it is not provably the same email from a trusted sender.
+   */
+  async fetchTriggerOriginal(ctx: Execution): Promise<OriginalMail | null> {
+    if (!ctx.run.eventKey.startsWith(EVENT)) return null;
+    if (ctx.run.preview) throw new MailRefused("preview_reads_no_mail");
+    const found = this.triggerRef(ctx);
+    if (!found) return null;
+    const { account, ref: { uid, uidValidity, messageId } } = found;
 
     ctx.guard();
     const mail = await this.email.fetchOriginal(
-      account, { mailbox: "INBOX", uidValidity, uid, messageId },
-      AbortSignal.any([ctx.signal, AbortSignal.timeout(REFETCH_MS)])
+      account,
+      { mailbox: INBOX, uidValidity, uid, messageId },
+      AbortSignal.any([ctx.signal, AbortSignal.timeout(REFETCH_MS)]),
     );
     ctx.guard();
     if (mail.uid !== uid || mail.messageId !== messageId) throw new MailRefused("mail_changed");
-    if (!isVerified(mail)) throw new MailRefused("unverified_sender");
+    if (this.reviewReason(mail)) throw new MailRefused("unverified_sender");
+    return mail;
+  }
 
-    const files = mail.attachments.filter(({ filename, contentType, content }) =>
-      /^application\/(x-)?pdf$/i.test(contentType) || /\.pdf$/i.test(filename ?? "") || isPdf(content));
-    if (files.length === 0) return null;
-    if (!files.every(({ content }) => isPdf(content))) throw new MailRefused("invalid_attachment");
-    if (files.some(({ content }) => !content.equals(files[0].content))) throw new MailRefused("conflicting_attachments");
-    return files[0].content;
+  /** Same email as fetchTriggerOriginal(), for callers that need no attachments. */
+  fetchTriggeredMail(ctx: Execution): Promise<FetchedImapMessage | null> {
+    return this.fetchTriggerOriginal(ctx);
   }
 }

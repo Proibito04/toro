@@ -1,37 +1,23 @@
-import { screencast } from "../live/screencast.js";
+import type { BrowserContext, Page, Request, Route } from "playwright";
+import type { BrowserSession, ViewerInput } from "../contracts.js";
 import { pointer } from "../live/pointer.js";
-import type { BrowserContext, Page, Request } from "playwright";
-import type { BillParameters, BrowserSession, ViewerInput } from "../contracts.js";
+import { screencast } from "../live/screencast.js";
+import {
+  classifySiteUrl,
+  isAllowedSiteRequest,
+  validateSiteOrigin,
+  type SiteCheckResult,
+  type SiteSessionConfig,
+} from "../shared/sites.js";
 import { startDisplay, VIEW } from "./display.js";
 import { BrowserError, type BrowserErrorCode } from "./errors.js";
 import { browserGroup, killGroup } from "./processes.js";
 import { openProfile } from "./profile.js";
 import { chromiumEnvironment } from "./sandbox.js";
 
-const PROVIDER = "fixture";
-const ACCOUNT = "DEMO-001";
-/** Every request the browser may start by itself. A document is added only while Toro reads it. */
-const ACTIONS = new Set(["GET /", "GET /login", "POST /login", "GET /mfa", "POST /mfa", "GET /account"]);
-const INVOICE = "/invoice.pdf";
-/** The portal pages a learned workflow may open, by the name it stores. Open only to automate(). */
-export const ROUTES = { account: "/account", bill_history: "/bills" } as const;
-export type RouteName = keyof typeof ROUTES;
-/** The documents a learned workflow may ask for. The page chooses one, Toro reads it. */
-const DOCUMENT = /^\/bills\/[a-f0-9]{12}\.pdf$/;
-/** The only input a page of the portal takes in its address: the period filter. */
-const FILTER = /^(\?(period=(\d{4}-\d{2})?)?)?$/;
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
 const MAX_QUEUED_INPUTS = 64;
 const KEYS = new Set(["Enter", "Tab", "Backspace", "ArrowUp", "ArrowDown"]);
-
-/** The local fixture is the only reviewed origin. Anything else needs its own adapter. */
-function reviewedOrigin(value: string): URL {
-  const url = URL.canParse(value) ? new URL(value) : undefined;
-  if (!url?.port || url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.origin !== value) {
-    throw new BrowserError("unsupported_provider");
-  }
-  return url;
-}
 
 function launchFailure(error: unknown): BrowserErrorCode {
   const message = String(error);
@@ -43,14 +29,6 @@ const navigationFailure = (error: unknown): BrowserErrorCode =>
   String(error).includes("ERR_NAME_NOT_RESOLVED") ? "navigation_blocked" : "portal_unavailable";
 
 const unavailable = (status: number) => status >= 500 || status === 429;
-
-/** Where a request of the page leads, for the network guard and for whoever describes a control. */
-export function classify(url: URL, origin: string): { route: RouteName } | { document: true } | null {
-  if (url.origin !== origin || url.username || url.password) return null;
-  if (DOCUMENT.test(url.pathname) && !url.search.slice(1)) return { document: true };
-  const route = (Object.keys(ROUTES) as RouteName[]).find((name) => ROUTES[name] === url.pathname);
-  return route && (route === "bill_history" ? FILTER.test(url.search) : !url.search) ? { route } : null;
-}
 
 /** True for a request that would replace the page or open another one, unlike a frame inside it. */
 function leaves(request: Request): boolean {
@@ -64,12 +42,12 @@ function leaves(request: Request): boolean {
 }
 
 /** What trusted code may do with the page while neither the owner nor another job can touch it. */
-export interface Automation {
+export interface SiteAutomation {
   readonly origin: string;
   readonly page: Page;
-  check(): Promise<"signed_in" | "login" | "mismatch">;
-  goto(route: RouteName): Promise<void>;
-  /** Throws when the page tried to leave the reviewed routes, or the portal failed to answer, since the last action. */
+  check(): Promise<SiteCheckResult>;
+  goto(route: string, query?: Record<string, string>): Promise<void>;
+  /** Throws when the page tried to leave the approved routes, or the site failed to answer, since the last action. */
   assertHealthy(): void;
   act(action: () => Promise<unknown>): Promise<void>;
   /**
@@ -81,27 +59,38 @@ export interface Automation {
 
 function within<T>(ms: number, work: Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout;
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Timed out")), ms); });
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Timed out")), ms);
+  });
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * Opens an approved site (or neutral test site) inside an isolated Chromium session with a private
+ * hashed profile, dedicated Xvfb display, sandbox, and origin/route network guards.
+ */
 export async function openSession(
-  root: string, fixtureOrigin: string, parameters: BillParameters, signal: AbortSignal,
-): Promise<PortalSession> {
-  if (parameters.provider !== PROVIDER || parameters.account !== ACCOUNT) throw new BrowserError("unsupported_provider");
-  const { origin, host } = reviewedOrigin(fixtureOrigin);
+  root: string,
+  site: SiteSessionConfig,
+  signal: AbortSignal,
+): Promise<SiteSession> {
+  if (!site.siteId.trim() || !site.account.trim()) throw new BrowserError("unsupported_provider");
+  const { host } = validateSiteOrigin(site.origin);
   if (process.getuid?.() === 0) throw new BrowserError("sandbox_blocked");
-  const checkAbort = () => { if (signal.aborted) throw new BrowserError("aborted"); };
+  const checkAbort = () => {
+    if (signal.aborted) throw new BrowserError("aborted");
+  };
   checkAbort();
 
   const undo: (() => Promise<void>)[] = [];
   let disposing: Promise<void> | undefined;
-  const dispose = () => disposing ??= (async () => {
-    for (let step; (step = undo.pop());) await step().catch(() => {});
-  })();
+  const dispose = () =>
+    (disposing ??= (async () => {
+      for (let step; (step = undo.pop()); ) await step().catch(() => {});
+    })());
   let stopDisplay = () => {};
   try {
-    const profile = await openProfile(root, PROVIDER, ACCOUNT);
+    const profile = await openProfile(root, site.siteId, site.account);
     undo.push(profile.release);
     const display = await startDisplay(profile.runtime);
     undo.push(display.stop);
@@ -113,29 +102,38 @@ export async function openSession(
     undo.push(async () => killGroup(browserGroup(profile.data)));
     // Loaded on demand because browser support is optional.
     const { chromium } = await import("playwright");
-    const context = await chromium.launchPersistentContext(profile.data, {
-      headless: false,
-      chromiumSandbox: true,
-      env: chromiumEnvironment(display.env),
-      viewport: null,
-      acceptDownloads: false,
-      serviceWorkers: "block",
-      permissions: [],
-      // Toro's own shutdown closes the session.
-      handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
-      timeout: 30_000,
-      args: [
-        "--kiosk", "--window-position=0,0", `--window-size=${VIEW.width},${VIEW.height}`,
-        // Applies to redirects, sockets and background traffic too, which request routing does not see.
-        `--host-resolver-rules=MAP ${host} ${host}, MAP * ~NOTFOUND`,
-      ],
-    }).catch((error) => { throw new BrowserError(launchFailure(error)); });
+    const context = await chromium
+      .launchPersistentContext(profile.data, {
+        headless: false,
+        chromiumSandbox: true,
+        env: chromiumEnvironment(display.env),
+        viewport: null,
+        acceptDownloads: false,
+        serviceWorkers: "block",
+        javaScriptEnabled: !site.staticHtml,
+        permissions: [],
+        // Toro's own shutdown closes the session.
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
+        timeout: 30_000,
+        args: [
+          "--kiosk",
+          "--window-position=0,0",
+          `--window-size=${VIEW.width},${VIEW.height}`,
+          // Applies to redirects, sockets and background traffic too, which request routing does not see.
+          `--host-resolver-rules=MAP ${host} ${host}, MAP * ~NOTFOUND`,
+        ],
+      })
+      .catch((error) => {
+        throw new BrowserError(launchFailure(error));
+      });
     const group = browserGroup(profile.data);
     undo.push(async () => {
       await within(5_000, context.close()).catch(() => {});
       killGroup(group);
     });
-    const session = new PortalSession(origin, context, group, dispose);
+    const session = new SiteSession(site, context, group, dispose);
     await session.start();
     checkAbort();
     return session;
@@ -148,7 +146,10 @@ export async function openSession(
   }
 }
 
-export class PortalSession implements BrowserSession {
+export class SiteSession implements BrowserSession {
+  readonly origin: string;
+  readonly siteId: string;
+  readonly account: string;
   readonly version: string;
   private readonly page: Page;
   private viewer?: Promise<() => Promise<void>>;
@@ -157,54 +158,67 @@ export class PortalSession implements BrowserSession {
   /** True while automation, not the owner, controls the page. */
   private scripted = false;
   private ownerAtBoundary = false;
-  /** Set while a learned workflow, rather than the original download, has the page. */
+  /** Set while a scripted workflow has the page. */
   private guard?: { problem?: BrowserErrorCode; armed?: (url: string) => void; wake?: () => void };
-  /** The one document that may be read now. */
+  /** The single document URL currently authorized for reading. */
   private reading?: string;
   private interruptedNavigation = false;
+  /** Approved sign-in destination discovered while a worker held the page. */
+  private reauthenticate?: string;
   private closed?: Promise<void>;
 
   constructor(
-    readonly origin: string,
+    private readonly site: SiteSessionConfig,
     private readonly context: BrowserContext,
     /** Chromium's process group, for resource checks. */
     readonly group: number | undefined,
     private readonly dispose: () => Promise<void>,
   ) {
+    this.origin = site.origin;
+    this.siteId = site.siteId;
+    this.account = site.account;
     this.version = context.browser()?.version() ?? "";
     this.page = context.pages()[0];
   }
 
-  /** The page the task acts on, for trusted code that shows it. Automation goes through automate(). */
+  /** The page the task acts on, for trusted supervision code. Scripted work goes through automate(). */
   get portalPage(): Page {
     return this.page;
   }
 
-  /** Installs every safeguard before the first request to the portal. */
+  /** Installs every safeguard before the first request to the site. */
   async start(): Promise<void> {
     const { context, page } = this;
+    if (this.site.staticHtml) await context.routeWebSocket("**/*", (socket) => socket.close());
     await context.route("**/*", (route) => {
       const request = route.request();
       const url = new URL(request.url());
       const read = request.method() === "GET";
       const { guard } = this;
       if (read && url.href === this.reading) return route.continue();
+      const proceed = () => this.site.staticHtml ? this.serveStatic(route, url) : route.continue();
       if (guard) {
         const own = url.origin === this.origin;
-        const target = read ? classify(url, this.origin) : null;
-        if (target && "route" in target) return route.continue();
-        if (read && own && ACTIONS.has(`GET ${url.pathname}`)) return route.continue();
-        if (target && guard.armed && ["document", "fetch", "xhr"].includes(request.resourceType())) guard.armed(url.href);
-        // Images, frames and trackers are dropped in silence. Leaving the portal or sending it something is not.
-        else if (leaves(request) || (own && !read)) this.trouble("navigation_blocked");
+        const target = read ? classifySiteUrl(url, this.site) : null;
+        if (target && "route" in target) return proceed();
+        if (!target && read && own && !leaves(request) && this.site.allowedPaths &&
+            isAllowedSiteRequest("GET", url, this.site)) return proceed();
+        if (target && guard.armed && ["document", "fetch", "xhr"].includes(request.resourceType())) {
+          guard.armed(url.href);
+        } else if (leaves(request) || (own && !read)) {
+          this.trouble("navigation_blocked");
+        }
         return route.abort("aborted");
       }
-      const allowed = url.origin === this.origin && ACTIONS.has(`${request.method()} ${url.pathname}`);
-      return allowed ? route.continue() : route.abort("aborted");
+      const allowed = isAllowedSiteRequest(request.method(), url, this.site);
+      return allowed && (!this.site.staticHtml || read || !!this.viewer)
+        ? proceed() : route.abort("aborted");
     });
-    // Redirects are not routed, so a page that failed or left the portal shows up only here.
+    // Redirects are not routed, so a page that failed or left the site shows up only here.
     page.on("response", (response) => {
-      if (this.guard && unavailable(response.status()) && leaves(response.request())) this.trouble("portal_unavailable");
+      if (this.guard && unavailable(response.status()) && leaves(response.request())) {
+        this.trouble("portal_unavailable");
+      }
     });
     page.on("requestfailed", (request) => {
       const reason = request.failure()?.errorText ?? "";
@@ -224,9 +238,56 @@ export class PortalSession implements BrowserSession {
     await this.home();
   }
 
+  /**
+   * Playwright routes only the first request in a redirect chain. Never give Chromium
+   * an unchecked redirect. An approved GET destination gets its own routed navigation.
+   * PDF requests use the separate bounded, redirect-disabled document reader.
+   */
+  private async serveStatic(route: Route, url: URL): Promise<void> {
+    try {
+      const response = await route.fetch({ maxRedirects: 0, timeout: 15_000 });
+      try {
+        if (response.status() < 300 || response.status() >= 400) {
+          await route.fulfill({ response });
+          return;
+        }
+        const location = response.headers().location;
+        const next = location && URL.canParse(location, url.href) ? new URL(location, url) : null;
+        if (next && leaves(route.request()) && [301, 302, 303].includes(response.status()) &&
+            isAllowedSiteRequest("GET", next, this.site)) {
+          if (this.guard) {
+            // End the worker action before opening a login page. Never forward a form body.
+            if (isAllowedSiteRequest("POST", next, this.site)) {
+              this.reauthenticate = next.href;
+              this.trouble("login_required");
+            } else this.trouble("navigation_blocked");
+            await route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html>" });
+            return;
+          }
+          // Approved static paths contain only canonical URL-safe path characters.
+          await route.fulfill({
+            status: 200, contentType: "text/html",
+            body: `<!doctype html><meta http-equiv="refresh" content="0;url=${next.pathname}">`,
+          });
+          return;
+        }
+        this.trouble("navigation_blocked");
+      } finally {
+        await response.dispose();
+      }
+    } catch {
+      this.trouble("portal_unavailable");
+    }
+    await route.abort("aborted").catch(() => {});
+  }
+
   private async home(): Promise<void> {
-    const response = await this.page.goto(`${this.origin}/`, { waitUntil: "domcontentloaded", timeout: 15_000 })
-      .catch((error) => { throw new BrowserError(navigationFailure(error)); });
+    const entry = this.site.entryPath ?? "/";
+    const response = await this.page
+      .goto(`${this.origin}${entry}`, { waitUntil: "domcontentloaded", timeout: 15_000 })
+      .catch((error) => {
+        throw new BrowserError(navigationFailure(error));
+      });
     if (!response?.ok()) throw new BrowserError("portal_unavailable");
   }
 
@@ -244,25 +305,26 @@ export class PortalSession implements BrowserSession {
     }
   }
 
-  /** Asks the portal with this browser's cookies and leaves the owner's page alone. */
-  check(): Promise<"signed_in" | "login" | "mismatch"> {
+  /** Checks the session state on this site using the site's registered verifier (fail-closed when absent). */
+  check(): Promise<SiteCheckResult> {
     return this.run("portal_unavailable", async () => {
-      // A broken connection can leave Chromium on its own error page. Only the worker's
-      // interrupted account navigation may reopen the reviewed origin, never a viewer action.
+      if (this.reauthenticate) {
+        if (this.guard) return "login";
+        const destination = this.reauthenticate;
+        this.reauthenticate = undefined;
+        const response = await this.page.goto(destination, { waitUntil: "domcontentloaded", timeout: 10_000 });
+        if (!response?.ok()) throw new BrowserError("portal_unavailable");
+      }
       if (this.interruptedNavigation) {
         await this.home();
         this.interruptedNavigation = false;
       }
-      const response = await this.context.request.get(`${this.origin}/session`, { maxRedirects: 0, timeout: 10_000 });
-      try {
-        if (response.status() === 401) return "login";
-        if (unavailable(response.status())) throw new BrowserError("portal_unavailable");
-        const body = response.status() === 200 ? await response.json().catch(() => null) : null;
-        return body?.account === ACCOUNT && this.onOrigin() ? "signed_in" : "mismatch";
-      } finally {
-        // This read-only check can run hundreds of times during MFA.
-        await response.dispose();
+      if (!this.site.verifySession) {
+        return this.onOrigin() ? "login" : "mismatch";
       }
+      const state = await this.site.verifySession(this.context, this.page, this.account);
+      if (state === "signed_in" && !this.onOrigin()) return "mismatch";
+      return state;
     });
   }
 
@@ -293,12 +355,8 @@ export class PortalSession implements BrowserSession {
     }
   }
 
-  download(signal: AbortSignal): Promise<Buffer> {
-    return this.exclusive(signal, () => this.fetchInvoice());
-  }
-
-  /** Gives a learned workflow the page, limited to ROUTES and to the documents it is armed for. */
-  automate<T>(signal: AbortSignal, work: (automation: Automation) => Promise<T>): Promise<T> {
+  /** Gives trusted scripted automation access to the page, bounded by the site's approved routes and documents. */
+  automate<T>(signal: AbortSignal, work: (automation: SiteAutomation) => Promise<T>): Promise<T> {
     // The errors of its caller decide what happens to the run, so run() must not rename them.
     let failure: { error: unknown } | undefined;
     return this.exclusive(signal, async () => {
@@ -311,7 +369,9 @@ export class PortalSession implements BrowserSession {
       } finally {
         this.guard = undefined;
       }
-    }).catch((error) => { throw failure ? failure.error : error; });
+    }).catch((error) => {
+      throw failure ? failure.error : error;
+    });
   }
 
   /** The first problem since the last action counts, and ends the wait for a document. */
@@ -321,7 +381,7 @@ export class PortalSession implements BrowserSession {
     this.guard.wake?.();
   }
 
-  private automation(): Automation {
+  private automation(): SiteAutomation {
     const { page, origin } = this;
     const assertHealthy = () => {
       if (this.ownerAtBoundary) throw new BrowserError("browser_busy");
@@ -334,27 +394,51 @@ export class PortalSession implements BrowserSession {
       assertHealthy();
     };
     return {
-      origin, page, assertHealthy, act,
+      origin,
+      page,
+      assertHealthy,
+      act,
       check: () => this.check(),
-      goto: async (route) => {
+      goto: async (route, query) => {
         if (this.ownerAtBoundary) throw new BrowserError("browser_busy");
+        const routes = this.site.routes;
+        const pathname = routes && Object.hasOwn(routes, route) && routes[route];
+        if (!pathname) throw new BrowserError("navigation_blocked");
+        const target = new URL(pathname, origin);
+        if (query) target.search = new URLSearchParams(query).toString();
+        const approved = classifySiteUrl(target, this.site);
+        if (!approved || !("route" in approved) || approved.route !== route) throw new BrowserError("navigation_blocked");
         this.guard = {};
-        const response = await page.goto(origin + ROUTES[route], { waitUntil: "domcontentloaded", timeout: 15_000 })
+        const response = await page
+          .goto(target.href, { waitUntil: "domcontentloaded", timeout: 15_000 })
           .catch((error) => {
             const code = navigationFailure(error);
             this.interruptedNavigation = code === "portal_unavailable";
             throw new BrowserError(code);
           });
         if (!response || unavailable(response.status())) throw new BrowserError("portal_unavailable");
+        assertHealthy();
+        if (!response.ok() || page.url() !== target.href) {
+          if (await this.check() === "login") throw new BrowserError("login_required");
+          throw new BrowserError("navigation_blocked");
+        }
       },
       document: async (action, timeoutMs, requested) => {
         if (this.ownerAtBoundary) throw new BrowserError("browser_busy");
         const urls = new Set<string>();
         let wake = () => {};
-        const something = new Promise<void>((resolve) => { wake = resolve; });
+        const something = new Promise<void>((resolve) => {
+          wake = resolve;
+        });
         try {
           await act(() => {
-            Object.assign(this.guard!, { wake, armed: (url: string) => { urls.add(url); wake(); } });
+            Object.assign(this.guard!, {
+              wake,
+              armed: (url: string) => {
+                urls.add(url);
+                wake();
+              },
+            });
             return action();
           });
           await within(timeoutMs, something).catch(() => {});
@@ -371,69 +455,56 @@ export class PortalSession implements BrowserSession {
     };
   }
 
-  private async fetchInvoice(): Promise<Buffer> {
-    const account = `${this.origin}/account`;
-    const page = await this.page.goto(account, { waitUntil: "domcontentloaded", timeout: 15_000 })
-      .catch((error) => {
-        const code = navigationFailure(error);
-        this.interruptedNavigation = code === "portal_unavailable";
-        throw new BrowserError(code);
-      });
-    if (!page || unavailable(page.status())) throw new BrowserError("portal_unavailable");
-    const state = await this.check();
-    if (state !== "signed_in") throw new BrowserError(state === "login" ? "login_required" : "account_mismatch");
-
-    const shown = await this.page.locator("[data-account]").allTextContents();
-    const links = this.page.locator("a[data-invoice]");
-    if (this.page.url() !== account || shown.length !== 1 || await links.count() !== 1) {
-      throw new BrowserError("layout_changed");
-    }
-    if (shown[0].trim() !== ACCOUNT) throw new BrowserError("account_mismatch");
-    const href = await links.getAttribute("href", { timeout: 5_000 }) ?? "";
-    const target = `${this.origin}${INVOICE}`;
-    if (!URL.canParse(href, account) || new URL(href, account).href !== target) throw new BrowserError("download_rejected");
-    return this.readDocument(target);
-  }
-
-  /** Reading inside the page keeps the bill off the disk and allows a size limit while it arrives. */
+  /** Reading inside the page keeps downloaded bytes off the browser cache and enforces a size limit while streaming. */
   private async readDocument(target: string): Promise<Buffer> {
     this.reading = target;
-    const encoded = await within(60_000, this.page.evaluate(async ({ url, max }) => {
-      try {
-        const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(55_000) });
-        if (response.status >= 500 || response.status === 429) {
-          await response.body?.cancel();
-          return false;
-        }
-        if (response.status !== 200 || !response.body || response.headers.get("content-type") !== "application/pdf") return null;
-        const reader = response.body.getReader();
-        const chunks: Uint8Array<ArrayBuffer>[] = [];
-        for (let size = 0; ;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.length;
-          if (size > max) {
-            await reader.cancel();
-            return null;
+    const encoded = await within(
+      60_000,
+      this.page.evaluate(
+        async ({ url, max }) => {
+          try {
+            const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(55_000) });
+            if (response.status >= 500 || response.status === 429) {
+              await response.body?.cancel();
+              return false;
+            }
+            if (response.status !== 200 || !response.body || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/pdf") {
+              return null;
+            }
+            const reader = response.body.getReader();
+            const chunks: Uint8Array<ArrayBuffer>[] = [];
+            for (let size = 0; ; ) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              size += value.length;
+              if (size > max) {
+                await reader.cancel();
+                return null;
+              }
+              chunks.push(value);
+            }
+            const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+            return (bytes as unknown as { toBase64(): string }).toBase64();
+          } catch (error) {
+            if (error instanceof TypeError) return false;
+            throw error;
           }
-          chunks.push(value);
-        }
-        const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
-        return (bytes as unknown as { toBase64(): string }).toBase64();
-      } catch (error) {
-        // The connection failed. A timeout is another error, because the portal may still have answered.
-        if (error instanceof TypeError) return false;
-        throw error;
-      }
-    }, { url: target, max: MAX_PDF_BYTES })).finally(() => { this.reading = undefined; });
+        },
+        { url: target, max: MAX_DOCUMENT_BYTES },
+      ),
+    ).finally(() => {
+      this.reading = undefined;
+    });
     if (encoded === false) throw new BrowserError("portal_unavailable");
     const pdf = Buffer.from(encoded ?? "", "base64");
     if (pdf.subarray(0, 5).toString("latin1") !== "%PDF-") throw new BrowserError("download_rejected");
     return pdf;
   }
 
-  /** Called only by supervision while the worker is parked at a verified boundary.
-   * Never loosen the network guard or share a live document operation. */
+  /**
+   * Called only by supervision while the worker is parked at a verified boundary.
+   * Never loosen the network guard or share a live document operation.
+   */
   async control(who: "owner" | "toro"): Promise<void> {
     if (who === "toro") {
       this.ownerAtBoundary = false;
@@ -441,8 +512,15 @@ export class PortalSession implements BrowserSession {
       await this.inputs;
       return;
     }
-    if (this.ownerAtBoundary || this.reading || (this.scripted && !this.guard) ||
-        this.guard?.armed || this.guard?.problem) throw new BrowserError("browser_busy");
+    if (
+      this.ownerAtBoundary ||
+      this.reading ||
+      (this.scripted && !this.guard) ||
+      this.guard?.armed ||
+      this.guard?.problem
+    ) {
+      throw new BrowserError("browser_busy");
+    }
     const state = await this.check();
     if (state !== "signed_in") throw new BrowserError(state === "login" ? "login_required" : "account_mismatch");
     this.ownerAtBoundary = true;
@@ -461,7 +539,9 @@ export class PortalSession implements BrowserSession {
         return screencast(this.page, send, () => !this.closed && this.onOrigin());
       })();
       this.viewer = viewer;
-      const forget = () => { if (this.viewer === viewer) this.viewer = undefined; };
+      const forget = () => {
+        if (this.viewer === viewer) this.viewer = undefined;
+      };
       try {
         const stop = await viewer;
         return async () => {
@@ -485,10 +565,16 @@ export class PortalSession implements BrowserSession {
   async input(event: ViewerInput): Promise<void> {
     if (this.queued >= MAX_QUEUED_INPUTS) throw new BrowserError("input_rejected");
     this.queued++;
-    const turn = this.inputs.then(() => this.run("input_rejected", async () => {
-      if (!this.viewer || (this.scripted && !this.ownerAtBoundary)) throw new BrowserError("viewer_closed");
-      await within(5_000, this.apply(event));
-    })).finally(() => { this.queued--; });
+    const turn = this.inputs
+      .then(() =>
+        this.run("input_rejected", async () => {
+          if (!this.viewer || (this.scripted && !this.ownerAtBoundary)) throw new BrowserError("viewer_closed");
+          await within(5_000, this.apply(event));
+        }),
+      )
+      .finally(() => {
+        this.queued--;
+      });
     this.inputs = turn.catch(() => {});
     return turn;
   }
@@ -514,7 +600,9 @@ export class PortalSession implements BrowserSession {
 
   close(): Promise<void> {
     // Together, because a view may still be waiting for a page that only stops loading when the browser ends.
-    this.closed ??= Promise.resolve().then(() => Promise.all([this.endView(), this.dispose()])).then(() => {});
+    this.closed ??= Promise.resolve()
+      .then(() => Promise.all([this.endView(), this.dispose()]))
+      .then(() => {});
     return this.closed;
   }
 }

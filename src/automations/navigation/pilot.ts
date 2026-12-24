@@ -1,12 +1,12 @@
 import type { AppConfig } from "../../config/env.js";
 import type { ToroDatabase } from "../../db/client.js";
-import type { BillParameters, BrowserSession, Execution, RunStore } from "../contracts.js";
-import type { LoginCallbacks, SessionPhase } from "../login/index.js";
-import { NavigationBudget, NavigationStop, limits, type Charge, type Mode } from "./budget.js";
+import type { BrowserSession, Execution, RunStore } from "../contracts.js";
+import type { LoginBroker, LoginCallbacks, SessionPhase } from "../login/index.js";
 import { recover, type Recovery } from "./agent.js";
+import { limits, NavigationBudget, NavigationStop, type Charge, type Mode } from "./budget.js";
 import { localNavigator } from "./local.js";
+import { siteAccountOf, verifiedAccount } from "./owner.js";
 import { Teaching } from "./teaching.js";
-import { verifiedAccount } from "./owner.js";
 
 type StepOutcome = "proposed" | "attempted" | "verified" | "blocked";
 interface Observer {
@@ -20,16 +20,17 @@ interface Learner {
     ctx: Execution,
     session: BrowserSession,
     recover: (request: Recovery & { manual: boolean }) => Promise<void>,
-    hooks: { boundary: () => Promise<void>; event: (step: string, outcome: StepOutcome) => void },
+    hooks: { documentChoice?: string; boundary: () => Promise<void>; event: (step: string, outcome: StepOutcome) => void },
   ): Promise<Buffer>;
   report(id: string, usage: { modelCalls: number; tokens: number | null }): void;
 }
 
-/** Runtime bridge. Only the broker can supply the session. No saved task or chat can choose a browser. */
+/** Runtime bridge. Only the broker or task runner can supply a session. No saved task or chat can choose a browser. */
 export class BrowserPilot {
   readonly budget: NavigationBudget;
   readonly teaching = new Teaching();
   observer?: Observer;
+  logins?: LoginBroker;
   notify?: (text: string) => Promise<void>;
   learner?: Learner;
 
@@ -97,16 +98,21 @@ export class BrowserPilot {
     }
   };
 
-  private readonly download: NonNullable<LoginCallbacks["download"]> = async (ctx, session) => {
+  /** Executes a learned browser workflow with bounded recovery and owner teaching hooks. */
+  async runLearnedDownload(ctx: Execution, session: BrowserSession, documentChoice?: string): Promise<Buffer> {
     const id = ctx.run.id;
     await this.boundary(ctx);
     const learning = this.learner;
-    if (!learning) return session.download(ctx.signal);
-    verifiedAccount(this.database, ctx.config.parameters as unknown as BillParameters);
+    if (!learning) {
+      if (!session.download) throw new NavigationStop("blocked");
+      return session.download(ctx.signal);
+    }
+    const account = siteAccountOf(ctx.config.parameters);
+    if (account) verifiedAccount(this.database, account);
     const boundary = () => this.boundary(ctx);
     const epoch = () => this.observer?.epoch(id) ?? 0;
     try {
-      const pdf = await learning.download(
+      const doc = await learning.download(
         ctx,
         session,
         async (request) => {
@@ -122,6 +128,12 @@ export class BrowserPilot {
               throw error;
             }
           }
+          // A prior AI extraction may have held this run's budget. Recovery takes its own bounded lease.
+          const grant = this.taskClaims.get(id);
+          if (grant?.release) {
+            grant.release();
+            grant.release = undefined;
+          }
           await recover(
             {
               ctx,
@@ -135,32 +147,31 @@ export class BrowserPilot {
             this.config.TORO_NAVIGATION_AGENT === "local" ? localNavigator : undefined,
           );
         },
-        { boundary, event: (step, outcome) => this.event(id, step, outcome, "worker") },
+        { documentChoice, boundary, event: (step, outcome) => this.event(id, step, outcome, "worker") },
       );
       ctx.guard();
       this.budget.resolve(id);
-      return pdf;
+      return doc;
     } finally {
       const used = this.budget.usage(id);
       if (used) learning.report(id, { modelCalls: used.navigationCalls, tokens: used.tokens });
     }
-  };
+  }
 
   callbacks(): LoginCallbacks {
     return {
       lifecycle: this.lifecycle,
-      download: this.download,
-      downloadTimeoutMs: 35 * 60_000,
+      workTimeoutMs: 35 * 60_000,
     };
   }
 
-  /** Sign-in and a proposed bill have their own channels. No names or page data in alerts. */
+  /** Sign-in and external-action approvals have their own channels. No names or page data in alerts. */
   transition(id: string, result: string) {
     const run = this.store.run(id);
     const handler = this.store.get(run.automationId).handler;
-    if (handler !== "browser_task" && handler !== "bill") return;
+    if (handler === "heartbeat") return;
     if (run.status === "succeeded" || run.status === "cancelled") this.budget.resolve(id);
-    if (!this.notify) return;
+    if (!this.notify || !this.config.TORO_PRIVATE_URL) return;
     const task = handler === "browser_task";
     if (
       ![
@@ -176,7 +187,7 @@ export class BrowserPilot {
       : null;
     if (!this.budget.intervention(id, result + (taskRevision ? "_" + String(taskRevision) : ""))) return;
     const url =
-      new URL(this.config.TORO_PRIVATE_URL!).origin +
+      new URL(this.config.TORO_PRIVATE_URL).origin +
       (task ? "/richieste#" + id : this.observer ? "/attivita#" + id : "/procedure");
     const text =
       run.status === "succeeded"

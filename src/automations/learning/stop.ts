@@ -10,3 +10,10 @@ export class LearningStop extends BrowserError {
     this.name = "LearningStop";
   }
 }
+
+/** Options come exclusively from validated document identifiers on the authenticated page. */
+export class DocumentAmbiguity extends LearningStop {
+  constructor(readonly options: string[]) {
+    super("ambiguous_item");
+  }
+}

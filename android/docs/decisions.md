@@ -25,6 +25,20 @@ Una bozza che risponde a un avviso compare nell’avviso come `draftActionId` e 
 
 Se `originalMessage` è lungo, come in molte email, ripiegalo sulle prime righe con un comando per leggerlo tutto: il testo da inviare deve essere visibile insieme al pulsante che lo invia.
 
+## Automazioni
+
+Le proposte con `locked: true` sono di sola lettura. Il dettaglio mostra destinatario, testo o didascalia e, per ogni allegato, nome completo, dimensione e tipo se disponibili e impronta SHA-256. Per queste proposte le rotte di conferma e rifiuto delle decisioni accettano solo `{"version":"…"}`. Quando Toro autorizza un’azione `workflow_step`, il processo sul server riprende dalla coda. Verifica nella checklist l’esito dell’operazione.
+
+| Operazione nella checklist | Richiesta del proprietario |
+| --- | --- |
+| Elenco e cronologia | `GET /api/automations`, `GET /api/automations/:id/history` |
+| Stato e richiesta corrente | `GET /api/automations/runs/:runId/checklist` |
+| Risposta libera o scelta | `POST /api/automations/runs/:runId/answer` con `{"id":"…","answer":"…"}` |
+| Autorizzazione o rifiuto | `POST /api/automations/runs/:runId/approve` o `/reject` con `{"id":"…","version":"…"}` |
+| Pausa, ripresa o annullamento | `POST /api/automations/runs/:runId/pause`, `/resume` o `/cancel` |
+
+L’app invia una sola richiesta alla volta e rilegge lo stato dopo un conflitto o una risposta persa. La notifica `workflow:<runId>:<requestId>` non contiene il testo da approvare. Un esito incerto richiede una verifica sul servizio di destinazione.
+
 ## Chiedi a ChatGPT
 
 `POST /api/mobile/chatgpt-requests` con `{"kind":"alert|decision|email","id":"…"}` restituisce `id`, `url`, `prompt` ed `expiresAt`. L’app copia `prompt` negli appunti come riserva e apre `url`, solo se inizia con `https://chatgpt.com/`. Il testo contiene solo l’identificativo della richiesta, valido 24 ore: ChatGPT legge il messaggio via MCP.

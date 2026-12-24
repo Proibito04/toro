@@ -7,10 +7,11 @@
 	import * as Alert from '../components/ui/alert/index.js';
 	import { api, date, href, humanize, message } from '../api.js';
 	import { type Dashboard, supervision } from '../data.svelte.js';
+	import RunChecklist from '../automation/builder/RunChecklist.svelte';
 	import Screen from './Screen.svelte';
 	import type { Demo, Detail, Login, Handoff, Movement, ScreenMode } from './types.js';
 
-	let { data, id }: { data:Dashboard; id:string } = $props();
+	let { data, id, checklist = false }: { data:Dashboard; id:string; /** Whether this run follows a checklist. */ checklist?:boolean } = $props();
 	let path = $derived(supervision + '/' + encodeURIComponent(id));
 	let taskPath = $derived('/api/browser-tasks/' + encodeURIComponent(id));
 	let detail = $state.raw<Detail>();
@@ -99,7 +100,7 @@
 		if (input.action === 'discard' && !confirm('Discard this demonstration?')) return;
 		await act(async () => {
 			demo = (await owner('teach',{...input,revision})).demo;
-			if (demo?.missed) status = 'That click was not recorded. Choose an available action for the requested bill.';
+			if (demo?.missed) status = 'That click was not recorded. Choose an available action for the requested item.';
 			if (input.action === 'start') view = true;
 		});
 	}
@@ -119,7 +120,8 @@
 			</div>
 			<div class="row">
 				{#each Object.entries(controls) as [action, [label, Icon]] (action)}
-					{#if detail.allowed.includes(action)}
+					<!-- The checklist has its own pause and cancel, which stop between steps. -->
+					{#if detail.allowed.includes(action) && !(checklist && (action === 'pause' || action === 'cancel'))}
 						<Button variant={action === 'cancel' ? 'destructive' : 'outline'} size="sm" disabled={busy} onclick={() => control(action)}>
 							<Icon data-icon="inline-start" />{label}
 						</Button>
@@ -165,7 +167,7 @@
 						</div>
 						<p class="muted text-sm">
 							{#if demo.phase === 'review'}Check the steps before downloading. You can review the new procedure after validation.
-							{:else if demo.phase === 'recording'}Click the portal controls to show Toro how to find the bill. Select its download, then review the steps.
+							{:else if demo.phase === 'recording'}Click the site controls to show Toro how to complete the step. Select its download, then review the steps.
 							{:else}Start recording to teach by clicking in the remote browser. Toro saves verified actions without storing keyboard input or video.{/if}
 						</p>
 						{#if demo.steps.length || demo.selected}
@@ -242,6 +244,7 @@
 				</div>
 			</div>
 		</div>
+		{#if checklist}<section class="panel"><RunChecklist runId={id} onChange={refresh} /></section>{/if}
 		<div class="panel">
 			<h2>Timeline</h2>
 			{#each [...detail.timeline].reverse() as entry (entry.seq)}

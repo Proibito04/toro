@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { toAutomationDefinition, workflowDefinitionSchema } from "../src/automations/workflow/schema.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { NavigationBudget } from "../src/automations/navigation/budget.js";
 import { Teaching } from "../src/automations/navigation/teaching.js";
 import { registerNavigation } from "../src/automations/navigation/owner.js";
 import { BrowserChat } from "../src/automations/navigation/chat.js";
+import { SiteRegistry } from "../src/automations/shared/sites.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { AutomationControls } from "../src/automations/controls.js";
 import { installedRegistry } from "../src/automations/handlers.js";
@@ -20,6 +22,20 @@ import type { ApiServerDeps } from "../src/api/server.js";
 import type { BrowserSession, Execution } from "../src/automations/contracts.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { loadConfig } from "../src/config/env.js";
+import { SITE_ID, siteDescriptor } from "./automation-site-fixture.js";
+
+function createPortalWorkflow() {
+  const definition = workflowDefinitionSchema.parse({
+    name: "Test document sync",
+    mode: "live",
+    trigger: { kind: "manual" },
+    checklist: [{ id: "open", action: "browser.open", account: "DEMO-001", siteId: SITE_ID }],
+  });
+  const draft = store.create(toAutomationDefinition(definition), null);
+  const controls = new AutomationControls(store, installedRegistry());
+  controls.change(draft.id, 1, "resume");
+  return { draft, controls };
+}
 
 const key = randomUUID();
 const headers = {
@@ -44,26 +60,21 @@ afterEach(async () => {
 });
 
 it("requires private owner authority and confirmation to forget the selected account", async () => {
-  const controls = new AutomationControls(store, installedRegistry());
-  const draft = controls.create({
-    name: "Test bolletta",
-    handler: "bill",
-    mode: "live",
-    trigger: { kind: "manual" },
-    parameters: { account: "DEMO-001", provider: "fixture", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
-  });
-  controls.change(draft.id, 1, "resume");
+  const { draft, controls } = createPortalWorkflow();
   const run = controls.submit(draft.id, 1, false);
   const close = vi.fn(),
     stopAccount = vi.fn();
   const factory = vi.fn(async () => ({ check: async () => "signed_in", close }) as unknown as BrowserSession);
   const command = vi.fn();
+  const sites = new SiteRegistry();
+  sites.registerTestSite(siteDescriptor("http://127.0.0.1:4000", SITE_ID));
   registerNavigation(
     http,
     {
       controls,
       database,
       root,
+      sites,
       factory,
       stopAccount,
       teaching: new Teaching(),
@@ -91,7 +102,7 @@ it("requires private owner authority and confirmation to forget the selected acc
   expect((await post({ op: "forget", ...args, revision: 2, confirmed: true })).statusCode).toBe(409);
   expect(stopAccount).not.toHaveBeenCalled();
   expect((await post({ op: "forget", ...args, confirmed: true })).json()).toEqual({ forgotten: true });
-  expect(stopAccount).toHaveBeenCalledWith("fixture", "DEMO-001");
+  expect(stopAccount).toHaveBeenCalledWith(SITE_ID, "DEMO-001");
   expect(store.run(run.id).status).toBe("cancelled");
   expect(command.mock.calls.map((args) => args[0])).toEqual(["list", "review"]);
 });
@@ -105,7 +116,7 @@ it.each(["return", "discard"] as const)("ends the manual grant on %s and invalid
     act: vi.fn(),
     done: () => false,
     endTeaching: vi.fn(),
-    snapshot: async () => ({ state: "bill", controls: [] }),
+    snapshot: async () => ({ state: "documents", controls: [] }),
   };
   const wait = teaching.offer(ctx, session, request).catch((e) => e.message);
   await vi.waitFor(() => expect(teaching.view("run")?.phase).toBe("ready"));
@@ -128,7 +139,7 @@ it("records semantic choices only after start and freezes before confirmation", 
     act,
     done: () => act.mock.calls.length === 1,
     snapshot: async () => ({
-      state: "bill",
+      state: "documents",
       controls: [{ ref: "one", role: "button", name: "Scarica documento", action: "download" }],
     }),
   };
@@ -203,18 +214,10 @@ it("MCP and tool callers only propose, and a reviewed proposal can be accepted o
 });
 
 it("applies workflow-specific ceilings on first use and preserves usage after a config change", async () => {
-  const controls = new AutomationControls(store, installedRegistry());
-  const draft = controls.create({
-    name: "Test",
-    handler: "bill",
-    mode: "live",
-    trigger: { kind: "manual" },
-    parameters: { account: "DEMO-001", provider: "fixture", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
-  });
-  controls.change(draft.id, 1, "resume");
+  const { draft, controls } = createPortalWorkflow();
   const { id } = controls.submit(draft.id, 1, false);
   const load = (models: number) =>
-    loadConfig({ TORO_NAVIGATION_LIMITS: JSON.stringify({ bill: { repair: { models } } }) });
+    loadConfig({ TORO_NAVIGATION_LIMITS: JSON.stringify({ workflow: { repair: { models } } }) });
   const first = new NavigationBudget(database.sqlite, Date.now, undefined, load(1).TORO_NAVIGATION_LIMITS);
   await first.charge(id, "repair", "model", async () => true);
   const reopened = new NavigationBudget(database.sqlite, Date.now, undefined, load(20).TORO_NAVIGATION_LIMITS);

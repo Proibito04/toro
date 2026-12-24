@@ -3,7 +3,6 @@ import { ImapFlow } from "imapflow";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Automation, Execution, RunStore } from "../src/automations/contracts.js";
 import { AutomationMail } from "../src/automations/mail.js";
-import { mailSql } from "../src/db/automation-mail.js";
 import { createDatabase } from "../src/db/client.js";
 import type { EmailAccountRow } from "../src/db/schema.js";
 import { ApprovalService } from "../src/services/approval.service.js";
@@ -44,7 +43,7 @@ async function imapServer(mails: Mail[], options: { uidValidity?: number; mute?:
           mails.forEach(({ uid, source, size }, i) => {
             if (String(uid) !== command.split(" ")[2]) return;
             const id = /^Message-ID: (.+)$/m.exec(source)![1].trim();
-            const env = `("Mon, 21 Dec 2026 10:00:00 +0000" "Bill" (("Billing" NIL "invoices" "provider.example")) NIL NIL (("Me" NIL "me" "example.test")) NIL NIL NIL "${id}")`;
+            const env = `("Mon, 21 Dec 2026 10:00:00 +0000" "Order" (("Shop" NIL "orders" "shop.example")) NIL NIL (("Me" NIL "me" "example.test")) NIL NIL NIL "${id}")`;
             const limit = Number(/<0\.(\d+)>/.exec(command)?.[1]);
             const body = limit ? ` BODY[]<0> {${Math.min(limit, source.length)}}\r\n${source.slice(0, limit)}` : "";
             say(`* ${i + 1} FETCH (UID ${uid} FLAGS () RFC822.SIZE ${size ?? source.length} INTERNALDATE "21-Dec-2026 10:00:05 +0000" ENVELOPE ${env}${body})`);
@@ -59,7 +58,7 @@ async function imapServer(mails: Mail[], options: { uidValidity?: number; mute?:
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
-    mails, commands, sockets,
+    mails, commands, sockets, options,
     port: (server.address() as net.AddressInfo).port,
     fetches: () => commands.filter((command) => /^UID FETCH/i.test(command)),
     close: () => {
@@ -69,16 +68,17 @@ async function imapServer(mails: Mail[], options: { uidValidity?: number; mute?:
   };
 }
 
-const PDF = "%PDF-1.7 synthetic bill";
-const AUTH = "Authentication-Results: mx.example.test;\r\n dmarc=pass header.from=provider.example";
-const RECEIVED = "Received: from out.provider.example by mx.example.test; Mon, 21 Dec 2026 10:00:00 +0000";
-const invoice = (uid: number, trace = [AUTH, RECEIVED]): Mail => ({
+const PDF = "%PDF-1.7 synthetic order";
+const AUTH = "Authentication-Results: mx.example.test;\r\n dmarc=pass header.from=shop.example";
+const FORGED = AUTH.replace("dmarc=pass", "dmarc=fail");
+const RECEIVED = "Received: from out.shop.example by mx.example.test; Mon, 21 Dec 2026 10:00:00 +0000";
+const order = (uid: number, trace = [AUTH, RECEIVED]): Mail => ({
   uid,
   source: [
-    ...trace, "From: Billing <invoices@provider.example>", "To: me@example.test", "Subject: Bill", `Message-ID: <bill-${uid}@provider.example>`,
+    ...trace, "From: Shop <orders@shop.example>", "To: me@example.test", "Subject: Order", `Message-ID: <order-${uid}@shop.example>`,
     "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="b"', "",
-    "--b", "Content-Type: text/plain", "", "Your bill is attached.",
-    "--b", 'Content-Type: application/pdf; name="bill.pdf"', 'Content-Disposition: attachment; filename="bill.pdf"',
+    "--b", "Content-Type: text/plain", "", "Your order is attached.",
+    "--b", 'Content-Type: application/pdf; name="order.pdf"', 'Content-Disposition: attachment; filename="order.pdf"',
     "Content-Transfer-Encoding: base64", "", Buffer.from(PDF).toString("base64"), "--b--", "",
   ].join("\r\n"),
 });
@@ -86,7 +86,7 @@ const account = (port: number) => ({
   id: "acct", slug: "home", emailAddress: "me@example.test", imapHost: "127.0.0.1", imapPort: port, imapSecure: false,
   smtpHost: "127.0.0.1", smtpPort: 1, smtpSecure: false, username: "me", password: "x",
 }) as EmailAccountRow;
-const ref = (uid = 5) => ({ mailbox: "INBOX", uidValidity: "7", uid, messageId: `<bill-${uid}@provider.example>` });
+const ref = (uid = 5) => ({ mailbox: "INBOX", uidValidity: "7", uid, messageId: `<order-${uid}@shop.example>` });
 
 describe("reading an email again over IMAP", () => {
   let server: Awaited<ReturnType<typeof imapServer>>;
@@ -96,12 +96,12 @@ describe("reading an email again over IMAP", () => {
     transport.fetchOriginal(account(server.port), wanted, signal);
 
   it("checks which email it is before downloading it, and leaves it unread", async () => {
-    server = await imapServer([invoice(4), invoice(5)]);
+    server = await imapServer([order(4), order(5)]);
     const mail = await read();
     expect(mail).toMatchObject({
-      uid: 5, messageId: "<bill-5@provider.example>", fromAddr: "Billing <invoices@provider.example>",
-      headers: { authenticationResults: "mx.example.test; dmarc=pass header.from=provider.example" },
-      attachments: [{ filename: "bill.pdf", contentType: "application/pdf", content: Buffer.from(PDF) }],
+      uid: 5, messageId: "<order-5@shop.example>", fromAddr: "Shop <orders@shop.example>",
+      headers: { authenticationResults: "mx.example.test; dmarc=pass header.from=shop.example" },
+      attachments: [{ filename: "order.pdf", contentType: "application/pdf", content: Buffer.from(PDF) }],
     });
     expect(mail.authBelowReceived).toBeUndefined();
     const [probe, download, ...others] = server.fetches();
@@ -112,33 +112,33 @@ describe("reading an email again over IMAP", () => {
   });
 
   it("notices a sender check that stands below the receiving server's own line", async () => {
-    server = await imapServer([invoice(5, [RECEIVED, AUTH])]);
+    server = await imapServer([order(5, [RECEIVED, AUTH])]);
     expect((await read()).authBelowReceived).toBe(true);
   });
 
   it.each([
     ["a rebuilt mailbox", "mailbox_changed", { uidValidity: 8 }, {}, 0],
     ["an email that is gone", "mail_missing", {}, { uid: 6 }, 1],
-    ["another email under the same number", "mail_changed", {}, { messageId: "<expected@provider.example>" }, 1],
+    ["another email under the same number", "mail_changed", {}, { messageId: "<expected@shop.example>" }, 1],
   ])("downloads nothing from %s", async (_name, code, options, wanted, fetches) => {
-    server = await imapServer([invoice(5)], options);
+    server = await imapServer([order(5)], options);
     await expect(read({ ...ref(), ...wanted })).rejects.toMatchObject({ name: "MailRefused", code });
     expect(server.fetches()).toHaveLength(fetches);
     expect(server.fetches().join()).not.toMatch(/BODY/i);
   });
 
   it("refuses an email that is too large, also when the server says it is small", async () => {
-    server = await imapServer([{ ...invoice(5), size: MAX_ORIGINAL_BYTES + 1 }]);
+    server = await imapServer([{ ...order(5), size: MAX_ORIGINAL_BYTES + 1 }]);
     await expect(read()).rejects.toMatchObject({ code: "mail_too_large" });
     expect(server.fetches()).toHaveLength(1);
-    const { uid, source } = invoice(5);
+    const { uid, source } = order(5);
     server.mails[0] = { uid, source: source + "x".repeat(MAX_ORIGINAL_BYTES), size: 1000 };
     await expect(read()).rejects.toMatchObject({ code: "mail_too_large" });
   });
 
   it.each([["while connecting", /CONNECT/], ["at login", /^LOGIN/], ["during the download", /BODY\.PEEK/], ["at logout", /^LOGOUT/]])(
     "does not wait for a server that goes silent %s", async (_name, mute) => {
-      server = await imapServer([invoice(5)], { mute });
+      server = await imapServer([order(5)], { mute });
       const started = Date.now();
       const result = await read(ref(), AbortSignal.timeout(400)).catch((err: unknown) => err);
       // Before the logout everything is already here
@@ -156,7 +156,7 @@ describe("reading an email again over IMAP", () => {
   });
 
   it("reports a lost connection as something to try again, not as a refusal", async () => {
-    server = await imapServer([invoice(5)], { mute: /BODY\.PEEK/ });
+    server = await imapServer([order(5)], { mute: /BODY\.PEEK/ });
     const reading = read().catch((err: unknown) => err);
     await expect.poll(() => server.fetches().length).toBe(2);
     for (const socket of server.sockets) socket.destroy();
@@ -175,17 +175,16 @@ describe("reading an email again over IMAP", () => {
     }
   });
 
-  it("goes from a new email to its PDF, with a real mail client in between", async () => {
-    server = await imapServer([invoice(4)]);
+  it("goes from a new email back to its original, with a real mail client in between", async () => {
+    server = await imapServer([order(4)]);
     const database = createDatabase(":memory:");
     try {
-      database.sqlite.exec(mailSql);
       const emails = new EmailService(database, new ApprovalService(database), createLogger("silent"));
       emails.addAccount({ ...account(server.port), smtpUsername: null, smtpPassword: null });
       emails.setListening("home", true);
       const config = {
-        id: "auto_1", revision: 1, enabled: true, retired: false, handler: "bill", mode: "live",
-        parameters: { provider: "fixture", account: "CUSTOMER-7" }, trigger: { kind: "email", account: "home", provider: "fixture" },
+        id: "auto_1", revision: 1, enabled: true, retired: false, handler: "heartbeat", mode: "live", parameters: {},
+        trigger: { kind: "mail", account: "home", filter: { field: "from", op: "is", value: "@shop.example" } },
       } as unknown as Automation;
       const events: Array<{ eventKey: string; review?: string }> = [];
       const mail = new AutomationMail(database, {
@@ -196,17 +195,25 @@ describe("reading an email again over IMAP", () => {
       await emails.collectNewMail("home");
       expect(events).toEqual([]);
 
-      server.mails.push(invoice(5));
+      server.mails.push(order(5));
       await emails.collectNewMail("home");
-      server.mails.push(invoice(6, [RECEIVED, AUTH]));
+      server.mails.push(order(6, [FORGED, RECEIVED]));
       await emails.collectNewMail("home");
       expect(events.map((event) => event.review)).toEqual([undefined, "unverified_sender"]);
 
       const ctx = (eventKey: string) => ({
         config, run: { eventKey, preview: false }, signal: new AbortController().signal, guard: () => undefined,
       }) as unknown as Execution;
-      expect(String(await mail.attachment(ctx(events[0].eventKey)))).toBe(PDF);
-      await expect(mail.attachment(ctx(events[1].eventKey))).rejects.toMatchObject({ code: "unverified_sender" });
+      expect(await mail.fetchTriggeredMail(ctx(events[0].eventKey))).toMatchObject({
+        uid: 5, messageId: "<order-5@shop.example>", attachments: [{ filename: "order.pdf", content: Buffer.from(PDF) }],
+      });
+      await expect(mail.fetchTriggeredMail(ctx(events[1].eventKey))).rejects.toMatchObject({ code: "unverified_sender" });
+
+      // The server rebuilt the mailbox: UID 5 no longer names that email
+      const fetched = server.fetches().length;
+      server.options.uidValidity = 8;
+      await expect(mail.fetchTriggeredMail(ctx(events[0].eventKey))).rejects.toMatchObject({ code: "mailbox_changed" });
+      expect(server.fetches()).toHaveLength(fetched);
     } finally {
       database.close();
     }

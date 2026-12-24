@@ -2,7 +2,7 @@ import { wordPlanner } from "../tasks/planner.js";
 import { isConsequential } from "../tasks/policy.js";
 import { normalize } from "../tasks/text.js";
 import type { Objective, Planner, Reviewer } from "../tasks/types.js";
-import { nearest } from "./local.js";
+import { nearest } from "../shared/names.js";
 
 // This model can only rank safe menu links after exact field and navigation rules abstain.
 // It has no way to supply a URL, type a value or turn a proposal into an approval.

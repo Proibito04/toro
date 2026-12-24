@@ -96,7 +96,7 @@ Enable only the integrations you want. Restart the server after changing `.env`.
 - [Email](docs/integrations.md#email) supports multiple IMAP and SMTP accounts, searchable messages and drafts with attachments. Toro can [listen to new mail](docs/integrations.md#listening-to-new-mail) on the accounts you choose, flag what matters and prepare replies.
 - [Ask ChatGPT](docs/integrations.md#ask-chatgpt) opens a ready ChatGPT chat from an alert, a draft or an email, and brings the reply back as a draft to approve.
 - [Calendars and contacts](docs/integrations.md#calendars-and-contacts) sync tasks and notes through CalDAV and match senders to CardDAV contacts.
-- [Automations](docs/automations.md) run trusted schedules and synthetic invoice workflows. The runner and browser default to off.
+- [Automations](docs/automations.md) run trusted schedules, mail filters, workflows and browser tasks (including commercial invoice, travel and support flows). The runner and browser default to off. Start with one of [six importable workflow examples](docs/automations.md#importable-examples), simulate it, then approve the reviewed revision.
 - [Android notifications](docs/integrations.md#android-notifications) reach the phone within seconds through your own Firebase project.
 - [Garmin Connect](docs/integrations.md#garmin-connect) exposes read-only health and training tools over MCP and REST.
 - [MCP clients and servers](docs/integrations.md#mcp-clients-and-servers) can connect locally, use OAuth over HTTPS or add upstream tools to Toro.

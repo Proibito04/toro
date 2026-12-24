@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { and, desc, eq, lte } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
-import { automationBillApprovals } from "../db/automation-approvals.js";
 import { pendingActions, type PendingActionRow } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 
@@ -16,6 +16,7 @@ export type PendingActionType =
   | "send_email"
   | "send_telegram_message"
   | "send_whatsapp_message"
+  | "workflow_step"
   | "external_mcp_tool"
   | "delete_calendar_event";
 
@@ -48,19 +49,76 @@ export interface CreatePendingActionInput {
   requestedBy?: "triage" | "brain" | "api" | "mcp" | "automation";
   ttlMinutes?: number;
   replyLink?: CodexReplyLink;
-  /** Makes it a bill: only approveBill() can send it, and nobody can edit it. */
-  bill?: BillLink;
+  /** The document a send_whatsapp_message proposal carries; `payload.text` is its caption. */
+  whatsappAttachment?: WhatsAppDocument;
 }
 
-export interface BillLink {
-  invoiceId: string;
-  runId: string;
-  automationId: string;
-  revision: number;
+export interface WhatsAppDocument {
+  filename: string;
+  contentType: string;
+  content: Buffer;
 }
 
-/** Why a bill cannot be sent now, or null. Runs inside the transaction that claims the approval. */
-export type BillGate = (id: string) => string | null;
+/** What a proposal says about its document: safe to show, and part of what gets approved. */
+export interface WhatsAppAttachmentMeta {
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+/** Largest document Toro sends on WhatsApp. */
+export const MAX_WHATSAPP_DOCUMENT_BYTES = 25 * 1024 * 1024;
+const MAX_FILE_NAME = 200;
+const MIME_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/i;
+
+/**
+ * The name a recipient sees: no folders, line breaks or invisible characters that could disguise it.
+ * Cleaning a clean name changes nothing, so the approved name is the one that is sent.
+ */
+export function plainFileName(name: string): string {
+  const plain = name.replace(/[\p{Cf}\p{Cs}]/gu, "").replace(/[\s\p{Cc}]+/gu, " ").replace(/^.*[/\\]/, "").trim();
+  if (!plain || /^\.+$/.test(plain)) throw new Error("A document needs a file name");
+  const letters = [...plain];
+  if (letters.length <= MAX_FILE_NAME) return plain;
+  const extension = [...path.extname(plain)].slice(0, 20);
+  return [...letters.slice(0, MAX_FILE_NAME - extension.length), ...extension].join("").trim();
+}
+
+/** The document with a plain name, or an error: only bytes already in memory pass, never a path or a URL. */
+export function checkWhatsAppDocument({ filename, contentType, content }: WhatsAppDocument): WhatsAppDocument {
+  if (!Buffer.isBuffer(content) || content.length === 0) throw new Error("Expected the bytes of a non-empty document");
+  if (content.length > MAX_WHATSAPP_DOCUMENT_BYTES) {
+    throw new Error(`WhatsApp documents are limited to ${MAX_WHATSAPP_DOCUMENT_BYTES / (1024 * 1024)} MiB`);
+  }
+  if (!MIME_TYPE.test(contentType)) throw new Error("Expected a MIME type such as application/pdf");
+  return { filename: plainFileName(filename), contentType: contentType.toLowerCase(), content };
+}
+
+const sha256 = (content: Buffer) => createHash("sha256").update(content).digest("hex");
+
+/**
+ * createPendingAction() stores exactly `[whatsAppAttachmentMeta(file)]` as `payload.attachments`. A caller
+ * that hashes its payload before proposing it must put the same value there first.
+ */
+export function whatsAppAttachmentMeta(file: WhatsAppDocument): WhatsAppAttachmentMeta {
+  const { filename, contentType, content } = checkWhatsAppDocument(file);
+  return { filename, contentType, sizeBytes: content.length, sha256: sha256(content) };
+}
+
+/** Whatever the caller wrote, the card of a document names the exact chat, the caption and the file. */
+function documentPreview(previewText: string, payload: Record<string, unknown>, file: WhatsAppAttachmentMeta): string {
+  const caption = typeof payload.text === "string" ? payload.text.trim() : "";
+  const shown = previewText.split("\n");
+  const details = [
+    `To: ${String(payload.jid)}`,
+    `Attachment: ${file.filename} (${file.contentType}, ${file.sizeBytes} bytes, SHA-256 ${file.sha256.slice(0, 16)})`,
+  ].filter((line) => !shown.includes(line));
+  return [previewText, ...(previewText.includes(caption) ? [] : [`"${caption}"`]), ...details].filter(Boolean).join("\n");
+}
+
+/** Why an automation-proposed external action cannot be sent now, or null. Runs inside the claim transaction. */
+export type ExternalActionGate = (action: PendingActionRow) => string | null;
 
 export interface CodexReplyLink {
   proposalId: string;
@@ -74,7 +132,7 @@ export interface ActionResolutionResult {
   executed: boolean;
   result?: unknown;
   error?: string;
-  /** A bill whose transport failed midway: it may have arrived, so check the chat before anything else. */
+  /** An external automation action whose transport failed midway: it may have arrived, so verify before acting again. */
   uncertain?: true;
 }
 
@@ -92,7 +150,7 @@ export function actionVersion(row: PendingActionRow): string {
   ])).digest("base64url");
 }
 
-/** What a bill sends and to whom, whichever action carries it. */
+/** Content hash of an action payload, whichever action carries it. */
 export function payloadHash(payloadJson: string): string {
   return createHash("sha256").update(payloadJson).digest("base64url");
 }
@@ -129,8 +187,9 @@ const DRAFT_TARGETS: Record<string, { actionType: PendingActionType; match: stri
 /** Toro wrote the text and Edoardo has not touched it. SQL and isUntouchedDraft must agree. */
 const UNTOUCHED = "json_extract(payload_json, '$.autoDraft') IS NOT NULL AND json_extract(payload_json, '$.autoDraft') = json_extract(payload_json, '$.text')";
 
-const NOT_A_BILL = "id NOT IN (SELECT action_id FROM automation_bill_approvals)";
-const BILL_ONLY_IN_TELEGRAM = "Only Edoardo can confirm a bill, with the button on its Telegram card.";
+const NOT_AUTOMATION = "requested_by != 'automation'";
+const AUTOMATION_DEDICATED_REVIEW = "Only Edoardo can confirm an automation action through its dedicated review.";
+export const WORKFLOW_DELIVERY_NAMESPACE = "workflow";
 
 export function isUntouchedDraft(row: Pick<PendingActionRow, "payloadJson">): boolean {
   const { autoDraft, text } = safeJsonParse<{ autoDraft?: unknown; text?: unknown }>(row.payloadJson, {});
@@ -142,7 +201,7 @@ const OWN_ECHO_MS = 10 * 60_000;
 
 export class ReviewConflict extends Error {
   constructor(readonly statusCode: 403 | 404 | 409 | 410 = 409) {
-    super(statusCode === 403 ? "Questa bolletta si conferma solo dal bot Telegram."
+    super(statusCode === 403 ? "Questa azione automatica si conferma solo dal canale dedicato."
       : statusCode === 404 ? "Proposta non trovata."
       : statusCode === 410 ? "Proposta scaduta."
       : "La proposta è cambiata o è già stata gestita. Aggiorna prima di procedere.");
@@ -154,7 +213,7 @@ export class ApprovalService {
   private readonly listeners = new Set<() => void>();
   /** Actions whose handler is running in this process. */
   private readonly sending = new Set<string>();
-  private billGate: BillGate | null = null;
+  private externalActionGate: ExternalActionGate | null = null;
 
   constructor(private readonly database: ToroDatabase) {
     database.sqlite.exec(`
@@ -187,7 +246,7 @@ export class ApprovalService {
    * Every reply draft for that chat queued before then is stale: it leaves the queue as
    * rejected, with the reason in its result. A message Toro just sent for an approved
    * draft (`ownText` matches it) is not his own reply and dismisses nothing.
-   * A bill answers no message, so it stays.
+   * Automation-proposed external actions answer no chat message, so they stay.
    */
   dismissChatDrafts(
     target: ChatDraftTarget,
@@ -222,7 +281,7 @@ export class ApprovalService {
     const ts = nowIso();
     const stmt = this.database.sqlite.prepare(`
       UPDATE pending_actions SET status = 'rejected', resolved_at = ?, result_json = ?
-      WHERE id = ? AND status = 'pending' AND ${NOT_A_BILL}
+      WHERE id = ? AND status = 'pending' AND ${NOT_AUTOMATION}
     `);
     const result = JSON.stringify({ dismissed: reason });
     return ids.filter((id) => stmt.run(ts, result, id).changes === 1).map((id) => this.getAction(id)!);
@@ -371,6 +430,12 @@ export class ApprovalService {
   }
 
   createPendingAction(input: CreatePendingActionInput): PendingActionRow {
+    const file = input.whatsappAttachment && checkWhatsAppDocument(input.whatsappAttachment);
+    if (file && (input.actionType !== "send_whatsapp_message" || typeof input.payload.jid !== "string" || !input.payload.jid)) {
+      throw new Error("Only a WhatsApp message to a chat can carry a WhatsApp document");
+    }
+    const meta = file && whatsAppAttachmentMeta(file);
+    const content = this.withDocument(meta, input.payload, input.previewText);
     const ts = nowIso();
     const ttlMs = (input.ttlMinutes ?? 120) * 60_000;
     const row: PendingActionRow = {
@@ -379,8 +444,7 @@ export class ApprovalService {
       actionType: input.actionType,
       projectId: input.projectId ?? null,
       sourceConversationId: input.sourceConversationId ?? null,
-      payloadJson: JSON.stringify(input.payload),
-      previewText: input.previewText,
+      ...content,
       status: "pending",
       requestedBy: input.requestedBy ?? "brain",
       expiresAt: new Date(Date.parse(ts) + ttlMs).toISOString(),
@@ -392,20 +456,71 @@ export class ApprovalService {
     const link = input.replyLink;
     this.database.sqlite.transaction(() => {
       this.database.db.insert(pendingActions).values(row).run();
+      if (file && meta) {
+        this.database.sqlite.prepare(`
+          INSERT INTO pending_whatsapp_attachments(action_id, filename, content_type, size_bytes, sha256, content, created_at)
+          VALUES(?, ?, ?, ?, ?, ?, ?)
+        `).run(row.id, meta.filename, meta.contentType, meta.sizeBytes, meta.sha256, file.content, ts);
+      }
       if (link) {
         this.database.sqlite.prepare(`
           INSERT INTO codex_reply_links(action_id, proposal_id, session_id, message_id, phase)
           VALUES(?, ?, ?, (SELECT id FROM messages WHERE id = ? AND conversation_id = ?), ?)
         `).run(row.id, link.proposalId, link.sessionId, link.messageId, row.sourceConversationId, link.phase);
       }
-      if (input.bill) {
-        this.database.db.insert(automationBillApprovals).values({
-          ...input.bill, actionId: row.id, version: actionVersion(row), payloadHash: payloadHash(row.payloadJson), createdAt: ts,
-        }).run();
-      }
     })();
     this.emitChange();
     return row;
+  }
+
+  /** An edit changes the caption, never the document: its details always come from the stored file. */
+  private withDocument(
+    file: WhatsAppAttachmentMeta | undefined, payload: Record<string, unknown>, previewText: string
+  ): Pick<PendingActionRow, "payloadJson" | "previewText"> {
+    return file
+      ? { payloadJson: JSON.stringify({ ...payload, attachments: [file] }), previewText: documentPreview(previewText, payload, file) }
+      : { payloadJson: JSON.stringify(payload), previewText };
+  }
+
+  private storedDocument(actionId: string): WhatsAppAttachmentMeta | undefined {
+    return this.database.sqlite.prepare(`
+      SELECT filename, content_type AS contentType, size_bytes AS sizeBytes, sha256
+      FROM pending_whatsapp_attachments WHERE action_id = ?
+    `).get(actionId) as WhatsAppAttachmentMeta | undefined;
+  }
+
+  /** The document a proposal lists, also after the decision, when its bytes are gone. */
+  getWhatsAppAttachmentMeta(actionId: string): WhatsAppAttachmentMeta | null {
+    const action = this.getAction(actionId);
+    if (action?.actionType !== "send_whatsapp_message") return null;
+    const { attachments } = safeJsonParse<{ attachments?: WhatsAppAttachmentMeta[] }>(action.payloadJson, {});
+    const file = Array.isArray(attachments) ? attachments[0] : undefined;
+    return file && typeof file.sha256 === "string"
+      ? { filename: file.filename, contentType: file.contentType, sizeBytes: file.sizeBytes, sha256: file.sha256 }
+      : null;
+  }
+
+  /**
+   * The bytes to send, exactly as approved. Null when the proposal has no document or was already settled.
+   * Throws when the stored file is not the approved one, so a message never leaves without it or with another.
+   */
+  getWhatsAppAttachment(actionId: string): (WhatsAppAttachmentMeta & { content: Buffer }) | null {
+    const listed = this.getWhatsAppAttachmentMeta(actionId);
+    const stored = this.storedDocument(actionId);
+    if (!stored) {
+      const status = listed && this.getAction(actionId)?.status;
+      if (status === "pending" || status === "approved") throw new Error("Missing pending WhatsApp attachment");
+      return null;
+    }
+    const content = this.database.sqlite.prepare("SELECT content FROM pending_whatsapp_attachments WHERE action_id = ?")
+      .pluck().get(actionId) as Buffer;
+    const actual: WhatsAppAttachmentMeta = { ...stored, sizeBytes: content.length, sha256: sha256(content) };
+    if (!listed || (Object.keys(actual) as Array<keyof WhatsAppAttachmentMeta>).some(
+      (key) => actual[key] !== stored[key] || actual[key] !== listed[key]
+    )) {
+      throw new Error("The pending WhatsApp attachment is not the proposed one");
+    }
+    return { ...actual, content };
   }
 
   createActionBatch(items: Omit<CreatePendingActionInput, "groupId">[]): {
@@ -420,7 +535,7 @@ export class ApprovalService {
   assignGroupToActions(actionIds: string[]): string {
     const groupId = newId("grp");
     const stmt = this.database.sqlite.prepare(
-      `UPDATE pending_actions SET group_id = ? WHERE id = ? AND ${NOT_A_BILL}`
+      `UPDATE pending_actions SET group_id = ? WHERE id = ? AND ${NOT_AUTOMATION}`
     );
     for (const id of actionIds) {
       stmt.run(groupId, id);
@@ -434,12 +549,13 @@ export class ApprovalService {
     const updated = this.database.sqlite.transaction(() => {
       const current = this.getAction(id);
       if (!current || current.status !== "pending" || current.expiresAt <= nowIso()) return null;
-      if (this.isBill(id)) return null;
+      if (current.requestedBy === "automation" || this.isWorkflowAction(id)) return null;
       if (current.actionType === "start_t3_thread" && !hasStoredPrompt(current)) return null;
       if (version && version !== actionVersion(current)) return null;
+      const content = this.withDocument(this.storedDocument(id), payload, previewText);
       this.database.sqlite
         .prepare(`UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ? AND status = 'pending'`)
-        .run(JSON.stringify(payload), previewText, id);
+        .run(content.payloadJson, content.previewText, id);
       return this.getAction(id);
     }).immediate();
     if (updated) this.emitChange();
@@ -449,6 +565,17 @@ export class ApprovalService {
   getAction(id: string): PendingActionRow | null {
     const row = this.database.db.select().from(pendingActions).where(eq(pendingActions.id, id)).get();
     return row ? this.withPreview(row) : null;
+  }
+
+  /** Membership comes from the coordinator's ledger, never from a client-supplied payload. */
+  isWorkflowAction(id: string): boolean {
+    return this.workflowVersion(id) !== undefined;
+  }
+
+  private workflowVersion(id: string): string | null | undefined {
+    return this.database.sqlite.prepare(
+      "SELECT action_version FROM automation_deliveries WHERE namespace = ? AND action_id = ?"
+    ).pluck().get(WORKFLOW_DELIVERY_NAMESPACE, id) as string | null | undefined;
   }
 
   getAlertDraft(messageId: string): PendingActionRow | null {
@@ -478,6 +605,8 @@ export class ApprovalService {
       const current = this.getAlertDraft(messageId);
       if (current && !["expired", "rejected"].includes(current.status)) {
         if (current.actionType !== input.actionType || current.sourceConversationId !== input.sourceConversationId) return null;
+        // An edit cannot add or replace the document of the draft that is already open
+        if (input.whatsappAttachment) return null;
         return this.updatePendingAction(current.id, input.payload, input.previewText, actionVersion(current));
       }
       const action = this.createPendingAction(input);
@@ -534,8 +663,9 @@ export class ApprovalService {
 
   /** The item exactly as reviewed, about to be edited or approved. Call it before spending a model on it. */
   requirePendingAction(item: ReviewedAction): PendingActionRow {
-    if (this.isBill(item.id)) throw new ReviewConflict(403);
-    return this.requireReviewed(item);
+    const row = this.requireReviewed(item);
+    if (row.requestedBy === "automation") throw new ReviewConflict(403);
+    return row;
   }
 
   private requireReviewed({ id, version }: ReviewedAction): PendingActionRow {
@@ -545,6 +675,10 @@ export class ApprovalService {
       throw new ReviewConflict(410);
     }
     if (row.status !== "pending" || actionVersion(row) !== version) throw new ReviewConflict();
+    const workflowVersion = this.workflowVersion(id);
+    if (workflowVersion !== undefined && (row.requestedBy !== "automation" || workflowVersion !== version)) {
+      throw new ReviewConflict();
+    }
     return row;
   }
 
@@ -566,15 +700,15 @@ export class ApprovalService {
         WHERE id = ? AND status = 'pending' AND expires_at > ?
       `);
       return items.map((item) => {
-        // A bill can be refused anywhere, never edited or approved here
+        // An automation external action can be refused anywhere, never edited or approved here
         const row = decision === "approve" || item.edit ? this.requirePendingAction(item) : this.requireReviewed(item);
         if (item.edit && row.actionType === "start_t3_thread" && !hasStoredPrompt(row)) throw new ReviewConflict();
         if (groupId && row.groupId !== groupId) throw new ReviewConflict();
         const ts = nowIso();
         const status = decision === "approve" ? "approved" : "rejected";
+        const edit = item.edit && this.withDocument(this.storedDocument(item.id), item.edit.payload, item.edit.previewText);
         const updated = stmt.run(status, ts,
-          item.edit ? JSON.stringify(item.edit.payload) : row.payloadJson,
-          item.edit?.previewText ?? null, item.id, ts);
+          edit?.payloadJson ?? row.payloadJson, edit?.previewText ?? null, item.id, ts);
         if (updated.changes !== 1) throw new ReviewConflict();
         return this.getAction(item.id)!;
       });
@@ -590,32 +724,36 @@ export class ApprovalService {
   }
 
   approveAction(id: string, version?: string): Promise<ActionResolutionResult> {
-    return this.claimAndExecute(id, version, () => this.isBill(id) ? BILL_ONLY_IN_TELEGRAM : null);
+    return this.claimAndExecute(id, version, (action) =>
+      action.requestedBy === "automation" || this.isWorkflowAction(id) ? AUTOMATION_DEDICATED_REVIEW : null
+    );
   }
 
   /**
-   * Sends a bill once. Call it only for the owner's tap on the bill's Telegram card, never from an API, a
-   * tool or a model. `version` is the actionVersion() of the card, or its first 20 characters or more.
-   * A refusal leaves the bill pending. Once claimed it is never sent again, whatever happens to the send.
+   * Claims and executes an automation-proposed external action once, gated by `gate` (or the
+   * registered external action gate) inside the synchronous claim transaction.
+   * Payloads are non-editable; once claimed the action is never automatically retried.
    */
-  approveBill(id: string, version: string): Promise<ActionResolutionResult> {
+  approveExternalAction(
+    id: string,
+    version: string,
+    gate?: ExternalActionGate
+  ): Promise<ActionResolutionResult> {
     return this.claimAndExecute(id, version, (action) => {
-      const reviewed = this.database.db.select({ version: automationBillApprovals.version }).from(automationBillApprovals)
-        .where(eq(automationBillApprovals.actionId, id)).get();
-      if (!reviewed) return "This is not a bill.";
-      if (!version || reviewed.version !== actionVersion(action)) return "The bill changed. It needs a new review.";
-      return this.billGate ? this.billGate(id) : "Automations are off.";
+      if (action.requestedBy !== "automation") return "This action is not an automation approval.";
+      if (!version) return "Review version required.";
+      const expected = this.workflowVersion(id);
+      if (expected !== undefined && (expected !== version || version !== actionVersion(action))) {
+        return "The proposed action changed. It needs a new review.";
+      }
+      const activeGate = gate ?? this.externalActionGate;
+      return activeGate ? activeGate(action) : "Automations are off.";
     });
   }
 
-  /** True for a bill proposed by an automation, also when it is no longer pending. */
-  isBill(id: string): boolean {
-    return this.database.sqlite.prepare("SELECT 1 FROM automation_bill_approvals WHERE action_id = ?").get(id) !== undefined;
-  }
-
-  /** The automations decide whether a bill can go. Without a gate no bill is ever sent. */
-  setBillGate(gate: BillGate): void {
-    this.billGate = gate;
+  /** Registers the gate deciding whether an automation-proposed external action may execute now. */
+  setExternalActionGate(gate: ExternalActionGate | null): void {
+    this.externalActionGate = gate;
   }
 
   /** True while this process waits for the handler. An approved action that is not sending was interrupted. */
@@ -623,21 +761,25 @@ export class ApprovalService {
     return this.sending.has(id);
   }
 
-  /** Only called after disabling new bill claims. A lost acknowledgement is reconciled on the next boot. */
-  async drainBills(timeoutMs = 10_000): Promise<void> {
+  /** Waits for in-flight automation external actions to finish before shutdown. */
+  async drainExternalActions(timeoutMs = 10_000): Promise<void> {
     const deadline = performance.now() + timeoutMs;
-    while (performance.now() < deadline && [...this.sending].some(id => this.isBill(id))) {
-      await new Promise(resolve => setTimeout(resolve, 50));
+    while (
+      performance.now() < deadline &&
+      [...this.sending].some((id) => this.getAction(id)?.requestedBy === "automation")
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }
 
-  /** The bill no longer matches its automation: take it out of the queue on every device. */
-  withdrawBill(id: string): void {
+  /** Withdraws a pending automation external action on revision/state change. */
+  withdrawExternalAction(id: string, reason = "automation_changed"): boolean {
     const res = this.database.sqlite.prepare(`
       UPDATE pending_actions SET status = 'rejected', resolved_at = ?, result_json = ?
-      WHERE id = ? AND status = 'pending' AND NOT (${NOT_A_BILL})
-    `).run(nowIso(), JSON.stringify({ dismissed: "automation_changed" }), id);
+      WHERE id = ? AND status = 'pending' AND requested_by = 'automation'
+    `).run(nowIso(), JSON.stringify({ dismissed: reason }), id);
     if (res.changes > 0) this.emitChange();
+    return res.changes > 0;
   }
 
   /** True once a Telegram message shows this proposal. */
@@ -657,9 +799,10 @@ export class ApprovalService {
       if (version && (version.length < 20 || !actionVersion(current).startsWith(version))) {
         return { action: current, error: "Draft changed. Review it in /pending." };
       }
+      const ts = nowIso();
+      if (current.expiresAt <= ts) return { action: current, error: "Action expired" };
       const refused = refusal(current);
       if (refused) return { action: current, error: refused };
-      const ts = nowIso();
       const claimed = this.database.sqlite.prepare(`
         UPDATE pending_actions SET status = 'approved', resolved_at = ?
         WHERE id = ? AND status = 'pending' AND expires_at > ?
@@ -687,8 +830,8 @@ export class ApprovalService {
     }
 
     const payload = safeJsonParse<Record<string, unknown>>(action.payloadJson, {});
-    // The transport may have accepted a bill before failing, so its failure is not a "not sent"
-    const uncertain = this.isBill(id) ? { uncertain: true as const } : {};
+    // The transport may have accepted an automation external action before failing, so failure is not "not sent"
+    const uncertain = action.requestedBy === "automation" ? { uncertain: true as const } : {};
     this.sending.add(id);
     try {
       const result = await handler(payload, action);
@@ -700,7 +843,7 @@ export class ApprovalService {
       this.emitChange();
       return { action: this.getAction(id)!, executed: true, result };
     } catch (err) {
-      const errMsg = uncertain.uncertain ? "Delivery uncertain. Check WhatsApp before taking further action."
+      const errMsg = uncertain.uncertain ? "Delivery uncertain. Verify the external target before taking further action."
         : err instanceof Error ? err.message : String(err);
       this.database.db
         .update(pendingActions)
@@ -714,8 +857,26 @@ export class ApprovalService {
     }
   }
 
+  /** Workflow decisions require the complete version, including when made outside the mobile API. */
+  rejectExternalAction(id: string, version: string): PendingActionRow {
+    this.expireStaleActions();
+    const rejected = this.database.sqlite.transaction(() => {
+      const current = this.requireReviewed({ id, version });
+      if (current.requestedBy !== "automation" || !this.isWorkflowAction(id)) throw new ReviewConflict(403);
+      const ts = nowIso();
+      const result = this.database.sqlite.prepare(
+        "UPDATE pending_actions SET status = 'rejected', resolved_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?"
+      ).run(ts, id, ts);
+      if (!result.changes) throw new ReviewConflict();
+      return this.getAction(id)!;
+    }).immediate();
+    this.emitChange();
+    return rejected;
+  }
+
   rejectAction(id: string): PendingActionRow | null {
     this.expireStaleActions();
+    if (this.isWorkflowAction(id)) throw new ReviewConflict(403);
     const ts = nowIso();
     const res = this.database.sqlite
       .prepare(
@@ -762,9 +923,10 @@ export class ApprovalService {
     const ts = nowIso();
     const res = this.database.sqlite
       .prepare(
-        `UPDATE pending_actions SET status = 'rejected', resolved_at = ? WHERE group_id = ? AND status = 'pending'`
+        `UPDATE pending_actions SET status = 'rejected', resolved_at = ? WHERE group_id = ? AND status = 'pending'
+         AND NOT EXISTS (SELECT 1 FROM automation_deliveries WHERE namespace = ? AND action_id = pending_actions.id)`
       )
-      .run(ts, groupId);
+      .run(ts, groupId, WORKFLOW_DELIVERY_NAMESPACE);
     if (res.changes > 0) this.emitChange();
     return res.changes;
   }

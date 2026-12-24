@@ -33,12 +33,16 @@ export class AutomationControls implements Controls {
 
   create(input: unknown) {
     const def = this.registry.validate(input);
+    if (def.handler === "workflow") throw new Error("Save a workflow draft and review its simulation first.");
     if (def.handler === "browser_task") throw new Error("Use a private task request");
     return this.store.create(def, this.next(def));
   }
 
   update(id: string, revision: number, input: unknown) {
     const def = this.registry.validate(input);
+    if (def.handler === "workflow" || this.store.get(id).handler === "workflow") {
+      throw new Error("Edit a workflow draft and review its simulation first.");
+    }
     if (def.handler === "browser_task" || this.store.get(id).handler === "browser_task") throw new Error("Use a private task request");
     return this.store.update(id, revision, def, this.next(def));
   }

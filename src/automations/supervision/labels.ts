@@ -7,7 +7,7 @@ import { STEP_LABELS } from "../tasks/summary.js";
  */
 
 const STEPS: Record<string, string> = {
-  // Bills
+  // Automation lifecycle
   retrieve: "Ricerca del documento",
   portal_download: "Download del documento dal sito",
   waiting_for_browser: "Attesa del browser",
@@ -138,7 +138,6 @@ const PAGES: Record<string, string> = {
   "/login": "Accesso",
   "/mfa": "Verifica in due passaggi",
   "/account": "Area clienti",
-  "/bills": "Storico bollette",
   "/cases": "Le mie richieste",
   "/cases/new": "Richiesta di assistenza",
 };

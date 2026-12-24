@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { BrowserSession } from "../src/automations/contracts.js";
 import { maskAccount } from "../src/automations/login/index.js";
-import { cleanUp, DEVICE, FakeBrowser, fixture, PDF, serve } from "./automation-login-fixture.js";
+import { cleanUp, DEVICE, FakeBrowser, fixture, PDF, PORTAL_ORIGIN, serve, SITE_ID } from "./automation-login-fixture.js";
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
@@ -34,7 +34,7 @@ test("the run waits without a worker and continues once in the same browser", as
   expect(await f.work("a")).toBe("waiting_for_login");
   await f.tick();
   expect(f.broker.list()).toEqual([{
-    runId: "a", provider: "fixture", origin: "https://portal.fixture.test", maskedAccount: "••••1902", job: "Bill a",
+    runId: "a", provider: SITE_ID, origin: PORTAL_ORIGIN, maskedAccount: "••••1902", job: "Sync a",
   }]);
   expect(changed).toHaveBeenCalledTimes(1);
 
@@ -67,7 +67,8 @@ test("the browser does not follow the finished attempt's signal", async () => {
 test("nothing is listed or torn down until the worker has stored the wait", async () => {
   const f = fixture();
   f.store.add("a");
-  await f.broker.open(f.execution("a"));
+  const ctx = f.execution("a");
+  await f.broker.open(ctx, f.site("a"), (s) => s.download!(ctx.signal));
   await f.tick();
   expect(f.broker.list()).toEqual([]);
   expect(f.browsers[0].closed).toBe(false);
@@ -168,7 +169,7 @@ test("a restart keeps the request and nothing else", async () => {
   expect(f.browsers[0].closed).toBe(true);
 
   f.database.sqlite.prepare("UPDATE automation_logins SET origin = ?").run("http://127.0.0.1:4567");
-  const origin = "https://portal.fixture.test";
+  const origin = PORTAL_ORIGIN;
   const broker = f.restart(origin);
   const changed = vi.fn();
   broker.onChange(changed);

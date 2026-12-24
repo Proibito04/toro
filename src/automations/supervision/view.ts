@@ -454,7 +454,7 @@ function waited(row: RunRow, events: EventRow[], now: number): number {
 function adviceFor(view: RunCard): string | null {
   if (view.need?.kind === "teach") return "Apri le procedure per registrare i passaggi, metterli in pausa o restituire il controllo a Toro.";
   if (view.task && view.need && !view.request) return "La pagina delle richieste non è disponibile. Controlla la configurazione di Toro.";
-  if (!view.task && view.need?.kind === "approval") return "Controlla la proposta su Telegram prima di confermare.";
+  if (!view.task && view.need?.kind === "approval") return "Controlla la proposta prima di confermare.";
   if (view.health.worker === "lost") return "Toro riprova da solo quando scade il tempo del lavoro interrotto.";
   if (view.state === "stalled") {
     return view.allowed.includes("takeover") ? "Guarda la pagina, metti in pausa o prendi il controllo. L'azione in corso non viene ripetuta."

@@ -1,0 +1,69 @@
+{
+  "name": "Weekly email summary",
+  "description": "Find emails that still need a reply and summarize them by priority.",
+  "handler": "workflow",
+  "version": 1,
+  "mode": "preview",
+  "trigger": {
+    "kind": "cron",
+    "expression": "0 18 * * 5",
+    "timezone": "Europe/Rome"
+  },
+  "parameters": {
+    "mailbox": "personal"
+  },
+  "checklist": [
+    {
+      "id": "read_emails",
+      "action": "email.read",
+      "account": "{{parameters.mailbox}}",
+      "instruction": "Read email received in the last seven days and include my replies in each thread.",
+      "output": "emails",
+      "days": 7,
+      "includeReplies": true
+    },
+    {
+      "id": "filter_emails",
+      "action": "ai.filter",
+      "instruction": "Exclude newsletters and automated messages.",
+      "input": "{{emails}}",
+      "output": "filtered_emails"
+    },
+    {
+      "id": "find_unanswered",
+      "action": "ai.analyze",
+      "instruction": "Find emails that require a reply and that I have not answered.",
+      "input": "{{filtered_emails}}",
+      "output": "unanswered"
+    },
+    {
+      "id": "summary",
+      "action": "ai.compose",
+      "instruction": "Write a concise summary grouped by priority.",
+      "input": "{{unanswered}}",
+      "output": "report"
+    },
+    {
+      "id": "notify",
+      "action": "message.send",
+      "channel": "telegram",
+      "recipient": "owner",
+      "text": "{{report}}"
+    }
+  ],
+  "policy": {
+    "onError": "ask_owner",
+    "onAmbiguity": "ask_owner",
+    "maxRetries": 3,
+    "preventDuplicates": true,
+    "requireApproval": [
+      "send_to_others"
+    ]
+  },
+  "notifications": {
+    "onStart": false,
+    "onSuccess": false,
+    "onFailure": true,
+    "onIntervention": true
+  }
+}

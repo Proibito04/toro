@@ -20,18 +20,18 @@ describeLive("browser limits", () => {
       expect(await session.check()).toBe("signed_in");
       await browser.goto("account");
     });
-    expect(hits).not.toContain("GET /invoice.pdf");
+    expect(hits).not.toContain("GET /document.pdf");
   });
 
   test("never follows the portal to another address", async () => {
     const other = await neighbour();
     let entry = "/login";
-    let invoice = "";
+    let documentTo = "";
     let signInTo = "";
     const origin = await portal((request, response) => {
       // The fixture's own policy would stop the form before the browser's network rule has to.
       response.setHeader("Content-Security-Policy", "");
-      const to = request.url === "/" ? entry : request.url === "/invoice.pdf" ? invoice
+      const to = request.url === "/" ? entry : request.url === "/document.pdf" ? documentTo
         : request.method === "POST" && request.url === "/login" ? signInTo : "";
       if (to) response.writeHead(302, { Location: to }).end();
       return !!to;
@@ -42,14 +42,14 @@ describeLive("browser limits", () => {
     entry = "/login";
     const session = await open(origin);
     await signIn(session);
-    invoice = `${other.origin}/invoice.pdf`;
+    documentTo = `${other.origin}/document.pdf`;
     await expect(session.download(never)).rejects.toThrow(/^download_rejected$/);
     expect(other.visits()).toBe(0);
 
     // Mid-login the owner would be stuck on Chromium's error page. A new view starts again from the portal.
     await session.close();
     const again = await open(origin);
-    invoice = "";
+    documentTo = "";
     signInTo = `${other.origin}/phish`;
     await again.view(() => {});
     await again.input({ type: "key", key: "Enter" });
@@ -61,32 +61,32 @@ describeLive("browser limits", () => {
     expect(other.visits()).toBe(0);
   });
 
-  test("rejects a changed page, a foreign link and an oversized or fake bill", async () => {
+  test("rejects a changed page, a foreign link and an oversized or fake document", async () => {
     let account = "";
     let body = PDF;
     const session = await open(await portal((request, response) => {
       if (request.url === "/account" && account) response.setHeader("Content-Type", "text/html").end(account);
-      else if (request.url === "/invoice.pdf") response.setHeader("Content-Type", "application/pdf").end(body);
+      else if (request.url === "/document.pdf") response.setHeader("Content-Type", "application/pdf").end(body);
       else return false;
       return true;
     }));
     await signIn(session);
     const page = (link: string) => `<b data-account>DEMO-001</b>${link}`;
     for (const [html, code] of [
-      ["<h1>Nuovo portale</h1>", /^layout_changed$/],
+      ["<h1>New portal</h1>", /^layout_changed$/],
       [page(""), /^layout_changed$/],
-      [page('<a data-invoice href="/other.pdf">x</a>'), /^download_rejected$/],
-      [page('<a data-invoice href="https://example.com/invoice.pdf">x</a>'), /^download_rejected$/],
-      [page('<a data-invoice href="/invoice.pdf">x</a>').replace("001", "002"), /^account_mismatch$/],
+      [page('<a data-document href="/other.pdf">x</a>'), /^download_rejected$/],
+      [page('<a data-document href="https://example.com/document.pdf">x</a>'), /^download_rejected$/],
+      [page('<a data-document href="/document.pdf">x</a>').replace("001", "002"), /^account_mismatch$/],
     ] as const) {
       account = html;
       await expect(session.download(never)).rejects.toThrow(code);
     }
-    expect(hits).not.toContain("GET /invoice.pdf");
+    expect(hits).not.toContain("GET /document.pdf");
     account = "";
     body = Buffer.concat([PDF, Buffer.alloc(10 * 1024 * 1024)]);
     await expect(session.download(never)).rejects.toThrow(/^download_rejected$/);
-    body = Buffer.from("<html>not a bill</html>");
+    body = Buffer.from("<html>not a document</html>");
     await expect(session.download(never)).rejects.toThrow(/^download_rejected$/);
     // The session is still usable afterwards.
     body = PDF;
@@ -103,13 +103,13 @@ describeLive("browser limits", () => {
     await signIn(session);
     disconnected = true;
     await expect(session.download(never)).rejects.toThrow(/^portal_unavailable$/);
-    expect(hits).not.toContain("GET /invoice.pdf");
+    expect(hits).not.toContain("GET /document.pdf");
     disconnected = false;
     // Chromium may still be committing its error page. Use the broker's three probes at one-second intervals.
     await vi.waitFor(async () => expect(await session.check()).toBe("signed_in"), { interval: 1000, timeout: 2900 });
     expect(await session.download(never)).toEqual(PDF);
     expect(hits.filter(hit => hit === "POST /mfa")).toHaveLength(1);
-    expect(hits.filter(hit => hit === "GET /invoice.pdf")).toHaveLength(1);
+    expect(hits.filter(hit => hit === "GET /document.pdf")).toHaveLength(1);
   });
 
   test("gives the owner no way out of the page", async () => {

@@ -19,7 +19,7 @@ const workflowLimits = z
   .strict();
 export const overrides = z.string().transform((value, ctx) => {
   try {
-    return z.record(z.enum(["bill", "invoice", "travel", "support"]), workflowLimits).parse(JSON.parse(value));
+    return z.record(z.enum(["workflow", "invoice", "travel", "support"]), workflowLimits).parse(JSON.parse(value));
   } catch {
     ctx.addIssue({ code: "custom", message: "Invalid navigation limits" });
     return z.NEVER;
@@ -124,7 +124,7 @@ export class NavigationBudget {
       )
       .pluck()
       .get(id);
-    if (kind !== "bill" && kind !== "invoice" && kind !== "travel" && kind !== "support") return defaults;
+    if (kind !== "workflow" && kind !== "invoice" && kind !== "travel" && kind !== "support") return defaults;
     const selected = { ...defaults, ...this.policies[kind]?.[mode] };
     selected.tokens = Math.min(defaults.tokens, selected.tokens);
     return selected;

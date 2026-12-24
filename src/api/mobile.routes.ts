@@ -93,6 +93,7 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
 
     const unsubs: Array<() => void> = [];
     if (deps.logins) unsubs.push(deps.logins.onChange(() => sendEvent("logins")));
+    if (deps.workflowMonitor) unsubs.push(deps.workflowMonitor.onChange(() => sendEvent("workflows")));
     if (deps.jobTracker) {
       unsubs.push(deps.jobTracker.onChange(() => sendEvent("jobs", { activeJobs: deps.jobTracker!.listActive().length })));
     }

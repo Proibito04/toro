@@ -321,7 +321,7 @@ describe.skipIf(missing.length > 0)("the owner's page", { timeout: 45_000 }, () 
   });
 
   test("a phone can tap, scroll and type on a reviewed screen, then return it to Toro", async () => {
-    const { page, add, hand, visit, tasks, problems } = await owner();
+    const { page, add, hand, visit, tasks, problems, requested } = await owner();
     const id = add();
     const site = hand(id, "payment");
     site.frame = picture;
@@ -330,6 +330,7 @@ describe.skipIf(missing.length > 0)("the owner's page", { timeout: 45_000 }, () 
     expect(site.views).toBe(0);
     await page.getByRole("button", { name: "Open browser" }).tap();
     await painted(page);
+    expect(requested.some(url => url.endsWith("/checklist"))).toBe(false);
     const canvas = page.getByLabel("Remote browser");
     await canvas.scrollIntoViewIfNeeded();
     const { x, y, width, height } = (await canvas.boundingBox())!;

@@ -52,6 +52,7 @@ export function registerDashboard(app: FastifyInstance, deps: ApiServerDeps) {
   }
   app.get("/api/dashboard/overview", async () => ({
     automations: !!deps.automations,
+    checklists: !!deps.automations && !!deps.workflowMonitor,
     supervision: !!deps.supervision,
     tasks: !!deps.browserChat,
     learning: !!deps.logins && config.TORO_AUTOMATION_LEARNING,

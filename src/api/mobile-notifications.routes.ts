@@ -20,6 +20,7 @@ const clip = (text: string) => text.length > 300 ? `${text.slice(0, 299)}…` : 
 
 /** What the notification says. The app writes the title of a proposal from its type. */
 function describe(deps: ApiServerDeps, { kind, id }: PhoneItem) {
+  if (kind === "workflow") return { title: "Automazione in attesa", body: "Apri Toro per continuare." };
   if (kind === "run") return {title:"Attività nel browser",body:"Apri Toro per continuare."};
   if (kind === "login") return { title: "Accesso richiesto", body: "Apri Toro per continuare." };
   if (kind === "alert") {
@@ -48,6 +49,7 @@ export function registerNotificationRoutes(app: FastifyInstance, deps: ApiServer
       reminders: deps.memoryService.reminders,
       logins: deps.logins,
       supervision: deps.supervision,
+      workflowMonitor: deps.workflowMonitor,
     }).flatMap((item) => {
       const text = describe(deps, item);
       return text ? [{ ...item, ...text }] : [];

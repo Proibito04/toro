@@ -98,7 +98,7 @@
 			<div class="a-inset">
 				<h3>Preview on saved pages</h3>
 				{#each preview.result.steps as step, i (i)}
-					<p>{i + 1}. {title(step.action)} · {visible(step.target || 'Bill history')}</p>
+					<p>{i + 1}. {title(step.action)} · {visible(step.target || 'Document list')}</p>
 				{/each}
 				<p>{preview.result.stopped ? 'Stopped · ' + title(preview.result.stopped) : 'Document located'}</p>
 			</div>
@@ -118,11 +118,11 @@
 		{/if}
 		{#if v.status === 'candidate' || v.status === 'stale'}
 			{#if v.status === 'stale'}<p>This candidate is out of date. Review the current steps before proposing a new version.</p>{/if}
-			{#if v.status === 'candidate' && v.questions.length}<h3>Which bill should this version select?</h3>{/if}
+			{#if v.status === 'candidate' && v.questions.length}<h3>Which item should this version select?</h3>{/if}
 			<div class="a-actions">
 				{#if v.status === 'candidate' && v.questions.length}
-					<Button variant="outline" disabled={request.busy} onclick={() => update('answer', { versionId: v.id, selection: 'latest' })}>Latest period</Button>
-					<Button variant="outline" disabled={request.busy} onclick={() => update('answer', { versionId: v.id, selection: 'requested' })}>Requested bill</Button>
+					<Button variant="outline" disabled={request.busy} onclick={() => update('answer', { versionId: v.id, selection: 'latest' })}>Latest item</Button>
+					<Button variant="outline" disabled={request.busy} onclick={() => update('answer', { versionId: v.id, selection: 'requested' })}>Requested item</Button>
 				{:else if v.status === 'candidate' && v.validation.passed}
 					<Confirm label={'Activate version ' + v.number} disabled={request.busy} variant="default"
 						description={v.validation.compatible === false ? 'Activate this version even though it fails on earlier portal pages?' : 'Use this validated version for future runs on this account.'}

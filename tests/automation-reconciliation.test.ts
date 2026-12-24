@@ -6,10 +6,10 @@ import { promisify } from "node:util";
 import { getTableColumns } from "drizzle-orm";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BillApprovals } from "../src/automations/approvals.js";
-import { createBillHandler, fixturePdf } from "../src/automations/billing/index.js";
-import type { RunStatus } from "../src/automations/contracts.js";
+import type { Outcome, RunStatus } from "../src/automations/contracts.js";
 import { registerReconciliation } from "../src/automations/reconciliation.js";
+import { ExternalActionApprovals } from "../src/automations/shared/action-approvals.js";
+import { sharedDedupSql } from "../src/automations/shared/dedup.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { automationReconciliations, reconciliationSql } from "../src/db/automation-reconciliation.js";
 import { createDatabase } from "../src/db/client.js";
@@ -18,8 +18,20 @@ import { runSummary } from "../src/tools/automations.js";
 
 const KEY = "owner-key";
 const owner = { "x-api-key": KEY };
-const SENT = { checkedWhatsApp: true, decision: "sent" };
-const NOT_SENT = { checkedWhatsApp: true, decision: "not_sent" };
+const SENT = { verified: true, decision: "sent" };
+const NOT_SENT = { verified: true, decision: "not_sent" };
+/** What clients sent while bills on WhatsApp were the only deliveries. Still accepted. */
+const OLD_SENT = { checkedWhatsApp: true, decision: "sent" };
+const OLD_NOT_SENT = { checkedWhatsApp: true, decision: "not_sent" };
+
+/** Where each kind of delivery keeps its state and the owner's answer. Bills are history: nothing adds them any more. */
+const LEDGERS = {
+  delivery: { table: "automation_deliveries", state: "state", audit: "automation_delivery_reconciliations", subject: "delivery_id", observed: "observed_state" },
+  bill: { table: "automation_bill_approvals", state: "outcome", audit: "automation_reconciliations", subject: "action_id", observed: "observed_outcome" },
+} as const;
+type Kind = keyof typeof LEDGERS;
+const KINDS = Object.keys(LEDGERS) as Kind[];
+const SEEDED = "2026-12-01T09:00:00.000Z";
 
 let root: string;
 const closing: (() => unknown)[] = [];
@@ -31,18 +43,14 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** One Toro process on the test's database, with the real store, ledger and bill handler. The transport is a mock that fails. */
+/** One Toro process on the test's database, with the real store and ledger. The transport is a mock that fails. */
 function boot() {
   const database = createDatabase(join(root, "toro.db"));
-  database.sqlite.exec(reconciliationSql);
   const store = new AutomationStore(database);
   const service = new ApprovalService(database);
   const send = vi.fn(async (): Promise<unknown> => { throw new Error("socket closed"); });
   service.registerHandler("send_whatsapp_message", send);
-  const bills = new BillApprovals(database, store, service, () => true);
-  const handler = createBillHandler({
-    database, approvals: bills, archiveRoot: join(root, "archive"), attachment: async () => fixturePdf(),
-  });
+  const bridge = new ExternalActionApprovals(database, store, service, () => true);
   const app = Fastify();
   // The same contract as requireOwner in src/api/server.ts
   registerReconciliation(app, database, async (req: FastifyRequest, reply: FastifyReply) => {
@@ -54,34 +62,53 @@ function boot() {
     const [saved] = store.list();
     if (saved) return saved;
     const { id } = store.create({
-      name: "Synthetic bill", handler: "bill", version: 1, mode: "live", trigger: { kind: "manual" },
-      parameters: { account: "DEMO-001", provider: "fixture", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+      name: "Reminder", handler: "heartbeat", version: 1, mode: "live", trigger: { kind: "manual" }, parameters: {},
     }, null);
     return store.setState(id, 1, "resume");
   };
-  /** What the worker does with a new run for the one synthetic bill. */
-  const work = async (event: string) => {
-    const { id } = store.admit(automation().id, 1, event);
+  /** What the worker does with a new run that ends like this. */
+  const settle = (event: string, outcome: (claim: NonNullable<ReturnType<AutomationStore["claim"]>>) => Outcome) => {
+    const { id } = store.admit(automation().id, automation().revision, event);
     const claim = store.claim(store.due(1)[0]!, 60_000)!;
-    store.finish(claim, await handler.execute({
-      ...claim, signal: new AbortController().signal,
-      guard: () => { if (!store.owns(claim)) throw new Error("Lost claim"); },
-      checkpoint: (step) => store.checkpoint(claim, step),
-    }));
+    store.finish(claim, outcome(claim));
     return id;
   };
+  /** A new run that proposes the one message. */
+  const work = (event: string, text = "The meeting moved to 10:00.") => settle(event, (claim) => bridge.propose({
+    ...claim, signal: new AbortController().signal, checkpoint: (step) => store.checkpoint(claim, step),
+    guard: () => { if (!store.owns(claim)) throw new Error("Lost claim"); },
+  }, {
+    namespace: "reminder", businessKey: "2026/0042", actionType: "send_whatsapp_message",
+    payload: { jid: "390000000001@s.whatsapp.net", text }, previewText: text,
+  }));
   const approve = async () => {
     const [action] = service.listPendingActions();
-    await service.approveBill(action!.id, actionVersion(action!));
+    await bridge.approve(action!.id, actionVersion(action!));
     return action!.id;
   };
-  /** The owner approved the bill and the transport failed midway. */
-  const uncertain = async () => {
-    const runId = await work("first");
+  /** The owner approved the action and the transport failed midway. */
+  const uncertain = async (kind: Kind = "delivery") => {
+    if (kind === "bill") return uncertainBill();
+    const runId = work("first");
     const actionId = await approve();
     expect(store.run(runId)).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
     send.mockClear();
-    return { runId, actionId };
+    const subject = database.sqlite.prepare("SELECT id FROM automation_deliveries").pluck().get() as string;
+    return { runId, actionId, subject };
+  };
+  /** The same, as the version that sent bills left it. */
+  const uncertainBill = () => {
+    const runId = settle("bill", () => ({ status: "uncertain", result: "delivery_uncertain" }));
+    const actionId = "act_bill";
+    database.sqlite.prepare(`INSERT INTO pending_actions
+      (id, action_type, payload_json, preview_text, status, requested_by, expires_at, resolved_at, result_json, created_at)
+      VALUES (?, 'send_whatsapp_message', '{"jid":"390000000001@s.whatsapp.net","text":"41.70"}', '41.70', 'failed', 'automation',
+        '2099-01-01T00:00:00.000Z', ?, '{"error":"socket closed","uncertain":true}', ?)`).run(actionId, SEEDED, SEEDED);
+    database.sqlite.prepare(`INSERT INTO automation_bill_approvals
+      (action_id, invoice_id, run_id, automation_id, revision, version, payload_hash, outcome, created_at, settled_at)
+      VALUES (?, 'inv_1', ?, ?, 2, ?, 'hash', 'uncertain', ?, ?)`)
+      .run(actionId, runId, automation().id, actionVersion(service.getAction(actionId)!), SEEDED, SEEDED);
+    return { runId, actionId, subject: actionId };
   };
   const post = (runId: string, payload: unknown = SENT, { headers = owner as Record<string, string>, query = "" } = {}) =>
     app.inject({
@@ -90,74 +117,105 @@ function boot() {
       payload: typeof payload === "string" ? payload : JSON.stringify(payload),
     });
   const all = (sql: string) => database.sqlite.prepare(sql).all() as Record<string, unknown>[];
-  const audit = () => all("SELECT * FROM automation_reconciliations");
-  const ledger = () => all("SELECT * FROM automation_bill_approvals ORDER BY rowid");
+  const audit = (kind: Kind = "delivery") => all(`SELECT * FROM ${LEDGERS[kind].audit}`);
+  const ledger = (kind: Kind = "delivery") => all(`SELECT * FROM ${LEDGERS[kind].table} ORDER BY rowid`);
   /** Everything a decision could touch. */
   const state = () => ({
-    audit: audit(), ledger: ledger(), runs: all("SELECT * FROM automation_runs"), ...untouched(),
+    records: KINDS.map((kind) => [audit(kind), ledger(kind)]), runs: all("SELECT * FROM automation_runs"), ...untouched(),
   });
   /** Everything it must leave alone. */
   const untouched = () => ({
     actions: all("SELECT * FROM pending_actions"), dispatches: all("SELECT * FROM automation_dispatches"),
-    attempts: all("SELECT * FROM automation_attempts"), invoices: all("SELECT * FROM automation_invoices"),
+    attempts: all("SELECT * FROM automation_attempts"),
   });
-  return { database, store, service, send, bills, app, automation, work, approve, uncertain, post, audit, ledger, state, untouched };
+  return { database, store, service, send, bridge, app, automation, settle, work, approve, uncertain, post, audit, ledger, state, untouched };
 }
 
-describe("the owner's decision", () => {
+describe.each(KINDS)("the owner's decision about a %s", (kind) => {
+  const { state: column, subject: key, observed } = LEDGERS[kind];
+  const other = KINDS.find((name) => name !== kind)!;
+
   it.each([
     [SENT, "executed", "succeeded", "owner_confirmed_sent"],
     [NOT_SENT, "withdrawn", "cancelled", "owner_confirmed_not_sent"],
-  ])("records %o in the ledger, the run and the audit without any effect", async (decision, outcome, status, result) => {
+    [OLD_SENT, "executed", "succeeded", "owner_confirmed_sent"],
+    [OLD_NOT_SENT, "withdrawn", "cancelled", "owner_confirmed_not_sent"],
+  ])("records %o in the ledger, the run and the audit without any effect", async (payload, outcome, status, result) => {
     const t = boot();
-    const { runId, actionId } = await t.uncertain();
-    const [before] = t.ledger();
+    const { runId, actionId, subject } = await t.uncertain(kind);
+    const [before] = t.ledger(kind);
     const untouched = t.untouched();
     const changed = vi.fn();
     t.service.onChange(changed);
 
-    const res = await t.post(runId, decision);
+    const res = await t.post(runId, payload);
 
     expect(res.statusCode).toBe(200);
     expect(res.headers["cache-control"]).toBe("no-store");
     const { decidedAt } = res.json();
-    expect(res.json()).toEqual({ runId, status, result, decision: decision.decision, decidedAt });
+    const { decision } = payload;
+    expect(res.json()).toEqual({ runId, status, result, decision, decidedAt });
     expect(new Date(decidedAt).toISOString()).toBe(decidedAt);
-    expect(t.audit()).toEqual([{
-      action_id: actionId, run_id: runId, observed_outcome: "uncertain", decision: decision.decision, decided_at: decidedAt,
-    }]);
-    expect(t.ledger()).toEqual([{ ...before, outcome }]);
+    expect(t.audit(kind)).toEqual([{ [key]: subject, run_id: runId, [observed]: "uncertain", decision, decided_at: decidedAt }]);
+    // Everything else stays, also when the delivery became uncertain
+    expect(t.ledger(kind)).toEqual([{ ...before, [column]: outcome }]);
+    expect([t.audit(other), t.ledger(other)]).toEqual([[], []]);
     expect(t.store.run(runId)).toMatchObject({ status, result, updatedAt: decidedAt });
     // AI clients see codes only: this one is not hidden from them
     expect(runSummary(t.store.run(runId)).result).toBe(result);
 
-    // Neither the next daemon tick nor a restart does anything with it
-    t.bills.reconcile();
+    // Neither the next daemon tick, a restart nor another confirmation does anything with it
+    t.bridge.reconcile();
     const restarted = boot();
     restarted.store.recover();
-    restarted.bills.reconcile();
+    restarted.bridge.reconcile();
+    const version = actionVersion(t.service.getAction(actionId)!);
+    expect((await restarted.bridge.approve(actionId, version)).executed).toBe(false);
     expect(t.untouched()).toEqual(untouched);
     expect(untouched.dispatches).toEqual([]);
-    expect(t.audit()).toHaveLength(1);
+    expect(t.audit(kind)).toHaveLength(1);
+    expect(t.store.run(runId)).toMatchObject({ status, result });
     expect(changed).not.toHaveBeenCalled();
     expect(t.send).not.toHaveBeenCalled();
     expect(restarted.send).not.toHaveBeenCalled();
   });
 
-  it("keeps a bill that was sent from being proposed again", async () => {
+  it("also settles an interrupted send whose action retention has deleted", async () => {
+    const t = boot();
+    const { runId, subject } = await t.uncertain(kind);
+    t.database.sqlite.prepare("DELETE FROM pending_actions").run();
+    expect((await t.post(runId, NOT_SENT)).statusCode).toBe(200);
+    expect(t.audit(kind)).toMatchObject([{ [key]: subject, decision: "not_sent" }]);
+  });
+
+  it("settles only the run it names", async () => {
+    const t = boot();
+    const { runId } = await t.uncertain(kind);
+    const { runId: untouched } = await t.uncertain(other);
+    expect((await t.post(runId, SENT)).statusCode).toBe(200);
+    expect(t.audit(other)).toEqual([]);
+    expect(t.ledger(other)).toMatchObject([{ [LEDGERS[other].state]: "uncertain" }]);
+    expect(t.store.run(untouched).status).toBe("uncertain");
+    expect((await t.post(untouched, NOT_SENT)).statusCode).toBe(200);
+    expect(t.store.run(runId).status).toBe("succeeded");
+  });
+});
+
+describe("the same message after the decision", () => {
+  it("is not proposed again when it was sent", async () => {
     const t = boot();
     const { runId } = await t.uncertain();
     await t.post(runId, SENT);
-    const copy = await t.work("copy");
-    expect(t.store.run(copy)).toMatchObject({ status: "succeeded", result: "duplicate_bill" });
+    expect(t.store.run(t.work("copy"))).toMatchObject({ status: "succeeded", result: "duplicate_delivery" });
+    expect(t.store.run(t.work("changed", "The meeting moved to 11:00."))).toMatchObject({ status: "review", result: "action_already_executed" });
     expect(t.service.listPendingActions()).toEqual([]);
     expect(t.send).not.toHaveBeenCalled();
   });
 
-  it("needs a new run and a new approval to send a bill that was not sent", async () => {
+  it("needs a new run and a new approval when it was not sent", async () => {
     const t = boot();
     const { runId, actionId } = await t.uncertain();
-    const blocked = await t.work("before the check");
+    const blocked = t.work("before the check");
     expect(t.store.run(blocked)).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
 
     await t.post(runId, NOT_SENT);
@@ -165,26 +223,17 @@ describe("the owner's decision", () => {
     expect(t.store.due(10)).toEqual([]);
     expect(() => t.store.retry(runId)).toThrow("cannot be retried");
     expect(t.store.run(blocked).status).toBe("review");
-    const old = await t.service.approveBill(actionId, actionVersion(t.service.getAction(actionId)!));
-    expect(old.executed).toBe(false);
+    expect((await t.bridge.approve(actionId, actionVersion(t.service.getAction(actionId)!))).executed).toBe(false);
 
-    const next = await t.work("after the check");
+    const next = t.work("after the check");
     expect(t.store.run(next)).toMatchObject({ status: "waiting_for_approval" });
     expect(t.service.listPendingActions()).toMatchObject([{ status: "pending" }]);
     expect(t.send).not.toHaveBeenCalled();
     t.send.mockResolvedValueOnce({ sent: true });
     expect(await t.approve()).not.toBe(actionId);
     expect(t.send).toHaveBeenCalledTimes(1);
-    expect(t.store.run(next)).toMatchObject({ status: "succeeded", result: "share_sent" });
-    expect(t.ledger().map((row) => row.outcome)).toEqual(["withdrawn", "executed"]);
-  });
-
-  it("also settles an interrupted send whose action retention has deleted", async () => {
-    const t = boot();
-    const { runId, actionId } = await t.uncertain();
-    t.database.sqlite.prepare("DELETE FROM pending_actions").run();
-    expect((await t.post(runId, NOT_SENT)).statusCode).toBe(200);
-    expect(t.audit()).toMatchObject([{ action_id: actionId, decision: "not_sent" }]);
+    expect(t.store.run(next)).toMatchObject({ status: "succeeded", result: "action_executed" });
+    expect(t.ledger().map((row) => row.state)).toEqual(["withdrawn", "executed"]);
   });
 });
 
@@ -214,15 +263,20 @@ describe("refusals change nothing", () => {
     ["null", null],
     ["a list", [SENT]],
     ["no check", { decision: "sent" }],
-    ["no decision", { checkedWhatsApp: true }],
-    ["an unchecked chat", { ...SENT, checkedWhatsApp: false }],
-    ["a check as text", { ...SENT, checkedWhatsApp: "true" }],
-    ["a check as a number", { ...SENT, checkedWhatsApp: 1 }],
+    ["no decision", { verified: true }],
+    ["no decision in the old form", { checkedWhatsApp: true }],
+    ["an unverified target", { ...SENT, verified: false }],
+    ["a check as text", { ...SENT, verified: "true" }],
+    ["a check as a number", { ...SENT, verified: 1 }],
+    ["an unchecked chat in the old form", { ...OLD_SENT, checkedWhatsApp: false }],
+    ["both forms at once", { ...SENT, checkedWhatsApp: true }],
+    ["one form that contradicts the other", { ...SENT, checkedWhatsApp: false }],
     ["another decision", { ...SENT, decision: "retry" }],
     ["another spelling", { ...SENT, decision: "SENT" }],
     ["a boolean decision", { ...SENT, decision: true }],
     ["a list of decisions", { ...SENT, decision: ["sent"] }],
     ["an extra field", { ...SENT, private_extra: "private-value" }],
+    ["an extra field in the old form", { ...OLD_SENT, private_extra: "private-value" }],
     ["broken JSON", '{"private_extra":"private-value"'],
   ])("rejects %s without echoing it", async (_name, payload) => {
     const t = boot();
@@ -240,7 +294,7 @@ describe("refusals change nothing", () => {
     const t = boot();
     const { runId } = await t.uncertain();
     const before = t.state();
-    const form = await t.post(runId, "checkedWhatsApp=true&decision=sent", {
+    const form = await t.post(runId, "verified=true&decision=sent", {
       headers: { ...owner, "content-type": "application/x-www-form-urlencoded" },
     });
     expect(form.statusCode).toBe(415);
@@ -264,42 +318,47 @@ describe("refusals change nothing", () => {
   });
 
   it.each<RunStatus>(["queued", "running", "waiting_for_login", "waiting_for_approval", "review", "failed", "cancelled",
-    "succeeded", "rejected", "expired"])("refuses a run that is %s, even with an uncertain bill", async (status) => {
+    "succeeded", "rejected", "expired"])("refuses a run that is %s, even with an uncertain delivery", async (status) => {
     const t = boot();
     const { runId } = await t.uncertain();
+    const { runId: billRun } = await t.uncertain("bill");
     const lease = status === "running" ? "x" : null;
-    t.database.sqlite.prepare("UPDATE automation_runs SET status = ?, claim_token = ?, lease_until = ? WHERE id = ?")
-      .run(status, lease, lease, runId);
+    t.database.sqlite.prepare("UPDATE automation_runs SET status = ?, claim_token = ?, lease_until = ?")
+      .run(status, lease, lease);
     const before = t.state();
     expect((await t.post(runId)).statusCode).toBe(409);
+    expect((await t.post(billRun)).statusCode).toBe(409);
     expect(t.state()).toEqual(before);
   });
 
-  it.each([null, "executed", "rejected", "expired", "failed", "withdrawn"])(
-    "refuses an uncertain run whose bill is %s", async (outcome) => {
-      const t = boot();
-      const { runId } = await t.uncertain();
-      t.database.sqlite.prepare("UPDATE automation_bill_approvals SET outcome = ?, settled_at = ?")
-        .run(outcome, outcome && "2026-12-23T00:00:00.000Z");
-      const before = t.state();
-      expect((await t.post(runId, NOT_SENT)).statusCode).toBe(409);
-      expect(t.state()).toEqual(before);
-    });
+  it.each<[Kind, string | null]>([
+    ...["proposed", "sending", "executed", "rejected", "expired", "failed", "withdrawn"].map((state): [Kind, string] => ["delivery", state]),
+    ...[null, "executed", "rejected", "expired", "failed", "withdrawn"].map((state): [Kind, string | null] => ["bill", state]),
+  ])("refuses an uncertain run whose %s is %s", async (kind, outcome) => {
+    const t = boot();
+    const { runId } = await t.uncertain(kind);
+    const open = outcome === null || outcome === "proposed" || outcome === "sending";
+    t.database.sqlite.prepare(`UPDATE ${LEDGERS[kind].table} SET ${LEDGERS[kind].state} = ?, settled_at = ?`)
+      .run(outcome, open ? null : "2026-12-23T00:00:00.000Z");
+    const before = t.state();
+    expect((await t.post(runId, NOT_SENT)).statusCode).toBe(409);
+    expect(t.state()).toEqual(before);
+  });
 
-  it("refuses an uncertain run that never had a bill, and does not borrow another run's", async () => {
+  it("refuses an uncertain run that never had a delivery, and does not borrow another run's", async () => {
     const t = boot();
     await t.uncertain();
-    const { id } = t.store.admit(t.automation().id, 1, "timed out");
-    t.store.finish(t.store.claim(t.store.due(1)[0]!, 60_000)!, { status: "uncertain", result: "timeout_unsettled" });
+    await t.uncertain("bill");
+    const id = t.settle("timed out", () => ({ status: "uncertain", result: "timeout_unsettled" }));
     const before = t.state();
     const res = await t.post(id);
-    expect([res.statusCode, res.json().error]).toEqual([409, "This run has no WhatsApp bill with an uncertain delivery."]);
+    expect([res.statusCode, res.json().error]).toEqual([409, "This run has no uncertain delivery to reconcile."]);
     expect(t.state()).toEqual(before);
   });
 
-  it("rolls everything back when the last write fails, and hides why", async () => {
+  it.each(KINDS)("rolls everything back when the last write about a %s fails, and hides why", async (kind) => {
     const t = boot();
-    const { runId } = await t.uncertain();
+    const { runId } = await t.uncertain(kind);
     t.database.sqlite.exec(`CREATE TRIGGER broken BEFORE UPDATE ON automation_runs BEGIN
       SELECT RAISE(ABORT, 'private detail'); END`);
     const before = t.state();
@@ -312,10 +371,11 @@ describe("refusals change nothing", () => {
 });
 
 describe("one decision only", () => {
-  it.each([[SENT, NOT_SENT], [NOT_SENT, SENT], [SENT, SENT], [NOT_SENT, NOT_SENT]])(
-    "after %o refuses a later %o", async (first, second) => {
+  it.each(KINDS.flatMap((kind) => [[SENT, NOT_SENT], [NOT_SENT, SENT], [SENT, SENT], [NOT_SENT, NOT_SENT], [OLD_SENT, NOT_SENT], [SENT, OLD_NOT_SENT]]
+    .map(([first, second]) => [kind, first, second] as const)))(
+    "about a %s: after %o refuses a later %o", async (kind, first, second) => {
       const t = boot();
-      const { runId } = await t.uncertain();
+      const { runId } = await t.uncertain(kind);
       expect((await t.post(runId, first)).statusCode).toBe(200);
       const decided = t.state();
       expect((await t.post(runId, second)).statusCode).toBe(409);
@@ -339,54 +399,55 @@ describe("one decision only", () => {
     expect(late.audit()).toMatchObject([{ decision: "sent" }]);
   });
 
-  it("lets exactly one of several racing processes decide", async () => {
+  it.each(KINDS)("lets exactly one of several racing processes decide about a %s", async (kind) => {
     const t = boot();
-    const { runId, actionId } = await t.uncertain();
+    const { runId, subject } = await t.uncertain(kind);
     const script = `
       import Fastify from "fastify";
       import { createDatabase } from "./src/db/client.ts";
       import { registerReconciliation } from "./src/automations/reconciliation.ts";
-      const [file, runId, decision] = process.argv.slice(1);
+      const [file, runId, proof, decision] = process.argv.slice(1);
       const database = createDatabase(file);
       const app = Fastify();
       registerReconciliation(app, database, async () => {});
       await app.ready();
       const res = await app.inject({
-        method: "POST", url: "/api/automations/runs/" + runId + "/reconcile", payload: { checkedWhatsApp: true, decision },
+        method: "POST", url: "/api/automations/runs/" + runId + "/reconcile", payload: { [proof]: true, decision },
       });
       console.log(JSON.stringify([res.statusCode, decision]));
       await app.close();
       database.close();`;
-    const results = await Promise.all(["sent", "not_sent", "sent", "not_sent"].map(async (decision) => {
+    const results = await Promise.all([SENT, NOT_SENT, OLD_SENT, OLD_NOT_SENT].map(async (payload) => {
       const { stdout } = await promisify(execFile)(process.execPath, [
-        "--import", "tsx", "--input-type=module", "-e", script, join(root, "toro.db"), runId, decision,
+        "--import", "tsx", "--input-type=module", "-e", script, join(root, "toro.db"), runId, ...Object.keys(payload).slice(0, 1), payload.decision,
       ], { timeout: 20_000, env: { PATH: process.env.PATH } });
       return JSON.parse(stdout) as [number, string];
     }));
     const winners = results.filter(([statusCode]) => statusCode === 200);
     expect(results.map(([statusCode]) => statusCode).sort()).toEqual([200, 409, 409, 409]);
     const decision = winners[0]![1];
-    expect(t.audit()).toMatchObject([{ action_id: actionId, decision }]);
-    expect(t.ledger()).toMatchObject([{ outcome: decision === "sent" ? "executed" : "withdrawn" }]);
+    expect(t.audit(kind)).toMatchObject([{ [LEDGERS[kind].subject]: subject, decision }]);
+    expect(t.ledger(kind)).toMatchObject([{ [LEDGERS[kind].state]: decision === "sent" ? "executed" : "withdrawn" }]);
     expect(t.store.run(runId).status).toBe(decision === "sent" ? "succeeded" : "cancelled");
   }, 30_000);
 });
 
 describe("the audit", () => {
-  it("survives a restart and repeated migrations, and nobody can change or delete it", async () => {
+  it.each(KINDS)("of a %s survives a restart and repeated migrations, and nobody can change or delete it", async (kind) => {
     const t = boot();
-    const { runId } = await t.uncertain();
+    const { runId } = await t.uncertain(kind);
     await t.post(runId, NOT_SENT);
-    const saved = t.audit();
+    const saved = t.audit(kind);
 
     const restarted = boot();
-    restarted.database.sqlite.exec(reconciliationSql);
-    expect(restarted.audit()).toEqual(saved);
+    restarted.database.sqlite.exec(reconciliationSql + sharedDedupSql);
+    expect(restarted.audit(kind)).toEqual(saved);
     const { sqlite } = restarted.database;
-    expect(() => sqlite.exec("UPDATE automation_reconciliations SET decision = 'sent'")).toThrow("immutable");
-    expect(() => sqlite.exec("DELETE FROM automation_reconciliations")).toThrow("immutable");
-    expect(() => sqlite.exec("DELETE FROM automation_bill_approvals")).toThrow("FOREIGN KEY");
-    expect(restarted.audit()).toEqual(saved);
+    const { audit, table } = LEDGERS[kind];
+    expect(() => sqlite.exec(`UPDATE ${audit} SET decision = 'sent'`)).toThrow("immutable");
+    expect(() => sqlite.exec(`DELETE FROM ${audit}`)).toThrow("immutable");
+    expect(() => sqlite.exec(`DELETE FROM ${table}`)).toThrow("FOREIGN KEY");
+    expect(restarted.audit(kind)).toEqual(saved);
     expect(sqlite.pragma("foreign_key_check")).toEqual([]);
   });
 

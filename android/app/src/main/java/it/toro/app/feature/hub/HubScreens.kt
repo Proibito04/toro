@@ -34,6 +34,7 @@ fun HubHostScreen(
     decisionNotice: String?,
     onDecisionNoticeShown: () -> Unit,
     onDisconnected: () -> Unit,
+    onOpenAutomations: () -> Unit,
 ) {
     var section by rememberSaveable(initialSection) { mutableStateOf(initialSection) }
     val state by model.state.collectAsState()
@@ -83,7 +84,9 @@ fun HubHostScreen(
                 "goals" -> GoalsScreen(model, state, back)
                 "contexts" -> ContextsScreen(model, state, back)
                 "rules" -> RulesSystemScreen(api, model, state, back, onDisconnected)
-                else -> HubDirectoryScreen(api = api, onBack = onBack, onSelect = { section = it })
+                else -> HubDirectoryScreen(api = api, onBack = onBack, onSelect = {
+                    if (it == "automations") onOpenAutomations() else section = it
+                })
             }
         }
         SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(12.dp))
@@ -103,6 +106,7 @@ private fun HubDirectoryScreen(
     val entries = remember {
         listOf(
             HubEntry("emails", "Email", "Posta sincronizzata, lettura e bozze con conferma", Icons.Rounded.MailOutline),
+            HubEntry("automations", "Automazioni", "Esecuzioni, checklist e richieste di intervento", Icons.Rounded.Checklist),
             HubEntry("notes", "Note", "Note sincronizzate con il calendario e quaderni", Icons.Rounded.EditNote),
             HubEntry("memories", "Memorie", "Fatti, preferenze e decisioni del secondo cervello", Icons.Rounded.Psychology),
             HubEntry("goals", "Obiettivi", "Traguardi attivi, priorità e progressi", Icons.Rounded.Flag),

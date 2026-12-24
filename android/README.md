@@ -86,6 +86,14 @@ Avvia un'istanza temporanea su `http://127.0.0.1:3457` (da emulatore: `http://10
 - `ToroSyncWorker` ripete il controllo ogni 15 minuti. È la riserva se un push si perde e l'unico controllo se Firebase non è configurato.
 - Con l'app aperta gli aggiornamenti arrivano via SSE (`GET /api/mobile/events`).
 
+## Automazioni
+
+Apri **Automazioni** da **Oggi**, **Attività** o **Strumenti**. Seleziona un’automazione e poi un’esecuzione per vedere la revisione usata, i passaggi conclusi e quelli in attesa. La checklist indica durata, uso dell’AI, risultato ed eventuale errore per ogni passaggio. Per i lavori con browser restano disponibili la supervisione e l’accesso al sito.
+
+La notifica **Automazione in attesa** apre soltanto la checklist. La domanda, le opzioni e i dettagli di un invio compaiono nell’app. Puoi rispondere, autorizzare o rifiutare la proposta. La pausa ha effetto al primo punto sicuro. Quando Toro si ferma, **Riprendi** rimette l’esecuzione in coda.
+
+Servono la chiave del proprietario e l’indirizzo HTTPS privato di Toro. L’app aggiorna la checklist quando riceve l’evento `workflows` o si riconnette. Se un altro dispositivo gestisce la richiesta, l’app rilegge lo stato dal server. [Dettagli sulle conferme](docs/decisions.md#automazioni).
+
 ## Accesso ai siti dal telefono
 
 Quando un lavoro automatico si ferma su una pagina di accesso, la notifica *Accesso richiesto* apre la richiesta in Toro e **Oggi** la elenca tra gli *Accessi richiesti*. *Accedi* mostra la pagina aperta nel browser del server: [come funziona e cosa si aspetta dal server](docs/login.md).

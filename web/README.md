@@ -6,13 +6,13 @@
 
 - Open **Activity** to follow a job or watch the current page of a browser run. A queued task gets a view when a browser becomes available. Jobs without a browser show progress and steps. You can open a run in another tab and return to it later.
 - **Browser tasks** lists requests across pages. Search by goal or filter by status. Open the request to answer questions, check a proposed action or take over. Check the address before opening a private sign-in or payment view. Click inside the remote page to type. On a phone, tap the keyboard icon. Return control when finished.
-- In **Procedures**, choose a bill automation and start a demonstration. Sign in to the demo portal if prompted. Start recording, move the pointer and click through to the requested bill. Review the selected steps before confirming the download. Check validation and activate the saved version. Toro records the supported actions and their targets. A different bill, a changed page or a stale click requires review. A verified support request can also supply reusable steps.
+- In **Procedures**, review learned procedures, pending task proposals, and stopped browser tasks, or open a site automation to teach Toro by demonstration. Sign in to the site if prompted, record the supported actions and their targets, check validation, and activate the saved version. A different target, a changed page, or a stale click requires review. A verified support request can also supply reusable steps.
 - **Approvals** gathers outstanding proposals and browser requests. Check drafts and recipients before approving. **Tool library** lists the operations published by the server, including connected MCP servers. Search by purpose or select a category. Each invocation asks for confirmation.
 - Use Ctrl+K or Cmd+K to find a page. **Settings** shows which features are available. Accounts, projects and external services use the running server's configuration.
 
 ## Browser setup
 
-The installed browser providers use synthetic sites and accounts. See [browser preflight](../docs/automations.md) for Chromium and sandbox requirements. Run the server on loopback behind a [private HTTPS proxy](../docs/desktop.md). Forward the entire site, including WebSocket upgrades and unbuffered server-sent events. Keep the debugging interface and logs private.
+See [browser preflight](../docs/automations.md) for Chromium and sandbox requirements. Run the server on loopback behind a [private HTTPS proxy](../docs/desktop.md). Forward the entire site, including WebSocket upgrades and unbuffered server-sent events. Keep the debugging interface and logs private.
 
 To exercise all installed browser features, set a private HTTPS origin and a strong key in the server environment, enable these options and restart Toro.
 
@@ -21,7 +21,6 @@ TORO_AUTOMATIONS_ENABLED=true
 TORO_AUTOMATION_BROWSER=true
 TORO_AUTOMATION_TASKS=true
 TORO_AUTOMATION_LEARNING=true
-TORO_FIXTURE_HISTORY=true
 TORO_NAVIGATION_AGENT=local
 ```
 

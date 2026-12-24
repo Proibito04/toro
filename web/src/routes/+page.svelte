@@ -4,6 +4,7 @@
 	import Login from '#lib/Login.svelte';
 	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import Dashboard from '#lib/Dashboard.svelte';
+	import { forgetBuilders } from '#lib/automation/builder/builder.svelte.js';
 	let expiresAt = $state(0);
 	let checking = $state(true);
 	let notice = $state('');
@@ -31,6 +32,7 @@
 	async function signOut() {
 		await api(sessionPath, 'DELETE');
 		sessionEvents?.postMessage('logout');
+		forgetBuilders();
 		expire();
 		notice = '';
 		location.hash = href('overview');
@@ -46,7 +48,7 @@
 		document.addEventListener('visibilitychange', scheduleExpiry);
 		if ('BroadcastChannel' in window) {
 			sessionEvents = new BroadcastChannel('toro-dashboard');
-			sessionEvents.onmessage = e => { if (e.data === 'logout') expire(); };
+			sessionEvents.onmessage = e => { if (e.data === 'logout') { forgetBuilders(); expire(); } };
 		}
 		api<{signedIn: boolean; expiresAt: number}>(sessionPath)
 			.then(s => { if (s.signedIn) unlock(s.expiresAt); })

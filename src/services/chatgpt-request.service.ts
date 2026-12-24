@@ -148,7 +148,7 @@ export class ChatgptRequestService {
     if (kind === "decision") {
       const action = this.approvals.getAction(id);
       if (!action) throw new ChatgptRequestError(404, "Proposta non trovata.");
-      if (this.approvals.isBill(id) || !outgoingChannel(action.actionType)) throw new ChatgptRequestError(400, "ChatGPT può aiutare solo con le risposte.");
+      if (action.requestedBy === "automation" || !outgoingChannel(action.actionType)) throw new ChatgptRequestError(400, "ChatGPT può aiutare solo con le risposte.");
       const payload = safeJsonParse<Record<string, unknown>>(action.payloadJson, {});
       const messageId = parseOrigin(payload.origin)?.messageId ?? this.approvals.getReplyLink(id)?.messageId ??
         (typeof payload.sourceMessageId === "string" ? payload.sourceMessageId : null);

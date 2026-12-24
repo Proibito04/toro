@@ -60,7 +60,7 @@ describeLive("the built Svelte dashboard", () => {
     await button("Resume").click();
     await button("Pause").waitFor();
     await page.getByRole("link",{name:"Overview",exact:true}).click();
-    await page.getByText("Electricity bill",{exact:true}).waitFor();
+    await page.getByText("Document sync",{exact:true}).waitFor();
     await page.setViewportSize({width:375,height:812});
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
     await button("Open navigation").click();

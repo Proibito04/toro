@@ -77,7 +77,7 @@
 				<h2>Quick actions</h2>
 				<a href={href('notes','new')}><NotebookPen size={17}/>Write a note<ArrowUpRight size={15}/></a>
 				{#if data.info?.learning}<a href={href('procedures','new')}><MousePointer2 size={17}/>Teach a procedure<ArrowUpRight size={15}/></a>{/if}
-				{#if data.info?.automations}<a href={href('automations','new')}><Workflow size={17}/>Create automation<ArrowUpRight size={15}/></a>
+				{#if data.info?.automations}<a href={href('automations','create')}><Workflow size={17}/>Create automation<ArrowUpRight size={15}/></a>
 				{:else}<a href={href('projects','new')}><FolderGit2 size={17}/>Add a project<ArrowUpRight size={15}/></a>{/if}
 			</section>
 		</div>

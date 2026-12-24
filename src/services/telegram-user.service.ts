@@ -1,4 +1,6 @@
 import { Api, TelegramClient, utils } from "telegram";
+import { CustomFile } from "telegram/client/uploads.js";
+import { plainFileName } from "./approval.service.js";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage, Raw, type NewMessageEvent } from "telegram/events/index.js";
 import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js";
@@ -446,10 +448,24 @@ export class TelegramUserService {
     };
   }
 
+  /** Only the reviewed workflow adapter supplies these bytes and destination. */
+  async sendDocument(externalChatId: string, bytes: Buffer, name: string, caption?: string) {
+    if (!this.client || !this.connected) throw new Error("Personal Telegram client is not connected.");
+    if (!Buffer.isBuffer(bytes) || !bytes.length || plainFileName(name) !== name) throw new Error("Invalid Telegram document.");
+    const sent = await this.client.sendFile(externalChatId, {
+      file: new CustomFile(name, bytes.length, "", bytes),
+      forceDocument: true, caption, formattingEntities: [],
+    });
+    if (!sent?.id) throw new Error("No Telegram receipt.");
+    return { messageId: sent.id, sent: true as const };
+  }
+
   async sendMessage(input: {
     externalChatId: string;
     text: string;
     replyToMsgId?: string;
+    /** Preserve reviewed text and avoid requesting previews of untrusted links. */
+    literal?: boolean;
   }): Promise<{ externalChatId: string; messageId: string; sent: true }> {
     if (!this.client || !this.connected) {
       throw new Error("Personal Telegram client is not connected. Run `npm run cli -- telegram login`.");
@@ -459,8 +475,10 @@ export class TelegramUserService {
     const replyTo = input.replyToMsgId ? Number(input.replyToMsgId) : undefined;
     const sentMsg = await this.client.sendMessage(entity, {
       message: input.text,
+      ...(input.literal ? { formattingEntities: [], linkPreview: false } : {}),
       replyTo: replyTo && !Number.isNaN(replyTo) ? replyTo : undefined,
     });
+    if (!sentMsg?.id) throw new Error("No Telegram receipt.");
 
     const conv = this.conversationService.getOrCreateConversation({
       source: "telegram_user",

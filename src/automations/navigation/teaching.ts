@@ -156,7 +156,7 @@ export class Teaching {
         if (input.action === "tap") {
           const hit = await request.hit?.(input.x, input.y);
           const matches = hit && demo.choices.filter((candidate) => same(hit, candidate));
-          // Don't leave an older download selected if the owner just clicked a different bill.
+          // Don't leave an older download selected if the owner just clicked a different item.
           demo.selected = undefined;
           if (matches?.length !== 1) return { ...this.view(id)!, missed: true };
           choice = matches[0];

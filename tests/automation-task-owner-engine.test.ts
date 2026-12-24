@@ -28,9 +28,9 @@ type Detail = TaskView & { screen: { origin: string } | null };
 describeLive("automation setup on the dashboard", () => {
   test.skipIf(missing.length > 0)("reviews a schedule, starts one preview and pauses the next revision for review", async () => {
     const { page, button, login, origin, controls, problems } = await dashboard();
-    await page.goto(origin + "/#/automations/new-bill");
+    await page.goto(origin + "/#/automations/new");
     await login();
-    await page.getByLabel("Name", { exact: true }).fill("Monthly electricity bill");
+    await page.getByLabel("Name", { exact: true }).fill("Monthly system check");
     await page.getByLabel("Execution mode").selectOption("live");
     await page.getByLabel("When to run").selectOption("cron");
     await page.getByLabel("Cron expression").fill("0 10 5 * *");
@@ -38,9 +38,9 @@ describeLive("automation setup on the dashboard", () => {
     await button("Enable automation").waitFor();
     const id = new URL(page.url()).hash.split("/").at(-1)!;
     expect(controls.inspect(id).config).toMatchObject({
-      enabled: false, handler: "bill", mode: "live", revision: 1,
+      enabled: false, handler: "heartbeat", mode: "live", revision: 1,
       trigger: { kind: "cron", expression: "0 10 5 * *", timezone: "Europe/Rome" },
-      parameters: { account: "DEMO-001", shareBps: 5000 },
+      parameters: {},
     });
     await button("Enable automation").click();
     const dialog = page.getByRole("dialog");
@@ -52,10 +52,12 @@ describeLive("automation setup on the dashboard", () => {
     await page.getByRole("link", { name: "Open run" }).waitFor();
     expect(controls.history(id)).toMatchObject([{ preview: true, revision: 1 }]);
     await button("Edit").click();
-    await page.getByLabel("Recipient share (%)").fill("33.33");
+    await page.getByLabel("Cron expression").fill("0 11 5 * *");
     await button("Save and review").click();
     await button("Enable automation").waitFor();
-    expect(controls.inspect(id).config).toMatchObject({ enabled: false, revision: 2, parameters: { shareBps: 3333 } });
+    expect(controls.inspect(id).config).toMatchObject({
+      enabled: false, revision: 2, trigger: { kind: "cron", expression: "0 11 5 * *" },
+    });
     expect(problems).toEqual([]);
   });
 });
@@ -172,7 +174,7 @@ describeTasks("the owner's surface with the real engine", () => {
       };
       const toolRegistry = new ToolRegistry(services as unknown as ToolServices);
       const app = createApiServer({ ...services, toolRegistry } as unknown as ApiServerDeps);
-      runtime.register(app, vi.fn());
+      runtime.register(app, {});
       await app.listen({ host: "127.0.0.1", port: 0 });
       later(() => app.close());
       runtime.start();

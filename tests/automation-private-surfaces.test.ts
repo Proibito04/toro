@@ -61,7 +61,7 @@ async function setup(extra: Record<string, string>) {
     () => app.close(),
     () => runtime.stop(),
   );
-  runtime.register(app, vi.fn());
+  runtime.register(app, { notify: vi.fn() });
   return { app, runtime, config, database };
 }
 
@@ -74,28 +74,28 @@ it("enables observation with the private browser and leaves teaching and tasks o
   expect((await app.inject({ url: "/attivita/api/runs", headers })).statusCode).toBe(401);
 });
 
-it("disabling learning blocks new bill schedules, calendar ticks and work queued before shutdown", async () => {
+it("refuses uninstalled handlers on creation and settles legacy queued runs without opening a browser", async () => {
   const { database, runtime } = await setup({});
-  const definition = {
-    name: "Bolletta mensile", handler: "bill", mode: "live",
+  const legacyDefinition = {
+    name: "Legacy job", handler: "bill", mode: "live",
     trigger: { kind: "cron", expression: "0 9 1 * *" },
-    parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+    parameters: { provider: "fixture", account: "DEMO-001" },
   };
-  expect(() => runtime.controls.create(definition)).toThrow("Unsupported automation trigger");
-  expect(() => automationClient(database).create(definition)).toThrow("Unsupported automation trigger");
-  const previous = automationClient(database, { billSchedules: true });
-  const { id, revision } = previous.create(definition);
+  expect(() => runtime.controls.create(legacyDefinition)).toThrow("Unknown automation handler version");
+  expect(() => automationClient(database).create(legacyDefinition)).toThrow("Unknown automation handler version");
+
+  // Simulate a pre-existing legacy row left in SQLite from before the handler was removed.
   const store = new AutomationStore(database);
-  const due = "2001-03-01T08:00:00.000Z";
-  store.setState(id, revision, "resume", due);
-  const queued = store.admit(id, revision, "cron:2001-02-01T08:00:00.000Z");
+  const { id, revision } = store.create({
+    name: "Legacy job", handler: "bill", version: 1, mode: "live",
+    trigger: { kind: "manual" }, parameters: { account: "DEMO-001" },
+  }, null);
+  store.setState(id, revision, "resume");
+  const queued = store.admit(id, revision, "manual:legacy-1");
   runtime.start();
   await vi.waitFor(() => expect(store.run(queued.id)).toMatchObject({
-    status: "review", result: "bill_schedule_disabled",
+    status: "failed", result: "handler_unavailable",
   }), 5_000);
-  expect(runtime.controls.inspect(id).warning).toContain("bollette programmate");
-  expect(store.get(id).nextAt).toBe(due);
-  expect(store.history(id)).toHaveLength(1);
   expect(runtime.logins!.list()).toHaveLength(0);
 });
 
@@ -356,7 +356,7 @@ it.each(["cancel", "retire"] as const)(
   },
 );
 
-it("isolates task fixture startup failure from existing bills, supervision and heartbeat", async () => {
+it("isolates task fixture startup failure from logins, supervision and heartbeat", async () => {
   const module = await import("../src/automations/tasks/index.js");
   const unavailable = vi
     .spyOn(module, "createTaskFixtures")

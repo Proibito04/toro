@@ -2,6 +2,7 @@ import { config as loadDotenv } from "dotenv";
 import path from "node:path";
 import os from "node:os";
 import { z } from "zod";
+import { approvedSites } from "../automations/browser/sites.js";
 import { overrides as navigationOverrides } from "../automations/navigation/budget.js";
 
 loadDotenv();
@@ -33,11 +34,10 @@ const envSchema = z.object({
   TORO_HOST: z.string().default("127.0.0.1"),
   TORO_PORT: z.coerce.number().int().min(1).max(65535).default(3456),
   TORO_DB_PATH: z.string().default("./data/toro.db"),
-  // The runner and the local interactive fixture are independent opt-ins.
+  // The runner and browser support are independent opt-ins.
   TORO_AUTOMATIONS_ENABLED: boolString.default(false),
   TORO_AUTOMATION_BROWSER: boolString.default(false),
-  // The learning fixture needs a navigable history. Explicitly false simulates the original portal.
-  TORO_FIXTURE_HISTORY: boolString.default(true),
+  TORO_AUTOMATION_SITES: emptyToUndefined(approvedSites.default("[]")),
   TORO_AUTOMATION_LEARNING: boolString.default(false),
   TORO_AUTOMATION_TASKS: boolString.default(false),
   TORO_BROWSER_DEADLINES_MS: emptyToUndefined(operationDeadlines.optional()),

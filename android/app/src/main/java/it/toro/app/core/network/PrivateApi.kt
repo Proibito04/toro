@@ -17,8 +17,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -36,6 +39,7 @@ internal class PrivateApi(
     names: Dns,
     /** Starts the sentence that says what is missing, for example "Per accedere" */
     private val purpose: String,
+    private val prefix: String = "api/automations",
     /** Toro explains a refusal with a code */
     private val refusal: (status: Int, reason: String?, body: JSONObject) -> IOException,
 ) {
@@ -64,7 +68,7 @@ internal class PrivateApi(
         val key = apiKey()
         if (key.isBlank()) throw PrivateBlockedException("$purpose serve la chiave API di Toro. Ricollega il server.")
         val url = base.newBuilder()
-            .addPathSegments("api/automations")
+            .addPathSegments(prefix)
             .apply { path.forEach(::addPathSegment) }
             .build()
         return Request.Builder().url(url).header("Authorization", "Bearer $key")
@@ -72,19 +76,34 @@ internal class PrivateApi(
 
     fun json(body: JSONObject) = body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
 
-    suspend fun call(limitSeconds: Long = SHORT_CALL_S, build: () -> Request.Builder): JSONObject {
+    /** After a lost response only re-read the run. Even HTTP follow-ups must not repeat a decision. */
+    fun decision(body: JSONObject): RequestBody = object : RequestBody() {
+        private val data = json(body)
+        override fun contentType() = data.contentType()
+        override fun contentLength() = data.contentLength()
+        override fun writeTo(sink: BufferedSink) = data.writeTo(sink)
+        override fun isOneShot() = true
+    }
+
+    suspend fun call(limitSeconds: Long = SHORT_CALL_S, build: () -> Request.Builder): JSONObject =
+        call(limitSeconds, build) { if (it.isBlank()) JSONObject() else JSONObject(it) }
+
+    suspend fun array(build: () -> Request.Builder): JSONArray =
+        call(SHORT_CALL_S, build) { JSONArray(it) }
+
+    private suspend fun <T> call(limitSeconds: Long, build: () -> Request.Builder, parse: (String) -> T): T {
         val call = withContext(Dispatchers.IO) { client.newCall(build().build()) }
         call.timeout().timeout(limitSeconds, TimeUnit.SECONDS)
         return suspendCancellableCoroutine { waiting ->
             waiting.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) = waiting.resumeWithException(e)
-                override fun onResponse(call: Call, response: Response) = waiting.resumeWith(runCatching { read(response) })
+                override fun onResponse(call: Call, response: Response) = waiting.resumeWith(runCatching { read(response, parse) })
             })
         }
     }
 
-    private fun read(response: Response): JSONObject = response.use {
+    private fun <T> read(response: Response, parse: (String) -> T): T = response.use {
         val body = it.body?.string().orEmpty()
         if (it.isRedirect) throw PrivateBlockedException("Il server rimanda a un altro indirizzo. Accesso bloccato.")
         if (!it.isSuccessful) {
@@ -92,7 +111,7 @@ internal class PrivateApi(
             throw refusal(it.code, answer.str("error").ifBlank { null }, answer)
         }
         try {
-            if (body.isBlank()) JSONObject() else JSONObject(body)
+            parse(body)
         } catch (_: JSONException) {
             throw IOException(BAD_ANSWER)
         }

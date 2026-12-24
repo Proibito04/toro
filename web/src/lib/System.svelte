@@ -131,12 +131,11 @@
 		</div>
 		<section class="panel stack">
 			<h2>Browser configuration</h2>
-			<p class="muted">Set the following options in Toro’s server environment and restart Toro. The installed browser sites use demo data.</p>
+			<p class="muted">Set the following options in Toro’s server environment and restart Toro.</p>
 			<pre class="rounded-lg bg-muted p-4">TORO_AUTOMATIONS_ENABLED=true
 TORO_AUTOMATION_BROWSER=true
 TORO_AUTOMATION_TASKS=true
 TORO_AUTOMATION_LEARNING=true
-TORO_FIXTURE_HISTORY=true
 TORO_NAVIGATION_AGENT=local</pre>
 			<p class="text-sm muted">Set TORO_PRIVATE_URL to the private HTTPS origin that forwards the dashboard and WebSockets to Toro.</p>
 		</section>
