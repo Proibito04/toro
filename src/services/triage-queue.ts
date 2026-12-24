@@ -19,6 +19,7 @@ export interface PendingWindow {
   count: number;
   /** Fresh messages and earlier failed batches have independent timers. */
   windowStartedAt: string | null;
+  firstMessageId: string | null;
   retryAt: number | null;
 }
 
@@ -42,8 +43,11 @@ export const TRIAGE_LEASE_MS = 120_000;
 
 const PENDING = `SELECT link_id AS linkId, COUNT(*) AS count,
   MIN(enqueued_at) FILTER (WHERE lease_id IS NULL AND retry_at IS NULL) AS windowStartedAt,
+  (SELECT message_id FROM triage_queue
+   WHERE link_id = q.link_id AND lease_id IS NULL AND retry_at IS NULL
+   ORDER BY enqueued_at, rowid LIMIT 1) AS firstMessageId,
   MIN(retry_at) FILTER (WHERE lease_id IS NULL) AS retryAt
-  FROM triage_queue`;
+  FROM triage_queue AS q`;
 
 /**
  * DB-backed stacking area for monitored chats. Messages already live in `messages`;
@@ -84,20 +88,21 @@ export class TriageQueueStore {
   }
 
   /** A manual flush can close a fresh window early, but never bypass a retry delay. */
-  claim(linkId: string, kind?: "fresh" | "retry"): TriageClaim | null {
+  claim(linkId: string, kind?: "fresh" | "retry", firstMessageId?: string): TriageClaim | null {
     const { sqlite } = this.database;
     return sqlite.transaction(() => {
       const now = Date.now();
-      // Only claim messages with the same retry history. In particular a new arrival
-      // cannot inherit the last attempt of an older window.
-      const batch = sqlite.prepare(`SELECT attempts, retry_at AS retryAt, MIN(enqueued_at) AS windowStartedAt
+      // NULL retry_at sorts first so a manual check closes the open window first.
+      const batch = sqlite.prepare(`SELECT attempts, retry_at AS retryAt, enqueued_at AS windowStartedAt, message_id AS firstMessageId
         FROM triage_queue WHERE link_id = @linkId AND lease_id IS NULL
           AND ((@fresh AND retry_at IS NULL) OR (@retry AND retry_at <= @now))
-        GROUP BY attempts, retry_at ORDER BY retry_at IS NULL, retry_at LIMIT 1`)
+        ORDER BY retry_at, enqueued_at, rowid LIMIT 1`)
         .get({ linkId, now, fresh: Number(kind !== "retry"), retry: Number(kind !== "fresh") }) as
-        { attempts: number; retryAt: number | null; windowStartedAt: string } | undefined;
-      if (!batch) return null;
+        { attempts: number; retryAt: number | null; windowStartedAt: string; firstMessageId: string } | undefined;
+      // A peer may have claimed this timer's window. Never let it take the next one.
+      if (!batch || (firstMessageId !== undefined && firstMessageId !== batch.firstMessageId)) return null;
 
+      // Keep rows with different retry histories on separate attempts.
       const leaseId = newId("tlease");
       sqlite.prepare(`UPDATE triage_queue SET lease_id = ?, lease_until = ?, attempts = attempts + 1
         WHERE link_id = ? AND lease_id IS NULL AND attempts = ? AND retry_at IS ?`)

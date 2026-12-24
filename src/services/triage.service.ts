@@ -31,7 +31,7 @@ import type { ApprovalService, PendingActionType } from "./approval.service.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService } from "./conversation.service.js";
 import type { MemoryCategory, MemoryService, GoalPriority } from "./memory.service.js";
-import { TRIAGE_LEASE_MS, type TriageClaim, type TriageQueueStore } from "./triage-queue.js";
+import { TRIAGE_LEASE_MS, type PendingWindow, type TriageClaim, type TriageQueueStore } from "./triage-queue.js";
 import type { JobTrackerService } from "./job-tracker.service.js";
 import { senderLabel, type ChatMessage } from "./sender-contact.service.js";
 import type { MessageHumanizerService } from "./style/message-humanizer.service.js";
@@ -177,7 +177,7 @@ export function mentionsMe(m: MessageRow): boolean {
 
 export class TriageService {
   /** Open stacking windows of monitored chats in this process, by project link id */
-  private readonly windows = new Map<string, OpenWindow>();
+  private readonly windows = new Map<string, OpenWindow & { firstMessageId: string }>();
   private readonly retries = new Map<string, OpenWindow>();
   private readonly renewals = new Set<NodeJS.Timeout>();
   private sweepTimer: NodeJS.Timeout | null = null;
@@ -273,25 +273,8 @@ export class TriageService {
   }): void {
     this.queue.enqueue(input.link.id, input.message.id);
     const label = `"${input.conversation.title}" [${input.project.slug}]`;
-    const open = this.windows.get(input.link.id);
-    if (!open) {
-      this.openWindow(
-        input.link.id,
-        input.mentionsMe ? this.taggedDelayMs : this.windowMs,
-        label,
-        input.mentionsMe ? "you were tagged" : "first new message"
-      );
-      return;
-    }
-    if (input.mentionsMe && open.dueAt > Date.now() + this.taggedDelayMs) {
-      clearTimeout(open.timer);
-      this.openWindow(input.link.id, this.taggedDelayMs, label, "you were tagged, check moved earlier");
-      return;
-    }
-    this.logger.debug(
-      { linkId: input.link.id, pending: this.queue.pendingWindow(input.link.id)?.count },
-      `[timer] message added to the open window of ${label}`
-    );
+    const pending = this.queue.pendingWindow(input.link.id);
+    if (pending) this.openWindow(pending, label, input.mentionsMe ? "tag" : "message");
   }
 
   /** When the open window of a link closes (this process only), as ISO string. */
@@ -315,7 +298,7 @@ export class TriageService {
   }
 
   /** Manual checks can take either kind. Timers must only close the window they were set for. */
-  async flushLink(linkId: string, kind?: "fresh" | "retry"): Promise<TriageRunRow | null> {
+  async flushLink(linkId: string, kind?: "fresh" | "retry", firstMessageId?: string): Promise<TriageRunRow | null> {
     const linked = this.conversationService.getProjectLink(linkId);
     if (!linked || !linked.conversation || !linked.link.autoTriage) {
       // Monitoring was switched off (or the chat unlinked) while the window was open.
@@ -326,13 +309,19 @@ export class TriageService {
       return null;
     }
 
-    const claim = this.queue.claim(linkId, kind);
+    const claim = this.queue.claim(linkId, kind, firstMessageId);
     if (kind !== "retry" && claim?.retryAt == null) {
       clearTimeout(this.windows.get(linkId)?.timer);
       this.windows.delete(linkId);
     }
     if (kind !== "fresh") this.scheduleRetry(linkId, this.queue.pendingWindow(linkId)?.retryAt ?? null);
-    if (!claim) return null;
+    if (!claim) {
+      if (kind === "fresh") {
+        const pending = this.queue.pendingWindow(linkId);
+        if (pending) this.openWindow(pending, `"${linked.conversation.title}" [${linked.project.slug}]`, "message");
+      }
+      return null;
+    }
     const { messages: batch } = claim;
     this.logger.info(
       `[timer] closed: triage window of "${linked.conversation.title}" [${linked.project.slug}], evaluating ${batch.length} message(s)`
@@ -434,13 +423,31 @@ export class TriageService {
     }
   }
 
-  private openWindow(linkId: string, delayMs: number, label: string, why: string): void {
+  private openWindow(pending: PendingWindow, label: string, cause: "message" | "tag" | "resume"): void {
+    const { linkId, firstMessageId, windowStartedAt } = pending;
+    if (!firstMessageId || !windowStartedAt) return;
+    const open = this.windows.get(linkId);
+    const sameWindow = open?.firstMessageId === firstMessageId;
+    const now = Date.now();
+    if (sameWindow && (cause !== "tag" || open.dueAt <= now + this.taggedDelayMs)) {
+      if (cause !== "resume") {
+        this.logger.debug({ linkId, pending: pending.count }, `[timer] message added to the open window of ${label}`);
+      }
+      return;
+    }
+    clearTimeout(open?.timer);
+    const minDelay = cause === "resume" && !open ? Math.min(RESUME_MIN_DELAY_MS, this.windowMs) : 0;
+    const remaining = Math.max(Date.parse(windowStartedAt) + this.windowMs - now, minDelay);
+    const delayMs = cause === "tag" ? Math.min(remaining, this.taggedDelayMs) : remaining;
+    const dueAt = now + delayMs;
+    const why = cause === "resume" ? `${pending.count} message(s) left from before a restart or queued by another process`
+      : cause === "message" ? "first new message"
+      : sameWindow ? "you were tagged, check moved earlier" : "you were tagged";
     const timer = setTimeout(() => {
       this.windows.delete(linkId);
-      this.flushLink(linkId, "fresh").catch((err) => this.logger.error({ err, linkId }, "Could not drain triage queue"));
+      this.flushLink(linkId, "fresh", firstMessageId).catch((err) => this.logger.error({ err, linkId }, "Could not drain triage queue"));
     }, delayMs);
-    const dueAt = Date.now() + delayMs;
-    this.windows.set(linkId, { timer, dueAt });
+    this.windows.set(linkId, { timer, dueAt, firstMessageId });
     this.logger.info(
       `[timer] started: triage window for ${label} (${why}) — check at ${formatClock(dueAt, this.config.TZ)} (in ${formatDuration(delayMs)})`
     );
@@ -467,17 +474,9 @@ export class TriageService {
     const links = new Map(this.conversationService.listProjectLinks().map((l) => [l.link.id, l]));
     for (const w of pending) {
       this.scheduleRetry(w.linkId, w.retryAt);
-      if (!w.windowStartedAt || this.windows.has(w.linkId)) continue;
-      const elapsed = Date.now() - Date.parse(w.windowStartedAt);
-      const minDelay = Math.min(RESUME_MIN_DELAY_MS, this.windowMs);
       const l = links.get(w.linkId);
       const label = l ? `"${l.conversation?.title ?? "?"}" [${l.project.slug}]` : w.linkId;
-      this.openWindow(
-        w.linkId,
-        Math.max(this.windowMs - elapsed, minDelay),
-        label,
-        `${w.count} message(s) left from before a restart or queued by another process`
-      );
+      this.openWindow(w, label, "resume");
     }
   }
 
@@ -611,9 +610,16 @@ export class TriageService {
 
   private applyDecision(entry: TriageBatch, decision: TriageDecision, shown: ChatMessage[]):
     TriageNotification | { verdict: "ignore" | "silent"; summary: string; reason: string; groupId: null } {
-    // He wrote in the chat while the AI was reading it: nothing is waiting for him any more
-    const needsReply = decision.needs_reply &&
-      !this.conversationService.hasOwnMessageAfter(entry.conversation.id, shown[shown.length - 1].sentAt);
+    const others = shown.filter((m) => m.role !== "user");
+    const selected = shown[decision.reply_message_number - 1];
+    const replyMessage =
+      (selected?.role === "member" ? selected : null) ??
+      [...others].reverse().find(mentionsMe) ??
+      others[others.length - 1] ??
+      null;
+    // The owner's answer may already be in the retry prompt, followed by another question.
+    const needsReply = decision.needs_reply && replyMessage !== null &&
+      !this.conversationService.hasOwnMessageAfter(entry.conversation.id, replyMessage.sentAt);
 
     this.logger.info(
       {
@@ -639,13 +645,6 @@ export class TriageService {
       };
     }
 
-    const others = shown.filter((m) => m.role !== "user");
-    const selected = shown[decision.reply_message_number - 1];
-    const replyMessage =
-      (selected?.role === "member" ? selected : null) ??
-      [...others].reverse().find(mentionsMe) ??
-      others[others.length - 1] ??
-      null;
     const attentionItemId =
       replyMessage && this.attention
         ? this.attention.trackNotified({
