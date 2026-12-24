@@ -137,6 +137,19 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     database?.close();
   });
 
+  function observeChanges(t: ReturnType<typeof setup>) {
+    const attention = new AttentionService(t.config, database, t.convSvc, t.aiMock, createLogger("silent"));
+    t.triageSvc.setAttentionTracker(attention);
+    const events: Array<{ kind: string; itemId?: string; inTransaction: boolean; pending: number; runs: number }> = [];
+    const record = (kind: string, itemId?: string) => events.push({
+      kind, itemId, inTransaction: database.sqlite.inTransaction,
+      pending: t.approvalSvc.listPendingActions().length, runs: t.triageSvc.queue.listRuns().length,
+    });
+    attention.onChange(event => record(event.kind, event.itemId));
+    t.approvalSvc.onChange(() => record("approval"));
+    return { attention, events };
+  }
+
   it("upgrades an existing queue in place and preserves its messages across repeated startup", () => {
     const path = temporaryDbPath();
     const old = new Database(path);
@@ -498,6 +511,7 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     const path = temporaryDbPath();
     database = createDatabase(path);
     const t = setup(database);
+    const { events } = observeChanges(t);
     const peer = createDatabase(path);
     onTestFinished(() => peer.close());
     const other = setup(peer);
@@ -514,6 +528,7 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     if (result === "success") old.resolve(proposal);
     else old.reject(new Error("late failure"));
     expect(await stale).toBeNull();
+    expect(events).toEqual([]);
     expect(t.notifications).toEqual([]);
     expect(t.approvalSvc.listPendingActions()).toEqual([]);
     expect(t.triageSvc.queue.listRuns()).toEqual([]);
@@ -668,6 +683,7 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     vi.useFakeTimers();
     database = createDatabase(":memory:");
     const t = setup(database, proposal);
+    const { attention, events } = observeChanges(t);
     t.triageSvc.queue.enqueue(t.link.id, t.say("release?").id);
     database.sqlite.exec(`CREATE TEMP TRIGGER fail_record BEFORE ${statement}
       BEGIN SELECT RAISE(ABORT, 'record failed'); END`);
@@ -676,11 +692,71 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     expect(t.approvalSvc.listPendingActions()).toEqual([]);
     expect(t.triageSvc.queue.listRuns()).toEqual([]);
     expect(t.triageSvc.queue.pendingWindow(t.link.id)?.count).toBe(1);
+    expect(attention.listBoardEntries().waiting).toEqual([]);
+    expect(events).toEqual([]);
     database.sqlite.exec("DROP TRIGGER fail_record");
     await vi.advanceTimersByTimeAsync(nextDelay(t.triageSvc, t.link.id));
     expect(t.approvalSvc.listPendingActions()).toHaveLength(1);
     expect(t.notifications).toHaveLength(1);
     expect(t.triageSvc.queue.pendingWindows()).toEqual([]);
+    expect(events).toMatchObject([
+      { kind: "created", itemId: attention.listBoardEntries().waiting[0].item.id, inTransaction: false, pending: 1, runs: 1 },
+      { kind: "approval", inTransaction: false, pending: 1, runs: 1 },
+    ]);
+  });
+
+  it("publishes an updated alert and its approvals only after committing the decision", async () => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database, proposal);
+    const { attention, events } = observeChanges(t);
+    const id = attention.trackNotified({ conversation: t.conv, message: t.say("old"), summary: "original" })!;
+    expect(events.map(e => e.kind)).toEqual(["created"]);
+    events.length = 0;
+    await vi.advanceTimersByTimeAsync(1);
+    const later = t.say("release?");
+    t.triageSvc.queue.enqueue(t.link.id, later.id);
+    await t.triageSvc.flushAll();
+    expect(attention.getItem(id)).toMatchObject({ messageId: later.id, summary: proposal.summary });
+    expect(events).toMatchObject([
+      { kind: "updated", itemId: id, inTransaction: false, pending: 1, runs: 1 },
+      { kind: "approval", inTransaction: false, pending: 1, runs: 1 },
+    ]);
+  });
+
+  it("discards rolled-back alert updates and approval events even when the third attempt records an error", async () => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database, proposal);
+    const { attention, events } = observeChanges(t);
+    const original = t.say("original");
+    const id = attention.trackNotified({ conversation: t.conv, message: original, summary: "untouched" })!;
+    events.length = 0;
+    await vi.advanceTimersByTimeAsync(1);
+    t.triageSvc.queue.enqueue(t.link.id, t.say("release?").id);
+    database.sqlite.exec(`CREATE TEMP TRIGGER fail_decision BEFORE INSERT ON triage_runs
+      WHEN NEW.verdict != 'error' BEGIN SELECT RAISE(ABORT, 'record failed'); END`);
+    await t.triageSvc.flushAll();
+    await vi.advanceTimersByTimeAsync(nextDelay(t.triageSvc, t.link.id));
+    await vi.advanceTimersByTimeAsync(nextDelay(t.triageSvc, t.link.id));
+    expect(t.triageSvc.queue.listRuns()).toMatchObject([{ verdict: "error", reason: "record failed" }]);
+    expect(attention.getItem(id)).toMatchObject({ messageId: original.id, summary: "untouched" });
+    expect(t.approvalSvc.listPendingActions()).toEqual([]);
+    expect(events).toEqual([]);
+    expect(t.notifications).toMatchObject([{ verdict: "error", actions: [], replyMessage: null, attentionItemId: null }]);
+  });
+
+  it("keeps ordinary attention and approval observers synchronous", () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const { attention, events } = observeChanges(t);
+    const input = { conversation: t.conv, message: t.say("release?"), summary: "release" };
+    attention.trackNotified(input);
+    expect(events.map(e => e.kind)).toEqual(["created"]);
+    attention.trackNotified({ ...input, summary: "Friday" });
+    expect(events.map(e => e.kind)).toEqual(["created", "updated"]);
+    t.approvalSvc.createActionBatch([{ actionType: "save_memory", payload: { title: "Friday" }, previewText: "Friday" }]);
+    expect(events.map(e => e.kind)).toEqual(["created", "updated", "approval"]);
   });
 
   it("commits before delivery and never repeats proposals or a possibly sent notification", async () => {

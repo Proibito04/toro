@@ -574,8 +574,8 @@ export class AttentionService {
    * tracks it in the unified attention ledger (1 row per chat) and emits a live board update.
    * `ping` also sends the instant ping of an urgent alert (never during quiet hours).
    */
-  trackNotified(input: TrackInput & { ping?: boolean }): string | null {
-    const itemId = this.track(input);
+  trackNotified(input: TrackInput & { ping?: boolean }, afterCommit?: Array<() => void>): string | null {
+    const itemId = this.track(input, afterCommit);
     if (itemId && input.ping) {
       void this.notify({
         itemId,
@@ -593,9 +593,13 @@ export class AttentionService {
     return itemId;
   }
 
-  private track(input: TrackInput): string | null {
+  private track(input: TrackInput, afterCommit?: Array<() => void>): string | null {
     if (this.isMuted(input.conversation)) return null;
 
+    const publish = (event: AttentionChangeEvent) => {
+      if (afterCommit) afterCommit.push(() => this.emit(event));
+      else this.emit(event);
+    };
     const reason = input.reason ?? "monitored";
     const priority: AttentionPriority = input.priority ?? (reason === "context" ? "normal" : "urgent");
     const first = this.followupMinutes[0];
@@ -619,7 +623,7 @@ export class AttentionService {
         patch.snoozedUntil = null;
       }
       this.update(open.id, patch);
-      this.emit({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
+      publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
       return open.id;
     }
 
@@ -646,7 +650,7 @@ export class AttentionService {
     if (priority === "urgent" && first !== undefined && dueMs !== null) {
       this.logFollowupStarted(input.conversation, first, dueMs);
     }
-    this.emit({ kind: "created", itemId: id, conversationId: input.conversation.id });
+    publish({ kind: "created", itemId: id, conversationId: input.conversation.id });
     return id;
   }
 

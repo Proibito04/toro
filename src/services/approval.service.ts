@@ -540,7 +540,7 @@ export class ApprovalService {
     return { ...actual, content };
   }
 
-  createActionBatch(items: Omit<CreatePendingActionInput, "groupId">[]): {
+  createActionBatch(items: Omit<CreatePendingActionInput, "groupId">[], afterCommit?: Array<() => void>): {
     groupId: string;
     actions: PendingActionRow[];
   } {
@@ -548,7 +548,10 @@ export class ApprovalService {
     const actions = this.database.sqlite.transaction(() =>
       items.map(item => this.insertPendingAction({ ...item, groupId }))
     )();
-    if (actions.length) this.emitChange();
+    if (actions.length) {
+      if (afterCommit) afterCommit.push(() => this.emitChange());
+      else this.emitChange();
+    }
     return { groupId, actions };
   }
 

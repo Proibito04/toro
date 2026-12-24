@@ -365,12 +365,15 @@ export class TriageService {
         job?.cancel("Monitoring stopped or lease lost");
         return null;
       }
+      // Only a committed decision may publish changes. A terminal error has its own transaction.
+      const afterCommit: Array<() => void> = [];
       run = this.queue.finish(claim, () => {
         if (!evaluated || !this.stillMonitored(entry)) return null;
-        const outcome = this.applyDecision(entry, evaluated.decision, evaluated.shown);
+        const outcome = this.applyDecision(entry, evaluated.decision, evaluated.shown, afterCommit);
         if ("actions" in outcome) notification = outcome;
         return outcome;
       });
+      if (run) for (const publish of afterCommit) publish();
       job?.complete(run?.verdict ?? "Monitoring stopped or lease lost");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -608,7 +611,7 @@ export class TriageService {
     return { decision, shown };
   }
 
-  private applyDecision(entry: TriageBatch, decision: TriageDecision, shown: ChatMessage[]):
+  private applyDecision(entry: TriageBatch, decision: TriageDecision, shown: ChatMessage[], afterCommit: Array<() => void>):
     TriageNotification | { verdict: "ignore" | "silent"; summary: string; reason: string; groupId: null } {
     const others = shown.filter((m) => m.role !== "user");
     const selected = shown[decision.reply_message_number - 1];
@@ -653,7 +656,7 @@ export class TriageService {
             summary: decision.summary,
             reason: "monitored",
             priority: mentionsMe(replyMessage) ? "urgent" : "normal",
-          })
+          }, afterCommit)
         : null;
 
     let groupId: string | null = null;
@@ -693,7 +696,7 @@ export class TriageService {
         };
       });
 
-      const batch = this.approvalService.createActionBatch(batchItems);
+      const batch = this.approvalService.createActionBatch(batchItems, afterCommit);
       groupId = batch.groupId;
       actions = batch.actions;
     }
