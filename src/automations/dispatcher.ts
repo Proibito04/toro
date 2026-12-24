@@ -154,7 +154,6 @@ export class Dispatcher {
   }
 
   private usesBrowser(name: string, version: number, parameters: Claim["config"]["parameters"]): boolean {
-    if (name === "browser_task") return true;
     if (name === "workflow" && Array.isArray(parameters.checklist)) {
       return parameters.checklist.some(step => typeof step?.action === "string" && step.action.startsWith("browser."));
     }

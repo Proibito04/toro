@@ -25,7 +25,7 @@ interface Learner {
   report(id: string, usage: { modelCalls: number; tokens: number | null }): void;
 }
 
-/** Runtime bridge. Only the broker or task runner can supply a session. No saved task or chat can choose a browser. */
+/** Runtime bridge. Only the broker or workflow runner can supply a session. */
 export class BrowserPilot {
   readonly budget: NavigationBudget;
   readonly teaching = new Teaching();
@@ -172,29 +172,12 @@ export class BrowserPilot {
     if (handler === "heartbeat") return;
     if (run.status === "succeeded" || run.status === "cancelled") this.budget.resolve(id);
     if (!this.notify || !this.config.TORO_PRIVATE_URL) return;
-    const task = handler === "browser_task";
-    if (
-      ![
-        "uncertain",
-        "review",
-        "failed",
-        ...(task ? ["waiting_for_login", "waiting_for_approval", "succeeded"] : []),
-      ].includes(run.status)
-    )
-      return;
-    const taskRevision = task
-      ? this.database.sqlite.prepare("SELECT revision FROM automation_tasks WHERE run_id=?").pluck().get(id)
-      : null;
-    if (!this.budget.intervention(id, result + (taskRevision ? "_" + String(taskRevision) : ""))) return;
-    const url =
-      new URL(this.config.TORO_PRIVATE_URL).origin +
-      (task ? "/richieste#" + id : this.observer ? "/attivita#" + id : "/procedure");
-    const text =
-      run.status === "succeeded"
-        ? "Attività verificata."
-        : run.status === "uncertain"
-          ? "Esito da verificare. Nessun nuovo tentativo automatico."
-          : "Attività nel browser. Serve il tuo intervento.";
+    if (!["uncertain", "review", "failed"].includes(run.status)) return;
+    if (!this.budget.intervention(id, result)) return;
+    const url = new URL(this.config.TORO_PRIVATE_URL).origin + (this.observer ? "/attivita#" + id : "/procedure");
+    const text = run.status === "uncertain"
+      ? "Esito da verificare. Nessun nuovo tentativo automatico."
+      : "Attività nel browser. Serve il tuo intervento.";
     void this.notify(text + "\n" + url).catch(() => {
       /* The durable card remains available even when Telegram is offline. */
     });

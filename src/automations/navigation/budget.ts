@@ -19,7 +19,9 @@ const workflowLimits = z
   .strict();
 export const overrides = z.string().transform((value, ctx) => {
   try {
-    return z.record(z.enum(["workflow", "invoice", "travel", "support"]), workflowLimits).parse(JSON.parse(value));
+    // Existing configurations may still include limits for retired handlers.
+    const { workflow } = z.record(z.enum(["workflow", "invoice", "travel", "support"]), workflowLimits).parse(JSON.parse(value));
+    return { workflow };
   } catch {
     ctx.addIssue({ code: "custom", message: "Invalid navigation limits" });
     return z.NEVER;
@@ -44,24 +46,6 @@ export function migrateNavigation(db: Database.Database) {
     );
     CREATE TABLE IF NOT EXISTS browser_accounts (
       scope TEXT PRIMARY KEY, verified_at INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS browser_task_receipts (
-      effect_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, recorded_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS browser_task_procedures (
-      scope TEXT NOT NULL, version INTEGER NOT NULL, source TEXT UNIQUE NOT NULL, paths TEXT NOT NULL,
-      active INTEGER NOT NULL CHECK(active IN (0,1)), created_at INTEGER NOT NULL, PRIMARY KEY(scope,version)
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS browser_task_procedure_active ON browser_task_procedures(scope) WHERE active=1;
-    CREATE TRIGGER IF NOT EXISTS browser_task_procedure_immutable BEFORE UPDATE OF
-      scope,version,source,paths,created_at ON browser_task_procedures BEGIN
-      SELECT RAISE(ABORT, 'immutable procedure');
-    END;
-    CREATE TABLE IF NOT EXISTS browser_chat (
-      request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS browser_proposals (
-      id TEXT PRIMARY KEY, goal TEXT NOT NULL, created_at INTEGER NOT NULL, run_id TEXT
     );
   `);
 }
@@ -115,17 +99,17 @@ export class NavigationBudget {
 
   private select(id: string, mode: Mode) {
     const defaults = this.defaults[mode];
-    if (!this.policies) return defaults;
-    const kind = this.db
+    if (!this.policies?.workflow) return defaults;
+    const handler = this.db
       .prepare(
-        `SELECT COALESCE(t.kind,v.handler) FROM automation_runs r
+        `SELECT v.handler FROM automation_runs r
       JOIN automation_revisions v ON r.automation_id=v.automation_id AND r.revision=v.revision
-      LEFT JOIN automation_tasks t ON r.id=t.run_id WHERE r.id=?`,
+      WHERE r.id=?`,
       )
       .pluck()
       .get(id);
-    if (kind !== "workflow" && kind !== "invoice" && kind !== "travel" && kind !== "support") return defaults;
-    const selected = { ...defaults, ...this.policies[kind]?.[mode] };
+    if (handler !== "workflow") return defaults;
+    const selected = { ...defaults, ...this.policies.workflow[mode] };
     selected.tokens = Math.min(defaults.tokens, selected.tokens);
     return selected;
   }

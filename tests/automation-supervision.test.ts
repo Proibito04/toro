@@ -141,7 +141,7 @@ describe("what the owner sees", () => {
     const desk = new Desk({ workers: 2 });
     const hold = gate();
     const report = desk.add("Rapporto", visit(new FakeSession(), { browser_click: hold.passed }), "DEMO-002");
-    const request = desk.request("Visita", visit(new FakeSession(), { browser_click: hold.passed }));
+    const request = desk.add("Visita", visit(new FakeSession(), { browser_click: hold.passed }));
     desk.dispatcher.start();
     try {
       for (const id of [report, request]) {
@@ -170,7 +170,7 @@ describe("what the owner sees", () => {
   ] as const)("keeps an open private browser visible through a backlog during %s (%s)", async (status, result, kind) => {
     const desk = new Desk();
     const session = new FakeSession();
-    const id = desk.request("Biglietto", async (ctx) => {
+    const id = desk.add("Biglietto", async (ctx) => {
       desk.lifecycle(ctx, session, "open", "working", "login");
       return { status, result };
     });
@@ -283,40 +283,35 @@ describe("what the owner sees", () => {
     const desk = new Desk();
     await desk.app();
     const wait: Work = async () => ({ status, result });
-    const task = desk.request("Biglietto", wait);
     const report = desk.add("Rapporto", wait);
     desk.dispatcher.start();
     await desk.until(report, (run) => expect(run.status).toBe(status));
-    expect(desk.card(task)).toMatchObject({ state: "owner", need: { kind } });
+    expect(desk.card(report)).toMatchObject({ state: "owner", need: { kind } });
     const notices = desk.supervision.attention();
-    expect(notices.filter((notice) => notice.runId === task)).toEqual([{ runId: task, key: expect.stringContaining(`:${kind}:`) }]);
-    // The report announces its sign-in and its approval itself
-    expect(notices.some((notice) => notice.runId === report)).toBe(kind !== "approval" && kind !== "login");
+    // Sign-in and approval already have dedicated notifications.
+    expect(notices).toEqual(kind === "approval" || kind === "login"
+      ? []
+      : [{ runId: report, key: expect.stringContaining(`:${kind}:`) }]);
     expect(desk.supervision.attention()).toEqual(notices);
   });
 
-  it("links the page of a request only if this server has it", async () => {
-    const register = async (withPage: boolean) => {
-      const desk = new Desk({ page: withPage ? "/richieste" : undefined });
+  it("keeps the task flag off even if the server still serves the legacy page", async () => {
+    for (const page of ["/richieste", undefined]) {
+      const desk = new Desk({ page });
       await desk.app();
-      const waits: Work = async () => ({ status: "waiting_for_approval", result: "needs_payment" });
-      return { desk, task: desk.request("Biglietto", waits), report: desk.add("Rapporto", waits) };
-    };
-    const { desk, task, report } = await register(true);
-    expect(desk.card(task).request).toBe(`https://toro.fixture.test/richieste#${task}`);
-    expect(desk.card(report).request).toBeNull();
-    const other = await register(false);
-    expect(other.desk.card(other.task)).toMatchObject({ task: true, request: null });
+      const report = desk.add("Rapporto", async () => ({ status: "waiting_for_approval", result: "needs_payment" }));
+      expect(desk.card(report)).toMatchObject({ task: false, request: null });
+    }
   });
 
   it("shows a real task budget with two reviews and no navigation calls, without the review input", async () => {
     const database = createDatabase(":memory:");
     const usage = new NavigationBudget(database.sqlite);
     const desk = new Desk({ database, usage: (id) => usage.usage(id) });
-    const id = desk.request("Fattura", async (ctx, { supervision }) => {
+    const id = desk.add("Fattura", async (ctx, { supervision }) => {
       const release = usage.acquire(ctx.run.id, "repair", ctx.token);
       try {
-        for (const code of ["review_understood", "review_preview"]) {
+        for (const code of ["browser_snapshot", "browser_download"]) {
           await usage.charge(ctx.run.id, "repair", "review", async () => "private comparison");
           supervision.event(ctx.run.id, code, "verified", "agent");
         }
@@ -331,7 +326,7 @@ describe("what the owner sees", () => {
       expect.objectContaining({ id: "reviews", used: 2 }),
       expect.objectContaining({ id: "navigationCalls", used: 0 }),
     ]) });
-    expect(detail.activity.verified.map((item) => item.label)).toEqual(["Revisione della richiesta", "Revisione dell'anteprima"]);
+    expect(detail.activity.verified.map((item) => item.label)).toEqual(["Lettura della pagina", "Download di un file"]);
     expect(JSON.stringify(detail)).not.toContain("private comparison");
   });
 
@@ -422,7 +417,7 @@ describe("what the owner sees", () => {
 
   it("clears unverified status once the owner reconciles the last effect, without claiming success", async () => {
     const desk = new Desk();
-    const run = desk.request("Biglietto", async (ctx, { supervision }) => {
+    const run = desk.add("Biglietto", async (ctx, { supervision }) => {
       supervision.event(ctx.run.id, "submit_order", "attempted", "worker");
       return { status: "uncertain", result: "outcome_unverified" };
     });

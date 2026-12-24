@@ -114,7 +114,6 @@ export interface Surroundings {
   /** Digest of the phone or web session that asks */
   client: string | null;
   link: string | null;
-  request: string | null;
   usesBrowser: boolean;
 }
 
@@ -126,7 +125,7 @@ export interface RunCard {
   goal: string;
   mode: "preview" | "live";
   browser: boolean;
-  /** The task owner surface handles its own login, including when that surface is temporarily unavailable. */
+  /** Kept for dashboard and mobile clients. */
   task: boolean;
   /** Send it back with every control */
   revision: number;
@@ -148,7 +147,7 @@ export interface RunCard {
   attempts: number;
   result: { outcome: "success" | "failure" | "cancelled" | "unverified"; code: string | null; label: string; partial: boolean } | null;
   link: string | null;
-  /** The owner's page of the request behind this run: there he answers, approves and pays. Null = it has none. */
+  /** The procedure page when the owner is teaching this run. */
   request: string | null;
 }
 
@@ -381,7 +380,7 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
     goal: row.goal,
     mode: row.preview ? "preview" : "live",
     browser: around.usesBrowser || session !== null,
-    task: row.handler === "browser_task",
+    task: false,
     revision: row.revision,
     seq: events.at(-1)?.seq ?? 0,
     status: row.status,
@@ -421,7 +420,7 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
     attempts: row.attempts,
     result,
     link: around.link,
-    request: teaching && around.link ? new URL("/procedure", around.link).href : around.request,
+    request: teaching && around.link ? new URL("/procedure", around.link).href : null,
   };
 }
 
@@ -453,8 +452,7 @@ function waited(events: EventRow[], now: number): number {
 
 function adviceFor(view: RunCard): string | null {
   if (view.need?.kind === "teach") return "Apri le procedure per registrare i passaggi, metterli in pausa o restituire il controllo a Toro.";
-  if (view.task && view.need && !view.request) return "La pagina delle richieste non è disponibile. Controlla la configurazione di Toro.";
-  if (!view.task && view.need?.kind === "approval") return "Controlla la proposta prima di confermare.";
+  if (view.need?.kind === "approval") return "Controlla la proposta prima di confermare.";
   if (view.health.worker === "lost") return "Toro riprova da solo quando scade il tempo del lavoro interrotto.";
   if (view.state === "stalled") {
     return view.allowed.includes("takeover") ? "Guarda la pagina, metti in pausa o prendi il controllo. L'azione in corso non viene ripetuta."

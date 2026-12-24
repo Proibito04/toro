@@ -1,5 +1,4 @@
 import type { RunStatus } from "../contracts.js";
-import { STEP_LABELS } from "../tasks/summary.js";
 
 /**
  * Everything the owner reads is written here, in Italian. The browser and the agent only choose
@@ -8,8 +7,6 @@ import { STEP_LABELS } from "../tasks/summary.js";
 
 const STEPS: Record<string, string> = {
   // Automation lifecycle
-  retrieve: "Ricerca del documento",
-  portal_download: "Download del documento dal sito",
   waiting_for_browser: "Attesa del browser",
   waiting_for_login: "Attesa del tuo accesso",
   validate: "Controllo del documento",
@@ -28,8 +25,6 @@ const STEPS: Record<string, string> = {
   browser_request_login: "Richiesta di accesso",
   browser_close: "Chiusura della pagina",
   teach: "Dimostrazione del percorso",
-  // Requests
-  ...STEP_LABELS,
 };
 
 /** Codes of the ledger that say more than their status does. */
@@ -138,8 +133,6 @@ const PAGES: Record<string, string> = {
   "/login": "Accesso",
   "/mfa": "Verifica in due passaggi",
   "/account": "Area clienti",
-  "/cases": "Le mie richieste",
-  "/cases/new": "Richiesta di assistenza",
 };
 
 const own = (table: Record<string, string>, key: string) => Object.hasOwn(table, key) ? table[key] : undefined;
@@ -151,8 +144,6 @@ export const isCode = (value: unknown): value is string => typeof value === "str
 export function stepLabel(code: string): string {
   const known = own(STEPS, code);
   if (known) return known;
-  if (code.startsWith("submit_")) return "Invio della richiesta al sito";
-  if (code.startsWith("review_")) return "Controllo indipendente dei dati";
   return isCode(code) ? `Passaggio «${code.replace(/[_.:-]+/g, " ").trim()}»` : "Passaggio";
 }
 

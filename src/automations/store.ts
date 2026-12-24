@@ -283,7 +283,7 @@ export class AutomationStore implements RunStore {
       if (found === undefined) return null;
 
       const config = this.get(found);
-      const browser = usesBrowser ? usesBrowser(config.handler, config.version, config.parameters) : config.handler === "browser_task";
+      const browser = usesBrowser?.(config.handler, config.version, config.parameters);
       const duration = browser ? browserLeaseMs ?? leaseMs : leaseMs;
       const token = crypto.randomUUID();
       const ts = this.iso();

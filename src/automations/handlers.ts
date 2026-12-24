@@ -4,7 +4,6 @@ import { workflowHandlerDefinition } from "./workflow/schema.js";
 
 export interface HandlerServices {
   workflow?: Handler["execute"];
-  browserHandler?: Handler;
   handlers?: Handler[];
 }
 
@@ -28,7 +27,6 @@ export function installedRegistry(services?: HandlerServices): HandlerRegistry {
     ...definition,
     execute: services ? bind(services) : unavailable,
   }));
-  if (services?.browserHandler) handlers.push(services.browserHandler);
   if (services?.handlers) handlers.push(...services.handlers);
   return new HandlerRegistry(handlers);
 }

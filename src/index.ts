@@ -293,7 +293,6 @@ async function main() {
   const toolRegistry = new ToolRegistry({
     learning: automations?.learning,
     automations: automations?.controls,
-    browserChat: automations?.browserChat,
     conversationService,
     memoryService,
     emailService,
@@ -345,7 +344,6 @@ async function main() {
     automations: automations?.controls,
     workflowStudio: automations?.workflowStudio,
     workflowMonitor: automations?.workflowMonitor,
-    browserChat: automations?.browserChat,
     config,
     database,
     logger,
@@ -462,7 +460,6 @@ async function main() {
     workflowStudio: automations?.workflowStudio,
     workflowMonitor: automations?.workflowMonitor,
     automations: automations?.controls,
-    browserChat: automations?.browserChat,
     logins: automations?.logins,
     supervision:automations?.supervision,
     config,

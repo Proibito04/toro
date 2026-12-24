@@ -45,9 +45,6 @@ const MAX_CHANGES = 100;
 const MAX_ACTIVE = 50;
 const MAX_HISTORY = 20;
 const MAX_EVENTS = 1_000;
-/** Runs whose owner answers on a page of their own, if this server has it */
-const TASK_HANDLER = "browser_task";
-const REQUEST_PATH = "/richieste";
 /** Old problems stay in the history without asking for attention again */
 const ATTENTION_MS = 3 * 24 * 60 * 60_000;
 
@@ -61,8 +58,6 @@ export interface SupervisionOptions {
   deadlines?: Partial<Deadlines>;
   /** Reviewed names of pages. Undefined = show only the origin. */
   pageLabel?: PageLabel;
-  /** A safe short name for one run. Default: the name of its automation. */
-  goal?: (runId: string, handler: string) => string | undefined;
   usesBrowser?: (handler: string) => boolean;
 }
 
@@ -132,7 +127,6 @@ export class Supervision implements RunSource {
   private readonly timer: NodeJS.Timeout;
   private access?: OwnerAccess;
   private origin: string | null = null;
-  private app?: FastifyInstance;
   private announced: number;
   private prunedAt = 0;
   /** A hook could not store what it was told. The work goes on; the list says it may miss something. */
@@ -242,8 +236,8 @@ export class Supervision implements RunSource {
       .filter((row) => !row.preview && Date.parse(row.updatedAt) > since)
       .flatMap((row) => {
         const { state, control, need } = this.card(row, null, working);
-        // Sign-in and external-action approvals have their own notices. Task waits do not.
-        const elsewhere = row.handler !== TASK_HANDLER && (need?.kind === "login" || need?.kind === "approval");
+        // Sign-in and external-action approvals have their own notices.
+        const elsewhere = need?.kind === "login" || need?.kind === "approval";
         const asks = need && control.state === "toro" && !elsewhere;
         // A stop counts once tick() has written it down
         const reason = row.status === "running" ? row.alert : state === "unverified" ? state : asks ? need.kind : null;
@@ -286,7 +280,6 @@ export class Supervision implements RunSource {
 
   /** Adds the owner's API, the private page and the view socket. Call it before the server listens. */
   register(app: FastifyInstance, apiKey: string, privateUrl: string): void {
-    this.app = app;
     this.origin = URL.canParse(privateUrl) ? new URL(privateUrl).origin : null;
     this.access = new OwnerAccess(app, apiKey, privateUrl, (client) => {
       this.endViews((view) => view.client === client, VIEW_CLOSE.expired);
@@ -755,8 +748,6 @@ export class Supervision implements RunSource {
         this.get("SELECT 1 FROM automation_runs WHERE status = 'running' AND id <> ? LIMIT 1", row.id) !== undefined,
       client,
       link: this.origin && `${this.origin}/attivita#${encodeURIComponent(row.id)}`,
-      request: row.handler === TASK_HANDLER && this.app?.hasRoute({ method: "GET", url: REQUEST_PATH })
-        ? `${this.origin}${REQUEST_PATH}#${encodeURIComponent(row.id)}` : null,
       usesBrowser: row.handler === "workflow"
         ? Boolean(this.siteAccount(row.id))
         : (this.options.usesBrowser ?? ((handler) => handler !== "heartbeat"))(row.handler),
@@ -820,16 +811,11 @@ export class Supervision implements RunSource {
   }
 
   private rows(where: string, limit: number): RunRow[] {
-    return (this.prepare(`${ROW_SQL} ${where}`).all(limit) as RunRow[]).map((row) => this.named(row));
+    return this.prepare(`${ROW_SQL} ${where}`).all(limit) as RunRow[];
   }
 
   private row(runId: string): RunRow | undefined {
-    const row = this.prepare(`${ROW_SQL} WHERE r.id = ?`).get(runId) as RunRow | undefined;
-    return row && this.named(row);
-  }
-
-  private named(row: RunRow): RunRow {
-    return { ...row, goal: this.options.goal?.(row.id, row.handler) ?? row.goal };
+    return this.prepare(`${ROW_SQL} WHERE r.id = ?`).get(runId) as RunRow | undefined;
   }
 
   private require(runId: string): RunRow {
