@@ -860,12 +860,12 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     expect(progress).toMatchObject({ followupsSent: 1, dueAt: new Date(Date.parse(beta.sentAt) + 360 * 60_000).toISOString() });
     if (state !== "scheduled") {
       attention.snooze(id, new Date(at(120)).toISOString());
-      attention.unsnooze(id); // Clears the due date without resetting the count.
+      expect(attention.unsnooze(id)).toMatchObject({ dueAt: null, snoozedUntil: null, followupsSent: 1 });
     }
     if (state === "exhausted") t.config.resolvedFollowupMinutes = [60];
 
     await flush();
-    const dueAt = state === "scheduled" ? progress.dueAt : state === "missing" ? new Date(at(360)).toISOString() : null;
+    const dueAt = state === "scheduled" ? progress.dueAt : null;
     expect.soft(attention.getItem(id)).toMatchObject({
       messageId: beta.id, summary: "Beta", firstMessageAt: alpha.sentAt, followupsSent: 1, dueAt,
     });
@@ -874,7 +874,55 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     expect(followups).toEqual([["followup", 61]]);
     vi.setSystemTime(at(361));
     await attention.tick();
-    expect(followups.map(([, minute]) => minute)).toEqual(state === "exhausted" ? [61] : [61, 361]);
+    expect.soft(followups.map(([, minute]) => minute)).toEqual(state === "scheduled" ? [61, 361] : [61]);
+    expect(attention.getItem(id)).toMatchObject({
+      dueAt: null, status: state === "scheduled" ? "done" : "open", followupsSent: state === "scheduled" ? 2 : 1,
+    });
+  });
+
+  it.each([
+    ["automatic wake", "first"], ["automatic wake", "last"],
+    ["manual unsnooze", "first"], ["manual unsnooze", "last"],
+  ])("keeps a cleared urgent schedule after %s when Alpha finishes %s", async (wake, order) => {
+    const { t, attention, events, alpha, ai, flush, checkBeta, followups } = taggedRequest();
+    if (order === "last") ai.mockRejectedValueOnce(new Error("offline"));
+    await flush();
+    const beta = await checkBeta(true);
+    t.triageSvc.stop(); // Resume any queued retry only after the snooze ends.
+    const id = t.notifications[0].attentionItemId!;
+    const at = (minute: number) => Date.parse(alpha.sentAt) + minute * 60_000;
+    vi.setSystemTime(at(61));
+    await attention.tick();
+    expect(followups).toEqual([["followup", 61]]);
+    attention.snooze(id, new Date(at(180)).toISOString());
+    if (wake === "manual unsnooze") {
+      vi.setSystemTime(at(120));
+      attention.unsnooze(id);
+    } else {
+      vi.setSystemTime(at(181));
+      await attention.tick();
+    }
+    const expected = wake === "manual unsnooze" ? [["followup", 61]] : [["followup", 61], ["followup", 181]];
+    const cleared = { status: "open", priority: "urgent", dueAt: null, snoozedUntil: null, followupsSent: 1 };
+    expect(followups).toEqual(expected);
+    expect(attention.getItem(id)).toMatchObject(cleared);
+
+    events.length = 0;
+    if (order === "last") await flush();
+    expect(events).toMatchObject(order === "last" ? [{ kind: "updated", itemId: id, inTransaction: false, runs: 2 }] : []);
+    expect(t.notifications.map(n => [n.replyMessage?.id, n.attentionItemId])).toEqual(order === "last"
+      ? [[beta.id, id], [alpha.id, null]] : [[alpha.id, id], [beta.id, id]]);
+    expect.soft(attention.getItem(id)).toMatchObject({
+      ...cleared, firstMessageAt: alpha.sentAt, messageId: beta.id, summary: "Beta",
+    });
+    for (const minute of [361, 421, 721]) {
+      vi.setSystemTime(at(minute));
+      await attention.tick();
+    }
+    expect.soft(followups).toEqual(expected);
+    expect(attention.getItem(id)).toMatchObject(cleared);
+    ai.mockResolvedValueOnce({ reply: "Checking now" });
+    expect(await attention.draftReply(id)).toMatchObject({ targetMessageId: beta.id, requester: "Beta" });
   });
 
   it("keeps an even earlier waiting start when a late tag upgrades a newer alert", async () => {

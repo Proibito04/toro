@@ -611,11 +611,13 @@ export class AttentionService {
     if (input.lateTriageTag) {
       if (!open) return null;
       const firstMessageAt = input.message.sentAt < open.firstMessageAt ? input.message.sentAt : open.firstMessageAt;
-      const next = this.followupMinutes[open.followupsSent];
-      const dueAt = open.dueAt ?? open.snoozedUntil ?? (next === undefined
-        ? null
-        : new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString());
-      if (open.priority !== "urgent" || open.firstMessageAt !== firstMessageAt || open.dueAt !== dueAt) {
+      const upgrading = open.priority !== "urgent";
+      if (upgrading || open.firstMessageAt !== firstMessageAt) {
+        // Waking from a snooze leaves an urgent alert open with its deadline cleared.
+        const next = this.followupMinutes[open.followupsSent];
+        const dueAt = upgrading && !open.dueAt && !open.snoozedUntil && next !== undefined
+          ? new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString()
+          : open.dueAt;
         this.update(open.id, { priority: "urgent", firstMessageAt, dueAt });
         publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
       }
