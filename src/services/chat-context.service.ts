@@ -647,14 +647,19 @@ export class ChatContextService {
       `[context] "${title}": ${alerts.length} alert(s), ${actions.length} reminder proposal(s), notifying you`
     );
     if (this.notifier) {
-      await this.notifier({
-        conversation: chat.conversation,
-        platform: this.platformName(chat.conversation),
-        alerts,
-        actions,
-        groupId,
-        attentionItemId,
-      });
+      try {
+        await this.notifier({
+          conversation: chat.conversation,
+          platform: this.platformName(chat.conversation),
+          alerts,
+          actions,
+          groupId,
+          attentionItemId,
+        });
+      } catch (err) {
+        // The context is saved and delivery may have succeeded. Continue with the next chat.
+        this.logger.error({ err, conversationId: chat.conversation.id }, "[context] notification failed");
+      }
     }
   }
 
