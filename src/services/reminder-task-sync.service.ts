@@ -5,8 +5,8 @@ import { reminders, type ReminderRow } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
 import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
-import type { DavStorageWatcher } from "./dav/storage-watcher.js";
 import { buildTask, objectFileName, parseTask, type TaskData } from "./dav/icalendar.js";
+import { PhoneSyncLoop, type PhoneSyncOptions } from "./phone-sync-loop.js";
 import { isOpenReminder, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
 
 /** Two-way VTODO sync. Categories are fields on the task, including its project. */
@@ -73,114 +73,35 @@ function emptyReport(skipped = false): ReminderTaskSyncReport {
   return { skipped, pulled: 0, imported: 0, cancelled: 0, pushed: 0, created: 0, deleted: 0, errors: [] };
 }
 
-function changedCount(r: ReminderTaskSyncReport): number {
-  return r.pulled + r.imported + r.cancelled + r.pushed + r.created + r.deleted;
-}
+export type ReminderTaskSyncOptions = PhoneSyncOptions;
 
-export interface ReminderTaskSyncOptions {
-  intervalMs: number;
-  /** Watches Radicale's storage folder for instant phone changes (optional) */
-  watcher?: DavStorageWatcher;
-}
-
-export class ReminderTaskSyncService {
-  private timer: NodeJS.Timeout | null = null;
-  private debounceTimer: NodeJS.Timeout | null = null;
-  private stopped = false;
-  private unwatch: (() => void) | null = null;
-  private running: Promise<ReminderTaskSyncReport> | null = null;
-  private again = false;
-  private dirty = true;
-  private lastError: string | null = null;
+export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncReport> {
   private lastCtag: string | null = null;
   private lastLocalStamp: string | null = null;
-  private unsubscribe: (() => void) | null = null;
 
   constructor(
     private readonly database: ToroDatabase,
     private readonly reminderService: ReminderService,
     private readonly calendarService: CalendarService,
-    private readonly logger: Logger,
-    private readonly options: ReminderTaskSyncOptions
-  ) {}
+    logger: Logger,
+    options: ReminderTaskSyncOptions
+  ) {
+    super(logger, options, {
+      started: "[tasks] Reminder <-> phone task sync started",
+      recovered: "[tasks] Phone sync working again",
+      done: "[tasks] Reminder sync done",
+      failed: "[tasks] Reminder sync failed",
+    });
+  }
 
-  start(): void {
-    if (this.timer) return;
-    this.stopped = false;
-    // Local edits (Telegram buttons, tools, API) go to the phone right away
-    this.unsubscribe = this.reminderService.onChange((change) => {
+  protected subscribeLocalChanges(): () => void {
+    return this.reminderService.onChange((change) => {
       if (change.origin === "local" && change.kind !== "notified") this.requestSync();
     });
-    this.timer = setInterval(() => void this.syncNow().catch(() => undefined), this.options.intervalMs);
-    this.timer.unref?.();
-    this.unwatch = this.options.watcher?.onChange(() => this.requestSync()) ?? null;
-    void this.syncNow({ force: true }).catch(() => undefined);
-    this.logger.info(
-      { intervalMs: this.options.intervalMs, watch: this.options.watcher?.dir ?? null },
-      "[tasks] Reminder <-> phone task sync started"
-    );
   }
 
-  stop(): void {
-    this.stopped = true;
-    this.again = false;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    if (this.debounceTimer) clearTimeout(this.debounceTimer);
-    this.debounceTimer = null;
-    this.unwatch?.();
-    this.unwatch = null;
-    this.unsubscribe?.();
-    this.unsubscribe = null;
-  }
-
-  /** Sync soon (something changed); coalesces with a running sync. */
-  requestSync(): void {
-    if (this.stopped) return;
-    this.dirty = true;
-    if (this.running) {
-      this.again = true;
-      return;
-    }
-    if (this.debounceTimer) return;
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
-      if (!this.stopped) void this.syncNow().catch(() => undefined);
-    }, 300);
-    this.debounceTimer.unref?.();
-  }
-
-  async syncNow(options: { force?: boolean } = {}): Promise<ReminderTaskSyncReport> {
-    if (options.force) this.dirty = true;
-    if (this.running) {
-      this.again = true;
-      return this.running;
-    }
-    this.running = this.runSync()
-      .then((report) => {
-        if (this.lastError) this.logger.info("[tasks] Phone sync working again");
-        this.lastError = null;
-        if (changedCount(report) > 0 || report.errors.length > 0) {
-          this.logger.info({ report }, "[tasks] Reminder sync done");
-        }
-        return report;
-      })
-      .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
-        // Log a failing server once, not every check
-        if (message !== this.lastError) this.logger.warn({ err: message }, "[tasks] Reminder sync failed");
-        this.lastError = message;
-        this.dirty = true;
-        throw err;
-      })
-      .finally(() => {
-        this.running = null;
-        if (this.again && !this.stopped) {
-          this.again = false;
-          this.requestSync();
-        }
-      });
-    return this.running;
+  protected changedCount(r: ReminderTaskSyncReport): number {
+    return r.pulled + r.imported + r.cancelled + r.pushed + r.created + r.deleted;
   }
 
   private setLink(id: string, link: { taskHref?: string | null; taskEtag?: string | null; taskSyncedHash?: string | null }): void {
@@ -191,7 +112,7 @@ export class ReminderTaskSyncService {
     this.setLink(id, { taskHref: null, taskEtag: null, taskSyncedHash: null });
   }
 
-  private async runSync(): Promise<ReminderTaskSyncReport> {
+  protected async runSync(): Promise<ReminderTaskSyncReport> {
     const calendar = await this.calendarService.primaryCalendar(true);
     const localStamp = this.reminderService.lastUpdatedAt();
     if (!this.dirty && calendar.ctag && calendar.ctag === this.lastCtag && localStamp === this.lastLocalStamp) return emptyReport(true);
