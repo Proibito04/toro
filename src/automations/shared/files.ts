@@ -1,44 +1,17 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { addAbortSignal, type Readable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import type Database from "better-sqlite3";
 import { newId, nowIso } from "../../utils/ids.js";
 import { NavigationStop } from "../navigation/budget.js";
 
 export const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
-export const DEFAULT_STREAM_TIMEOUT_MS = 2 * 60_000;
 
-const CHECKOUT_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const OPAQUE_DOC_ID = /^doc_[a-f0-9]{12}$/;
 
 /** SHA-256 hex digest of raw bytes. */
 export function sha256(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-/** Where a path leads after resolving symbolic links, even if leaf directories do not exist yet. */
-export function realLocation(location: string): string {
-  try {
-    return fs.realpathSync(location);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const parent = path.dirname(location);
-    if (parent === location) return location;
-    return path.join(realLocation(parent), path.basename(location));
-  }
-}
-
-/** Ensures private automation storage lives outside Toro's checkout and is an absolute path. */
-export function assertOutsideCheckout(directory: string, checkoutRoot = CHECKOUT_ROOT): void {
-  if (!path.isAbsolute(directory)) {
-    throw new Error("The automation folder must be an absolute path");
-  }
-  const rel = path.relative(fs.realpathSync(checkoutRoot), realLocation(directory));
-  if (rel !== ".." && !rel.startsWith(`..${path.sep}`)) {
-    throw new Error("The automation folder must be outside Toro's checkout");
-  }
 }
 
 /** Refuse symlinks and shared or foreign directories before accessing private files. */
@@ -73,29 +46,6 @@ export function readDocument(file: string, limit = MAX_DOCUMENT_BYTES): Buffer {
   } finally {
     fs.closeSync(fd);
   }
-}
-
-/** Reads a whole stream, failing immediately if it exceeds `limit` bytes or `timeoutMs`. */
-export async function readBounded(
-  input: Readable,
-  limit = MAX_DOCUMENT_BYTES,
-  timeoutMs = DEFAULT_STREAM_TIMEOUT_MS,
-): Promise<Buffer> {
-  const signal = AbortSignal.timeout(timeoutMs);
-  const chunks: Buffer[] = [];
-  let size = 0;
-  try {
-    for await (const chunk of addAbortSignal(signal, input)) {
-      const bytes = Buffer.from(chunk);
-      size += bytes.length;
-      if (size > limit) throw new Error(`The document is larger than ${limit} bytes`);
-      chunks.push(bytes);
-    }
-  } catch (error) {
-    if (signal.aborted) throw new Error("The document did not arrive in time", { cause: error });
-    throw error;
-  }
-  return Buffer.concat(chunks, size);
 }
 
 /** Builds a file path strictly from a validated opaque identifier (never untrusted text). */
@@ -137,26 +87,6 @@ export function writeAtomicPrivateFile(directory: string, targetPath: string, by
     fs.closeSync(dir);
   }
   return sha256(bytes);
-}
-
-/**
- * Reads a private file and verifies its SHA-256 hash. Returns null when missing (ENOENT)
- * or when its content hash does not match `expectedSha256`. Throws on unsafe directory/file metadata.
- */
-export function readVerifiedDocument(
-  directory: string,
-  filePath: string,
-  expectedSha256: string,
-  limit = MAX_DOCUMENT_BYTES,
-): Buffer | null {
-  try {
-    checkDirectory(directory);
-    const bytes = readDocument(filePath, limit);
-    return sha256(bytes) === expectedSha256 ? bytes : null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
 }
 
 /**

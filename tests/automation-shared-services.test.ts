@@ -5,7 +5,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Outcome } from "../src/automations/contracts.js";
@@ -15,8 +14,7 @@ import {
   migrateSharedDedup, transitionDeliveryState, type DeliveryState,
 } from "../src/automations/shared/dedup.js";
 import {
-  assertOutsideCheckout, checkDirectory, ensurePrivateDirectory, opaqueFilePath, readBounded, readDocument, readVerifiedDocument,
-  realLocation, sha256, StagedDownloads, writeAtomicPrivateFile,
+  checkDirectory, ensurePrivateDirectory, opaqueFilePath, readDocument, sha256, StagedDownloads, writeAtomicPrivateFile,
 } from "../src/automations/shared/files.js";
 import { isStableName, nearest, textFeatures } from "../src/automations/shared/names.js";
 import { selectCandidate, selectLatest } from "../src/automations/shared/selection.js";
@@ -72,24 +70,6 @@ describe("files: private folders", () => {
     symlinkSync(join(dir, "a"), join(dir, "link"));
     expect(() => ensurePrivateDirectory(join(dir, "link"))).toThrow("Only the user running Toro");
   });
-
-  it("keeps automation storage out of the checkout, also through a link or a folder that does not exist yet", () => {
-    const checkout = join(dir, "checkout");
-    mkdirSync(join(checkout, "src"), { recursive: true });
-    mkdirSync(join(dir, "checkout-data"));
-    symlinkSync(join(checkout, "src"), join(dir, "link"));
-    for (const inside of [checkout, join(checkout, "data"), join(checkout, "..data"), join(checkout, "x", "y"), join(dir, "link"), join(dir, "link", "new")]) {
-      expect(() => assertOutsideCheckout(inside, checkout), inside).toThrow("outside Toro's checkout");
-    }
-    for (const outside of [dir, join(dir, "checkout-data"), join(dir, "new", "folder")]) {
-      expect(() => assertOutsideCheckout(outside, checkout), outside).not.toThrow();
-    }
-    expect(() => assertOutsideCheckout("relative/data", checkout)).toThrow("absolute path");
-    // Without a second argument it protects this repository
-    expect(() => assertOutsideCheckout(join(import.meta.dirname, "data"))).toThrow("outside Toro's checkout");
-    expect(() => assertOutsideCheckout(join(dir, "data"))).not.toThrow();
-    expect(realLocation(join(dir, "link", "new", "file"))).toBe(join(checkout, "src", "new", "file"));
-  });
 });
 
 describe("files: reading and writing documents", () => {
@@ -122,30 +102,6 @@ describe("files: reading and writing documents", () => {
     expect(() => readDocument(join(dir, "pipe"))).toThrow("Unsafe document");
     linkSync(path, join(dir, "hardlink"));
     expect(() => readDocument(path)).toThrow("Unsafe document");
-  });
-
-  it("stops reading a stream as soon as it is too large", async () => {
-    expect(await readBounded(Readable.from([Buffer.from("ab"), "cd"]), 4)).toEqual(Buffer.from("abcd"));
-    expect(await readBounded(Readable.from([]), 4)).toEqual(Buffer.alloc(0));
-    let produced = 0;
-    const endless = Readable.from((function* () {
-      for (;;) {
-        produced++;
-        yield Buffer.alloc(10);
-      }
-    })());
-    await expect(readBounded(endless, 25)).rejects.toThrow("larger than 25 bytes");
-    expect(produced).toBeLessThan(50);
-    expect(endless.destroyed).toBe(true);
-  });
-
-  it("gives up on a stream that goes silent, and keeps its own errors apart", async () => {
-    const silent = new Readable({ read() {} });
-    silent.push("start");
-    await expect(readBounded(silent, 100, 50)).rejects.toThrow("did not arrive in time");
-    expect(silent.destroyed).toBe(true);
-    const broken = new Readable({ read() { this.destroy(new Error("connection reset")); } });
-    await expect(readBounded(broken, 100, 5000)).rejects.toThrow("connection reset");
   });
 
   it("builds a path only from a valid reference", () => {
@@ -189,36 +145,6 @@ describe("files: reading and writing documents", () => {
     expect(() => writeAtomicPrivateFile(folder, target, bytes)).toThrow();
     expect(readdirSync(folder)).toEqual(["existing"]);
     expect(lstatSync(target).isDirectory()).toBe(true);
-  });
-
-  it("returns a verified document only while it is exactly what was stored", () => {
-    const folder = join(dir, "archive");
-    const target = join(folder, "doc.pdf");
-    const hash = writeAtomicPrivateFile(folder, target, bytes);
-    const read = (limit?: number) => readVerifiedDocument(folder, target, hash, limit);
-    expect(read()).toEqual(bytes);
-    expect(readVerifiedDocument(folder, join(folder, "gone.pdf"), hash)).toBeNull();
-    expect(readVerifiedDocument(join(dir, "nowhere"), target, hash)).toBeNull();
-
-    // Same length, one byte changed
-    const altered = Buffer.from(bytes);
-    altered[altered.length - 1] ^= 1;
-    writeFileSync(target, altered);
-    expect(read()).toBeNull();
-    writeFileSync(target, bytes);
-    expect(read()).toEqual(bytes);
-
-    // Unsafe is an error, not a missing document
-    expect(() => read(bytes.length - 1)).toThrow("Unsafe document");
-    chmodSync(target, 0o644);
-    expect(() => read()).toThrow("Unsafe document");
-    chmodSync(target, 0o600);
-    chmodSync(folder, 0o755);
-    expect(() => read()).toThrow("Only the user running Toro");
-    chmodSync(folder, 0o700);
-    rmSync(target);
-    symlinkSync(save("copy"), target); // the right bytes, through a link
-    expect(() => read()).toThrow(code("ELOOP"));
   });
 });
 
