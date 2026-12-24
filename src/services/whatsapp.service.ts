@@ -19,6 +19,7 @@ import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
+import { rankChatsByLiteral } from "./chat-match.js";
 import type { SenderContact } from "./sender-contact.service.js";
 import { checkWhatsAppDocument } from "./approval.service.js";
 import {
@@ -317,28 +318,18 @@ export class WhatsAppService {
   }
 
   findChatsByQuery(query: string, limit: number = 10): WhatsAppChatSummary[] {
-    const q = query.trim().toLowerCase();
     const chats = this.listChats(100);
-    if (!q) return chats.slice(0, limit);
-
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const scored = chats
-      .map((c) => {
-        const hayTitle = c.title.toLowerCase();
-        const hayId = c.externalId.toLowerCase();
-        let score = 0;
-        if (hayId === q || hayTitle === q) score += 100;
-        else if (hayTitle.includes(q) || hayId.includes(q)) score += 60;
-        else {
-          const hits = tokens.filter((t) => hayTitle.includes(t) || hayId.includes(t));
-          if (hits.length > 0) score += (hits.length / tokens.length) * 40;
-        }
-        return { chat: c, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score);
-
-    return scored.slice(0, limit).map((x) => x.chat);
+    return rankChatsByLiteral(
+      chats,
+      query,
+      (c) => ({ title: c.title, externalId: c.externalId }),
+      {
+        emptyQueryReturnsAll: true,
+        includeUsername: false,
+        externalIdMode: "all",
+        limit,
+      }
+    ).map((x) => x.item);
   }
 
   readChatByQuery(query: string, options?: { limit?: number }): ReadWhatsAppChatResult {

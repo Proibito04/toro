@@ -74,6 +74,13 @@ interface PendingReplyInput {
   expiresAt: number;
 }
 
+interface AlertCallbackContext {
+  chatId: number | string;
+  messageId: number;
+  threadId: number | undefined;
+  toast: (text?: string) => Promise<unknown>;
+}
+
 const MAX_STATES = 300;
 const INPUT_TTL_MS = 15 * 60_000;
 
@@ -514,384 +521,445 @@ export class AlertsBoardController {
       await ctx.answerCallbackQuery().catch(() => undefined);
       return true;
     }
-    const toast = (text?: string) =>
-      ctx.answerCallbackQuery(text ? { text: text.slice(0, 180) } : undefined).catch(() => undefined);
+    const cb: AlertCallbackContext = {
+      chatId,
+      messageId,
+      threadId,
+      toast: (text?: string) =>
+        ctx.answerCallbackQuery(text ? { text: text.slice(0, 180) } : undefined).catch(() => undefined),
+    };
 
     try {
       if (prefix === "ab") {
-        if (act === "home" || act === "ref") {
-          await toast(act === "ref" ? "Refreshed" : undefined);
-          await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-          return true;
-        }
-        if (act === "snz") {
-          await toast();
-          await this.redraw(chatId, messageId, { type: "board", mode: "snoozed" });
-          return true;
-        }
-        if (act === "mut") {
-          await toast();
-          await this.redraw(chatId, messageId, { type: "board", mode: "muted" });
-          return true;
-        }
-        if (act === "um" && id) {
-          const unmuted = this.deps.attentionService.unmuteChat(id);
-          await toast(unmuted ? `🔊 Unmuted ${unmuted.title}` : "Already unmuted");
-          const remaining = this.deps.attentionService.listMuted();
-          await this.redraw(chatId, messageId, {
-            type: "board",
-            mode: remaining.length > 0 ? "muted" : "list",
-          });
-          return true;
-        }
-        if (act === "post") {
-          await toast();
-          await this.postBoard(chatId);
-          // Clean up the digest ping now that the user jumped to the board
-          const digestId = this.deps.port.getDigestMessageId(chatId);
-          if (digestId && digestId === messageId) {
-            await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-            this.deps.port.setDigestMessageId(chatId, null);
-          }
-          return true;
-        }
-        await toast();
-        return true;
+        await this.handleBoardCallback(cb, act, id);
+      } else {
+        await this.handleItemCallback(cb, act, id, arg);
       }
-
-      // prefix === "ai"
-      if (!id) {
-        await toast();
-        return true;
-      }
-      const current = this.stateOf(chatId, messageId, id);
-      const isPing = current.type === "ping";
-
-      if (act === "o") {
-        const entry = this.deps.attentionService.getBoardEntry(id);
-        if (!entry || entry.item.status !== "open") {
-          await toast("Already handled");
-          if (isPing) await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-          else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-          return true;
-        }
-        await toast();
-        await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
-        return true;
-      }
-
-      if (act === "bk") {
-        await toast();
-        if (isPing) {
-          await this.redraw(chatId, messageId, { type: "ping", mode: "compact", itemId: id });
-        } else {
-          await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-        }
-        return true;
-      }
-
-      if (act === "dn") {
-        const stopped = this.deps.attentionService.dismiss(id);
-        await toast(stopped ? "✅ Done" : "Already handled");
-        if (isPing) {
-          this.states.delete(this.key(chatId, messageId));
-          await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-        } else {
-          await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-        }
-        return true;
-      }
-
-      if (act === "sz") {
-        const untilIso =
-          arg === "tom"
-            ? this.deps.attentionService.tomorrowMorningIso()
-            : new Date(this.now().getTime() + (Number(arg) || 120) * 60_000).toISOString();
-        const snoozed = this.deps.attentionService.snooze(id, untilIso);
-        await toast(snoozed ? (arg === "tom" ? "🌅 Snoozed until tomorrow 09:00" : "⏰ Snoozed 2h") : "Already handled");
-        if (isPing) {
-          this.states.delete(this.key(chatId, messageId));
-          await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-        } else {
-          await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-        }
-        return true;
-      }
-
-      if (act === "us") {
-        const woke = this.deps.attentionService.unsnooze(id);
-        await toast(woke ? "🔔 Back on the board" : "Already handled");
-        const { snoozed } = this.deps.attentionService.listBoardEntries({ includeSnoozed: true });
-        await this.redraw(chatId, messageId, {
-          type: "board",
-          mode: snoozed.length > 0 ? "snoozed" : "list",
-        });
-        return true;
-      }
-
-      if (act === "mt") {
-        const entry = this.deps.attentionService.getBoardEntry(id);
-        if (!entry) {
-          await toast("Already handled");
-          if (isPing) await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-          else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-          return true;
-        }
-        this.deps.attentionService.muteChat(entry.conversation.id);
-        await toast(`🔕 Alerts muted for ${entry.conversation.title}`);
-        if (isPing) {
-          this.states.delete(this.key(chatId, messageId));
-          await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-        } else {
-          await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-        }
-        return true;
-      }
-
-      if (act === "td") {
-        const entry = this.deps.attentionService.getBoardEntry(id);
-        if (!entry) {
-          await toast("Already handled");
-          if (isPing) await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-          else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-          return true;
-        }
-        const who = entry.senderName ?? entry.conversation.title;
-        const primaryMsg = entry.item.messageId
-          ? this.deps.conversationService.getMessage(entry.item.messageId)
-          : null;
-        const rawSummary = entry.summary || entry.messages[entry.messages.length - 1]?.content || "";
-        const title = rawSummary
-          ? clipTitle(`Reply to ${who}: ${rawSummary}`, 110)
-          : clipTitle(`Reply to ${who}`, 110);
-        const notes = entry.messages
-          .slice(-3)
-          .map((m) => `${m.senderName ?? who}: ${m.content}`)
-          .join("\n");
-
-        this.deps.reminderService.create({
-          title,
-          notes,
-          sourceConversationId: entry.conversation.id,
-          ...reminderSourceOfConversation(entry.conversation, primaryMsg ?? undefined),
-        });
-        this.deps.attentionService.dismiss(id);
-        await toast("📌 Moved to ⏰ Reminders");
-        if (isPing) {
-          this.states.delete(this.key(chatId, messageId));
-          await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-        } else {
-          await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-        }
-        return true;
-      }
-
-      if (act === "dr") {
-        const entry = this.deps.attentionService.getBoardEntry(id);
-        if (!entry || entry.item.status !== "open") {
-          await toast("Already handled");
-          if (isPing) await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-          else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-          return true;
-        }
-        // "Redraft" asks for a new one; the first tap shows what is already there
-        const ready = current.mode === "reply" ? null : this.readyDraft(entry);
-        if (ready) {
-          await toast();
-          await this.redraw(chatId, messageId, {
-            type: isPing ? "ping" : "board", mode: "reply", itemId: id, sourceMessageId: ready.messageId,
-            draftText: ready.text, draftSource: "ai", aiOriginalDraft: ready.text, actionId: ready.actionId,
-          });
-          return true;
-        }
-        await toast("✍️ Drafting reply…");
-        await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "drafting", itemId: id });
-        try {
-          const drafted = await this.writeDraft(entry);
-          if (!drafted || !drafted.reply) {
-            await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
-            return true;
-          }
-          await this.redraw(chatId, messageId, {
-            type: isPing ? "ping" : "board",
-            mode: "reply",
-            itemId: id,
-            sourceMessageId: drafted.targetMessageId,
-            draftText: drafted.reply,
-            draftSource: "ai",
-            aiOriginalDraft: drafted.reply,
-            actionId: drafted.actionId,
-          });
-        } catch (err) {
-          this.deps.logger.warn({ err, itemId: id }, "Failed to draft reply for alert");
-          const fresh = this.deps.attentionService.getBoardEntry(id);
-          if (fresh) {
-            const { html, keyboard } = renderAlertDetail(fresh, {
-              backToBoard: !isPing,
-              ...this.detailOptions(fresh),
-              statusNote: "Could not draft a reply right now — try 💬 Reply or retry.",
-            });
-            this.setState(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
-            await this.deps.port.editHtml(chatId, messageId, html, keyboard);
-          }
-        }
-        return true;
-      }
-
-      if (act === "gpt" && this.deps.chatgptRequests) {
-        let url: string;
-        try {
-          url = this.deps.chatgptRequests.create("alert", id).url;
-        } catch (err) {
-          if (!(err instanceof ChatgptRequestError)) throw err;
-          await toast("Already handled");
-          return true;
-        }
-        await toast();
-        this.setState(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
-        const { html, keyboard } = renderAskChatgpt(url, `ai:o:${id}`);
-        await this.deps.port.editHtml(chatId, messageId, html, keyboard);
-        return true;
-      }
-
-      if (act === "rp" || act === "ed") {
-        const entry = this.deps.attentionService.getBoardEntry(id);
-        if (!entry || entry.item.status !== "open") {
-          await toast("Already handled");
-          if (isPing) await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-          else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-          return true;
-        }
-        await toast();
-        const existingDraft = current.mode === "reply" ? current.draftText : "";
-        const targetLabel =
-          entry.conversation.chatType === "dm"
-            ? `${entry.senderName ?? entry.conversation.title} (${entry.platform})`
-            : `"${entry.conversation.title}" (${entry.platform})`;
-        const prompt =
-          act === "ed" && existingDraft
-            ? `Edit your reply to ${targetLabel} (you'll confirm before sending):\n\n${existingDraft}`
-            : `Type your reply to ${targetLabel} (you'll confirm before sending):`;
-        const promptMessageId = await this.deps.port.askText(
-          chatId,
-          threadId,
-          prompt,
-          `Reply to ${entry.conversation.title}`
-        );
-        this.inputs.set(this.inputKey(chatId, threadId), {
-          itemId: id,
-          sourceMessageId: entry.item.messageId ?? entry.messages.at(-1)?.id ?? null,
-          draftSource: act === "ed" && current.mode === "reply" ? current.draftSource : "manual",
-          aiOriginalDraft:
-            act === "ed" && current.mode === "reply" && current.draftSource === "ai"
-              ? (current.aiOriginalDraft ?? current.draftText)
-              : undefined,
-          target: { chatId, messageId },
-          promptMessageId,
-          expiresAt: Date.now() + INPUT_TTL_MS,
-        });
-        return true;
-      }
-
-      if (act === "sd") {
-        if (current.mode !== "reply" || current.itemId !== id || !current.draftText.trim()) {
-          await toast("Draft expired — tap Draft or Reply again");
-          await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
-          return true;
-        }
-        const entry = this.deps.attentionService.getBoardEntry(id);
-        if (!entry) {
-          await toast("Already handled");
-          if (isPing) await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-          else await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-          return true;
-        }
-        if (this.isObsolete(current)) {
-          await toast("Draft changed, review the latest one.");
-          await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
-          return true;
-        }
-        const sourceMessageId = entry.item.messageId ?? entry.messages.at(-1)?.id;
-        const targetMsg = sourceMessageId && this.deps.conversationService.getMessage(sourceMessageId);
-        if (!targetMsg || targetMsg.id !== current.sourceMessageId || entry.item.status !== "open") {
-          await toast("Alert changed, review the latest message.");
-          await this.redraw(chatId, messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
-          return true;
-        }
-        const replyText = current.draftText.trim();
-        const reply = chatReplyAction(entry.conversation, targetMsg, replyText, {
-          requester: entry.senderName ?? entry.conversation.title,
-        });
-        if (!reply) {
-          await toast("Cannot send to this chat");
-          return true;
-        }
-
-        // From here this message settles the draft itself
-        this.setState(chatId, messageId, { ...current, actionId: undefined });
-        const action = this.deps.approvalService.prepareAlertReply(targetMsg.id, {
-          ...reply,
-          sourceConversationId: entry.conversation.id,
-          payload: { ...reply.payload, sourceMessageId: targetMsg.id },
-          requestedBy: "brain",
-          ttlMinutes: 10,
-        });
-        if (!action) {
-          await toast("Already handled. Check the conversation.");
-          return true;
-        }
-        const result = this.deps.approvalService.resolveReviewedActions(
-          [{ id: action.id, version: actionVersion(action) }], "approve"
-        );
-        const [[res]] = await Promise.all([result, toast("📤 Sending…")]);
-        if (res.status !== "executed") {
-          await this.redraw(chatId, messageId, {
-            ...current,
-            actionId: undefined,
-            error: "Could not confirm delivery. Check the conversation.",
-          });
-          return true;
-        }
-
-        // Record PRELUDE/CIPHER style correction if Edoardo edited an AI-generated reply before sending
-        if (
-          this.deps.messageHumanizer &&
-          current.aiOriginalDraft &&
-          current.aiOriginalDraft.trim() !== replyText
-        ) {
-          this.deps.messageHumanizer.recordEdit({
-            platform: outgoingChannel(action.actionType) ?? "whatsapp",
-            conversationId: entry.conversation.id,
-            chatTitle: entry.conversation.title,
-            contextSummary: entry.summary || entry.messages.slice(-2).map((m) => m.content).join(" | ").slice(0, 200),
-            rawDraft: current.aiOriginalDraft,
-            humanizedDraft: current.aiOriginalDraft,
-            finalText: replyText,
-          });
-        }
-
-        // Ensure the alert closes immediately even if handler didn't trigger onIncoming
-        this.deps.attentionService.markAnsweredByExternalId(
-          entry.conversation.source as "telegram_user" | "whatsapp" | "email",
-          entry.conversation.externalId,
-          undefined,
-          "toro"
-        );
-        if (isPing) {
-          this.states.delete(this.key(chatId, messageId));
-          await this.deps.port.deleteMessage(chatId, messageId).catch(() => undefined);
-        } else {
-          await this.redraw(chatId, messageId, { type: "board", mode: "list" });
-        }
-        return true;
-      }
-
-      await toast();
       return true;
     } catch (err) {
       this.deps.logger.error({ err, data }, "Alerts board callback failed");
-      await toast("Action failed");
+      await cb.toast("Action failed");
       return true;
     }
+  }
+
+  private async handleBoardCallback(
+    cb: AlertCallbackContext,
+    act: string | undefined,
+    id: string | undefined
+  ): Promise<void> {
+    if (act === "home" || act === "ref") {
+      await cb.toast(act === "ref" ? "Refreshed" : undefined);
+      await this.redraw(cb.chatId, cb.messageId, { type: "board", mode: "list" });
+      return;
+    }
+    if (act === "snz") {
+      await cb.toast();
+      await this.redraw(cb.chatId, cb.messageId, { type: "board", mode: "snoozed" });
+      return;
+    }
+    if (act === "mut") {
+      await cb.toast();
+      await this.redraw(cb.chatId, cb.messageId, { type: "board", mode: "muted" });
+      return;
+    }
+    if (act === "um" && id) {
+      const unmuted = this.deps.attentionService.unmuteChat(id);
+      await cb.toast(unmuted ? `🔊 Unmuted ${unmuted.title}` : "Already unmuted");
+      const remaining = this.deps.attentionService.listMuted();
+      await this.redraw(cb.chatId, cb.messageId, {
+        type: "board",
+        mode: remaining.length > 0 ? "muted" : "list",
+      });
+      return;
+    }
+    if (act === "post") {
+      await cb.toast();
+      await this.postBoard(cb.chatId);
+      // Clean up the digest ping now that the user jumped to the board
+      const digestId = this.deps.port.getDigestMessageId(cb.chatId);
+      if (digestId && digestId === cb.messageId) {
+        await this.deps.port.deleteMessage(cb.chatId, cb.messageId).catch(() => undefined);
+        this.deps.port.setDigestMessageId(cb.chatId, null);
+      }
+      return;
+    }
+    await cb.toast();
+  }
+
+  private async handleItemCallback(
+    cb: AlertCallbackContext,
+    act: string | undefined,
+    id: string | undefined,
+    arg: string | undefined
+  ): Promise<void> {
+    if (!id) {
+      await cb.toast();
+      return;
+    }
+    const current = this.stateOf(cb.chatId, cb.messageId, id);
+    const isPing = current.type === "ping";
+
+    switch (act) {
+      case "o":
+        await this.openAlertItem(cb, id, isPing);
+        return;
+      case "bk":
+        await this.navigateBackFromItem(cb, id, isPing);
+        return;
+      case "dn":
+        await this.dismissAlertItem(cb, id, isPing);
+        return;
+      case "sz":
+        await this.snoozeAlertItem(cb, id, arg, isPing);
+        return;
+      case "us":
+        await this.unsnoozeAlertItem(cb, id);
+        return;
+      case "mt":
+        await this.muteAlertChat(cb, id, isPing);
+        return;
+      case "td":
+        await this.moveAlertToReminder(cb, id, isPing);
+        return;
+      case "dr":
+        await this.draftAlertReply(cb, id, current, isPing);
+        return;
+      case "gpt":
+        if (this.deps.chatgptRequests) {
+          await this.openAskChatgpt(cb, id, isPing);
+          return;
+        }
+        break;
+      case "rp":
+      case "ed":
+        await this.promptAlertReplyInput(cb, act, id, current, isPing);
+        return;
+      case "sd":
+        await this.sendAlertReply(cb, id, current, isPing);
+        return;
+    }
+
+    await cb.toast();
+  }
+
+  private async finishAlreadyHandled(cb: AlertCallbackContext, isPing: boolean): Promise<void> {
+    await cb.toast("Already handled");
+    if (isPing) await this.deps.port.deleteMessage(cb.chatId, cb.messageId).catch(() => undefined);
+    else await this.redraw(cb.chatId, cb.messageId, { type: "board", mode: "list" });
+  }
+
+  private async closeCardOrReturnToList(cb: AlertCallbackContext, isPing: boolean): Promise<void> {
+    if (isPing) {
+      this.states.delete(this.key(cb.chatId, cb.messageId));
+      await this.deps.port.deleteMessage(cb.chatId, cb.messageId).catch(() => undefined);
+    } else {
+      await this.redraw(cb.chatId, cb.messageId, { type: "board", mode: "list" });
+    }
+  }
+
+  private async openAlertItem(cb: AlertCallbackContext, id: string, isPing: boolean): Promise<void> {
+    const entry = this.deps.attentionService.getBoardEntry(id);
+    if (!entry || entry.item.status !== "open") {
+      await this.finishAlreadyHandled(cb, isPing);
+      return;
+    }
+    await cb.toast();
+    await this.redraw(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+  }
+
+  private async navigateBackFromItem(cb: AlertCallbackContext, id: string, isPing: boolean): Promise<void> {
+    await cb.toast();
+    if (isPing) {
+      await this.redraw(cb.chatId, cb.messageId, { type: "ping", mode: "compact", itemId: id });
+    } else {
+      await this.redraw(cb.chatId, cb.messageId, { type: "board", mode: "list" });
+    }
+  }
+
+  private async dismissAlertItem(cb: AlertCallbackContext, id: string, isPing: boolean): Promise<void> {
+    const stopped = this.deps.attentionService.dismiss(id);
+    await cb.toast(stopped ? "✅ Done" : "Already handled");
+    await this.closeCardOrReturnToList(cb, isPing);
+  }
+
+  private async snoozeAlertItem(
+    cb: AlertCallbackContext,
+    id: string,
+    arg: string | undefined,
+    isPing: boolean
+  ): Promise<void> {
+    const untilIso =
+      arg === "tom"
+        ? this.deps.attentionService.tomorrowMorningIso()
+        : new Date(this.now().getTime() + (Number(arg) || 120) * 60_000).toISOString();
+    const snoozed = this.deps.attentionService.snooze(id, untilIso);
+    await cb.toast(snoozed ? (arg === "tom" ? "🌅 Snoozed until tomorrow 09:00" : "⏰ Snoozed 2h") : "Already handled");
+    await this.closeCardOrReturnToList(cb, isPing);
+  }
+
+  private async unsnoozeAlertItem(cb: AlertCallbackContext, id: string): Promise<void> {
+    const woke = this.deps.attentionService.unsnooze(id);
+    await cb.toast(woke ? "🔔 Back on the board" : "Already handled");
+    const { snoozed } = this.deps.attentionService.listBoardEntries({ includeSnoozed: true });
+    await this.redraw(cb.chatId, cb.messageId, {
+      type: "board",
+      mode: snoozed.length > 0 ? "snoozed" : "list",
+    });
+  }
+
+  private async muteAlertChat(cb: AlertCallbackContext, id: string, isPing: boolean): Promise<void> {
+    const entry = this.deps.attentionService.getBoardEntry(id);
+    if (!entry) {
+      await this.finishAlreadyHandled(cb, isPing);
+      return;
+    }
+    this.deps.attentionService.muteChat(entry.conversation.id);
+    await cb.toast(`🔕 Alerts muted for ${entry.conversation.title}`);
+    await this.closeCardOrReturnToList(cb, isPing);
+  }
+
+  private async moveAlertToReminder(cb: AlertCallbackContext, id: string, isPing: boolean): Promise<void> {
+    const entry = this.deps.attentionService.getBoardEntry(id);
+    if (!entry) {
+      await this.finishAlreadyHandled(cb, isPing);
+      return;
+    }
+    const who = entry.senderName ?? entry.conversation.title;
+    const primaryMsg = entry.item.messageId
+      ? this.deps.conversationService.getMessage(entry.item.messageId)
+      : null;
+    const rawSummary = entry.summary || entry.messages[entry.messages.length - 1]?.content || "";
+    const title = rawSummary
+      ? clipTitle(`Reply to ${who}: ${rawSummary}`, 110)
+      : clipTitle(`Reply to ${who}`, 110);
+    const notes = entry.messages
+      .slice(-3)
+      .map((m) => `${m.senderName ?? who}: ${m.content}`)
+      .join("\n");
+
+    this.deps.reminderService.create({
+      title,
+      notes,
+      sourceConversationId: entry.conversation.id,
+      ...reminderSourceOfConversation(entry.conversation, primaryMsg ?? undefined),
+    });
+    this.deps.attentionService.dismiss(id);
+    await cb.toast("📌 Moved to ⏰ Reminders");
+    await this.closeCardOrReturnToList(cb, isPing);
+  }
+
+  private async draftAlertReply(
+    cb: AlertCallbackContext,
+    id: string,
+    current: BoardState,
+    isPing: boolean
+  ): Promise<void> {
+    const entry = this.deps.attentionService.getBoardEntry(id);
+    if (!entry || entry.item.status !== "open") {
+      await this.finishAlreadyHandled(cb, isPing);
+      return;
+    }
+    // "Redraft" asks for a new one; the first tap shows what is already there
+    const ready = current.mode === "reply" ? null : this.readyDraft(entry);
+    if (ready) {
+      await cb.toast();
+      await this.redraw(cb.chatId, cb.messageId, {
+        type: isPing ? "ping" : "board",
+        mode: "reply",
+        itemId: id,
+        sourceMessageId: ready.messageId,
+        draftText: ready.text,
+        draftSource: "ai",
+        aiOriginalDraft: ready.text,
+        actionId: ready.actionId,
+      });
+      return;
+    }
+    await cb.toast("✍️ Drafting reply…");
+    await this.redraw(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "drafting", itemId: id });
+    try {
+      const drafted = await this.writeDraft(entry);
+      if (!drafted || !drafted.reply) {
+        await this.redraw(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+        return;
+      }
+      await this.redraw(cb.chatId, cb.messageId, {
+        type: isPing ? "ping" : "board",
+        mode: "reply",
+        itemId: id,
+        sourceMessageId: drafted.targetMessageId,
+        draftText: drafted.reply,
+        draftSource: "ai",
+        aiOriginalDraft: drafted.reply,
+        actionId: drafted.actionId,
+      });
+    } catch (err) {
+      this.deps.logger.warn({ err, itemId: id }, "Failed to draft reply for alert");
+      const fresh = this.deps.attentionService.getBoardEntry(id);
+      if (fresh) {
+        const { html, keyboard } = renderAlertDetail(fresh, {
+          backToBoard: !isPing,
+          ...this.detailOptions(fresh),
+          statusNote: "Could not draft a reply right now — try 💬 Reply or retry.",
+        });
+        this.setState(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+        await this.deps.port.editHtml(cb.chatId, cb.messageId, html, keyboard);
+      }
+    }
+  }
+
+  private async openAskChatgpt(cb: AlertCallbackContext, id: string, isPing: boolean): Promise<void> {
+    let url: string;
+    try {
+      url = this.deps.chatgptRequests!.create("alert", id).url;
+    } catch (err) {
+      if (!(err instanceof ChatgptRequestError)) throw err;
+      await cb.toast("Already handled");
+      return;
+    }
+    await cb.toast();
+    this.setState(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+    const { html, keyboard } = renderAskChatgpt(url, `ai:o:${id}`);
+    await this.deps.port.editHtml(cb.chatId, cb.messageId, html, keyboard);
+  }
+
+  private async promptAlertReplyInput(
+    cb: AlertCallbackContext,
+    act: "rp" | "ed",
+    id: string,
+    current: BoardState,
+    isPing: boolean
+  ): Promise<void> {
+    const entry = this.deps.attentionService.getBoardEntry(id);
+    if (!entry || entry.item.status !== "open") {
+      await this.finishAlreadyHandled(cb, isPing);
+      return;
+    }
+    await cb.toast();
+    const existingDraft = current.mode === "reply" ? current.draftText : "";
+    const targetLabel =
+      entry.conversation.chatType === "dm"
+        ? `${entry.senderName ?? entry.conversation.title} (${entry.platform})`
+        : `"${entry.conversation.title}" (${entry.platform})`;
+    const prompt =
+      act === "ed" && existingDraft
+        ? `Edit your reply to ${targetLabel} (you'll confirm before sending):\n\n${existingDraft}`
+        : `Type your reply to ${targetLabel} (you'll confirm before sending):`;
+    const promptMessageId = await this.deps.port.askText(
+      cb.chatId,
+      cb.threadId,
+      prompt,
+      `Reply to ${entry.conversation.title}`
+    );
+    this.inputs.set(this.inputKey(cb.chatId, cb.threadId), {
+      itemId: id,
+      sourceMessageId: entry.item.messageId ?? entry.messages.at(-1)?.id ?? null,
+      draftSource: act === "ed" && current.mode === "reply" ? current.draftSource : "manual",
+      aiOriginalDraft:
+        act === "ed" && current.mode === "reply" && current.draftSource === "ai"
+          ? (current.aiOriginalDraft ?? current.draftText)
+          : undefined,
+      target: { chatId: cb.chatId, messageId: cb.messageId },
+      promptMessageId,
+      expiresAt: Date.now() + INPUT_TTL_MS,
+    });
+  }
+
+  private async sendAlertReply(
+    cb: AlertCallbackContext,
+    id: string,
+    current: BoardState,
+    isPing: boolean
+  ): Promise<void> {
+    if (current.mode !== "reply" || current.itemId !== id || !current.draftText.trim()) {
+      await cb.toast("Draft expired — tap Draft or Reply again");
+      await this.redraw(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+      return;
+    }
+    const entry = this.deps.attentionService.getBoardEntry(id);
+    if (!entry) {
+      await this.finishAlreadyHandled(cb, isPing);
+      return;
+    }
+    if (this.isObsolete(current)) {
+      await cb.toast("Draft changed, review the latest one.");
+      await this.redraw(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+      return;
+    }
+    const sourceMessageId = entry.item.messageId ?? entry.messages.at(-1)?.id;
+    const targetMsg = sourceMessageId && this.deps.conversationService.getMessage(sourceMessageId);
+    if (!targetMsg || targetMsg.id !== current.sourceMessageId || entry.item.status !== "open") {
+      await cb.toast("Alert changed, review the latest message.");
+      await this.redraw(cb.chatId, cb.messageId, { type: isPing ? "ping" : "board", mode: "item", itemId: id });
+      return;
+    }
+    const replyText = current.draftText.trim();
+    const reply = chatReplyAction(entry.conversation, targetMsg, replyText, {
+      requester: entry.senderName ?? entry.conversation.title,
+    });
+    if (!reply) {
+      await cb.toast("Cannot send to this chat");
+      return;
+    }
+
+    // From here this message settles the draft itself
+    this.setState(cb.chatId, cb.messageId, { ...current, actionId: undefined });
+    const action = this.deps.approvalService.prepareAlertReply(targetMsg.id, {
+      ...reply,
+      sourceConversationId: entry.conversation.id,
+      payload: { ...reply.payload, sourceMessageId: targetMsg.id },
+      requestedBy: "brain",
+      ttlMinutes: 10,
+    });
+    if (!action) {
+      await cb.toast("Already handled. Check the conversation.");
+      return;
+    }
+    const result = this.deps.approvalService.resolveReviewedActions(
+      [{ id: action.id, version: actionVersion(action) }],
+      "approve"
+    );
+    const [[res]] = await Promise.all([result, cb.toast("📤 Sending…")]);
+    if (res.status !== "executed") {
+      await this.redraw(cb.chatId, cb.messageId, {
+        ...current,
+        actionId: undefined,
+        error: "Could not confirm delivery. Check the conversation.",
+      });
+      return;
+    }
+
+    this.recordEditedAiReply(entry, action.actionType, current.aiOriginalDraft, replyText);
+
+    // Ensure the alert closes immediately even if handler didn't trigger onIncoming
+    this.deps.attentionService.markAnsweredByExternalId(
+      entry.conversation.source as "telegram_user" | "whatsapp" | "email",
+      entry.conversation.externalId,
+      undefined,
+      "toro"
+    );
+    await this.closeCardOrReturnToList(cb, isPing);
+  }
+
+  private recordEditedAiReply(
+    entry: AttentionBoardEntry,
+    actionType: string,
+    aiOriginalDraft: string | undefined,
+    replyText: string
+  ): void {
+    // Record PRELUDE/CIPHER style correction if Edoardo edited an AI-generated reply before sending
+    if (!this.deps.messageHumanizer || !aiOriginalDraft || aiOriginalDraft.trim() === replyText) {
+      return;
+    }
+    this.deps.messageHumanizer.recordEdit({
+      platform: outgoingChannel(actionType) ?? "whatsapp",
+      conversationId: entry.conversation.id,
+      chatTitle: entry.conversation.title,
+      contextSummary: entry.summary || entry.messages.slice(-2).map((m) => m.content).join(" | ").slice(0, 200),
+      rawDraft: aiOriginalDraft,
+      humanizedDraft: aiOriginalDraft,
+      finalText: replyText,
+    });
   }
 }

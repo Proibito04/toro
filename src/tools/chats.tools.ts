@@ -2,9 +2,10 @@ import { z } from "zod";
 import type { ConversationRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import { buildChatContextView, type ChatContextService } from "../services/chat-context.service.js";
+import { rankChatsByLiteral, rankChatsByNormalized } from "../services/chat-match.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { ImportanceRulesStore } from "../services/importance-rules.js";
-import { platformLabel, platformOfSource, scoreText, sourceLabel, type LinkService } from "../services/link.service.js";
+import { platformLabel, platformOfSource, sourceLabel, type LinkService } from "../services/link.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import { whatsAppAttachmentSummary, withoutMediaKeys } from "../services/whatsapp-media.js";
@@ -87,29 +88,23 @@ export function buildChatTools(services: ChatToolServices): ToolDefinition[] {
         }
 
         // Offline / stdio MCP fallback using locally stored telegram_user conversations
-        const q = args.chat_query.trim().toLowerCase();
-        const tokens = q.split(/\s+/).filter(Boolean);
         const convs = conversationService.listConversations({ source: "telegram_user", limit: 100 });
-        const matched = convs
-          .map((c) => {
-            const title = c.title.toLowerCase();
-            const user = (c.username ?? "").toLowerCase();
-            let score = 0;
-            if (c.externalId === args.chat_query || title === q || user === q) score = 100;
-            else if (title.includes(q) || user.includes(q)) score = 60;
-            else {
-              const hits = tokens.filter((t) => title.includes(t) || user.includes(t));
-              if (hits.length > 0) score = (hits.length / tokens.length) * 40;
-            }
-            return { conv: c, score };
-          })
-          .filter((x) => x.score > 0)
-          .sort((a, b) => b.score - a.score);
+        const matched = rankChatsByLiteral(
+          convs,
+          args.chat_query,
+          (c) => ({ title: c.title, username: c.username, externalId: c.externalId }),
+          {
+            emptyQueryReturnsAll: false,
+            includeUsername: true,
+            externalIdMode: "exact_raw",
+            limit: 5,
+          }
+        );
 
         if (matched.length === 0) {
           return { found: false, chat: null, syncedLive: false, messages: [], linkedProjects: [], otherMatches: [] };
         }
-        const best = matched[0].conv;
+        const best = matched[0].item;
         const msgs = conversationService.getMessages(best.id, args.limit ?? 20);
         const linked = conversationService.getLinkedProjectsForConversation(best.id);
         return {
@@ -139,10 +134,10 @@ export function buildChatTools(services: ChatToolServices): ToolDefinition[] {
             description: l.project.description,
             triageInstructions: l.link.triageInstructions,
           })),
-          otherMatches: matched.slice(1, 5).map((m) => ({
-            externalId: m.conv.externalId,
-            title: m.conv.title,
-            chatType: m.conv.chatType,
+          otherMatches: matched.slice(1).map((m) => ({
+            externalId: m.item.externalId,
+            title: m.item.title,
+            chatType: m.item.chatType,
           })),
         };
       },
@@ -242,29 +237,23 @@ export function buildChatTools(services: ChatToolServices): ToolDefinition[] {
         }
 
         // Offline / stdio MCP fallback using locally stored whatsapp conversations
-        const q = args.chat_query.trim().toLowerCase();
-        const tokens = q.split(/\s+/).filter(Boolean);
         const convs = conversationService.listConversations({ source: "whatsapp", limit: 100 });
-        const matched = convs
-          .map((c) => {
-            const title = c.title.toLowerCase();
-            const id = c.externalId.toLowerCase();
-            let score = 0;
-            if (id === q || title === q) score = 100;
-            else if (title.includes(q) || id.includes(q)) score = 60;
-            else {
-              const hits = tokens.filter((t) => title.includes(t) || id.includes(t));
-              if (hits.length > 0) score = (hits.length / tokens.length) * 40;
-            }
-            return { conv: c, score };
-          })
-          .filter((x) => x.score > 0)
-          .sort((a, b) => b.score - a.score);
+        const matched = rankChatsByLiteral(
+          convs,
+          args.chat_query,
+          (c) => ({ title: c.title, externalId: c.externalId }),
+          {
+            emptyQueryReturnsAll: false,
+            includeUsername: false,
+            externalIdMode: "all",
+            limit: 5,
+          }
+        );
 
         if (matched.length === 0) {
           return { found: false, chat: null, messages: [], linkedProjects: [], otherMatches: [] };
         }
-        const best = matched[0].conv;
+        const best = matched[0].item;
         const msgs = conversationService.getMessages(best.id, args.limit ?? 20);
         const linked = conversationService.getLinkedProjectsForConversation(best.id);
         return {
@@ -296,10 +285,10 @@ export function buildChatTools(services: ChatToolServices): ToolDefinition[] {
             description: l.project.description,
             triageInstructions: l.link.triageInstructions,
           })),
-          otherMatches: matched.slice(1, 5).map((m) => ({
-            externalId: m.conv.externalId,
-            title: m.conv.title,
-            chatType: m.conv.chatType,
+          otherMatches: matched.slice(1).map((m) => ({
+            externalId: m.item.externalId,
+            title: m.item.title,
+            chatType: m.item.chatType,
           })),
         };
       },
@@ -440,26 +429,19 @@ export function buildChatContextTools(services: ChatContextToolServices): ToolDe
     if (!args.chat_query) throw new Error("Provide chat_query, conversation_id, or external_chat_id");
     const plat = args.platform ?? "any";
     const stored = (matches: (source: string) => boolean) =>
-      conversationService
-          .listConversations({ limit: 5000 })
-          .map((c) => {
-            if (!matches(c.source)) return null;
-            const raw = args.chat_query!.trim();
-            let score = Math.max(scoreText(raw, c.title), scoreText(raw, c.username ?? ""));
-            if (c.externalId.toLowerCase() === raw.toLowerCase()) score = 100;
-            if (score <= 0) return null;
-            return {
-              conversationId: c.id,
-              source: c.source,
-              externalId: c.externalId,
-              title: c.title,
-              chatType: c.chatType,
-              score,
-            };
-          })
-          .filter((x): x is NonNullable<typeof x> => x !== null)
-          .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
-          .slice(0, 8);
+      rankChatsByNormalized(
+        conversationService.listConversations({ limit: 5000 }).filter((c) => matches(c.source)),
+        args.chat_query!,
+        (c) => ({ title: c.title, username: c.username, externalId: c.externalId }),
+        { externalIdMatch: "exact_lower", tieBreak: "title", limit: 8 }
+      ).map(({ item: c, score }) => ({
+        conversationId: c.id,
+        source: c.source,
+        externalId: c.externalId,
+        title: c.title,
+        chatType: c.chatType,
+        score,
+      }));
     const chats = plat === "email" ? [] : linkService
       ? linkService.findChatCandidates(args.chat_query, plat)
       : stored((source) => {
@@ -548,19 +530,20 @@ export function buildChatContextTools(services: ChatContextToolServices): ToolDe
             entry = c ? list.find((e) => e.source === c.source && e.externalId === c.externalId) : undefined;
           }
           if (!entry && args.chat_query) {
-            const q = args.chat_query;
-            const scored = list
-              .map((e) => ({ e, score: scoreText(q, e.title) }))
-              .filter((x) => x.score >= 45)
-              .sort((a, b) => b.score - a.score);
+            const scored = rankChatsByNormalized(
+              list,
+              args.chat_query,
+              (e) => ({ title: e.title }),
+              { minScore: 45 }
+            );
             if (scored.length > 1 && scored[0].score - scored[1].score < 10) {
               return {
                 status: "needs_choice",
-                options: scored.slice(0, 8).map((x) => ({ exclusion_id: x.e.id, title: x.e.title, source: x.e.source })),
+                options: scored.slice(0, 8).map((x) => ({ exclusion_id: x.item.id, title: x.item.title, source: x.item.source })),
                 instruction: "Several blacklisted chats match: ask Edoardo which one, then call again with its exclusion_id.",
               };
             }
-            entry = scored[0]?.e;
+            entry = scored[0]?.item;
           }
           if (!entry) {
             return { status: "not_found", ignored_chats: list.map((e) => ({ exclusion_id: e.id, title: e.title, source: e.source })) };

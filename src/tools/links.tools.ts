@@ -1,11 +1,11 @@
 import { z } from "zod";
 import type { CodexService } from "../services/codex.service.js";
+import { rankChatsByNormalized, scoreText } from "../services/chat-match.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import {
   describeLinkRequestForAi,
   platformLabel,
   platformOfSource,
-  scoreText,
   type LinkOutcome,
   type LinkService,
 } from "../services/link.service.js";
@@ -323,13 +323,14 @@ export function buildLinkTools(services: LinkToolServices): ToolDefinition[] {
         if (args.conversation_id) {
           candidates = candidates.filter((l) => l.link.conversationId === args.conversation_id);
         } else if (args.chat_query) {
-          const q = args.chat_query;
-          const scored = candidates
-            .map((l) => ({ l, score: scoreText(q, l.conversation!.title) }))
-            .filter((x) => x.score >= 45)
-            .sort((a, b) => b.score - a.score);
+          const scored = rankChatsByNormalized(
+            candidates,
+            args.chat_query,
+            (l) => ({ title: l.conversation!.title }),
+            { minScore: 45 }
+          );
           const exact = scored.filter((x) => x.score >= 95);
-          candidates = (exact.length > 0 ? exact : scored).map((x) => x.l);
+          candidates = (exact.length > 0 ? exact : scored).map((x) => x.item);
         } else if (!args.project_slug && !args.project_query) {
           throw new Error("Provide link_id, chat_query or conversation_id to choose which chat to stop monitoring.");
         }
