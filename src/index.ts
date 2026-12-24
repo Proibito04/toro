@@ -503,10 +503,17 @@ async function main() {
     notify: privateAutomationOwner ? (message) => telegramBotService.sendOwnerMessage(message) : undefined,
   });
   let interruptedApprovals: ReturnType<ApprovalService["recoverInterruptedActions"]> = [];
+  let recoverySettled = false;
   let recoveryError: unknown;
+  apiServer.addHook("onRequest", async (_req, reply) => {
+    if (!recoverySettled) {
+      return reply.code(503).send({ error: "Startup recovery incomplete." });
+    }
+  });
   const settleInterruptedOnBind = () => {
     try {
       interruptedApprovals = approvalService.recoverInterruptedActions({ emit: false });
+      recoverySettled = true;
       if (interruptedApprovals.length > 0) {
         logger.warn(
           { count: interruptedApprovals.length, actionIds: interruptedApprovals.map((action) => action.id) },

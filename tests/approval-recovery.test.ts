@@ -104,6 +104,7 @@ function writeDaemonHarness(root: string): string {
   if (existsSync(harnessPath)) return harnessPath;
   writeFileSync(harnessPath, `
 import { once } from "node:events";
+import dns from "node:dns";
 import { appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { Server } from "node:net";
@@ -149,11 +150,26 @@ const snapshotDb = (kind) => {
   } finally { db.close(); }
 };
 const origListen = Server.prototype.listen;
+let primaryBound = false;
 Server.prototype.listen = function (...args) {
   snapshotDb("pre_bind");
-  this.once("listening", () => snapshotDb("on_listening"));
+  this.once("listening", () => { primaryBound = true; snapshotDb("on_listening"); });
   return origListen.apply(this, args);
 };
+
+if (process.env.TEST_HOLD_LOCALHOST_LOOKUP === "1") {
+  const origLookup = dns.lookup;
+  dns.lookup = function (host, opts, cb) {
+    if (host !== "localhost" || !opts?.all) return origLookup.apply(this, arguments);
+    const answer = () => cb(null, [{ address: "127.0.0.1", family: 4 }]);
+    if (!primaryBound) return process.nextTick(answer);
+    process.send?.({ kind: "secondary_lookup" });
+    let done = false;
+    const finish = () => { if (!done) { done = true; clearTimeout(guard); answer(); } };
+    const guard = setTimeout(finish, 3000);
+    process.once("message", finish);
+  };
+}
 
 if (process.env.TEST_MOCK_WHATSAPP_IPC === "1") {
   const { WhatsAppService } = await import(pathToFileURL(root + "/src/services/whatsapp.service.ts").href);
@@ -754,6 +770,115 @@ describe("Approval startup recovery (C2b)", () => {
       expect(second.getOutput()).not.toContain("Marked interrupted approved actions as failed after restart");
     } finally {
       await second.stop();
+    }
+  }, 60_000);
+
+  it("blocks decisions when startup recovery fails on localhost and recovers cleanly on the next healthy boot", async () => {
+    const root = makeTempDir();
+    const dbPath = join(root, "toro.db");
+    const { staleId, freshId } = withFileDb(dbPath, (db, svc) => {
+      const stale = seedApproved(db, svc, {
+        actionType: "send_whatsapp_message", requestedBy: "brain",
+        payload: { jid: "393331112222@s.whatsapp.net", text: "Attach" }, previewText: "Stale WhatsApp",
+        whatsappAttachment: { filename: "keep.pdf", contentType: "application/pdf", content: Buffer.from("%PDF-keep") },
+      });
+      const fresh = svc.createPendingAction({
+        actionType: "save_memory", requestedBy: "brain",
+        payload: { title: "Review", content: "Synthetic" }, previewText: "Fresh memory",
+      });
+      db.sqlite.exec(`
+        CREATE TRIGGER force_recovery_error BEFORE UPDATE OF status ON pending_actions
+        WHEN OLD.status = 'approved' AND NEW.status = 'failed'
+        BEGIN SELECT RAISE(ABORT, 'simulated recovery failure'); END
+      `);
+      return { staleId: stale.id, freshId: fresh.id };
+    });
+
+    const port = await reservePort();
+    const token = randomUUID();
+    const harness = writeDaemonHarness(root);
+    let output = "";
+    const child = spawn(process.execPath, ["--import", loader, harness], {
+      cwd: root,
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+      env: baseEnv(root, dbPath, {
+        TORO_PORT: String(port),
+        TORO_HOST: "localhost",
+        TORO_API_KEY: token,
+        TEST_REPO_ROOT: repoRoot,
+        TEST_HOLD_LOCALHOST_LOOKUP: "1",
+      }),
+    });
+    child.stdout?.on("data", (chunk) => { output += String(chunk); });
+    child.stderr?.on("data", (chunk) => { output += String(chunk); });
+    const exit = once(child, "exit");
+    let httpStatus: number | undefined;
+    try {
+      const firstEvent = await Promise.race([
+        once(child, "message", { signal: AbortSignal.timeout(15_000) }),
+        exit.then(([code, signal]) => { throw new Error(`Exited before secondary lookup (${code}/${signal}):\n${output}`); }),
+      ]);
+      expect(firstEvent[0]).toEqual({ kind: "secondary_lookup" });
+      const res = await fetch(`http://127.0.0.1:${port}/api/actions/${freshId}/approve`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, connection: "close" },
+        signal: AbortSignal.timeout(5_000),
+      });
+      httpStatus = res.status;
+      if (child.connected) child.send("finish_lookup");
+      const [code] = await exit;
+      expect(code, output).toBe(1);
+    } finally {
+      if (child.exitCode === null) {
+        child.kill("SIGKILL");
+        await exit;
+      }
+    }
+
+    expect(httpStatus).toBe(503);
+    const afterFailure = withFileDb(dbPath, (db, svc) => ({
+      stale: svc.getAction(staleId)!,
+      hasFile: svc.getWhatsAppAttachment(staleId) !== null,
+      fresh: svc.getAction(freshId)!,
+      memories: db.sqlite.prepare("SELECT COUNT(*) FROM memories").pluck().get() as number,
+    }));
+    expect(afterFailure.stale.status).toBe("approved");
+    expect(afterFailure.hasFile).toBe(true);
+    expect(afterFailure.fresh.status).toBe("pending");
+    expect(afterFailure.memories).toBe(0);
+
+    // Remove simulated failure trigger; next healthy localhost boot recovers and notifies once, then allows normal approvals
+    withFileDb(dbPath, (db) => { db.sqlite.exec("DROP TRIGGER force_recovery_error"); });
+    const botEnv = { TORO_HOST: "localhost", TELEGRAM_BOT_TOKEN: "123456:TEST", TELEGRAM_OWNER_CHAT_ID: OWNER };
+    const healthy = await launchDaemon(root, dbPath, { useHarness: true, port, env: botEnv });
+    try {
+      await vi.waitFor(() => expect(recoverySends(healthy.readEvents())).toHaveLength(1), { timeout: 5_000, interval: 25 });
+      const [sent] = recoverySends(healthy.readEvents());
+      expect(sent.text).toContain(staleId);
+      const afterHealthy = withFileDb(dbPath, (db, svc) => ({
+        stale: svc.getAction(staleId)!,
+        waBlobs: db.sqlite.prepare("SELECT COUNT(*) FROM pending_whatsapp_attachments WHERE action_id = ?").pluck().get(staleId),
+      }));
+      expect(afterHealthy.stale.status).toBe("failed");
+      expectInterruptedResult(afterHealthy.stale.resultJson);
+      expect(afterHealthy.waBlobs).toBe(0);
+
+      // Fresh decision executes normally now that startup recovery succeeded
+      const approved = await healthy.request(`actions/${freshId}/approve`, {});
+      expect(approved.status).toBe(200);
+      expect(await approved.json()).toMatchObject({ executed: true, action: { id: freshId, status: "executed" } });
+      expect(withFileDb(dbPath, (db) => db.sqlite.prepare("SELECT COUNT(*) FROM memories").pluck().get())).toBe(1);
+    } finally {
+      await healthy.stop();
+    }
+
+    // Subsequent healthy boot with 0 interrupted rows still opens API and sends 0 notices
+    const secondHealthy = await launchDaemon(root, dbPath, { useHarness: true, env: botEnv });
+    try {
+      expect((await secondHealthy.request("actions/pending")).status).toBe(200);
+      expect(recoverySends(secondHealthy.readEvents())).toHaveLength(0);
+    } finally {
+      await secondHealthy.stop();
     }
   }, 60_000);
 });
