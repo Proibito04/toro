@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { ChatType, ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
-import { platformLabel, platformOfSource, scoreText, type LinkService } from "../services/link.service.js";
+import { platformLabel, platformOfSource, rankChatsByNormalized } from "../services/chat-match.js";
+import type { LinkService } from "../services/link.service.js";
 import { whatsAppAttachmentSummary } from "../services/whatsapp-media.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
@@ -37,28 +38,24 @@ function resolveChatQueryToIds(
 
   const candidates = linkService
     ? linkService.findChatCandidates(query, plat)
-    : conversationService
-        .listTrackedConversations(5000, ["telegram_user", "whatsapp"])
-        .map((c) => {
-          const p = platformOfSource(c.source);
-          if (!p) return null;
-          if (plat !== "any" && p !== plat) return null;
-          const raw = query.trim();
-          let score = Math.max(scoreText(raw, c.title), scoreText(raw, c.username ?? ""));
-          if (c.externalId.toLowerCase() === raw.toLowerCase()) score = 100;
-          if (score <= 0) return null;
-          return {
-            conversationId: c.id,
-            platform: p,
-            externalId: c.externalId,
-            title: c.title,
-            chatType: c.chatType,
-            score,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null)
-        .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
-        .slice(0, 8);
+    : rankChatsByNormalized(
+        conversationService
+          .listTrackedConversations(5000, ["telegram_user", "whatsapp"])
+          .filter((c) => {
+            const p = platformOfSource(c.source);
+            return p !== null && (plat === "any" || p === plat);
+          }),
+        query,
+        (c) => ({ title: c.title, username: c.username, externalId: c.externalId }),
+        { externalIdMatch: "exact_lower", tieBreak: "title", limit: 8 }
+      ).map(({ item: c, score }) => ({
+        conversationId: c.id,
+        platform: platformOfSource(c.source)!,
+        externalId: c.externalId,
+        title: c.title,
+        chatType: c.chatType,
+        score,
+      }));
 
   if (candidates.length === 0) return { matchedIds: [] };
   const exact = candidates.filter((c) => c.score >= 95);

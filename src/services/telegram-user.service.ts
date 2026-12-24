@@ -10,6 +10,7 @@ import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
+import { rankChatsByLiteral } from "./chat-match.js";
 import type { SenderContact } from "./sender-contact.service.js";
 
 interface TelegramSender {
@@ -359,33 +360,18 @@ export class TelegramUserService {
   }
 
   async findChatsByQuery(query: string, limit: number = 10): Promise<TelegramDialogSummary[]> {
-    const q = query.trim().toLowerCase();
     const dialogs = await this.listDialogs(80);
-    if (!q) return dialogs.slice(0, limit);
-
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const scored = dialogs
-      .map((d) => {
-        const hayTitle = d.title.toLowerCase();
-        const hayUser = (d.username ?? "").toLowerCase();
-        const hayId = d.externalId.toLowerCase();
-        let score = 0;
-        if (hayId === q || hayTitle === q || hayUser === q) score += 100;
-        else if (hayTitle.includes(q) || hayUser.includes(q)) score += 60;
-        else {
-          const matchedTokens = tokens.filter(
-            (t) => hayTitle.includes(t) || hayUser.includes(t) || hayId.includes(t)
-          );
-          if (matchedTokens.length > 0) {
-            score += (matchedTokens.length / tokens.length) * 40;
-          }
-        }
-        return { dialog: d, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score);
-
-    return scored.slice(0, limit).map((x) => x.dialog);
+    return rankChatsByLiteral(
+      dialogs,
+      query,
+      (d) => ({ title: d.title, username: d.username, externalId: d.externalId }),
+      {
+        emptyQueryReturnsAll: true,
+        includeUsername: true,
+        externalIdMode: "exact_and_tokens",
+        limit,
+      }
+    ).map((x) => x.item);
   }
 
   async readChatByQuery(
