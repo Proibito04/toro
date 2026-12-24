@@ -156,10 +156,6 @@ export class TelegramTopicsService {
     return this.getTopicByKey(chatId, GENERAL_TOPIC_KEY);
   }
 
-  getFixedTopic(chatId: number | string, kind: FixedTopicKind): TelegramTopicRow | null {
-    return this.getTopicByKey(chatId, FIXED_TOPICS[kind].key);
-  }
-
   getTopicByThreadId(chatId: number | string, threadId: number): TelegramTopicRow | null {
     return (
       this.database.db

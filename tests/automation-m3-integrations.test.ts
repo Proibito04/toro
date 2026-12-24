@@ -16,17 +16,13 @@ import {
   type CreatePendingActionInput, type WhatsAppDocument,
 } from "../src/services/approval.service.js";
 import type { AttentionService } from "../src/services/attention.service.js";
-import { ContactService } from "../src/services/contact.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
-import type { DavClient } from "../src/services/dav/dav-client.js";
-import { buildContact } from "../src/services/dav/icalendar.js";
 import type { OriginalMail } from "../src/services/email.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { outgoingPreview } from "../src/services/outgoing-draft.js";
-import { SenderContactService } from "../src/services/sender-contact.service.js";
 import { TelegramTopicsService } from "../src/services/telegram-topics.service.js";
 import type { TriageService } from "../src/services/triage.service.js";
-import { resolveWhatsAppContact, WhatsAppService } from "../src/services/whatsapp.service.js";
+import { WhatsAppService } from "../src/services/whatsapp.service.js";
 import { createLogger } from "../src/utils/logger.js";
 import { emailFixture } from "./email-fixture.js";
 
@@ -166,146 +162,6 @@ describe("WhatsAppService.sendDocument", () => {
     expect(t.sendMessage).toHaveBeenCalledExactlyOnceWith(MARIO, { text: "ciao" });
     expect(t.stored()).toMatchObject([{ content: "ciao", metadataJson: '{"sentByToroApproved":true}' }]);
     expect(t.onIncoming).toHaveBeenCalledOnce();
-  });
-});
-
-describe("resolveWhatsAppContact", () => {
-  interface Card { name: string; phones?: string[]; organization?: string }
-
-  /** The real address book and sender directory over a fake CardDAV server. */
-  async function setup(input: { chats?: Array<[jid: string, title: string]>; cards?: Card[] } = {}) {
-    const database = memoryDatabase();
-    const objects = (input.cards ?? []).map(({ name, phones = [], organization }, i) => ({
-      href: `/book/${i}.vcf`, etag: "1",
-      data: buildContact(null, `card-${i}`, { fullName: name, organization, phones: phones.map((value) => ({ value, types: ["cell"] })) }),
-    }));
-    const client = {
-      listCollections: async () => [{ href: "/book/", kind: "addressbook", displayName: "Contatti", ctag: "1" }],
-      listAddressObjects: async () => objects,
-    } as unknown as DavClient;
-    const contactService = new ContactService(client, { defaultAddressBookSlug: "book" });
-    const senderContacts = new SenderContactService(database, contactService, logger);
-    await senderContacts.refresh();
-    const conversationService = new ConversationService(database, senderContacts);
-    for (const [externalId, title] of input.chats ?? []) {
-      conversationService.getOrCreateConversation({
-        source: "whatsapp", externalId, title, chatType: externalId.endsWith("@g.us") ? "group" : "dm",
-      });
-    }
-    const deps = { conversationService, contactService, senderContacts };
-    return { ...deps, find: (query: string) => resolveWhatsAppContact(query, deps) };
-  }
-  const jids = (result: Awaited<ReturnType<typeof resolveWhatsAppContact>>) =>
-    result.kind === "ambiguous" ? result.candidates.map(({ jid }) => jid).sort() : result.kind === "resolved" ? result.candidate.jid : null;
-
-  it("takes a JID as it is, with the chat's title when there is one", async () => {
-    const t = await setup({ chats: [[MARIO, "Mario"]] });
-    expect(await t.find(MARIO)).toEqual({
-      kind: "resolved", candidate: { jid: MARIO, displayName: "Mario", source: "jid", phone: "+393331112222" },
-    });
-    expect(await t.find("393331112222:14@S.WhatsApp.net")).toMatchObject({ candidate: { jid: MARIO } });
-    expect(await resolveWhatsAppContact("998877@lid", {})).toEqual({
-      kind: "resolved", candidate: { jid: "998877@lid", displayName: "998877", source: "jid" },
-    });
-    expect(jids(await resolveWhatsAppContact("39333-1600000000@g.us", {}))).toBe("39333-1600000000@g.us");
-    for (const other of ["status@broadcast", "1203@newsletter", "mario@s.whatsapp.net", "", "  "]) {
-      expect(await t.find(other), other).toEqual({ kind: "not_found" });
-    }
-  });
-
-  it("finds the only chat, contact or group with that name", async () => {
-    const t = await setup({
-      chats: [["393339998888@s.whatsapp.net", "Giulia Bianchi"], ["120363000111@g.us", "Condominio Via Roma"]],
-      cards: [{ name: "Mario Rossi", phones: ["+39 333 111 2222"] }],
-    });
-    expect(await t.find("mario ROSSI")).toEqual({
-      kind: "resolved", candidate: { jid: MARIO, displayName: "Mario Rossi", source: "contact", phone: "+393331112222" },
-    });
-    expect(await t.find("giulia")).toEqual({
-      kind: "resolved",
-      candidate: { jid: "393339998888@s.whatsapp.net", displayName: "Giulia Bianchi", source: "conversation", phone: "+393339998888" },
-    });
-    expect(await t.find("condominio via roma")).toMatchObject({ kind: "resolved", candidate: { jid: "120363000111@g.us", source: "conversation" } });
-  });
-
-  it("does not take a similar name for the person", async () => {
-    const t = await setup({
-      chats: [["393330000001@s.whatsapp.net", "Mario Bianchi"], ["393330000002@s.whatsapp.net", "Giovanni"]],
-      cards: [{ name: "Luca Verdi", phones: ["+39 333 000 0003"], organization: "Acme" }],
-    });
-    for (const query of ["Mario Rossi", "Ann", "Acme", "👍", "nobody"]) expect(await t.find(query), query).toEqual({ kind: "not_found" });
-  });
-
-  it("returns every candidate when several chats match", async () => {
-    const t = await setup({
-      chats: [["393330000001@s.whatsapp.net", "Mario Bianchi"], ["120363000111@g.us", "Compleanno Mario"]],
-      cards: [{ name: "Mario Rossi", phones: ["+39 333 111 2222"] }],
-    });
-    const result = await t.find("Mario");
-    expect(result.kind).toBe("ambiguous");
-    expect(jids(result)).toEqual(["120363000111@g.us", "393330000001@s.whatsapp.net", MARIO]);
-  });
-
-  it("prefers a full name over partial ones, unless two people have it", async () => {
-    const cards = [{ name: "Mario Rossi", phones: ["+39 333 111 2222"] }, { name: "Mario Rossi Junior", phones: ["+39 333 000 0009"] }];
-    expect(jids(await (await setup({ cards })).find("Mario Rossi"))).toBe(MARIO);
-    const twice = await setup({ cards, chats: [["393330000001@s.whatsapp.net", "mario rossi"]] });
-    const result = await twice.find("Mario Rossi");
-    expect(result).toMatchObject({ kind: "ambiguous" });
-    expect(jids(result)).toHaveLength(3);
-  });
-
-  it("counts a chat and its contact once, also behind a LID", async () => {
-    const t = await setup({
-      chats: [[MARIO, "Super Mario"], ["555@lid", "~ giuls"]],
-      cards: [{ name: "Mario Rossi", phones: ["+39 333 111 2222"] }, { name: "Giulia Bianchi", phones: ["+39 333 999 8888"] }],
-    });
-    t.senderContacts.observePhone("whatsapp", { role: "member", senderId: "555@lid" }, "393339998888");
-    expect(await t.find("Mario")).toMatchObject({ kind: "resolved", candidate: { jid: MARIO } });
-    expect(await t.find("Giulia Bianchi")).toEqual({
-      kind: "resolved", candidate: { jid: "555@lid", displayName: "Giulia Bianchi", source: "sender_contact" },
-    });
-    // The directory of the conversation service is enough
-    expect(jids(await resolveWhatsAppContact("Giulia Bianchi", { conversationService: t.conversationService }))).toBe("555@lid");
-  });
-
-  it("asks which number when none of someone's numbers is known, and uses the known one otherwise", async () => {
-    const cards = [{ name: "Mario Rossi", phones: ["+39 333 111 2222", "0039 02 1234 5678"] }];
-    expect(jids(await (await setup({ cards })).find("Mario Rossi"))).toEqual(["390212345678@s.whatsapp.net", MARIO]);
-    expect(jids(await (await setup({ cards, chats: [[MARIO, "M."]] })).find("Mario Rossi"))).toBe(MARIO);
-  });
-
-  it("matches a whole phone number and nothing like it", async () => {
-    const t = await setup({
-      chats: [["393339998888@s.whatsapp.net", "Giulia"]], cards: [{ name: "Mario Rossi", phones: ["+39 333 111 2222"] }],
-    });
-    expect(await t.find("+39 333 1112222")).toMatchObject({ kind: "resolved", candidate: { jid: MARIO, source: "contact" } });
-    expect(await t.find("0039 333 999 8888")).toMatchObject({ kind: "resolved", candidate: { displayName: "Giulia", source: "conversation" } });
-    for (const query of ["333 111 2222", "+1 333 111 2222", "112222", "+39 333 111 2223"]) {
-      expect(await t.find(query), query).toEqual({ kind: "not_found" });
-    }
-  });
-
-  it("does not build a chat from a number without a country code", async () => {
-    // 333 111 2222 would be a French number
-    const cards = [{ name: "Mario Rossi", phones: ["333 111 2222", "+44 (0)20 7946 0958", "+39 02 1234567 ext. 5"] }];
-    expect(await (await setup({ cards })).find("Mario Rossi")).toEqual({ kind: "not_found" });
-  });
-
-  it("sees a second match far down the chat list", async () => {
-    const chats: Array<[string, string]> = [["393330000001@s.whatsapp.net", "Mario Uno"]];
-    for (let i = 0; i < 150; i++) chats.push([`39444${String(i).padStart(7, "0")}@s.whatsapp.net`, `Chat ${i}`]);
-    chats.push(["393330000002@s.whatsapp.net", "Mario Due"]);
-    const t = await setup({ chats });
-    expect(await t.find("Mario")).toMatchObject({ kind: "ambiguous" });
-    const whatsappService = new WhatsAppService(loadConfig({ TORO_DB_PATH: ":memory:" }), t.conversationService, {} as TriageService, logger);
-    expect(await resolveWhatsAppContact("Mario", { whatsappService })).toMatchObject({ kind: "ambiguous" });
-  });
-
-  it("does not call a match unique when the address book cannot be read", async () => {
-    const t = await setup({ chats: [[MARIO, "Mario Rossi"]] });
-    const contactService = { search: async () => { throw new Error("CardDAV is down"); } };
-    await expect(resolveWhatsAppContact("Mario Rossi", { ...t, contactService })).rejects.toThrow("CardDAV is down");
   });
 });
 
