@@ -1,8 +1,43 @@
-import { expect, test } from "vitest";
-import { describeLive } from "./automation-browser-live.js";
+import type { Page } from "playwright";
+import { expect, test, vi } from "vitest";
+import * as browser from "../src/automations/browser/index.js";
+import { FakeBrowser } from "./automation-login-fixture.js";
+import { closers, describeLive } from "./automation-browser-live.js";
 import { dashboard } from "./dashboard-fixture.js";
+import { missing } from "./private-page-fixture.js";
 
 describeLive("the built Svelte dashboard", () => {
+  test("one secret signs in, stays out of URLs and storage, and signs out across reloads", async () => {
+    const { page, key, button, login, configRow, controls, origin, problems } = await dashboard();
+    const run = controls.submit(configRow.id, 1, false);
+    const requested: string[] = [];
+    page.on("request", request => requested.push(request.url()));
+    const secret = page.getByLabel("Secret key", { exact: true });
+    const heading = page.getByRole("heading", { name: configRow.name, exact: true });
+    await page.goto(origin + "/#/runs/" + run.id);
+    await secret.fill("wrong");
+    await button("Sign in").click();
+    await page.getByText("That secret key was not accepted.").waitFor();
+    expect(await page.content()).not.toContain(configRow.name);
+
+    await login();
+    await heading.waitFor();
+    expect(await page.evaluate(() => [localStorage.length, sessionStorage.length, document.cookie])).toEqual([0, 0, ""]);
+    expect(await page.context().cookies()).toMatchObject([{ httpOnly: true, secure: true, sameSite: "Strict" }]);
+    expect(await page.content()).not.toContain(key);
+    await page.reload();
+    await heading.waitFor();
+    await button("Sign out").click();
+    await secret.waitFor();
+    expect(await page.content()).not.toContain(configRow.name);
+    await page.reload();
+    await secret.waitFor();
+    expect(await page.content()).not.toContain(configRow.name);
+    expect(await page.context().cookies()).toEqual([]);
+    expect(requested.some(address => address.includes(key))).toBe(false);
+    expect(problems).toEqual([]);
+  });
+
   test("keeps a month-long sign-in through reload and expires it when a sleeping tab returns", async () => {
     const { page, button, login, origin, problems } = await dashboard();
     await page.goto(origin + "/#/settings");
@@ -68,6 +103,141 @@ describeLive("the built Svelte dashboard", () => {
     await page.getByLabel("Secret key",{exact:true}).waitFor();
     await page.reload();
     await page.getByLabel("Secret key",{exact:true}).waitFor();
+    expect(problems).toEqual([]);
+  });
+
+  // Only the remote site is synthetic. The dashboard, login broker, grants and viewer socket are real.
+  async function signInView(phone: boolean) {
+    const log: string[] = [];
+    const site = new FakeBrowser("login", log);
+    const factory = vi.spyOn(browser, "createBrowserFactory").mockReturnValueOnce(async ({ origin }) => {
+      site.origin = origin;
+      return site;
+    });
+    closers.push(() => factory.mockRestore());
+    const { page, button, login, configRow, controls, runtime, origin, problems } = await dashboard(undefined, { phone });
+    const sheet = await page.context().browser()!.newPage({ viewport: { width: 540, height: 960 } });
+    await sheet.setContent("<body style='margin:0;background:linear-gradient(#f00 0 50%, #00f 50% 100%)'>");
+    const picture = await sheet.screenshot({ type: "jpeg", quality: 90 });
+    await sheet.close();
+    const view = site.view.bind(site);
+    site.view = send => view(() => send(picture));
+
+    const requested: string[] = [];
+    page.on("request", request => requested.push(request.url()));
+    const run = controls.submit(configRow.id, 1, false);
+    runtime.start();
+    await vi.waitFor(() => expect(controls.inspectRun(run.id).run.status).toBe("waiting_for_login"), 5_000);
+    const url = origin + "/#/runs/" + run.id;
+    await page.goto(url);
+    await login();
+    await page.getByRole("heading", { name: "Sign in to the portal" }).waitFor();
+    expect(site.views).toBe(0);
+    if (phone) await button("Open browser").tap();
+    else await button("Open browser").click();
+    await painted(page);
+    expect(requested).toContain(origin + "/accessi/api/requests/" + run.id + "/open");
+    expect(requested.some(url => url.includes("/api/browser-tasks/"))).toBe(false);
+    return { page, button, site, log, url, problems };
+  }
+
+  async function painted(page: Page) {
+    await expect.poll(() => page.getByLabel("Remote browser").evaluate(node => {
+      const pixel = (node as HTMLCanvasElement).getContext("2d")!.getImageData(10, 10, 1, 1).data;
+      return [...pixel.slice(0, 3)].map(n => Math.round(n / 255));
+    })).toEqual([1, 0, 0]);
+  }
+
+  test("a phone can tap, scroll and type on a reviewed portal sign-in screen", async () => {
+    const { page, button, site, problems } = await signInView(true);
+    const canvas = page.getByLabel("Remote browser");
+    await canvas.scrollIntoViewIfNeeded();
+    const { x, y, width, height } = (await canvas.boundingBox())!;
+    expect(width / height).toBeCloseTo(540 / 960, 2);
+    await page.touchscreen.tap(x + width * 0.25, y + height * 0.75);
+    await expect.poll(() => site.inputs.length).toBe(1);
+    const tap = site.inputs[0] as { type: string; x: number; y: number };
+    expect([tap.type, tap.x.toFixed(2), tap.y.toFixed(2)]).toEqual(["tap", "0.25", "0.75"]);
+    await button("Scroll down").tap();
+    await expect.poll(() => site.inputs[1]).toEqual({ type: "scroll", dy: 400 });
+    await button("Scroll up").tap();
+    await expect.poll(() => site.inputs[2]).toEqual({ type: "scroll", dy: -400 });
+    await button("Show keyboard").tap();
+    await page.keyboard.type("è 4€");
+    await page.keyboard.press("Tab");
+    await expect.poll(() => site.inputs.slice(3)).toEqual([
+      ...[..."è 4€"].map(text => ({ type: "text", text })), { type: "key", key: "Tab" },
+    ]);
+    expect(await page.getByLabel("Remote keyboard").inputValue()).toBe("");
+    await button("Close browser view").tap();
+    await canvas.waitFor({ state: "hidden" });
+    await expect.poll(() => site.show).toBeNull();
+    expect(problems).toEqual([]);
+  });
+
+  test("desktop pointer motion, scrolling and taps stay in bounds and a replacement view closes the original", async () => {
+    const { page, site, url, log, problems } = await signInView(false);
+    const canvas = page.getByLabel("Remote browser");
+    await canvas.scrollIntoViewIfNeeded();
+    const { x, y, width, height } = (await canvas.boundingBox())!;
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await expect.poll(() => site.inputs.some(i => i.type === "move")).toBe(true);
+    await page.mouse.wheel(0, 300);
+    await expect.poll(() => site.inputs).toContainEqual({ type: "scroll", dy: 300 });
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await page.mouse.click(x + width + 10, y + height / 2);
+    await expect.poll(() => site.inputs.filter(i => i.type === "tap")).toHaveLength(1);
+    const other = await page.context().newPage();
+    await other.goto(url);
+    await other.getByRole("button", { name: "Open browser" }).click();
+    await painted(other);
+    await page.getByText("The page was opened elsewhere.").waitFor();
+    expect(site.views).toBe(2);
+    expect(site.inputs.filter(i => i.type === "tap")).toHaveLength(1);
+    await other.getByRole("button", { name: "Close browser view" }).click();
+    await expect.poll(() => log.filter(line => line === "view stopped")).toHaveLength(2);
+    await other.getByRole("button", { name: "Open browser" }).click();
+    await painted(other);
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect.poll(() => log.filter(line => line === "view stopped")).toHaveLength(3);
+    await other.getByLabel("Remote browser").waitFor({ state: "hidden" });
+    expect(problems).toEqual([]);
+  });
+});
+
+describeLive("automation setup on the dashboard", () => {
+  test.skipIf(missing.length > 0)("reviews a schedule, starts one preview and pauses the next revision for review", async () => {
+    const { page, button, login, origin, controls, problems } = await dashboard();
+    await page.goto(origin + "/#/automations/new");
+    await login();
+    await page.getByLabel("Name", { exact: true }).fill("Monthly system check");
+    await page.getByLabel("Execution mode").selectOption("live");
+    await page.getByLabel("When to run").selectOption("cron");
+    await page.getByLabel("Cron expression").fill("0 10 5 * *");
+    await button("Save and review").click();
+    await button("Enable automation").waitFor();
+    const id = new URL(page.url()).hash.split("/").at(-1)!;
+    expect(controls.inspect(id).config).toMatchObject({
+      enabled: false, handler: "heartbeat", mode: "live", revision: 1,
+      trigger: { kind: "cron", expression: "0 10 5 * *", timezone: "Europe/Rome" },
+      parameters: {},
+    });
+    await button("Enable automation").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("0 10 5 * *").waitFor();
+    await dialog.getByRole("button", { name: "Enable automation" }).click();
+    await button("Pause").waitFor();
+    expect(controls.inspect(id).config.enabled).toBe(true);
+    await button("Preview").click();
+    await page.getByRole("link", { name: "Open run" }).waitFor();
+    expect(controls.history(id)).toMatchObject([{ preview: true, revision: 1 }]);
+    await button("Edit").click();
+    await page.getByLabel("Cron expression").fill("0 11 5 * *");
+    await button("Save and review").click();
+    await button("Enable automation").waitFor();
+    expect(controls.inspect(id).config).toMatchObject({
+      enabled: false, revision: 2, trigger: { kind: "cron", expression: "0 11 5 * *" },
+    });
     expect(problems).toEqual([]);
   });
 });

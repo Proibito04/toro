@@ -212,7 +212,7 @@ function seedLegacy(sqlite: Database.Database) {
   // What has nothing to do with bills
   automation("beat", "heartbeat", cron, { next_at: "2026-12-25T08:00:00.000Z" });
   automation("post", "heartbeat", { kind: "mail", account: "home", filter: { field: "subject", op: "contains", value: "bill" } });
-  automation("task", "browser_task", { kind: "manual" });
+  automation("task", "workflow", { kind: "manual" });
   run("beat_queued", "beat", "queued");
   run("beat_running", "beat", "running");
   run("post_queued", "post", "queued");

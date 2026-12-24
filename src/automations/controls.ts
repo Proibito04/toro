@@ -34,7 +34,6 @@ export class AutomationControls implements Controls {
   create(input: unknown) {
     const def = this.registry.validate(input);
     if (def.handler === "workflow") throw new Error("Save a workflow draft and review its simulation first.");
-    if (def.handler === "browser_task") throw new Error("Use a private task request");
     return this.store.create(def, this.next(def));
   }
 
@@ -43,7 +42,6 @@ export class AutomationControls implements Controls {
     if (def.handler === "workflow" || this.store.get(id).handler === "workflow") {
       throw new Error("Edit a workflow draft and review its simulation first.");
     }
-    if (def.handler === "browser_task" || this.store.get(id).handler === "browser_task") throw new Error("Use a private task request");
     return this.store.update(id, revision, def, this.next(def));
   }
 
@@ -64,7 +62,6 @@ export class AutomationControls implements Controls {
   submit(id: string, revision: number, preview: boolean, requestId?: string) {
     const config = this.store.get(id);
     this.validateSaved(config);
-    if (config.handler === "browser_task") throw new Error("Use a private task request");
     if (!preview && config.mode !== "live") throw new Error("Use preview or review a live revision first");
     const kind = preview ? "preview" : "manual";
     const event = requestId ? `${kind}:${revision}:${requestId}` : newId(kind);

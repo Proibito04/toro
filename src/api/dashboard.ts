@@ -54,7 +54,7 @@ export function registerDashboard(app: FastifyInstance, deps: ApiServerDeps) {
     automations: !!deps.automations,
     checklists: !!deps.automations && !!deps.workflowMonitor,
     supervision: !!deps.supervision,
-    tasks: !!deps.browserChat,
+    tasks: false,
     learning: !!deps.logins && config.TORO_AUTOMATION_LEARNING,
     t3: !!deps.t3Service,
     privateOrigin,

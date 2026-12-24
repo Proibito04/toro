@@ -9,8 +9,6 @@ import { maskAccount } from "../login/index.js";
 import { browserPlan } from "../workflow/browser-scope.js";
 import type { SiteRegistry } from "../shared/sites.js";
 import { accountKey, allowance, NavigationBudget, NavigationStop } from "./budget.js";
-import type { BrowserChat } from "./chat.js";
-import type { SupportProcedures } from "./procedures.js";
 import type { Teaching } from "./teaching.js";
 
 export interface SiteAccountRef {
@@ -24,8 +22,6 @@ export interface OwnerServices {
   budget: NavigationBudget;
   root: string;
   teaching: Teaching;
-  chat?: BrowserChat;
-  procedures?: SupportProcedures;
   learning?: { command(action: string, input: unknown): unknown };
   sites?: SiteRegistry;
   factory?: BrowserFactory;
@@ -74,22 +70,10 @@ const request = z.discriminatedUnion("op", [
     .strict(),
   z.object({ op: z.literal("workflow"), action: z.string().regex(/^[a-zA-Z_-]{1,40}$/), input: z.unknown() }).strict(),
   z.object({ op: z.literal("teach"), runId: id, input: z.unknown() }).strict(),
-  z.object({ op: z.literal("preview_task"), runId: id }).strict(),
-  z
-    .object({
-      op: z.literal("save_task"),
-      runId: id,
-      review: z.string().regex(/^[a-f0-9]{64}$/),
-      version: z.number().int().positive().nullable().optional(),
-      confirmed: z.literal(true),
-    })
-    .strict(),
-  z.object({ op: z.literal("reject_task"), id: z.string().uuid() }).strict(),
-  z.object({ op: z.literal("accept_task"), id: z.string().uuid() }).strict(),
 ]);
 
 export function registerNavigation(app: FastifyInstance, svc: OwnerServices, key: string, url: string) {
-  const { controls, database, budget, root, teaching, learning, chat } = svc;
+  const { controls, database, budget, root, teaching, learning } = svc;
   const db = database.sqlite;
   const access = new PrivateAccess(key, url);
   const privateHeaders = {
@@ -121,7 +105,7 @@ export function registerNavigation(app: FastifyInstance, svc: OwnerServices, key
         const accounts = learning
           ? controls
               .list()
-              .filter((a) => !a.retired && a.handler !== "heartbeat" && a.handler !== "browser_task")
+              .filter((a) => !a.retired && a.handler !== "heartbeat")
               .flatMap((a) => {
                 const ref = siteAccountOf(a.parameters);
                 if (!ref) return [];
@@ -152,32 +136,14 @@ export function registerNavigation(app: FastifyInstance, svc: OwnerServices, key
                 ];
               })
           : [];
-        const taskStops = chat
-          ? (
-              db
-                .prepare(
-                  `SELECT t.run_id AS id, r.status
-        FROM automation_tasks t JOIN automation_runs r ON r.id=t.run_id JOIN browser_budgets b ON b.run_id=t.run_id
-        WHERE r.status='review' ORDER BY r.updated_at DESC LIMIT 50`,
-                )
-                .all() as { id: string; status: string }[]
-            )
-              .map((row) => ({ ...row, usage: budget.usage(row.id) }))
-              .filter((row) => row.usage?.stop)
-          : [];
         return {
           accounts,
-          taskStops,
-          proposals: chat?.proposals() ?? [],
+          taskStops: [],
+          proposals: [],
           workflows: learning?.command("list", {}) ?? [],
           candidates: learning?.command("review", {}) ?? [],
         };
       }
-      if (body.op === "preview_task" && svc.procedures) return svc.procedures.preview(body.runId);
-      if (body.op === "save_task" && svc.procedures)
-        return svc.procedures.approve(body.runId, body.review, body.version);
-      if (body.op === "reject_task" && chat) return chat.reject(body.id);
-      if (body.op === "accept_task" && chat) return chat.accept(body.id);
       if (body.op === "usage") return { usage: budget.usage(body.runId) };
       if (body.op === "demo") return { demo: teaching.view(body.runId) };
       if (body.op === "extend") {

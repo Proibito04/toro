@@ -8,24 +8,21 @@ import type { EmailService } from "../services/email.service.js";
 import type { JobTrackerService } from "../services/job-tracker.service.js";
 import type { Logger } from "../utils/logger.js";
 import { tickCalendar } from "./calendar.js";
-import type { Automation, BrowserFactory, Handler } from "./contracts.js";
+import type { Automation, BrowserFactory } from "./contracts.js";
 import { AutomationControls } from "./controls.js";
 import { Dispatcher } from "./dispatcher.js";
 import { installedRegistry } from "./handlers.js";
 import { registerDesktop, type DesktopAccess } from "./login/desktop.js";
 import { LoginBroker } from "./login/index.js";
 import { AutomationMail } from "./mail.js";
-import { BrowserChat } from "./navigation/chat.js";
 import { registerNavigation, siteAccountOf } from "./navigation/owner.js";
 import { BrowserPilot } from "./navigation/pilot.js";
-import type { SupportProcedures } from "./navigation/procedures.js";
 import { LitequeQueue } from "./queue.js";
 import { ExternalActionApprovals } from "./shared/action-approvals.js";
 import { checkDirectory } from "./shared/files.js";
 import { SiteRegistry } from "./shared/sites.js";
 import { AutomationStore } from "./store.js";
 import type { Supervision } from "./supervision/index.js";
-import type { BrowserTasks, TaskFixtures } from "./tasks/index.js";
 import { WorkflowStepApprovals } from "./workflow/approvals.js";
 import { configureWorkflowBrowser, workflowSiteAccount } from "./workflow/browser-runtime.js";
 import { WorkflowEngine } from "./workflow/engine.js";
@@ -133,47 +130,7 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
       : undefined;
   pilot.learner = learning;
 
-  let browserChat: BrowserChat | undefined;
-  let taskFixtures: TaskFixtures | undefined;
-  let tasks: BrowserTasks | undefined;
-  let procedures: SupportProcedures | undefined;
-  let registerOwner: typeof import("./task-owner/index.js").registerTaskOwner | undefined;
   let supervision: Supervision | undefined;
-  let browserHandler: Handler | undefined;
-
-  if (browserEnabled && config.TORO_AUTOMATION_TASKS) {
-    try {
-      const { BrowserTasks, createTaskFixtures, taskDefinition } = await import("./tasks/index.js");
-      const { SupportProcedures } = await import("./navigation/procedures.js");
-      registerOwner = (await import("./task-owner/index.js")).registerTaskOwner;
-      taskFixtures = await createTaskFixtures(join(root, "profiles"));
-      const taskDeps = taskFixtures.dependencies;
-      procedures = new SupportProcedures(database.sqlite, taskDeps.providers!, taskDeps.procedures!);
-      const assisted = config.TORO_NAVIGATION_AGENT === "local" ? await import("./navigation/semantic.js") : null;
-      tasks = new BrowserTasks(database, store, pilot, {
-        ...taskDeps,
-        procedures,
-        checkpoints: { required: ["understood", "preview"], progressAfter: config.TORO_INVOICE_REVIEW_AFTER_STEPS },
-        planner: assisted?.localPlanner ?? null,
-        reviewer: assisted?.localReviewer ?? null,
-        session: (id, session, phase) => supervision?.lifecycle(id, session, phase),
-      });
-      browserHandler = {
-        ...taskDefinition,
-        usesBrowser: true,
-        execute: (ctx) => pilot.executeTask(ctx, () => tasks!.execute(ctx)),
-      };
-      browserChat = new BrowserChat(database, tasks, store, new URL(config.TORO_PRIVATE_URL!).origin);
-    } catch {
-      await tasks?.close().catch(() => undefined);
-      await taskFixtures?.close().catch(() => undefined);
-      tasks = undefined;
-      taskFixtures = undefined;
-      browserHandler = undefined;
-      procedures = undefined;
-      logger.warn("Browser tasks unavailable. Other automations remain enabled.");
-    }
-  }
 
   const warning = (row: Automation) => {
     if (!row.retired && row.trigger.kind === "mail" && !config.EMAIL_LISTENER_ENABLED) {
@@ -204,7 +161,6 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
   services.pauseRequested = id => workflowMonitor.pauseRequested(id);
   const workflowStudio = new WorkflowStudio(database, store, engine, { warning });
   const registry = installedRegistry({
-    browserHandler,
     workflow: ctx => pilot.executeTask(ctx, () => engine.execute(ctx)),
   });
   const dispatcher = new Dispatcher(store, registry, queue, jobs, {
@@ -226,20 +182,11 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
     config => warning(config) ?? workflowStudio.resumeWarning(config),
   );
 
-  // Start Supervision whenever browser support and private access are ready (independent of logins or fixtures).
+  // Start Supervision whenever browser support and private access are ready (independent of logins).
   if (browserEnabled) {
     const { Supervision } = await import("./supervision/index.js");
     supervision = new Supervision(database, controls, jobs, (id) => pilot.budget.usage(id), {
       deadlines: config.TORO_BROWSER_DEADLINES_MS,
-      goal: (id, handler) => {
-        if (handler !== "browser_task") return undefined;
-        const kind = database.sqlite.prepare("SELECT kind FROM automation_tasks WHERE run_id=?").pluck().get(id);
-        return kind === "travel"
-          ? "Organizza il viaggio"
-          : kind === "invoice"
-            ? "Prepara la fattura"
-            : "Richiesta di assistenza";
-      },
     });
     pilot.observer = supervision;
   }
@@ -250,7 +197,6 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
   const tick = () => {
     const now = Date.now();
     const checks = [
-      () => tasks?.tick(),
       () => tickCalendar(store, new Date(now)),
       () => externalApprovals.reconcile(),
       () => workflowApprovals.reconcile(),
@@ -280,7 +226,6 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
     logins,
     supervision,
     learning,
-    browserChat,
     sites,
     approvals: externalApprovals,
     register(app: FastifyInstance, callbacks: AutomationRegisterCallbacks = {}) {
@@ -297,8 +242,8 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
       if (!privateAccessReady) return;
       logins?.register(app, config.TORO_API_KEY!, config.TORO_PRIVATE_URL!);
       supervision?.register(app, config.TORO_API_KEY!, config.TORO_PRIVATE_URL!);
-      if (tasks) registerOwner!(app, database, tasks, config.TORO_API_KEY!, config.TORO_PRIVATE_URL!);
-      if (browserChat || procedures || learning) {
+      // Owners can extend a workflow's browser budget even when learning is off.
+      if (browserEnabled) {
         registerNavigation(
           app,
           {
@@ -307,11 +252,9 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
             root,
             teaching: pilot.teaching,
             budget: pilot.budget,
-            chat: browserChat,
             learning,
             sites,
             factory,
-            procedures,
             stopAccount: logins ? (siteId, account) => logins!.stopAccount(siteId, account) : undefined,
           },
           config.TORO_API_KEY!,
@@ -349,8 +292,6 @@ export async function createAutomationRuntime(deps: Dependencies, jobs: JobTrack
       } finally {
         workflowApprovals.dispose();
         active = false;
-        await tasks?.close();
-        await taskFixtures?.close();
         await logins?.close();
         supervision?.close();
       }

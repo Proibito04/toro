@@ -39,7 +39,7 @@ The JSON field `version` identifies the workflow format. Each publication has a 
 
 Use a private HTTPS origin in `TORO_PRIVATE_URL` with the owner key. Forward WebSocket upgrades and unbuffered server-sent events to Toro on loopback. Install the project's pinned Playwright Chromium and Xvfb on the Linux host. Run `npm run automations:preflight` as the daemon user to check a sandboxed Chromium session, private display, frame capture and cleanup.
 
-Enable `TORO_AUTOMATION_BROWSER=true`. For verified downloads also enable `TORO_AUTOMATION_LEARNING=true` and select `TORO_NAVIGATION_AGENT=local` for local navigation or teach a procedure in **Procedures**. The separate `TORO_AUTOMATION_TASKS` switch controls commercial invoice, travel and support tasks.
+Enable `TORO_AUTOMATION_BROWSER=true`. For verified downloads also enable `TORO_AUTOMATION_LEARNING=true` and select `TORO_NAVIGATION_AGENT=local` for local navigation or teach a procedure in **Procedures**.
 
 Set `TORO_AUTOMATION_SITES` to a JSON array in the server environment. The [example environment](../.env.example) contains a single-line version of this configuration.
 
@@ -69,4 +69,4 @@ If the worker loses a receipt, check the destination directly before recording a
 
 Protect the SQLite database, its backups and the private automation directory. Draft conversations, workflow inputs, intermediate results, comparison snapshots and staged approval data can contain private material. Files use paths relative to `workflow-files/` inside `TORO_AUTOMATION_DIR`, which defaults to `~/.local/share/toro/automations`. Keep that directory outside the checkout. AI actions send the chosen inputs to the configured provider.
 
-Before upgrading, stop older workers and back up the database and private files. Startup retires legacy utility-bill configurations and provider-specific email triggers, removes queued work and withdraws pending sends. Existing archives and history remain available. Unconfirmed transmissions require manual review. General mail filters, diagnostic heartbeats and separate browser tasks remain supported.
+Before upgrading, stop older workers and back up the database and private files. Startup retires legacy utility-bill configurations and provider-specific email triggers, removes queued work and withdraws pending sends. Existing archives and history remain available. Unconfirmed transmissions require manual review. General mail filters and diagnostic heartbeats remain supported.

@@ -257,7 +257,7 @@ describe("watching and driving", () => {
   ] as const)("keeps a parked task's %s (%s) private even if the browser still reports working", async (status, result) => {
     const desk = new Desk();
     const session = new FakeSession();
-    const id = desk.request("Biglietto", async (ctx) => {
+    const id = desk.add("Biglietto", async (ctx) => {
       desk.lifecycle(ctx, session, "open", "verified", "working");
       return { status, result };
     });
@@ -314,19 +314,19 @@ describe("live updates for the app", () => {
   }
 
   it("links a waiting task on the phone and clears its generic notification after resolution", async () => {
-    const desk = new Desk({ page: "/richieste" });
+    const desk = new Desk();
     await desk.app();
-    const id = desk.request("Richiesta di prova", async () => ({ status: "waiting_for_login", result: "login_required" }));
+    const id = desk.add("Richiesta di prova", async () => ({ status: "waiting_for_approval", result: "needs_details" }));
     desk.dispatcher.start();
-    await desk.until(id, (run) => expect(run.status).toBe("waiting_for_login"));
+    await desk.until(id, (run) => expect(run.status).toBe("waiting_for_approval"));
     const mobile = await phone(desk);
     const notifications = async () => (await mobile.inject("/api/mobile/notifications")).json().items;
     const items = await notifications();
-    expect(items).toEqual([{ kind: "run", id, ring: true, key: expect.stringContaining(`run:${id}:login:`),
+    expect(items).toEqual([{ kind: "run", id, ring: true, key: expect.stringContaining(`run:${id}:information:`),
       title: "Attività nel browser", body: "Apri Toro per continuare." }]);
     expect(await notifications()).toEqual(items);
     const snapshot = (await mobile.inject("/api/mobile/jobs")).json().runs;
-    expect(snapshot.active).toMatchObject([{ id, task: true, request: `${PRIVATE_URL}/richieste#${id}` }]);
+    expect(snapshot.active).toMatchObject([{ id, task: false, request: null, link: `${PRIVATE_URL}/attivita#${id}` }]);
     expect((await desk.control(id, "cancel")).json().status).toBe("cancelled");
     expect(await notifications()).toEqual([]);
   });

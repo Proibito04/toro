@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { hasOwnerKey } from "./api-key.js";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -75,24 +74,6 @@ export function registerChatRoutes(app: FastifyInstance, deps: ApiServerDeps, re
     const projectMode = project && requireService(deps.projectModeService);
     const externalId = mobile ? chatKey(project) : (body.conversationKey ?? "local-api");
     const requestId = mobile ? body.requestId ?? randomUUID() : undefined;
-    if (deps.browserChat && !project && !body.attachments?.length && deps.browserChat.accepts(body.text)) {
-      if (!hasOwnerKey(req, deps.config.TORO_API_KEY)) mobileError(401, "Accesso riservato.");
-      const id = requestId ?? randomUUID();
-      const duplicate = receipts.status(id,"chat").status === "completed";
-      if (!duplicate) receipts.begin(id,"chat",externalId);
-      try {
-        const card = deps.browserChat.receive(body.text,id);
-        const conversation = deps.conversationService.getOrCreateConversation({source:"api",externalId,title:"Toro"});
-        // Keep private fields in the task store. The shared conversation contains a receipt only.
-        if (!duplicate) deps.conversationService.appendMessage({conversationId:conversation.id,externalMsgId:"browser:"+id,
-          role:"assistant",content:"Attività nel browser · " + card.runId + "\nStato " + card.runId,metadata:{requestId:id}});
-        if (!duplicate) receipts.finish(id,externalId,"completed");
-        return {requestId:id,conversationId:conversation.id,...card,activityCard:deps.supervision?.find(card.runId),toolCallsExecuted:[],pendingActions:[],spawnedCodexTasks:[],linkRequests:[]};
-      } catch {
-        if (!duplicate) receipts.finish(id,externalId,"failed");
-        mobileError(409,"Controlla lo stato e la revisione dell’attività.");
-      }
-    }
     if (requestId) receipts.begin(requestId, "chat", externalId, project?.slug);
     try {
       const result = await deps.brainService.handleMessage({

@@ -197,7 +197,6 @@ export interface TelegramBotDeps {
   emailPasswordLinks?: EmailPasswordLinks;
   /** Saved automations (/automations). They also need TELEGRAM_OWNER_CHAT_ID to be set. */
   automations?: Controls;
-  browserChat?: import("../automations/navigation/chat.js").BrowserChat;
   /** Workflow drafts: chat, JSON, review and publication. Needs `automations` and `workflowMonitor`. */
   workflowStudio?: WorkflowStudio;
   /** Workflow runs: live checklist, questions and approvals. Needs `automations` and `workflowStudio`. */
@@ -4927,16 +4926,6 @@ export class TelegramBotService {
       }
       if (await this.handleProjectModeShortcut(ctx.chat.id, text, threadId)) return;
       if (await this.handleRemindersTopicText(ctx.chat.id, text, threadId)) return;
-      const tasks = this.deps.browserChat;
-      if (tasks && this.isTrustedOwner(ctx) && !this.resolveContextScope(ctx.chat.id, threadId).project && tasks.accepts(text)) {
-        try {
-          const card = tasks.receive(text, "telegram-" + ctx.chat.id + "-" + ctx.message.message_id);
-          await ctx.reply(card.reply, {link_preview_options:{is_disabled:true}});
-        } catch {
-          await ctx.reply("Controlla lo stato e la revisione dell’attività.");
-        }
-        return;
-      }
       // Dispatch asynchronously so grammY stays responsive to `/jobs`, `/cancel`,
       // and inline buttons while a brain turn is thinking or running tools.
       this.enqueueBrainTurn(ctx, text);

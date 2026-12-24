@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { type AddressInfo } from "node:net";
+import { devices } from "playwright";
 import { expect, vi } from "vitest";
 import { createApiServer, type ApiServerDeps } from "../src/api/server.js";
 import { createAutomationRuntime } from "../src/automations/runtime.js";
@@ -14,8 +15,7 @@ import { EmailService } from "../src/services/email.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { JobTrackerService } from "../src/services/job-tracker.service.js";
 import { createLogger } from "../src/utils/logger.js";
-import { certificate, launch, proxy } from "./automation-task-owner-phone.js";
-import { cleanUp } from "./automation-task-owner-fixture.js";
+import { certificate, cleanUp, launch, proxy } from "./private-page-fixture.js";
 import { closers, root } from "./automation-browser-live.js";
 import {
   exampleCatalog,
@@ -27,7 +27,7 @@ import {
 
 export async function dashboard(
   integrations?: Parameters<typeof createAutomationRuntime>[0]["integrations"],
-  { browserEnabled = true } = {},
+  { browserEnabled = true, phone = false } = {},
 ) {
   const front = await proxy(certificate(root));
   closers.push(cleanUp);
@@ -70,7 +70,11 @@ export async function dashboard(
   front.to((app.server.address() as AddressInfo).port);
   const browser = await launch(root);
   closers.push(() => browser.close());
-  const page = await browser.newPage({ ignoreHTTPSErrors:true, viewport:{ width:1400, height:930 } });
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    ...(phone ? devices["Pixel 7"] : { viewport: { width: 1400, height: 930 } }),
+  });
+  const page = await context.newPage();
   page.setDefaultTimeout(9_000);
   const problems: string[] = [];
   page.on("pageerror", e => problems.push(e.message));
@@ -79,7 +83,7 @@ export async function dashboard(
   const login = async () => {
     await page.getByLabel("Secret key", { exact:true }).fill(key);
     await button("Sign in").click();
-    await button("Sign out").waitFor();
+    await button(phone ? "Open navigation" : "Sign out").waitFor();
     expect(await page.content()).not.toContain(key);
   };
   const { controls } = runtime;
@@ -88,5 +92,5 @@ export async function dashboard(
     parameters:{siteId:SITE_ID, account:"DEMO-001", recipient:"390000000001@s.whatsapp.net"}
   });
   controls.change(configRow.id, 1, "resume");
-  return { origin:front.url, page, problems, button, login, runtime, controls, configRow, memoryService, approvalService, database };
+  return { origin:front.url, key, page, problems, button, login, runtime, controls, configRow, memoryService, approvalService, database };
 }

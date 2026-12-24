@@ -52,7 +52,6 @@ import { registerMobileRoutes } from "./mobile.routes.js";
 import type { Logger } from "../utils/logger.js";
 
 export interface ApiServerDeps {
-  browserChat?: import("../automations/navigation/chat.js").BrowserChat;
   config: AppConfig;
   logger: Logger;
   aiProvider: AiProvider;

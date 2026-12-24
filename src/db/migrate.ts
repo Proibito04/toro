@@ -2,7 +2,6 @@ import type Database from "better-sqlite3";
 import { migrateSearchLookups } from "./fts.js";
 import { categoryKey, selectCategories } from "../services/categories.js";
 import { migrateLearning } from "../automations/learning/schema.js";
-import { migrateTasks } from "../automations/tasks/schema.js";
 import { migrateSupervision } from "../automations/supervision/schema.js";
 import { migrateNavigation } from "../automations/navigation/budget.js";
 import { migrateSharedDedup } from "../automations/shared/dedup.js";
@@ -682,7 +681,6 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
     sqlite.exec(reconciliationSql);
     migrateNavigation(sqlite);
     migrateLearning(sqlite);
-    migrateTasks(sqlite);
     migrateSharedDedup(sqlite);
     migrateRetireBilling(sqlite);
   }).immediate();

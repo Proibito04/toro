@@ -282,7 +282,6 @@ describe("Dispatcher", () => {
 
   it.each([
     ["a handler that uses a browser", "visit", true, 10 * 60_000],
-    ["the browser task", "browser_task", undefined, 10 * 60_000],
     ["a workflow with a browser", "workflow", true, 10 * 60_000, "browser.open"],
     ["a workflow without a browser", "workflow", true, TIMING.timeoutMs, "calendar.read"],
     ["any other handler", "report", undefined, TIMING.timeoutMs],
