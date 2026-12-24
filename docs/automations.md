@@ -14,7 +14,7 @@ A draft is independent of the current revision. Editing or discarding it leaves 
 
 ## Continue on another device
 
-- **Telegram** — In the configured owner's chat, open `/automations`. Choose **Describe it** or **Import JSON** to start a draft. Use **Change it in chat** or **JSON** to edit it, then **Simulate and review**. Read the full review before choosing **Approve and enable**. The private dashboard link opens the same draft.
+- **Telegram** — In the configured owner's chat, open `/automations` and tap **New**. Choose **Describe it** or **Import JSON** to start a draft. Use **Change it in chat** or **JSON** to edit it, then **Simulate and review**. Read the full review before choosing **Approve and enable**. The private dashboard link opens the same draft.
 - **Android** — Open **Automazioni** from **Oggi**, **Attività** or **Strumenti** and select a run. Tap **Automazione in attesa** to see a question or approval inside the app. The [Android guide](../android/README.md#automazioni) covers setup and notifications.
 - **Dashboard** — Open an automation and select **Details** in its run history. The checklist shows where a paused run will continue. For a pending file, choose **Download for review** to check the file before deciding. Another device can resolve the request while this view is open.
 
@@ -65,8 +65,10 @@ For downloads, each candidate in the main region must expose a document identifi
 
 Plan approval and permission for a particular action are separate. A pending send is tied to the reviewed recipient, message, attachment and action version. The pending file review uses the exact bytes recorded for that proposal. Its download expires when the decision is made. A permission-only approval queues the worker to check the resolved inputs again. If a Telegram file changed in the meantime, Toro asks for a fresh approval. Check delivery status in the run.
 
-If the worker loses a receipt, check the destination directly before recording an outcome. Leave the run uncertain if you cannot verify it. Reconciliation records a final decision once, skips remaining steps and never retries the send. A new attempt needs a new run.
+If the worker loses a receipt, check the destination directly before recording an outcome on the dashboard. Leave the run uncertain if you cannot verify it. Reconciliation records a final decision once, skips remaining steps and never retries the send. A new attempt needs a new run.
 
 Protect the SQLite database, its backups and the private automation directory. Draft conversations, workflow inputs, intermediate results, comparison snapshots and staged approval data can contain private material. Files use paths relative to `workflow-files/` inside `TORO_AUTOMATION_DIR`, which defaults to `~/.local/share/toro/automations`. Keep that directory outside the checkout. AI actions send the chosen inputs to the configured provider.
 
-Before upgrading, stop older workers and back up the database and private files. Startup retires legacy utility-bill configurations and provider-specific email triggers, removes queued work and withdraws pending sends. Existing archives and history remain available. Unconfirmed transmissions require manual review. General mail filters and diagnostic heartbeats remain supported.
+Before upgrading, stop the old server, wait for it to exit and back up the database and private files. Run only one server per database. Startup retires legacy utility-bill configurations and provider-specific email triggers, removes queued work and withdraws pending sends. Existing archives and history remain available. Unconfirmed transmissions require manual review. General mail filters and diagnostic heartbeats remain supported.
+
+The separate browser tasks for invoices, travel and support no longer exist, and `TORO_AUTOMATION_TASKS` has no effect. Their history stays available. A saved task cannot run, and a queued one fails without opening a browser. Retire it on the dashboard or in Telegram, then build a workflow with browser steps if you still need the job.
