@@ -65,13 +65,6 @@ async function main() {
   const jobTracker = new JobTrackerService();
   const aiProvider = new CodexCliProvider(config, logger);
   const approvalService = new ApprovalService(database);
-  const interruptedApprovals = approvalService.recoverInterruptedActions();
-  if (interruptedApprovals.length > 0) {
-    logger.warn(
-      { count: interruptedApprovals.length, actionIds: interruptedApprovals.map((action) => action.id) },
-      "Marked interrupted approved actions as failed after restart"
-    );
-  }
   const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
   const senderContacts = contactService && new SenderContactService(database, contactService, logger);
   senderContacts?.start();
@@ -509,7 +502,31 @@ async function main() {
   automations?.register(apiServer, {
     notify: privateAutomationOwner ? (message) => telegramBotService.sendOwnerMessage(message) : undefined,
   });
-  await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
+  let interruptedApprovals: ReturnType<ApprovalService["recoverInterruptedActions"]> = [];
+  let recoveryError: unknown;
+  const settleInterruptedOnBind = () => {
+    try {
+      interruptedApprovals = approvalService.recoverInterruptedActions({ emit: false });
+      if (interruptedApprovals.length > 0) {
+        logger.warn(
+          { count: interruptedApprovals.length, actionIds: interruptedApprovals.map((action) => action.id) },
+          "Marked interrupted approved actions as failed after restart"
+        );
+      }
+    } catch (err) {
+      recoveryError = err;
+    }
+  };
+  apiServer.server.once("listening", settleInterruptedOnBind);
+  try {
+    await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
+  } finally {
+    apiServer.server.off("listening", settleInterruptedOnBind);
+  }
+  if (recoveryError) {
+    await apiServer.close().catch(() => undefined);
+    throw recoveryError;
+  }
   logger.info(
     { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
     "Toro local API + MCP server listening"
@@ -557,7 +574,7 @@ async function main() {
     };
 
     if (telegramBotService.isReady()) {
-      await notifyInterruptedOnce();
+      void notifyInterruptedOnce();
     } else {
       interruptedNoticeTimer = setInterval(() => void notifyInterruptedOnce(), 1_000);
       interruptedNoticeTimer.unref?.();

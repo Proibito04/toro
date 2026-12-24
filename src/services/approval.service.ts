@@ -786,7 +786,7 @@ export class ApprovalService {
    * Settles non-automation approvals left in `approved` by a crashed process before accepting decisions.
    * Never replays handlers: external actions may already have been sent, so the owner must check first.
    */
-  recoverInterruptedActions(): Array<{ id: string; actionType: PendingActionType }> {
+  recoverInterruptedActions(options?: { emit?: boolean }): Array<{ id: string; actionType: PendingActionType }> {
     const recovered = this.database.sqlite.transaction(() =>
       this.database.sqlite.prepare(`
         UPDATE pending_actions
@@ -801,7 +801,7 @@ export class ApprovalService {
       ) as Array<{ id: string; actionType: PendingActionType }>
     ).immediate();
     for (const { id } of recovered) this.takeProposal(id);
-    if (recovered.length > 0) this.emitChange();
+    if (recovered.length > 0 && options?.emit !== false) this.emitChange();
     return recovered;
   }
 

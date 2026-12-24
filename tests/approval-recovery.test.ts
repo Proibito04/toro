@@ -32,6 +32,7 @@ interface TraceEvent {
   text?: string;
   parseMode?: unknown;
   linkPreviewDisabled?: boolean;
+  isRecovery?: boolean;
   ready?: boolean;
   activeIntervals?: number;
 }
@@ -56,23 +57,15 @@ const makeTempDir = () => {
 
 function withFileDb<T>(dbPath: string, fn: (db: ToroDatabase, approvals: ApprovalService) => T): T {
   const db = createDatabase(dbPath);
-  try {
-    return fn(db, new ApprovalService(db));
-  } finally {
-    db.close();
-  }
+  try { return fn(db, new ApprovalService(db)); }
+  finally { db.close(); }
 }
 
 function forceApproved(db: ToroDatabase, id: string, resolvedAt: string | null = PRIOR_TS): void {
   db.sqlite.prepare("UPDATE pending_actions SET status = 'approved', resolved_at = ? WHERE id = ?").run(resolvedAt, id);
 }
 
-function seedApproved(
-  db: ToroDatabase,
-  approvals: ApprovalService,
-  input: CreatePendingActionInput,
-  resolvedAt: string | null = PRIOR_TS
-) {
+function seedApproved(db: ToroDatabase, approvals: ApprovalService, input: CreatePendingActionInput, resolvedAt: string | null = PRIOR_TS) {
   const row = approvals.createPendingAction(input);
   forceApproved(db, row.id, resolvedAt);
   return row;
@@ -85,18 +78,32 @@ function expectInterruptedResult(resultJson: string | null): void {
   expect(parsed.error).toMatch(/check.*before trying again/i);
 }
 
+const recoverySends = (events: TraceEvent[]) =>
+  events.filter((e) => e.kind === "telegram_send" && e.isRecovery);
+
+async function reservePort(): Promise<number> {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("No ephemeral port");
+  await new Promise<void>((done) => server.close(() => done()));
+  return addr.port;
+}
+
 const baseEnv = (root: string, dbPath: string, extra: Record<string, string> = {}) => ({
   PATH: process.env.PATH, HOME: root, TMPDIR: root, CODEX_HOME: root, CODEX_BIN: "/bin/false",
-  T3_URL: "off", CODEX_APP_SERVER_SOCKET: "off", TORO_DB_PATH: dbPath, TORO_OAUTH_ENABLED: "false",
-  WHATSAPP_ENABLED: "false", EMAIL_LISTENER_ENABLED: "false", STYLE_HUMANIZER_ENABLED: "false",
-  CONTEXT_ENABLED: "false", TORO_AUTOMATIONS_ENABLED: "false", TORO_AUTOMATION_DIR: join(root, "private"),
-  LOG_LEVEL: "info", ...extra,
+  T3_URL: "off", CODEX_APP_SERVER_SOCKET: "off", TORO_DB_PATH: dbPath, TORO_HOST: "127.0.0.1",
+  TORO_OAUTH_ENABLED: "false", WHATSAPP_ENABLED: "false", EMAIL_LISTENER_ENABLED: "false",
+  STYLE_HUMANIZER_ENABLED: "false", CONTEXT_ENABLED: "false", TORO_AUTOMATIONS_ENABLED: "false",
+  TORO_AUTOMATION_DIR: join(root, "private"), LOG_LEVEL: "info", ...extra,
 });
 
-/** Runs real src/index.ts with listen/timer/shutdown tracing and a local fake Telegram Bot API (zero network). */
+/** Runs real src/index.ts with bind/timer/Telegram/WhatsApp test hooks (zero network or external files). */
 function writeDaemonHarness(root: string): string {
   const harnessPath = join(root, "daemon-harness.mjs");
+  if (existsSync(harnessPath)) return harnessPath;
   writeFileSync(harnessPath, `
+import { once } from "node:events";
 import { appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { Server } from "node:net";
@@ -106,7 +113,9 @@ const root = process.env.TEST_REPO_ROOT;
 const req = createRequire(root + "/package.json");
 const Database = req("better-sqlite3");
 const { HttpError } = req("grammy");
-const trace = (event) => appendFileSync(process.env.TEST_EVENTS_FILE, JSON.stringify(event) + "\\n");
+const eventsFile = process.env.TEST_EVENTS_FILE;
+const trace = (event) => { if (eventsFile) appendFileSync(eventsFile, JSON.stringify(event) + "\\n"); };
+const isRecoveryText = (text) => /approved actions? (was|were) interrupted/i.test(text);
 
 const activeIntervals = new Set();
 const fastTimers = process.env.TEST_FAST_TIMERS === "1";
@@ -114,12 +123,10 @@ const origSetTimeout = globalThis.setTimeout;
 const origSetInterval = globalThis.setInterval;
 const origClearInterval = globalThis.clearInterval;
 globalThis.setTimeout = function (fn, ms, ...args) {
-  const scaled = fastTimers && ms === 30_000 ? 40 : ms;
-  return origSetTimeout.call(this, fn, scaled, ...args);
+  return origSetTimeout.call(this, fn, fastTimers && ms === 30_000 ? 40 : ms, ...args);
 };
 globalThis.setInterval = function (fn, ms, ...args) {
-  const scaled = fastTimers && ms === 1_000 ? 15 : ms;
-  const id = origSetInterval.call(this, fn, scaled, ...args);
+  const id = origSetInterval.call(this, fn, fastTimers && ms === 1_000 ? 15 : ms, ...args);
   activeIntervals.add(id);
   return id;
 };
@@ -128,31 +135,43 @@ globalThis.clearInterval = function (id) {
   return origClearInterval.call(this, id);
 };
 const origExit = process.exit.bind(process);
-process.exit = (code) => {
-  trace({ kind: "exit_timers", activeIntervals: activeIntervals.size });
-  return origExit(code);
-};
+process.exit = (code) => { trace({ kind: "exit_timers", activeIntervals: activeIntervals.size }); return origExit(code); };
 
-const origListen = Server.prototype.listen;
-Server.prototype.listen = function (...args) {
+const snapshotDb = (kind) => {
   const db = new Database(process.env.TORO_DB_PATH, { readonly: true, fileMustExist: true });
   try {
-    const rows = db.prepare("SELECT id, requested_by, status FROM pending_actions ORDER BY id").all();
-    const deliveries = db.prepare("SELECT action_id, state FROM automation_deliveries ORDER BY action_id").all();
-    const waAttachments = db.prepare("SELECT COUNT(*) FROM pending_whatsapp_attachments").pluck().get();
-    trace({ kind: "listen", rows, deliveries, waAttachments });
-  } finally {
-    db.close();
-  }
+    trace({
+      kind,
+      rows: db.prepare("SELECT id, requested_by, status FROM pending_actions ORDER BY id").all(),
+      deliveries: db.prepare("SELECT action_id, state FROM automation_deliveries ORDER BY action_id").all(),
+      waAttachments: db.prepare("SELECT COUNT(*) FROM pending_whatsapp_attachments").pluck().get(),
+    });
+  } finally { db.close(); }
+};
+const origListen = Server.prototype.listen;
+Server.prototype.listen = function (...args) {
+  snapshotDb("pre_bind");
+  this.once("listening", () => snapshotDb("on_listening"));
   return origListen.apply(this, args);
 };
+
+if (process.env.TEST_MOCK_WHATSAPP_IPC === "1") {
+  const { WhatsAppService } = await import(pathToFileURL(root + "/src/services/whatsapp.service.ts").href);
+  WhatsAppService.prototype.sendDocument = async ({ fileName }) => {
+    process.send?.({ kind: "wa_doc", fileName });
+    if (fileName === "A.pdf") await once(process, "message");
+    return { sent: true };
+  };
+  WhatsAppService.prototype.sendMessage = async ({ text }) => {
+    process.send?.({ kind: "wa_text", text });
+    return { sent: true };
+  };
+}
 
 const { TelegramBotService } = await import(pathToFileURL(root + "/src/bot/telegram.bot.ts").href);
 let botServiceRef = null;
 let startupComplete = false;
-let offlineFailuresLeft = Number(process.env.TEST_OFFLINE_GETME ?? "0");
-const failStart = process.env.TEST_FAIL_BOT_START === "1";
-const ambiguousSend = process.env.TEST_AMBIGUOUS_SEND === "1";
+let offlineLeft = Number(process.env.TEST_OFFLINE_GETME ?? "0");
 const origStart = TelegramBotService.prototype.start;
 TelegramBotService.prototype.start = function () {
   botServiceRef = this;
@@ -165,26 +184,27 @@ TelegramBotService.prototype.start = function () {
     bot.stop = async () => undefined;
     bot.api.config.use(async (_next, method, payload) => {
       if (method === "getMe") {
-        if (failStart) return { ok: false, error_code: 401, description: "Unauthorized" };
-        if (offlineFailuresLeft > 0) {
-          if (startupComplete) offlineFailuresLeft--;
+        if (process.env.TEST_FAIL_BOT_START === "1") return { ok: false, error_code: 401, description: "Unauthorized" };
+        if (offlineLeft > 0) {
+          if (startupComplete) offlineLeft--;
           throw new HttpError("Network request for 'getMe' failed!", new Error("ENOTFOUND"));
         }
         return { ok: true, result: info };
       }
       if (method === "sendMessage" || method === "sendRichMessage") {
         const text = payload.rich_message?.markdown ?? payload.rich_message?.html ?? payload.text ?? "";
+        const isRecovery = isRecoveryText(text);
         trace({
-          kind: "telegram_send",
-          method,
-          chatId: String(payload.chat_id),
-          text,
+          kind: "telegram_send", method, chatId: String(payload.chat_id), text, isRecovery,
           parseMode: payload.parse_mode ?? null,
           linkPreviewDisabled: payload.link_preview_options?.is_disabled === true,
           ready: this.isReady(),
         });
-        if (ambiguousSend) {
+        if (isRecovery && process.env.TEST_AMBIGUOUS_SEND === "1") {
           throw new HttpError("Network request for 'sendMessage' failed!", new Error("ECONNRESET"));
+        }
+        if (isRecovery && process.env.TEST_HOLD_RECOVERY_SEND === "1") {
+          await new Promise(() => undefined);
         }
         return { ok: true, result: { message_id: ++messageId } };
       }
@@ -211,24 +231,18 @@ await import(pathToFileURL(root + "/src/index.ts").href);
 async function launchDaemon(
   root: string,
   dbPath: string,
-  options: { useHarness?: boolean; env?: Record<string, string> } = {}
+  options: { useHarness?: boolean; port?: number; ipc?: boolean; env?: Record<string, string> } = {}
 ) {
-  const reservation = createServer().listen(0, "127.0.0.1");
-  await once(reservation, "listening");
-  const addr = reservation.address();
-  if (!addr || typeof addr === "string") throw new Error("No ephemeral port");
-  const port = String(addr.port);
-  await new Promise<void>((done) => reservation.close(() => done()));
-
+  const port = options.port ?? (await reservePort());
   const token = randomUUID();
   const eventsFile = join(root, `events-${randomUUID()}.jsonl`);
   const entry = options.useHarness ? writeDaemonHarness(root) : daemonEntry;
   let output = "";
   const child = spawn(process.execPath, ["--import", loader, entry], {
     cwd: root,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: options.ipc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     env: baseEnv(root, dbPath, {
-      TORO_PORT: port,
+      TORO_PORT: String(port),
       TORO_API_KEY: token,
       ...(options.useHarness ? { TEST_REPO_ROOT: repoRoot, TEST_EVENTS_FILE: eventsFile } : {}),
       ...options.env,
@@ -239,11 +253,15 @@ async function launchDaemon(
 
   const exit = once(child, "exit");
   const stop = async () => {
-    if (child.exitCode !== null) return;
+    if (child.exitCode !== null || child.signalCode !== null) return;
     child.kill("SIGTERM");
     const force = setTimeout(() => child.kill("SIGKILL"), 7000);
-    try { expect((await exit)[0], output).toBe(0); }
-    finally { clearTimeout(force); }
+    try {
+      const [code, signal] = await exit;
+      expect({ code, signal }, output).toEqual({ code: 0, signal: null });
+    } finally {
+      clearTimeout(force);
+    }
   };
   cleanups.push(stop);
 
@@ -252,7 +270,7 @@ async function launchDaemon(
       method: body === undefined ? "GET" : "POST",
       body: body === undefined ? undefined : JSON.stringify(body),
       headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(10_000),
     });
 
   const readEvents = (): TraceEvent[] =>
@@ -268,7 +286,7 @@ async function launchDaemon(
       }, { timeout: 15_000, interval: 100 }),
       exit.then(([code, signal]) => { throw new Error(`Daemon exited early (${code}/${signal}):\n${output}`); }),
     ]);
-    return { request, stop, readEvents, getOutput: () => output };
+    return { child, port, token, request, stop, readEvents, getOutput: () => output };
   } catch (err) {
     if (child.exitCode === null) { child.kill("SIGKILL"); await exit; }
     throw err;
@@ -366,6 +384,14 @@ describe("Approval startup recovery (C2b)", () => {
     expect(restartedHandler).not.toHaveBeenCalled();
     expect(restarted.getAction(auto.id)?.status).toBe("approved");
     expect(restarted.getAction(wa.id)?.resolvedAt).toBe(PRIOR_TS);
+
+    // Silent startup mode settles without notifying subscribers
+    const silentRow = seedApproved(db, approvals, {
+      actionType: "save_memory", requestedBy: "brain", payload: { title: "Silent", content: "No emit" }, previewText: "Silent",
+    });
+    expect(restarted.recoverInterruptedActions({ emit: false })).toEqual([{ id: silentRow.id, actionType: "save_memory" }]);
+    expect(restarted.getAction(silentRow.id)?.status).toBe("failed");
+    expect(secondChange).not.toHaveBeenCalled();
   });
 
   it("does not interfere with an approved action actively sending in the current process", async () => {
@@ -398,13 +424,11 @@ describe("Approval startup recovery (C2b)", () => {
     expect(await execution).toMatchObject({ executed: true, action: { status: "executed" } });
   });
 
-  it("preserves the automation reconciliation boundary and delivers one bounded plain-text notice to a remembered private owner", async () => {
+  it("settles only on successful bind without triggering early automation reconciliation, and delivers one plain-text notice", async () => {
     const root = makeTempDir();
     const dbPath = join(root, "toro.db");
     const { nonAutoIds, overdueAutoId, approvedAutoId } = withFileDb(dbPath, (db, svc) => {
-      // Remembered private owner chat ID only (TELEGRAM_OWNER_CHAT_ID intentionally unset)
       db.setSetting("telegram_owner_chat_id", REMEMBERED_OWNER);
-
       const nonAutoIds = Array.from({ length: 12 }, (_, i) => seedApproved(db, svc, {
         actionType: i % 2 === 0 ? "send_whatsapp_message" : "send_email",
         requestedBy: i % 2 === 0 ? "brain" : "triage",
@@ -418,7 +442,6 @@ describe("Approval startup recovery (C2b)", () => {
         name: "Synthetic", handler: "heartbeat", version: 1, mode: "live", trigger: { kind: "manual" }, parameters: {},
       }, null);
       store.setState(automation.id, 1, "resume");
-
       const proposeRun = (key: string) => {
         const run = store.admit(automation.id, 1, key);
         const claim = store.claim(store.due(1).find((d) => d.runId === run.id)!, 60_000)!;
@@ -433,7 +456,6 @@ describe("Approval startup recovery (C2b)", () => {
 
       const overdueAutoId = proposeRun("overdue-proposal");
       const approvedAutoId = proposeRun("approved-midflight");
-      // Backdate overdueAutoId after both proposals commit (bridge.propose expires stale rows)
       db.sqlite.prepare("UPDATE pending_actions SET expires_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", overdueAutoId);
       db.sqlite.prepare(`
         INSERT INTO pending_whatsapp_attachments(action_id, filename, content_type, size_bytes, sha256, content, created_at)
@@ -441,35 +463,37 @@ describe("Approval startup recovery (C2b)", () => {
       `).run(overdueAutoId, PRIOR_TS);
       forceApproved(db, approvedAutoId);
       db.sqlite.prepare("UPDATE automation_deliveries SET state = 'sending' WHERE action_id = ?").run(approvedAutoId);
-
       return { nonAutoIds, overdueAutoId, approvedAutoId };
     });
 
-    const env = {
-      TORO_AUTOMATIONS_ENABLED: "true",
-      TORO_PRIVATE_URL: "https://toro.test",
-      TELEGRAM_BOT_TOKEN: "123456:TEST",
-    };
+    const env = { TORO_AUTOMATIONS_ENABLED: "true", TORO_PRIVATE_URL: "https://toro.test", TELEGRAM_BOT_TOKEN: "123456:TEST" };
     const first = await launchDaemon(root, dbPath, { useHarness: true, env });
     try {
+      await vi.waitFor(() => expect(recoverySends(first.readEvents())).toHaveLength(1), { timeout: 5_000, interval: 25 });
       const events = first.readEvents();
-      const listenIdx = events.findIndex((e) => e.kind === "listen");
-      const sendIdx = events.findIndex((e) => e.kind === "telegram_send");
-      expect(listenIdx).toBeGreaterThanOrEqual(0);
-      expect(sendIdx).toBeGreaterThan(listenIdx);
+      const preBindIdx = events.findIndex((e) => e.kind === "pre_bind");
+      const onListenIdx = events.findIndex((e) => e.kind === "on_listening");
+      const sendIdx = events.findIndex((e) => e.kind === "telegram_send" && e.isRecovery);
+      expect(preBindIdx).toBeGreaterThanOrEqual(0);
+      expect(onListenIdx).toBeGreaterThan(preBindIdx);
+      expect(sendIdx).toBeGreaterThan(onListenIdx);
 
-      // At listen (after recovery + automation runtime construction, BEFORE automations.start()):
-      // non-automation rows are already failed, while automation rows & attachment BLOB are untouched
-      const atListen = new Map(events[listenIdx].rows!.map((r) => [r.id, r.status]));
+      // Before bind: recovery has NOT mutated rows yet
+      const beforeBind = new Map(events[preBindIdx].rows!.map((r) => [r.id, r.status]));
+      for (const id of nonAutoIds) expect(beforeBind.get(id)).toBe("approved");
+
+      // Synchronously on winning 'listening' (before any HTTP request & before automations.start()):
+      // non-automation rows are settled, while automation proposals/BLOBs/deliveries are untouched
+      const atListen = new Map(events[onListenIdx].rows!.map((r) => [r.id, r.status]));
       for (const id of nonAutoIds) expect(atListen.get(id)).toBe("failed");
       expect(atListen.get(overdueAutoId)).toBe("pending");
       expect(atListen.get(approvedAutoId)).toBe("approved");
-      expect(events[listenIdx].waAttachments).toBe(1);
-      const deliveriesAtListen = new Map(events[listenIdx].deliveries!.map((d) => [d.action_id, d.state]));
+      expect(events[onListenIdx].waAttachments).toBe(1);
+      const deliveriesAtListen = new Map(events[onListenIdx].deliveries!.map((d) => [d.action_id, d.state]));
       expect(deliveriesAtListen.get(overdueAutoId)).toBe("proposed");
       expect(deliveriesAtListen.get(approvedAutoId)).toBe("sending");
 
-      // After normal automations.start() tick: ordinary reconciliation expired overdue proposal and marked approved delivery uncertain
+      // After normal automations.start() tick: ordinary reconciliation ran as expected
       const after = withFileDb(dbPath, (db, svc) => ({
         overdue: svc.getAction(overdueAutoId)!,
         approved: svc.getAction(approvedAutoId)!,
@@ -481,37 +505,123 @@ describe("Approval startup recovery (C2b)", () => {
       expect(after.approved.status).toBe("approved");
       expect(after.approvedDelivery).toBe("uncertain");
 
-      // Single bounded plain-text send without fallback or link previews to the remembered private owner
-      const sends = events.filter((e) => e.kind === "telegram_send");
-      expect(sends).toHaveLength(1);
-      expect(sends[0]).toMatchObject({
-        method: "sendMessage",
-        chatId: REMEMBERED_OWNER,
-        parseMode: null,
-        linkPreviewDisabled: true,
-        ready: true,
-      });
-      expect(sends[0].text).toMatch(/12 approved actions/i);
-      expect(sends[0].text).toMatch(/interrupted/i);
-      expect(sends[0].text).toMatch(/check.*before trying again/i);
-      expect(sends[0].text).toContain("and 2 more");
-      expect(sends[0].text).not.toContain(overdueAutoId);
-      expect(sends[0].text).not.toContain(approvedAutoId);
-      expect(sends[0].text).not.toContain("PRIVATE_PREVIEW_SECRET");
+      const [sent] = recoverySends(events);
+      expect(sent).toMatchObject({ method: "sendMessage", chatId: REMEMBERED_OWNER, parseMode: null, linkPreviewDisabled: true, ready: true });
+      expect(sent.text).toMatch(/12 approved actions/i);
+      expect(sent.text).toMatch(/interrupted/i);
+      expect(sent.text).toMatch(/check.*before trying again/i);
+      expect(sent.text).toContain("and 2 more");
+      expect(sent.text).not.toContain(overdueAutoId);
+      expect(sent.text).not.toContain(approvedAutoId);
+      expect(sent.text).not.toContain("PRIVATE_PREVIEW_SECRET");
     } finally {
       await first.stop();
     }
 
-    // Second start sends 0 notices
     const second = await launchDaemon(root, dbPath, { useHarness: true, env });
     try {
-      expect(second.readEvents().filter((e) => e.kind === "telegram_send")).toHaveLength(0);
+      expect(recoverySends(second.readEvents())).toHaveLength(0);
     } finally {
       await second.stop();
     }
   }, 60_000);
 
-  it("defers notice from offline to ready without leaking timers, handles ambiguous send without fallback, and tolerates bot failure", async () => {
+  it("leaves live batches and stale rows untouched when a second daemon fails to bind the occupied port", async () => {
+    const root = makeTempDir();
+    const dbPath = join(root, "toro.db");
+
+    // 1. Live in-flight WhatsApp document batch + duplicate daemon hitting EADDRINUSE
+    const { actions, groupId } = withFileDb(dbPath, (_db, svc) =>
+      svc.createActionBatch(["A", "B"].map((name) => ({
+        actionType: "send_whatsapp_message" as const,
+        previewText: name,
+        payload: { jid: "393331112222@s.whatsapp.net", text: `caption-${name}` },
+        whatsappAttachment: { filename: `${name}.pdf`, contentType: "application/pdf", content: Buffer.from(`%PDF-${name}`) },
+      })))
+    );
+    const items = actions.map((row) => ({ id: row.id, version: actionVersion(row) }));
+
+    const primary = await launchDaemon(root, dbPath, {
+      useHarness: true,
+      ipc: true,
+      env: { TEST_MOCK_WHATSAPP_IPC: "1" },
+    });
+    try {
+      const transportCalls: Array<{ kind: string; fileName?: string; text?: string }> = [];
+      primary.child.on("message", (msg: { kind: string; fileName?: string; text?: string }) => transportCalls.push(msg));
+      const firstDoc = once(primary.child, "message");
+      const approvePromise = primary.request(`mobile/decisions/groups/${groupId}/approve`, { items });
+      let released = false;
+      try {
+        await firstDoc;
+
+        // Spawn duplicate daemon on the exact same DB & port while A.pdf is held open
+        const dup = spawnSync(process.execPath, ["--import", loader, daemonEntry], {
+          cwd: root,
+          encoding: "utf8",
+          timeout: 20_000,
+          env: baseEnv(root, dbPath, { TORO_PORT: String(primary.port), TORO_API_KEY: randomUUID() }),
+        });
+        expect(dup.status).not.toBe(0);
+        expect(dup.stderr + dup.stdout).toMatch(/EADDRINUSE/);
+
+        // Both rows must remain approved with both attachment BLOBs intact while A.pdf is held
+        const midState = withFileDb(dbPath, (_db, svc) =>
+          actions.map(({ id }) => ({ status: svc.getAction(id)!.status, hasFile: svc.getWhatsAppAttachment(id) !== null }))
+        );
+        expect(midState).toEqual([{ status: "approved", hasFile: true }, { status: "approved", hasFile: true }]);
+
+        released = true;
+        primary.child.send("resume");
+        const results = (await (await approvePromise).json()) as Array<{ status: string }>;
+        expect(results.map((r) => r.status)).toEqual(["executed", "executed"]);
+        expect(transportCalls).toEqual([
+          { kind: "wa_doc", fileName: "A.pdf" },
+          { kind: "wa_doc", fileName: "B.pdf" },
+        ]);
+      } finally {
+        if (!released && primary.child.connected) primary.child.send("resume");
+        await approvePromise.catch(() => undefined);
+      }
+    } finally {
+      await primary.stop();
+    }
+
+    // 2. Occupied port with genuinely stale row: failed boot consumes nothing; next winning daemon settles & notifies once
+    const staleId = withFileDb(dbPath, (db, svc) =>
+      seedApproved(db, svc, { actionType: "save_memory", payload: { title: "Stale", content: "Body" }, previewText: "Stale" }).id
+    );
+    const blocker = createServer().listen(0, "127.0.0.1");
+    await once(blocker, "listening");
+    const blockedPort = (blocker.address() as { port: number }).port;
+    try {
+      const failedBoot = spawnSync(process.execPath, ["--import", loader, daemonEntry], {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 20_000,
+        env: baseEnv(root, dbPath, { TORO_PORT: String(blockedPort), TORO_API_KEY: randomUUID() }),
+      });
+      expect(failedBoot.status).not.toBe(0);
+      expect(withFileDb(dbPath, (_db, svc) => svc.getAction(staleId)!.status)).toBe("approved");
+    } finally {
+      await new Promise<void>((done) => blocker.close(() => done()));
+    }
+
+    const winner = await launchDaemon(root, dbPath, {
+      useHarness: true,
+      port: blockedPort,
+      env: { TELEGRAM_BOT_TOKEN: "123456:TEST", TELEGRAM_OWNER_CHAT_ID: OWNER },
+    });
+    try {
+      await vi.waitFor(() => expect(recoverySends(winner.readEvents())).toHaveLength(1), { timeout: 5_000, interval: 25 });
+      expect(withFileDb(dbPath, (_db, svc) => svc.getAction(staleId)!.status)).toBe("failed");
+      expect(recoverySends(winner.readEvents())[0].text).toContain(staleId);
+    } finally {
+      await winner.stop();
+    }
+  }, 90_000);
+
+  it("defers offline notice cleanly, does not block startup/SIGTERM on held send, and handles ambiguous or failed bot", async () => {
     const root = makeTempDir();
     const dbPath = join(root, "toro.db");
     const seedOne = (label: string) => withFileDb(dbPath, (db, svc) =>
@@ -519,21 +629,30 @@ describe("Approval startup recovery (C2b)", () => {
     );
     const botEnv = { TELEGRAM_BOT_TOKEN: "123456:TEST", TELEGRAM_OWNER_CHAT_ID: OWNER, TEST_FAST_TIMERS: "1" };
 
-    // A. Offline at start -> startup does not block -> delivers once when ready -> second start sends nothing
+    // A. Held ready-bot sendMessage does not block startup services or SIGTERM graceful shutdown
+    const heldId = seedOne("held-send");
+    const held = await launchDaemon(root, dbPath, { useHarness: true, env: { ...botEnv, TEST_HOLD_RECOVERY_SEND: "1" } });
+    try {
+      expect(withFileDb(dbPath, (_db, svc) => svc.getAction(heldId)!.status)).toBe("failed");
+      await vi.waitFor(() => expect(recoverySends(held.readEvents())).toHaveLength(1), { timeout: 5_000, interval: 25 });
+      expect(held.readEvents().some((e) => e.kind === "startup_complete")).toBe(true);
+    } finally {
+      await held.stop();
+    }
+    expect(held.getOutput()).toContain("Shutting down Toro...");
+
+    // B. Offline -> ready -> single send -> second start sends 0
     const offlineId = seedOne("offline-to-ready");
     const offline = await launchDaemon(root, dbPath, { useHarness: true, env: { ...botEnv, TEST_OFFLINE_GETME: "2" } });
     try {
       expect(withFileDb(dbPath, (_db, svc) => svc.getAction(offlineId)!.status)).toBe("failed");
-      const startupEvt = offline.readEvents().find((e) => e.kind === "startup_complete");
-      expect(startupEvt?.ready).toBe(false);
-      await vi.waitFor(() => {
-        expect(offline.readEvents().filter((e) => e.kind === "telegram_send")).toHaveLength(1);
-      }, { timeout: 5_000, interval: 25 });
-      const [sent] = offline.readEvents().filter((e) => e.kind === "telegram_send");
+      expect(offline.readEvents().find((e) => e.kind === "startup_complete")?.ready).toBe(false);
+      await vi.waitFor(() => expect(recoverySends(offline.readEvents())).toHaveLength(1), { timeout: 5_000, interval: 25 });
+      const [sent] = recoverySends(offline.readEvents());
       expect(sent).toMatchObject({ method: "sendMessage", chatId: OWNER, parseMode: null, linkPreviewDisabled: true, ready: true });
       expect(sent.text).toContain(offlineId);
       await new Promise((done) => setTimeout(done, 80));
-      expect(offline.readEvents().filter((e) => e.kind === "telegram_send")).toHaveLength(1);
+      expect(recoverySends(offline.readEvents())).toHaveLength(1);
     } finally {
       await offline.stop();
     }
@@ -541,39 +660,39 @@ describe("Approval startup recovery (C2b)", () => {
 
     const secondOffline = await launchDaemon(root, dbPath, { useHarness: true, env: botEnv });
     try {
-      expect(secondOffline.readEvents().filter((e) => e.kind === "telegram_send")).toHaveLength(0);
+      expect(recoverySends(secondOffline.readEvents())).toHaveLength(0);
     } finally {
       await secondOffline.stop();
     }
 
-    // B. Shutdown while still offline leaves no pending timer
+    // C. Shutdown while still offline leaves 0 active intervals
     const stillOfflineId = seedOne("shutdown-offline");
     const stuckOffline = await launchDaemon(root, dbPath, { useHarness: true, env: { ...botEnv, TEST_OFFLINE_GETME: "99" } });
     try {
       expect(withFileDb(dbPath, (_db, svc) => svc.getAction(stillOfflineId)!.status)).toBe("failed");
-      expect(stuckOffline.readEvents().filter((e) => e.kind === "telegram_send")).toHaveLength(0);
+      expect(recoverySends(stuckOffline.readEvents())).toHaveLength(0);
     } finally {
       await stuckOffline.stop();
     }
     expect(stuckOffline.readEvents().find((e) => e.kind === "exit_timers")?.activeIntervals).toBe(0);
 
-    // C. Ambiguous send error (response lost after Telegram accepted) -> NO fallback, NO duplicate
+    // D. Ambiguous send error (response lost after accepted) -> 1 send, NO fallback, warning logged
     const ambigId = seedOne("ambiguous-send");
     const ambig = await launchDaemon(root, dbPath, { useHarness: true, env: { ...botEnv, TEST_AMBIGUOUS_SEND: "1" } });
     try {
       expect(withFileDb(dbPath, (_db, svc) => svc.getAction(ambigId)!.status)).toBe("failed");
-      expect(ambig.readEvents().filter((e) => e.kind === "telegram_send")).toHaveLength(1);
-      expect(ambig.getOutput()).toContain("Could not notify owner about interrupted approvals");
+      await vi.waitFor(() => expect(ambig.getOutput()).toContain("Could not notify owner about interrupted approvals"), { timeout: 5_000, interval: 25 });
+      expect(recoverySends(ambig.readEvents())).toHaveLength(1);
     } finally {
       await ambig.stop();
     }
 
-    // D. Permanent bot startup failure (401) -> existing error logged, 0 sends, daemon stays up
+    // E. Permanent bot startup failure (401) -> existing error logged, 0 recovery sends
     const failStartId = seedOne("bot-start-failure");
     const startFail = await launchDaemon(root, dbPath, { useHarness: true, env: { ...botEnv, TEST_FAIL_BOT_START: "1" } });
     try {
       expect(withFileDb(dbPath, (_db, svc) => svc.getAction(failStartId)!.status)).toBe("failed");
-      expect(startFail.readEvents().filter((e) => e.kind === "telegram_send")).toHaveLength(0);
+      expect(recoverySends(startFail.readEvents())).toHaveLength(0);
       expect(startFail.getOutput()).toContain("Failed starting Telegram bot");
     } finally {
       await startFail.stop();
