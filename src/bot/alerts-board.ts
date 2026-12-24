@@ -17,6 +17,7 @@ import { reminderSourceOfConversation, type ReminderService } from "../services/
 import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import type { Logger } from "../utils/logger.js";
+import type { BoardPort } from "./board-port.js";
 import {
   renderAlertDetail,
   renderAlertDrafting,
@@ -37,20 +38,11 @@ import {
  * - in-place detail view, AI Draft (✍️), Manual Reply (💬), Snooze (⏰), Move to TODO (📌), Done (✅), Mute (🔕).
  */
 
-export interface AlertsBoardPort {
-  ownerChatId(): string | null;
+export interface AlertsBoardPort extends BoardPort {
   /** Sends rich HTML into the 🔔 Alerts topic (creating it if needed) */
   sendToAlerts(html: string, keyboard?: InlineKeyboard): Promise<{ messageId: number | null; threadId?: number }>;
-  sendHtml(chatId: number | string, html: string, keyboard?: InlineKeyboard, threadId?: number): Promise<number | null>;
-  editHtml(chatId: number | string, messageId: number, html: string, keyboard?: InlineKeyboard): Promise<boolean>;
-  deleteMessage(chatId: number | string, messageId: number): Promise<void>;
-  pin(chatId: number | string, messageId: number, previousId?: number): Promise<boolean>;
-  getPinnedBoardId(chatId: number | string): number | null;
-  setPinnedBoardId(chatId: number | string, messageId: number): void;
   getDigestMessageId(chatId: number | string): number | null;
   setDigestMessageId(chatId: number | string, messageId: number | null): void;
-  /** Opens Telegram's reply box with a prompt; returns the prompt's message id */
-  askText(chatId: number | string, threadId: number | undefined, prompt: string, placeholder: string): Promise<number | null>;
 }
 
 interface ReplyPreview {

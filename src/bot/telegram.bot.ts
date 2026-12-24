@@ -85,6 +85,7 @@ import {
 } from "../services/telegram-topics.service.js";
 import { formatCategories } from "./reminder-board.view.js";
 import { ReminderListCatalog } from "../services/reminder-lists.js";
+import type { BoardPort } from "./board-port.js";
 import { ReminderBoardController } from "./reminder-board.js";
 import { AlertsBoardController } from "./alerts-board.js";
 import type { Controls } from "../automations/contracts.js";
@@ -404,12 +405,47 @@ export class TelegramBotService {
     return buildKeyboardForTopic(topic, { branch });
   }
 
+  private createBoardPort(kind: "reminders" | "alerts") {
+    const key = kind === "reminders" ? "telegram_reminder_board" : "telegram_alerts_board";
+    const boardKey = (chatId: number | string) => `${key}:${chatId}`;
+    const sendToTopic = async (html: string, keyboard?: InlineKeyboard) => {
+      const chatId = this.getOwnerChatId();
+      if (!chatId) return { messageId: null };
+      return this.messages.sendHtmlToFixedTopic(chatId, kind, html, keyboard);
+    };
+    const port: BoardPort = {
+      ownerChatId: () => this.getOwnerChatId(),
+      sendHtml: (chatId, html, keyboard, threadId) => this.messages.sendRichHtml(chatId, html, keyboard, threadId),
+      editHtml: (chatId, messageId, html, keyboard) => this.messages.editRichHtml(chatId, messageId, html, keyboard),
+      deleteMessage: async (chatId, messageId) => {
+        await this.bot?.api.deleteMessage(chatId, messageId).catch(() => undefined);
+      },
+      pin: (chatId, messageId, previousId) => this.pinProjectBanner(chatId, messageId, previousId),
+      getPinnedBoardId: (chatId) => {
+        const value = Number(this.deps.database.getSetting(boardKey(chatId)));
+        return Number.isInteger(value) && value > 0 ? value : null;
+      },
+      setPinnedBoardId: (chatId, messageId) => this.deps.database.setSetting(boardKey(chatId), String(messageId)),
+      askText: async (chatId, threadId, prompt, placeholder) => {
+        if (!this.bot) return null;
+        // Otherwise the text could go out as the reply or prompt that was asked for before
+        this.dropQuestions(chatId, threadId);
+        const sent = await this.bot.api.sendMessage(chatId, prompt, {
+          ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+          reply_markup: { force_reply: true, input_field_placeholder: placeholder.slice(0, 64) },
+        });
+        return sent.message_id;
+      },
+    };
+    return { port, sendToTopic };
+  }
+
   private createReminderBoard(): ReminderBoardController {
     const reminderService = this.deps.memoryService.reminders;
     const reminderLists =
       this.deps.reminderLists ??
       new ReminderListCatalog(reminderService);
-    const boardKey = (chatId: number | string) => `telegram_reminder_board:${chatId}`;
+    const { port, sendToTopic } = this.createBoardPort("reminders");
     return new ReminderBoardController({
       reminderService,
       conversationService: this.deps.conversationService,
@@ -418,33 +454,8 @@ export class TelegramBotService {
       codexService: this.deps.codexService,
       logger: this.deps.logger,
       port: {
-        ownerChatId: () => this.getOwnerChatId(),
-        sendToReminders: async (html, keyboard) => {
-          const chatId = this.getOwnerChatId();
-          if (!chatId) return { messageId: null };
-          return this.messages.sendHtmlToFixedTopic(chatId, "reminders", html, keyboard);
-        },
-        sendHtml: (chatId, html, keyboard, threadId) => this.messages.sendRichHtml(chatId, html, keyboard, threadId),
-        editHtml: (chatId, messageId, html, keyboard) => this.messages.editRichHtml(chatId, messageId, html, keyboard),
-        deleteMessage: async (chatId, messageId) => {
-          await this.bot?.api.deleteMessage(chatId, messageId).catch(() => undefined);
-        },
-        pin: (chatId, messageId, previousId) => this.pinProjectBanner(chatId, messageId, previousId),
-        getPinnedBoardId: (chatId) => {
-          const value = Number(this.deps.database.getSetting(boardKey(chatId)));
-          return Number.isInteger(value) && value > 0 ? value : null;
-        },
-        setPinnedBoardId: (chatId, messageId) => this.deps.database.setSetting(boardKey(chatId), String(messageId)),
-        askText: async (chatId, threadId, prompt, placeholder) => {
-          if (!this.bot) return null;
-          // Otherwise the text could go out as the reply or prompt that was asked for before
-          this.dropQuestions(chatId, threadId);
-          const sent = await this.bot.api.sendMessage(chatId, prompt, {
-            ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-            reply_markup: { force_reply: true, input_field_placeholder: placeholder.slice(0, 64) },
-          });
-          return sent.message_id;
-        },
+        ...port,
+        sendToReminders: sendToTopic,
         projectOfThread: (chatId, threadId) => {
           const topic = this.resolveTopic(chatId, threadId);
           return topic?.kind === "project" && topic.projectSlug
@@ -458,7 +469,7 @@ export class TelegramBotService {
   private createAlertsBoard(): AlertsBoardController | null {
     const attentionService = this.deps.attentionService;
     if (!attentionService) return null;
-    const boardKey = (chatId: number | string) => `telegram_alerts_board:${chatId}`;
+    const { port, sendToTopic } = this.createBoardPort("alerts");
     const digestKey = (chatId: number | string) => `telegram_alerts_digest:${chatId}`;
     return new AlertsBoardController({
       database: this.deps.database,
@@ -470,39 +481,14 @@ export class TelegramBotService {
       chatgptRequests: this.deps.chatgptRequests,
       logger: this.deps.logger,
       port: {
-        ownerChatId: () => this.getOwnerChatId(),
-        sendToAlerts: async (html, keyboard) => {
-          const chatId = this.getOwnerChatId();
-          if (!chatId) return { messageId: null };
-          return this.messages.sendHtmlToFixedTopic(chatId, "alerts", html, keyboard);
-        },
-        sendHtml: (chatId, html, keyboard, threadId) => this.messages.sendRichHtml(chatId, html, keyboard, threadId),
-        editHtml: (chatId, messageId, html, keyboard) => this.messages.editRichHtml(chatId, messageId, html, keyboard),
-        deleteMessage: async (chatId, messageId) => {
-          await this.bot?.api.deleteMessage(chatId, messageId).catch(() => undefined);
-        },
-        pin: (chatId, messageId, previousId) => this.pinProjectBanner(chatId, messageId, previousId),
-        getPinnedBoardId: (chatId) => {
-          const value = Number(this.deps.database.getSetting(boardKey(chatId)));
-          return Number.isInteger(value) && value > 0 ? value : null;
-        },
-        setPinnedBoardId: (chatId, messageId) => this.deps.database.setSetting(boardKey(chatId), String(messageId)),
+        ...port,
+        sendToAlerts: sendToTopic,
         getDigestMessageId: (chatId) => {
           const value = Number(this.deps.database.getSetting(digestKey(chatId)));
           return Number.isInteger(value) && value > 0 ? value : null;
         },
         setDigestMessageId: (chatId, messageId) =>
           this.deps.database.setSetting(digestKey(chatId), messageId ? String(messageId) : ""),
-        askText: async (chatId, threadId, prompt, placeholder) => {
-          if (!this.bot) return null;
-          // Otherwise the text could go out as the reply or prompt that was asked for before
-          this.dropQuestions(chatId, threadId);
-          const sent = await this.bot.api.sendMessage(chatId, prompt, {
-            ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-            reply_markup: { force_reply: true, input_field_placeholder: placeholder.slice(0, 64) },
-          });
-          return sent.message_id;
-        },
       },
     });
   }
