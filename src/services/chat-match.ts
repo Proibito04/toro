@@ -1,17 +1,17 @@
 export type ChatPlatform = "telegram" | "whatsapp";
 
-export interface ChatMatchFields {
+interface ChatMatchFields {
   title: string;
   username?: string | null;
   externalId?: string;
 }
 
-export interface ScoredChat<T> {
+interface ScoredChat<T> {
   item: T;
   score: number;
 }
 
-export interface NormalizedMatchOptions {
+interface NormalizedMatchOptions {
   /** Pre-parsed query with stopwords/platform hints removed (see `parseQuery`). */
   strippedQuery?: string;
   /** How `externalId` participates in normalized ranking. Default: "none". */
@@ -24,7 +24,7 @@ export interface NormalizedMatchOptions {
   limit?: number;
 }
 
-export interface LiteralMatchOptions {
+interface LiteralMatchOptions {
   /** When the trimmed query is empty, return the leading items instead of scoring against `""`. */
   emptyQueryReturnsAll?: boolean;
   /** Include `username` in literal matching (Telegram chats). */

@@ -30,7 +30,7 @@ interface Question { base: Draft | null; expiresAt: number }
 type Remembered =
   | { kind: "undo"; draftId: string; before: Json; after: Json }
   | { kind: "proposal"; base: Draft; proposed: Json; turns: Turn[] };
-export interface JsonFile { fileName: string; mimeType?: string; sizeBytes?: number }
+interface JsonFile { fileName: string; mimeType?: string; sizeBytes?: number }
 
 class Refused extends Error {}
 

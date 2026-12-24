@@ -29,7 +29,7 @@ import {
 } from "./whatsapp-media.js";
 import type { ReuploadRequest } from "./whatsapp-media.service.js";
 
-export interface WhatsAppChatSummary {
+interface WhatsAppChatSummary {
   externalId: string; // JID, e.g. 120363...@g.us or 39333...@s.whatsapp.net
   conversationId: string;
   title: string;
@@ -37,7 +37,7 @@ export interface WhatsAppChatSummary {
   linkedProjects: string[];
 }
 
-export interface ReadWhatsAppChatResult {
+interface ReadWhatsAppChatResult {
   found: boolean;
   chat: WhatsAppChatSummary | null;
   messages: Array<{
@@ -120,7 +120,7 @@ export function extractWhatsAppMessageText(msg: WAMessage): string {
 }
 
 /** Who the message @-mentions, and whose message it quotes (replies to). */
-export function extractWhatsAppMentions(msg: WAMessage): {
+function extractWhatsAppMentions(msg: WAMessage): {
   mentionedJids: string[];
   quotedParticipant: string | null;
 } {

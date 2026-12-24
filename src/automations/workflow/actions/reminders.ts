@@ -43,7 +43,7 @@ const remindersCompleteSchema = z
     message: "Provide either id or query",
   });
 
-export const remindersCreateAction: ActionDefinition = {
+const remindersCreateAction: ActionDefinition = {
   id: "reminders.create",
   category: "reminders",
   label: "Create reminder",
@@ -95,7 +95,7 @@ export const remindersCreateAction: ActionDefinition = {
   },
 };
 
-export const remindersSearchAction: ActionDefinition = {
+const remindersSearchAction: ActionDefinition = {
   id: "reminders.search",
   category: "reminders",
   label: "Search reminders",
@@ -141,7 +141,7 @@ export const remindersSearchAction: ActionDefinition = {
   },
 };
 
-export const remindersCompleteAction: ActionDefinition = {
+const remindersCompleteAction: ActionDefinition = {
   id: "reminders.complete",
   category: "reminders",
   label: "Complete reminder",

@@ -8,7 +8,7 @@
 
 const PROTOCOL_VERSION = "2026-07-28";
 
-export type T3ErrorKind = "unreachable" | "signed_out" | "refused";
+type T3ErrorKind = "unreachable" | "signed_out" | "refused";
 
 export class T3Error extends Error {
   /** What Toro's REST API answers */
@@ -26,12 +26,12 @@ export class T3Error extends Error {
   }
 }
 
-export interface T3Environment {
+interface T3Environment {
   environmentId: string;
   serverVersion: string;
 }
 
-export interface T3ClientOptions {
+interface T3ClientOptions {
   /** Origin of the T3 server, without a trailing slash */
   url: string;
   /** Read for every request, so a new sign-in works without a restart. Throws when there is none. */
@@ -44,7 +44,7 @@ type Json = Record<string, unknown>;
 
 export type T3EventName = "thread.run_settled" | "thread.needs_input" | "thread.input_resolved";
 
-export interface T3EventPage {
+interface T3EventPage {
   events: Array<{ data: Json }>;
   cursor: string;
   truncated: boolean;

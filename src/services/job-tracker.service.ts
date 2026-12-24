@@ -2,10 +2,10 @@ import crypto from "node:crypto";
 import { escapeRichHtml } from "../bot/rich.js";
 import { clip, errorMessage } from "../utils/text.js";
 
-export type JobKind = "brain" | "codex" | "triage" | "email" | "automation";
-export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+type JobKind = "brain" | "codex" | "triage" | "email" | "automation";
+type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
-export interface JobStep {
+interface JobStep {
   label: string;
   status: "running" | "done" | "failed";
   startedAt: number;
@@ -13,7 +13,7 @@ export interface JobStep {
   detail?: string;
 }
 
-export interface JobMeta {
+interface JobMeta {
   chatId?: string;
   projectSlug?: string;
   sessionId?: string;
@@ -37,7 +37,7 @@ export interface TrackedJob {
   canCancel: boolean;
 }
 
-export interface StartJobInput {
+interface StartJobInput {
   id?: string;
   kind: JobKind;
   title: string;
@@ -69,7 +69,7 @@ export interface PendingTriageWindowSummary {
   nextCheckAt: string | null;
 }
 
-export interface PendingApprovalSummary {
+interface PendingApprovalSummary {
   id: string;
   actionType: string;
   previewText: string;

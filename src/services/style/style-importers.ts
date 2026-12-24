@@ -36,13 +36,13 @@ const WA_SYSTEM_ANDROID_RE =
 const WA_SYSTEM_IOS_RE =
   /^\[\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4},?\s+\d{1,2}[:.]\d{2}(?:[:.]\d{2})?(?:\s*[APap][Mm])?\]\s/;
 
-export interface ParsedChatLine {
+interface ParsedChatLine {
   sender: string;
   content: string;
   sentAt: string;
 }
 
-export interface DirectoryImportReport {
+interface DirectoryImportReport {
   importsDir: string;
   filesProcessed: number;
   filesSkipped: string[];
@@ -386,7 +386,7 @@ export function parseTelegramJsonExport(
 }
 
 /** Parses one .eml file into a style example (stripping quoted replies & signatures). */
-export async function parseEmlContent(
+async function parseEmlContent(
   raw: Buffer | string,
   options: { register: StyleRegister; minChars?: number }
 ): Promise<StyleExampleInput | null> {
@@ -425,7 +425,7 @@ export async function parseEmlContent(
 }
 
 /** Parses a standard .mbox file containing multiple emails into style examples. */
-export async function parseMboxContent(
+async function parseMboxContent(
   rawText: string,
   options: { register: StyleRegister; minChars?: number; maxEmails?: number }
 ): Promise<StyleExampleInput[]> {

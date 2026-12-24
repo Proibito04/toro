@@ -23,7 +23,7 @@ interface Tab {
   label: string | null;
   openedAt: string;
 }
-export interface BrowserChange {
+interface BrowserChange {
   code: "tab_opened" | "tab_closed" | "page_changed" | "page_crashed";
   tab: Tab;
   /** Reached for the first time in this session: the only kind of page change that is progress */

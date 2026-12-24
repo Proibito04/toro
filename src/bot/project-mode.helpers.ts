@@ -13,7 +13,7 @@ export const PROJECT_MODE_BUTTONS = {
   exit: "🚪 Exit",
 } as const;
 
-export type ProjectModeShortcut = "status" | "switch" | "exit";
+type ProjectModeShortcut = "status" | "switch" | "exit";
 
 /** Builds the text shown inside Telegram's message input box while in project mode. */
 export function formatProjectInputPlaceholder(

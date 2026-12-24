@@ -6,11 +6,11 @@ export type StepOutcome = "proposed" | "attempted" | "verified" | "blocked";
 export type Actor = "agent" | "worker" | "owner";
 export type ControlState = "toro" | "pause_requested" | "paused" | "takeover_requested" | "owner" | "returning";
 export type ControlAction = "pause" | "resume" | "takeover" | "return" | "cancel" | "retry";
-export type RunState =
+type RunState =
   | "queued" | "running" | "waiting_site" | "waiting_model" | "owner" | "paused" | "retry" | "stalled" | "unverified"
   | "finished";
-export type Need = "login" | "approval" | "information" | "payment" | "takeover" | "review" | "teach";
-export type Wait = "queue" | "profile_lock" | "browser_slot" | "automation_paused" | "retry" | "site" | "model" | "owner";
+type Need = "login" | "approval" | "information" | "payment" | "takeover" | "review" | "teach";
+type Wait = "queue" | "profile_lock" | "browser_slot" | "automation_paused" | "retry" | "site" | "model" | "owner";
 
 /** How long each kind of operation may take before it counts as stalled. */
 export const DEADLINES = {
@@ -117,7 +117,7 @@ export interface Surroundings {
   usesBrowser: boolean;
 }
 
-export interface Fact { code: string; label: string; at: string; ref: string }
+interface Fact { code: string; label: string; at: string; ref: string }
 
 export interface RunCard {
   id: string;
@@ -151,7 +151,7 @@ export interface RunCard {
   request: string | null;
 }
 
-export interface Budget {
+interface Budget {
   mode: string | null;
   /** Navigation calls and reviews are parts of the model calls and share their limit */
   items: { id: string; label: string; used: number | null; limit: number | null }[];
@@ -263,7 +263,7 @@ function isLooping(events: EventRow[]): boolean {
 }
 
 /** The same rules as the owner's retry in /automations, and nothing whose effect is unknown. */
-export function canRetry(row: RunRow, events: EventRow[]): boolean {
+function canRetry(row: RunRow, events: EventRow[]): boolean {
   return (row.status === "failed" || row.status === "review") && !row.preview && !row.retired && !!row.enabled &&
     row.runRevision === row.currentRevision && !openEffect(events);
 }

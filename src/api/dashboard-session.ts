@@ -7,7 +7,7 @@ const DAY_MS = 86_400_000;
 const sessionsByServer = new WeakMap<FastifyInstance, DashboardSessions>();
 const token = () => randomBytes(32).toString("base64url");
 const cookieName = (origin: string) => origin.startsWith("https:") ? "__Host-toro" : "toro-local";
-export interface DashboardSession {
+interface DashboardSession {
   id: string;
   deviceId: string;
   origin: string;

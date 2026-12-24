@@ -18,9 +18,9 @@ import { errorMessage } from "../../utils/text.js";
  */
 
 export const GARMIN_KEY_SETTINGS_URL = "https://connect.garmin.com/app/settings/personalApiToken";
-export const GARMIN_TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
+const GARMIN_TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
 
-export type GarminErrorCode =
+type GarminErrorCode =
   | "auth"
   | "forbidden"
   | "not_found"
@@ -56,7 +56,7 @@ export function newFetchStats(): FetchStats {
 
 export type QueryValue = string | number | boolean | undefined | null | Array<string | number>;
 
-export interface GetOptions {
+interface GetOptions {
   params?: Record<string, QueryValue>;
   /** Cache lifetime; 0/undefined = not cached */
   ttlMs?: number;
@@ -65,7 +65,7 @@ export interface GetOptions {
   stats?: FetchStats;
 }
 
-export interface GarminClientOptions {
+interface GarminClientOptions {
   apiKey: string;
   baseUrl: string;
   timeoutMs?: number;

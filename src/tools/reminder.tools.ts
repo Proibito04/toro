@@ -19,7 +19,7 @@ import { defineTool, projectIdOf, requireProjectId, type ToolDefinition, type To
  * ReminderService as the Telegram buttons and the REST API, so every path behaves the same.
  */
 
-export interface ReminderToolServices {
+interface ReminderToolServices {
   conversationService?: ConversationService;
   reminderService: ReminderService;
   reminderLists?: ReminderListCatalog;

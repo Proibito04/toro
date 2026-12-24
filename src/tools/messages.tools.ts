@@ -13,7 +13,7 @@ function attachmentOf(metadataJson: string | null): { attachment?: ReturnType<ty
   return attachment ? { attachment } : {};
 }
 
-export interface MessageToolServices {
+interface MessageToolServices {
   conversationService: ConversationService;
   emailService: EmailService;
   linkService?: LinkService;

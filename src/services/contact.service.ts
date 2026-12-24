@@ -21,7 +21,7 @@ export interface ContactItem extends ContactData {
   addressBook: string;
 }
 
-export interface ContactImportResult {
+interface ContactImportResult {
   addressBook: string;
   total: number;
   written: number;

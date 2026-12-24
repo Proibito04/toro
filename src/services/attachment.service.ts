@@ -8,7 +8,7 @@ export function attachmentDirectory(dbPath: string): string {
     : path.resolve(path.dirname(dbPath), "attachments");
 }
 
-export type AttachmentKind = "image" | "file";
+type AttachmentKind = "image" | "file";
 
 export interface StoredAttachment {
   path: string;
@@ -36,7 +36,7 @@ const MIME_BY_EXT: Record<string, string> = {
 };
 
 /** Images Codex can look at directly (`codex exec --image`); everything else is handed over by path. */
-export function isImageAttachment(filePath: string): boolean {
+function isImageAttachment(filePath: string): boolean {
   return IMAGE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 

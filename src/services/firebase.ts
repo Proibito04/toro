@@ -34,7 +34,7 @@ export interface FirebaseAppConfig {
   senderId: string;
 }
 
-export interface FirebaseSetup {
+interface FirebaseSetup {
   app: FirebaseAppConfig;
   clientEmail: string;
   privateKey: string;

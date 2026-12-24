@@ -13,7 +13,7 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 
 /** Longest inclusive range each endpoint accepts per request (Garmin's OpenAPI document). */
-export const MAX_WINDOW_DAYS = {
+const MAX_WINDOW_DAYS = {
   dailySummaries: 365, // "up to a maximum of 1 year"
   sleep: 31,
   hrv: 365,
@@ -27,7 +27,7 @@ export const MAX_WINDOW_DAYS = {
 } as const;
 
 /** Garmin caps activity search pages. */
-export const ACTIVITY_PAGE_SIZE = 45;
+const ACTIVITY_PAGE_SIZE = 45;
 const ID_PATH = /^\/(activity-service\/activity\/\d|download-service\/)/;
 
 /** Context of one tool call: user time zone/date, cache policy and request bookkeeping. */
@@ -62,7 +62,7 @@ interface FitCacheEntry {
   size: number;
 }
 
-export interface GarminServiceOptions {
+interface GarminServiceOptions {
   defaultTz: string;
   exportDir: string | null;
   logger?: Logger;

@@ -102,7 +102,7 @@ export interface ToolServices {
 const MAX_ARGUMENTS_PREVIEW = 3000;
 
 /** Tools hidden from the brain (and refused) while in project mode: they are about other projects. */
-export const PROJECT_MODE_EXCLUDED_TOOLS = new Set([
+const PROJECT_MODE_EXCLUDED_TOOLS = new Set([
   "list_projects",
   "register_project",
   "open_project_topic",

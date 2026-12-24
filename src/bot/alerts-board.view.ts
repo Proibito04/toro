@@ -42,7 +42,7 @@ function ageLabel(waitingMs: number): string {
   return waitingMs < 60_000 ? "now" : formatDuration(waitingMs);
 }
 
-export interface AlertsBoardViewData {
+interface AlertsBoardViewData {
   waiting: AttentionBoardEntry[];
   snoozedCount: number;
   mutedCount: number;

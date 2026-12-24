@@ -34,7 +34,7 @@ export function categoryForSlug(slug: string, kind: "task" | "note"): string {
   return categoryLabel(slug.startsWith(prefix) ? slug.slice(prefix.length) : slug);
 }
 
-export interface CategorySelection {
+interface CategorySelection {
   categories: string[];
   slug: string | null;
   projectId: string | null;

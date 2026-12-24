@@ -52,7 +52,7 @@ export interface StartCodexSessionInput {
   onSessionCreated?: (session: CodexSessionRow) => void;
 }
 
-export interface ContinueCodexSessionInput {
+interface ContinueCodexSessionInput {
   sessionId: string;
   prompt: string;
   model?: string;

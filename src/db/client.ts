@@ -7,7 +7,7 @@ import * as schema from "./schema.js";
 import { bootstrapDatabase } from "./migrate.js";
 import { nowIso } from "../utils/ids.js";
 
-export type ToroDrizzle = BetterSQLite3Database<typeof schema>;
+type ToroDrizzle = BetterSQLite3Database<typeof schema>;
 
 export interface ToroDatabase {
   sqlite: Database.Database;

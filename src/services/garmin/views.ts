@@ -578,7 +578,7 @@ interface MetricDef {
   additive?: boolean;
 }
 
-export const METRICS: Record<string, MetricDef> = {
+const METRICS: Record<string, MetricDef> = {
   steps: { source: "daily", key: "steps", additive: true },
   distance_km: { source: "daily", key: "distance_km", additive: true },
   floors_up: { source: "daily", key: "floors_up", additive: true },

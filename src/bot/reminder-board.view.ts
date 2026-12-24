@@ -302,7 +302,7 @@ export function renderCard(
   return { html, keyboard: kb };
 }
 
-export interface DatePreset {
+interface DatePreset {
   code: string;
   label: string;
   iso: string | null;

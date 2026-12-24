@@ -5,12 +5,12 @@ import { newId, nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
 import { clip, errorMessage } from "../utils/text.js";
 
-export type TelegramTopicKind = "general" | "reminders" | "alerts" | "jobs" | "project";
+type TelegramTopicKind = "general" | "reminders" | "alerts" | "jobs" | "project";
 /** The topics every owner chat has (projects come and go) */
 export type FixedTopicKind = Exclude<TelegramTopicKind, "project">;
 
 /** Telegram Bot API allowed RGB colors for forum topic icons. */
-export type TelegramTopicColor =
+type TelegramTopicColor =
   | 0x6fb9f0
   | 0xffd67e
   | 0xcb86db
@@ -70,7 +70,7 @@ export interface EnsureTopicResult {
   created: boolean;
 }
 
-export interface SyncTopicsResult {
+interface SyncTopicsResult {
   general: EnsureTopicResult;
   reminders: EnsureTopicResult;
   alerts: EnsureTopicResult;
@@ -82,13 +82,13 @@ export function projectTopicKey(projectSlug: string): string {
   return `project:${projectSlug}`;
 }
 
-export function formatProjectTopicName(project: Pick<ProjectRow, "slug" | "name">): string {
+function formatProjectTopicName(project: Pick<ProjectRow, "slug" | "name">): string {
   const label = (project.name || project.slug).trim();
   const full = `📂 ${label}`;
   return clip(full, 128);
 }
 
-export function pickProjectTopicColor(projectSlug: string): TelegramTopicColor {
+function pickProjectTopicColor(projectSlug: string): TelegramTopicColor {
   let hash = 0;
   for (let i = 0; i < projectSlug.length; i++) {
     hash = (hash * 31 + projectSlug.charCodeAt(i)) >>> 0;

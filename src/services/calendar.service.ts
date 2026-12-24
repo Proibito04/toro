@@ -14,7 +14,7 @@ import {
  * Ids of events and tasks are their server paths (e.g. /edoardo/main/abc.ics).
  */
 
-export interface CalendarSummary {
+interface CalendarSummary {
   id: string;
   slug: string;
   name: string;
@@ -33,7 +33,7 @@ export interface EventItem extends EventOccurrence {
   calendarSlug: string;
 }
 
-export interface StoredObject extends DavObject {
+interface StoredObject extends DavObject {
   collection: DavCollection;
 }
 

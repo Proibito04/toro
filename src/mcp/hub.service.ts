@@ -32,8 +32,8 @@ const mcpServersFileSchema = z.object({
   mcpServers: z.record(serverConfigEntrySchema).default({}),
 });
 
-export type ExternalMcpServerConfig = z.infer<typeof serverConfigEntrySchema>;
-export type McpServersFile = z.infer<typeof mcpServersFileSchema>;
+type ExternalMcpServerConfig = z.infer<typeof serverConfigEntrySchema>;
+type McpServersFile = z.infer<typeof mcpServersFileSchema>;
 
 export interface ExternalMcpTool {
   fullName: string; // e.g. calendar__list_events
@@ -44,7 +44,7 @@ export interface ExternalMcpTool {
   requireApproval: boolean;
 }
 
-export interface ExternalMcpServerStatus {
+interface ExternalMcpServerStatus {
   name: string;
   transport: "stdio" | "http";
   enabled: boolean;
@@ -62,7 +62,7 @@ interface Connection {
 
 type ListedTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
 
-export type ExternalTransportFactory = (
+type ExternalTransportFactory = (
   name: string,
   cfg: ExternalMcpServerConfig
 ) => { transportType: "stdio" | "http"; transport: Transport };

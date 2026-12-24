@@ -15,7 +15,7 @@ export type MemoryCategory = "fact" | "preference" | "context" | "decision" | "p
 export type GoalStatus = "active" | "paused" | "completed" | "archived";
 export type GoalPriority = "low" | "medium" | "high";
 
-export interface MemoryItem extends Omit<MemoryRow, "tagsJson"> {
+interface MemoryItem extends Omit<MemoryRow, "tagsJson"> {
   tags: string[];
 }
 

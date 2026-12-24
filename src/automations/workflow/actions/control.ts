@@ -86,7 +86,7 @@ function summarizeDiff(previous: unknown, current: unknown): {
   };
 }
 
-export const controlConditionAction: ActionDefinition = {
+const controlConditionAction: ActionDefinition = {
   id: "control.condition",
   category: "control",
   label: "Check condition",
@@ -124,7 +124,7 @@ export const controlConditionAction: ActionDefinition = {
   },
 };
 
-export const controlWaitAction: ActionDefinition = {
+const controlWaitAction: ActionDefinition = {
   id: "control.wait",
   category: "control",
   label: "Wait",
@@ -181,7 +181,7 @@ export const controlWaitAction: ActionDefinition = {
   },
 };
 
-export const controlAskOwnerAction: ActionDefinition = {
+const controlAskOwnerAction: ActionDefinition = {
   id: "control.ask_owner",
   category: "control",
   label: "Ask owner",
@@ -251,7 +251,7 @@ export const controlAskOwnerAction: ActionDefinition = {
   },
 };
 
-export const controlCompareAction: ActionDefinition = {
+const controlCompareAction: ActionDefinition = {
   id: "control.compare",
   category: "control",
   label: "Compare with previous run",

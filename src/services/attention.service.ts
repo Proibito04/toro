@@ -30,10 +30,10 @@ import { senderLabel, type ChatMessage } from "./sender-contact.service.js";
  * - monitored: Smart Triage flagged it in a monitored chat
  * - context: the chat context update or the email listener found it (silent on board)
  */
-export type AttentionReason = "vip" | "mention" | "question" | "monitored" | "context";
-export type AttentionPriority = "urgent" | "normal";
+type AttentionReason = "vip" | "mention" | "question" | "monitored" | "context";
+type AttentionPriority = "urgent" | "normal";
 
-export interface IncomingChatMessage {
+interface IncomingChatMessage {
   platform: "telegram" | "whatsapp";
   conversation: ConversationRow;
   message: MessageRow;
@@ -99,7 +99,7 @@ export interface AttentionChangeEvent {
 }
 
 /** Edoardo dealt with a chat himself, so anything still queued to answer it is stale. */
-export interface ChatHandledEvent {
+interface ChatHandledEvent {
   conversation: ConversationRow;
   /** When he did it */
   at: string;

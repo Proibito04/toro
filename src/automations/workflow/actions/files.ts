@@ -275,7 +275,7 @@ export function saveWorkflowFile(ctx: WorkflowActionContext, ref: FileRef, bytes
   return descriptor;
 }
 
-export const filesSaveAction: ActionDefinition = {
+const filesSaveAction: ActionDefinition = {
   id: "files.save",
   category: "files",
   label: "Save file",
@@ -327,7 +327,7 @@ export const filesSaveAction: ActionDefinition = {
   },
 };
 
-export const filesReadAction: ActionDefinition = {
+const filesReadAction: ActionDefinition = {
   id: "files.read",
   category: "files",
   label: "Read file",
@@ -402,7 +402,7 @@ export const filesReadAction: ActionDefinition = {
   },
 };
 
-export const filesRenameAction: ActionDefinition = {
+const filesRenameAction: ActionDefinition = {
   id: "files.rename",
   category: "files",
   label: "Rename file",
@@ -472,7 +472,7 @@ function organizeSources(input: z.infer<typeof filesOrganizeSchema>) {
   return { sourceFolder: input.sourceFolder, refs, target: input.targetFolder };
 }
 
-export const filesOrganizeAction: ActionDefinition = {
+const filesOrganizeAction: ActionDefinition = {
   id: "files.organize",
   category: "files",
   label: "Organize files",

@@ -7,7 +7,7 @@ import { deleteWhatsAppDownloads } from "./whatsapp-media.js";
 
 const RUN_EVERY_MS = 6 * 3600_000;
 
-export interface RetentionResult {
+interface RetentionResult {
   cutoff: string;
   messages: number;
   /** Chats left without messages (not linked to a project), deleted with their context */

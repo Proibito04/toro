@@ -136,7 +136,7 @@ export function isMessageNotModifiedError(err: unknown): boolean {
 }
 
 /** A collapsed `<details>` block in Rich Markdown; the legacy fallback shows it as a bold title. */
-export function collapsibleMarkdown(title: string, bodyMarkdown: string): string {
+function collapsibleMarkdown(title: string, bodyMarkdown: string): string {
   return `<details><summary>${escapeRichHtml(title)}</summary>\n\n${bodyMarkdown.trim()}\n\n</details>`;
 }
 

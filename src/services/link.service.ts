@@ -23,10 +23,10 @@ import type { ConversationService, ConversationSource } from "./conversation.ser
 
 export { normalizeForMatch, parseQuery, type ChatPlatform };
 export { scoreText } from "./chat-match.js";
-export type ChatPlatformFilter = ChatPlatform | "any";
+type ChatPlatformFilter = ChatPlatform | "any";
 type ChatIdentity = Pick<ConversationRow, "id" | "source" | "externalId" | "title" | "chatType" | "username">;
 
-export interface ChatCandidate {
+interface ChatCandidate {
   conversationId: string;
   platform: ChatPlatform;
   externalId: string;
@@ -37,7 +37,7 @@ export interface ChatCandidate {
   score: number;
 }
 
-export interface ProjectCandidate {
+interface ProjectCandidate {
   /** true = already in the projects table; false = a folder that gets registered on confirmation */
   registered: boolean;
   projectId: string | null;
@@ -76,12 +76,12 @@ export interface LinkedResult {
   requestId: string | null;
 }
 
-export interface NeedsChoiceResult {
+interface NeedsChoiceResult {
   status: "needs_choice";
   request: LinkRequestView;
 }
 
-export interface NotFoundResult {
+interface NotFoundResult {
   status: "not_found";
   missing: Array<"chat" | "project">;
   chatQuery: string;
@@ -92,7 +92,7 @@ export interface NotFoundResult {
 
 export type LinkOutcome = LinkedResult | NeedsChoiceResult | NotFoundResult;
 
-export interface RequestLinkInput {
+interface RequestLinkInput {
   chatQuery?: string | null;
   projectQuery?: string | null;
   platform?: ChatPlatformFilter | null;
@@ -105,7 +105,7 @@ export interface RequestLinkInput {
   sourceConversationId?: string | null;
 }
 
-export interface LinkServiceOptions {
+interface LinkServiceOptions {
   /** Folders whose direct subdirectories are offered as (not yet registered) projects */
   projectsDirs?: string[];
   /** Called once when no chat matches, to refresh chats from the live Telegram account */

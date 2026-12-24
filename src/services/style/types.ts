@@ -10,7 +10,7 @@ export type StyleRegister =
 
 export type StyleScopeType = "global" | "register" | "conversation" | "contact";
 
-export type StyleOrigin =
+type StyleOrigin =
   | "db_harvest"
   | "whatsapp_export"
   | "telegram_export"

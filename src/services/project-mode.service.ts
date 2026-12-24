@@ -42,13 +42,13 @@ const SKIPPED_TOP_LEVEL = new Set([
 const DOC_CANDIDATES = ["AGENTS.md", "CLAUDE.md", "README.md", "readme.md", "README"];
 const EXCERPT = { whitespace: "trim", append: "count" } as const;
 
-export interface ProjectModeState {
+interface ProjectModeState {
   projectSlug: string;
   enteredAt: string;
   pinnedMessageId?: number;
 }
 
-export interface ProjectStatusSnapshot {
+interface ProjectStatusSnapshot {
   project: ProjectRow;
   git: {
     branch: string;
@@ -62,7 +62,7 @@ export interface ProjectStatusSnapshot {
   waitingAttachments: number;
 }
 
-export interface ProjectOption {
+interface ProjectOption {
   registered: boolean;
   slug: string;
   name: string;
@@ -70,12 +70,12 @@ export interface ProjectOption {
   description: string;
 }
 
-export type ResolveProjectResult =
+type ResolveProjectResult =
   | { status: "found"; project: ProjectRow; newlyRegistered: boolean }
   | { status: "ambiguous"; options: ProjectOption[] }
   | { status: "not_found"; options: ProjectOption[] };
 
-export function slugifyProjectName(input: string): string {
+function slugifyProjectName(input: string): string {
   return input
     .trim()
     .toLowerCase()

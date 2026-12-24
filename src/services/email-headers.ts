@@ -67,7 +67,7 @@ export function senderCheckFailed(headers: EmailHeaders): boolean {
   return verdict("spf").some((v) => v === "fail" || v === "softfail") && !verdict("dkim").includes("pass");
 }
 
-export type EmailSkip = "own" | "unverified" | "newsletter" | "automatic";
+type EmailSkip = "own" | "unverified" | "newsletter" | "automatic";
 
 /** Emails nobody wrote to Edoardo personally: no AI call, no context, no alert. */
 export function skipReason(

@@ -35,7 +35,7 @@ export function hasStoredPrompt(row: Pick<PendingActionRow, "payloadJson">): boo
   return typeof safeJsonParse<{ prompt?: unknown }>(row.payloadJson, {}).prompt === "string";
 }
 
-export type ActionHandler = (
+type ActionHandler = (
   payload: Record<string, unknown>,
   action: PendingActionRow
 ) => Promise<unknown>;
@@ -157,9 +157,9 @@ export function payloadHash(payloadJson: string): string {
 }
 
 /** Why a reply draft left the queue without a decision on the draft itself. */
-export type DraftDismissReason = "answered_in_chat" | "alert_dismissed" | "superseded";
+type DraftDismissReason = "answered_in_chat" | "alert_dismissed" | "superseded";
 
-export interface ChatDraftTarget {
+interface ChatDraftTarget {
   source: string;
   externalId: string;
 }

@@ -41,7 +41,7 @@ export function num(value: unknown): number | undefined {
 }
 
 /** Non-negative number (Garmin uses -1/-2 for "not enough data"). */
-export function nn(value: unknown): number | undefined {
+function nn(value: unknown): number | undefined {
   const n = num(value);
   return n !== undefined && n >= 0 ? n : undefined;
 }
@@ -58,10 +58,10 @@ export function rnd(value: number | undefined, digits = 1): number | undefined {
   return Math.round(value * f) / f;
 }
 
-export const sToMin = (s: unknown, digits = 0) => rnd(num(s) !== undefined ? (s as number) / 60 : undefined, digits);
-export const msToMin = (ms: unknown, digits = 0) => rnd(num(ms) !== undefined ? (ms as number) / 60_000 : undefined, digits);
-export const sToH = (s: unknown) => rnd(num(s) !== undefined ? (s as number) / 3600 : undefined, 2);
-export const mToKm = (m: unknown) => rnd(num(m) !== undefined ? (m as number) / 1000 : undefined, 2);
+const sToMin = (s: unknown, digits = 0) => rnd(num(s) !== undefined ? (s as number) / 60 : undefined, digits);
+const msToMin = (ms: unknown, digits = 0) => rnd(num(ms) !== undefined ? (ms as number) / 60_000 : undefined, digits);
+const sToH = (s: unknown) => rnd(num(s) !== undefined ? (s as number) / 3600 : undefined, 2);
+const mToKm = (m: unknown) => rnd(num(m) !== undefined ? (m as number) / 1000 : undefined, 2);
 
 /** Garmin reports body masses in kg in its documentation but grams in practice: normalise to kg. */
 export function massKg(value: unknown): number | undefined {
@@ -353,7 +353,7 @@ export function hrvRow(h: Json): Json {
 // ------------------------------------------------------------------ intraday series
 
 /** Column index from Garmin's descriptor lists ({index,key} pairs under various names). */
-export function descriptorIndex(descriptors: unknown, key: string, fallback: number): number {
+function descriptorIndex(descriptors: unknown, key: string, fallback: number): number {
   for (const d of arr(descriptors)) {
     const o = obj(d) ?? {};
     const k = str(o.key ?? o.bodyBatteryValueDescriptorKey ?? o.spo2ValueDescriptorKey ?? o.spo2ValueDescKey ?? o.monitoringEnvironmentDescriptorKey);
@@ -363,12 +363,12 @@ export function descriptorIndex(descriptors: unknown, key: string, fallback: num
   return fallback;
 }
 
-export interface Sample {
+interface Sample {
   t: number; // epoch ms (UTC)
   v: number;
 }
 
-export function samples(rows: unknown, tIndex: number, vIndex: number, valid: (v: number) => boolean = (v) => v > 0): Sample[] {
+function samples(rows: unknown, tIndex: number, vIndex: number, valid: (v: number) => boolean = (v) => v > 0): Sample[] {
   const out: Sample[] = [];
   for (const r of arr(rows)) {
     if (!Array.isArray(r)) continue;
@@ -380,7 +380,7 @@ export function samples(rows: unknown, tIndex: number, vIndex: number, valid: (v
 }
 
 /** Buckets samples into fixed wall-clock intervals: [HH:MM, avg, min, max]. */
-export function bucketSeries(points: Sample[], resolutionMin: number, tz: string, digits = 0): Array<[string, number, number, number]> {
+function bucketSeries(points: Sample[], resolutionMin: number, tz: string, digits = 0): Array<[string, number, number, number]> {
   const size = Math.max(1, resolutionMin) * 60_000;
   const buckets = new Map<number, { sum: number; n: number; min: number; max: number }>();
   for (const p of points) {

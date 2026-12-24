@@ -10,7 +10,7 @@ import { defineTool, projectIdOf, requireProjectId, type ToolDefinition, type To
  * REST API and the phone sync, so every path behaves the same and every change reaches the phone.
  */
 
-export interface NoteToolServices {
+interface NoteToolServices {
   noteService: NoteService;
   notebooks?: NotebookCatalog;
   codexService: CodexService;

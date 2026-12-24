@@ -27,7 +27,7 @@ export function platform(osRelease: string, arch: string): { name: string; suppo
   return { name, supported: SUPPORTED.has(name) };
 }
 
-export interface Preflight {
+interface Preflight {
   os: string;
   platform: string;
   supported: boolean;
@@ -166,7 +166,7 @@ async function tryBrowser(root: string): Promise<Preflight["browser"]> {
 }
 
 /** `root` is where browser profiles will live. The check uses a temporary folder inside it and removes it again. */
-export async function preflight(root: string): Promise<Preflight> {
+async function preflight(root: string): Promise<Preflight> {
   const target = platform(readFileSync("/etc/os-release", "utf8"), process.arch);
   const disk = await statfs(root);
   return {

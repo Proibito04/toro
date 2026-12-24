@@ -105,7 +105,7 @@ function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-export interface ToolDescription {
+interface ToolDescription {
   icon: string;
   active: string;
   done: string;
@@ -137,7 +137,7 @@ export function describeTool(fullName: string): ToolDescription {
   return { icon, active: label, done: label, server };
 }
 
-export interface TurnToolStep {
+interface TurnToolStep {
   toolName: string;
   target?: string;
   status: "running" | "done" | "failed";

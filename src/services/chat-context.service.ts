@@ -22,7 +22,7 @@ import type { TelegramUserService } from "./telegram-user.service.js";
 import { mentionsMe } from "./triage.service.js";
 import { senderLabel, type ChatMessage, type SenderContact } from "./sender-contact.service.js";
 
-export interface ContextAlert {
+interface ContextAlert {
   text: string;
   needsReply: boolean;
   message: ChatMessage;
@@ -56,7 +56,7 @@ export interface ChatContextView {
   newMessages: number;
 }
 
-export interface RefreshChatOptions {
+interface RefreshChatOptions {
   /** Pull latest messages from personal Telegram first when connected (default: true). */
   syncLatest?: boolean;
   /** Max Telegram messages to sync when syncLatest is true (default: 50). */

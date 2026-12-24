@@ -12,7 +12,7 @@ import type { EmailService } from "./email.service.js";
 
 type Email = EmailCacheRow & { accountSlug: string };
 
-export interface EmailReaderDeps {
+interface EmailReaderDeps {
   database: ToroDatabase;
   emailService: EmailService;
   conversationService: ConversationService;

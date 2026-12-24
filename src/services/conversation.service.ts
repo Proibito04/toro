@@ -29,7 +29,7 @@ export type ConversationSource =
   | "mcp"
   | "codex";
 export type ChatType = "dm" | "group" | "supergroup" | "channel" | "bot" | "codex";
-export type MessageRole = "user" | "assistant" | "member" | "system" | "tool";
+type MessageRole = "user" | "assistant" | "member" | "system" | "tool";
 
 /** Conversations Toro keeps a running context of. */
 export const TRACKED_SOURCES: readonly string[] = ["telegram_user", "whatsapp", "email"];
@@ -41,7 +41,7 @@ export interface ContextListOptions {
   includeEmpty?: boolean;
 }
 
-export interface UpsertConversationInput {
+interface UpsertConversationInput {
   source: ConversationSource;
   externalId: string;
   chatType?: ChatType;
@@ -50,7 +50,7 @@ export interface UpsertConversationInput {
   triageEnabled?: boolean;
 }
 
-export interface AppendMessageInput {
+interface AppendMessageInput {
   conversationId: string;
   role: MessageRole;
   content: string;
@@ -61,7 +61,7 @@ export interface AppendMessageInput {
   sentAt?: string;
 }
 
-export interface ConversationSearchHit {
+interface ConversationSearchHit {
   messageId: string;
   conversationId: string;
   conversationTitle: string;
@@ -73,7 +73,7 @@ export interface ConversationSearchHit {
   sentAt: string;
 }
 
-export interface MultiMessageRecord extends ConversationSearchHit {
+interface MultiMessageRecord extends ConversationSearchHit {
   externalId: string;
   chatType: string;
   externalMsgId: string | null;
@@ -82,7 +82,7 @@ export interface MultiMessageRecord extends ConversationSearchHit {
   attachment?: WhatsAppAttachmentSummary;
 }
 
-export interface QueryMessagesOptions {
+interface QueryMessagesOptions {
   conversationIds?: string[];
   sources?: ConversationSource[];
   chatTypes?: ChatType[];
@@ -97,7 +97,7 @@ export interface QueryMessagesOptions {
   groupByChat?: boolean;
 }
 
-export interface QueryMessagesResult {
+interface QueryMessagesResult {
   messages: MultiMessageRecord[];
   chats?: Array<{
     conversationId: string;
@@ -112,7 +112,7 @@ export interface QueryMessagesResult {
   hasMore: boolean;
 }
 
-export interface MessageWindow {
+interface MessageWindow {
   messageId: string;
   conversation: {
     id: string;
@@ -126,7 +126,7 @@ export interface MessageWindow {
   after: ChatMessage[];
 }
 
-export interface ReplyPairRecord {
+interface ReplyPairRecord {
   conversationId: string;
   externalId: string;
   chatTitle: string;
@@ -139,7 +139,7 @@ export interface ReplyPairRecord {
   messageIds: string[];
 }
 
-export interface ReplyPairsOptions {
+interface ReplyPairsOptions {
   conversationId?: string;
   source?: "telegram_user" | "whatsapp" | "all";
   chatType?: "dm" | "group" | "all";
@@ -152,7 +152,7 @@ export interface ReplyPairsOptions {
   coalesceWindowMs?: number;
 }
 
-export interface ReplyPairsResult {
+interface ReplyPairsResult {
   pairs: ReplyPairRecord[];
   totalReturned: number;
   nextCursor: string | null;
@@ -162,11 +162,11 @@ export interface ReplyPairsResult {
 const MEDIA_PLACEHOLDER_RE =
   /^\[(photo|video|audio|voice note|video note|sticker|gif|location|contact|poll|file(?::[^\]]+)?)\]$/i;
 
-export function isMediaPlaceholderText(text: string): boolean {
+function isMediaPlaceholderText(text: string): boolean {
   return MEDIA_PLACEHOLDER_RE.test(text.trim());
 }
 
-export function isToroApprovedMetadata(metadataJson: string | null | undefined): boolean {
+function isToroApprovedMetadata(metadataJson: string | null | undefined): boolean {
   if (!metadataJson) return false;
   return safeJsonParse<{ sentByToroApproved?: boolean }>(metadataJson, {}).sentByToroApproved === true;
 }
@@ -182,12 +182,12 @@ function encodeCursor(sentAt: string, id: string): string {
   return `${sentAt}|${id}`;
 }
 
-export interface LinkedProjectInfo {
+interface LinkedProjectInfo {
   link: ProjectLinkRow;
   project: ProjectRow;
 }
 
-export interface ProjectLinkWithDetails {
+interface ProjectLinkWithDetails {
   link: ProjectLinkRow;
   project: ProjectRow;
   conversation: ConversationRow | null;

@@ -33,7 +33,7 @@ export type BrainStatusEvent =
   | { type: "tool_end"; step: number; name: string; ok: boolean; durationMs: number; error?: string }
   | { type: "finalizing" };
 
-export interface BrainProjectMode {
+interface BrainProjectMode {
   project: ProjectRow;
   /** Builds the project context block (git, docs, memories, workers, attachments...). */
   buildContext: (args: { conversationId: string; query: string }) => Promise<string>;
@@ -86,7 +86,7 @@ function formatAttachmentsForPrompt(attachments: StoredAttachment[], onT3: boole
   ].join("\n");
 }
 
-export interface BrainToolCallRecord {
+interface BrainToolCallRecord {
   name: string;
   arguments: unknown;
   ok: boolean;

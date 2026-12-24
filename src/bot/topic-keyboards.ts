@@ -24,7 +24,7 @@ export const TOPIC_BUTTONS = {
   clear: "🧹 Clear",
 } as const;
 
-export type TopicShortcut =
+type TopicShortcut =
   | "projects"
   | "briefing"
   | "jobs"

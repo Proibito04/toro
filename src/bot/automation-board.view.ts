@@ -88,7 +88,7 @@ function triggerLabel({ trigger }: Definition): string {
 }
 
 /** Everything a configuration can do. The review, the details and the list of changes all use it. */
-export function configRows(def: Definition, actions?: ActionLookup): Array<[label: string, value: string]> {
+function configRows(def: Definition, actions?: ActionLookup): Array<[label: string, value: string]> {
   const rows = (values: object): Array<[string, string]> => Object.entries(values).map(([key, value]) => [
     key,
     typeof value === "string" ? value : JSON.stringify(value),
@@ -125,7 +125,7 @@ export function configChanges(before: Definition, after: Definition): string[] {
 }
 
 /** What Edit shows and expects back: the settings without Toro's own bookkeeping. */
-export function definitionJson({ name, handler, version, mode, trigger, parameters }: Definition): string {
+function definitionJson({ name, handler, version, mode, trigger, parameters }: Definition): string {
   return JSON.stringify({ name, handler, version, mode, trigger, parameters }, null, 2);
 }
 

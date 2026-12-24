@@ -68,7 +68,7 @@ const calendarCreateSchema = z
     path: ["end"], message: "The event must end after it starts.",
   });
 
-export const calendarReadAction: ActionDefinition = {
+const calendarReadAction: ActionDefinition = {
   id: "calendar.read",
   category: "calendar",
   label: "Read calendar events",
@@ -115,7 +115,7 @@ export const calendarReadAction: ActionDefinition = {
   },
 };
 
-export const calendarSearchAction: ActionDefinition = {
+const calendarSearchAction: ActionDefinition = {
   id: "calendar.search",
   category: "calendar",
   label: "Search calendar events",
@@ -163,7 +163,7 @@ export const calendarSearchAction: ActionDefinition = {
   },
 };
 
-export const calendarCreateAction: ActionDefinition = {
+const calendarCreateAction: ActionDefinition = {
   id: "calendar.create",
   category: "calendar",
   label: "Create calendar event",

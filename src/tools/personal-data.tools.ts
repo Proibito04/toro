@@ -12,7 +12,7 @@ import { defineTool, type ToolDefinition } from "./define.js";
  * Exposed to the Telegram brain and over MCP like every other registry tool.
  */
 
-export interface PersonalDataToolServices {
+interface PersonalDataToolServices {
   conversationService?: ConversationService;
   calendarService?: CalendarService;
   contactService?: ContactService;

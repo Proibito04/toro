@@ -35,7 +35,7 @@ function stepsOf({ checklist = [] }: Json): Step[] | null {
 /** Compared field by field. Every other setting counts as one value. */
 const SECTIONS = new Set(["trigger", "parameters", "policy", "notifications"]);
 
-export interface Merged {
+interface Merged {
   definition: Json;
   /** Places that both sides changed in different ways. The preferred side won there. */
   conflicts: string[];
@@ -114,7 +114,7 @@ export function mergeDefinitions(base: Json, mine: Json, theirs: Json, prefer: "
 /** What the catalog knows about an action */
 export type ActionLookup = (action: string) => { label: string; aiAssisted: boolean } | undefined;
 
-export interface DescribeOptions {
+interface DescribeOptions {
   /** Longest value shown. Left out for a review, where nothing may be cut. */
   clip?: number;
   actions?: ActionLookup;

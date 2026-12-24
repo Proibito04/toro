@@ -20,7 +20,7 @@ interface SyncedFields {
   recurrence: ReminderRecurrence;
 }
 
-export interface ReminderTaskSyncReport {
+interface ReminderTaskSyncReport {
   skipped: boolean;
   pulled: number;
   imported: number;
@@ -74,7 +74,7 @@ function emptyReport(skipped = false): ReminderTaskSyncReport {
   return { skipped, pulled: 0, imported: 0, cancelled: 0, pushed: 0, created: 0, deleted: 0, errors: [] };
 }
 
-export type ReminderTaskSyncOptions = PhoneSyncOptions;
+type ReminderTaskSyncOptions = PhoneSyncOptions;
 
 export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncReport> {
   private lastCtag: string | null = null;

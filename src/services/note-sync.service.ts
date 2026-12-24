@@ -18,7 +18,7 @@ interface SyncedFields {
   date: string;
 }
 
-export interface NoteSyncReport {
+interface NoteSyncReport {
   skipped: boolean;
   /** Notes updated from the phone */
   pulled: number;
@@ -61,7 +61,7 @@ function emptyReport(skipped = false): NoteSyncReport {
   return { skipped, pulled: 0, imported: 0, deletedLocal: 0, pushed: 0, created: 0, deletedRemote: 0, errors: [] };
 }
 
-export type NoteSyncOptions = PhoneSyncOptions;
+type NoteSyncOptions = PhoneSyncOptions;
 
 export class NoteSyncService extends PhoneSyncLoop<NoteSyncReport> {
   private lastCtag: string | null = null;

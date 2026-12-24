@@ -40,7 +40,7 @@ export const MAX_ORIGINAL_BYTES = 15 * 1024 * 1024;
 export const EMAIL_DRAFT_TTL_MINUTES = 3 * 24 * 60;
 const DEADLINE_PATTERN = /\b(scadenz[ae]|scade|entro (oggi|domani)|deadline|due (today|tomorrow|by))\b/i;
 
-export interface AddEmailAccountInput {
+interface AddEmailAccountInput {
   slug: string;
   emailAddress: string;
   displayName?: string;
@@ -78,7 +78,7 @@ export interface SendEmailInput<Attachment = EmailAttachmentInput> {
 
 type PendingAttachment = Omit<EmailAttachment, "content"> & { sizeBytes: number };
 
-export interface EmailMailboxInfo {
+interface EmailMailboxInfo {
   path: string;
   specialUse?: string;
 }
@@ -109,7 +109,7 @@ export interface IntakeMail {
 }
 
 /** One exact email on the server. */
-export interface OriginalRef {
+interface OriginalRef {
   mailbox: string;
   uidValidity: string;
   uid: number;
@@ -129,12 +129,12 @@ export class MailRefused extends Error {
 }
 
 /** Where the listener stopped reading a mailbox. */
-export interface MailboxCursor {
+interface MailboxCursor {
   uidValidity: string;
   lastUid: number;
 }
 
-export interface NewMail {
+interface NewMail {
   mailbox: string;
   cursor: MailboxCursor;
   messages: FetchedImapMessage[];
@@ -172,7 +172,7 @@ export interface SentEmail {
   inReplyTo?: string;
 }
 
-export interface SentMessage {
+interface SentMessage {
   messageId: string;
   accepted: string[];
   /** The exact bytes handed to SMTP, so the Sent copy matches what recipients got. */
@@ -182,7 +182,7 @@ export interface SentMessage {
 // These providers file SMTP submissions in Sent themselves; another copy would be a duplicate.
 const SAVES_SENT_ITSELF = /(^|\.)(gmail|googlemail|office365|outlook)\.com$/i;
 
-export interface EmailLoginCheck {
+interface EmailLoginCheck {
   imapOk: boolean;
   smtpOk: boolean;
   /** A server answered and refused the login: the password is wrong, changed or expired */
@@ -644,7 +644,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
   }
 }
 
-export type PublicEmailAccount = Omit<EmailAccountRow, "password" | "smtpPassword">;
+type PublicEmailAccount = Omit<EmailAccountRow, "password" | "smtpPassword">;
 
 function toPublicAccount(row: EmailAccountRow): PublicEmailAccount {
   const { password: _password, smtpPassword: _smtpPassword, ...pub } = row;

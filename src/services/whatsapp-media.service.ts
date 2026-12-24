@@ -15,7 +15,7 @@ import {
 } from "./whatsapp-media.js";
 
 /** Largest file Toro downloads from WhatsApp (held in memory until its checksum is verified). */
-export const WHATSAPP_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const WHATSAPP_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 
 export type ReuploadRequest = (msg: WAMessage) => Promise<WAMessage>;
 

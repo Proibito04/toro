@@ -13,7 +13,7 @@ import type { ConversationService } from "./conversation.service.js";
  * (the board redraws, the CalDAV sync pushes it to the phone).
  */
 
-export type ReminderStatus = "pending" | "notified" | "done" | "cancelled";
+type ReminderStatus = "pending" | "notified" | "done" | "cancelled";
 export type ReminderRecurrence = "none" | "daily" | "weekly" | "monthly";
 /** me = Edoardo in a Telegram chat with Toro · app = his phone's task app · toro = proposed by Toro */
 export type ReminderSource = "me" | "app" | "toro" | "whatsapp" | "telegram" | "email" | "api" | "mcp";
@@ -23,7 +23,7 @@ export type ReminderStatusFilter = ReminderStatus | "open" | "all";
 export const REMINDER_RECURRENCES: readonly ReminderRecurrence[] = ["none", "daily", "weekly", "monthly"];
 const OPEN_STATUSES: ReminderStatus[] = ["pending", "notified"];
 
-export interface ReminderInput {
+interface ReminderInput {
   title: string;
   /** ISO-8601; null/undefined = no date */
   dueAt?: string | null;
@@ -41,7 +41,7 @@ export interface ReminderInput {
   contactId?: string | null;
 }
 
-export interface ReminderPatch {
+interface ReminderPatch {
   title?: string;
   /** null removes the date */
   dueAt?: string | null;
@@ -52,7 +52,7 @@ export interface ReminderPatch {
   projectId?: string | null;
 }
 
-export interface ReminderFilter {
+interface ReminderFilter {
   status?: ReminderStatusFilter;
   contactId?: string;
   category?: string | null;
@@ -67,7 +67,7 @@ export interface ReminderFilter {
   limit?: number;
 }
 
-export type ReminderChangeKind = "created" | "updated" | "completed" | "reopened" | "deleted" | "restored" | "notified" | "external";
+type ReminderChangeKind = "created" | "updated" | "completed" | "reopened" | "deleted" | "restored" | "notified" | "external";
 
 export interface ReminderChange {
   kind: ReminderChangeKind;
@@ -81,7 +81,7 @@ export class ReminderInputError extends Error {
   readonly statusCode = 400;
 }
 
-export class ReminderNotFoundError extends Error {
+class ReminderNotFoundError extends Error {
   readonly statusCode = 404;
   constructor(id: string) {
     super(`Reminder not found: ${id}`);

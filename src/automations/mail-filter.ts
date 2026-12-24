@@ -30,7 +30,7 @@ const group = <T extends z.ZodTypeAny>(item: T) => [
 /** One condition, or a group whose items may be groups themselves. Two levels can express any combination. */
 export const mailFilter = z.union([condition, ...group(z.union([condition, ...group(condition)]))]);
 
-export type MailCondition = z.infer<typeof condition>;
+type MailCondition = z.infer<typeof condition>;
 export type MailFilter = z.infer<typeof mailFilter>;
 
 type FilteredMail = Pick<FetchedImapMessage, "fromAddr" | "toAddrs" | "ccAddrs" | "subject" | "textBody">;

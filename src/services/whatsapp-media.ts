@@ -20,7 +20,7 @@ const MEDIA_TYPES = [
   "stickerMessage",
 ] as const;
 
-export type WhatsAppMediaMessageType = (typeof MEDIA_TYPES)[number];
+type WhatsAppMediaMessageType = (typeof MEDIA_TYPES)[number];
 export type WhatsAppMediaKind = "photo" | "video" | "audio" | "voice_note" | "document" | "sticker";
 
 /** Stored under `media` in the message's metadata_json. Never returned by a tool as is. */

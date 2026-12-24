@@ -15,7 +15,7 @@ import { normalizeJournalDate } from "./dav/icalendar.js";
  * Notes are Edoardo's own writing. Facts Toro keeps about him are memories (memory.service.ts).
  */
 
-export type NoteStatus = "active" | "deleted";
+type NoteStatus = "active" | "deleted";
 export type NoteStatusFilter = NoteStatus | "all";
 /** me = Edoardo in a chat with Toro · app = his phone's notes app · toro = written by Toro */
 export type NoteSource = "me" | "app" | "toro" | "telegram" | "whatsapp" | "email" | "api" | "mcp";
@@ -43,7 +43,7 @@ export interface Note {
   updatedAt: string;
 }
 
-export interface NoteInput {
+interface NoteInput {
   title?: string;
   body?: string;
   tags?: string[];
@@ -56,7 +56,7 @@ export interface NoteInput {
   sourceConversationId?: string | null;
 }
 
-export interface NotePatch {
+interface NotePatch {
   title?: string;
   body?: string;
   tags?: string[];
@@ -66,7 +66,7 @@ export interface NotePatch {
   date?: string | null;
 }
 
-export interface NoteFilter {
+interface NoteFilter {
   /** Default "active" */
   status?: NoteStatusFilter;
   /** undefined = every category, null = uncategorized */
@@ -80,7 +80,7 @@ export interface NoteFilter {
   limit?: number;
 }
 
-export type NoteChangeKind = "created" | "updated" | "deleted" | "restored" | "external";
+type NoteChangeKind = "created" | "updated" | "deleted" | "restored" | "external";
 
 export interface NoteChange {
   kind: NoteChangeKind;

@@ -10,7 +10,7 @@ import type { ReminderRecurrence } from "./reminder.service.js";
  * a time without a date means the next time it happens.
  */
 
-export interface QuickReminder {
+interface QuickReminder {
   title: string;
   /** ISO-8601, or null when the text names no date/time */
   dueAt: string | null;
