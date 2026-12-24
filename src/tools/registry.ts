@@ -235,26 +235,37 @@ async function runCodexInBackground(
 }
 
 function describeZodType(schema: ZodTypeAny): string {
-  const def = (schema as { _def?: Record<string, unknown> })._def;
-  if (!def) return "any";
-  const typeName = String(def.typeName ?? "");
-  if (typeName === "ZodOptional" || typeName === "ZodDefault") {
-    return describeZodType(def.innerType as ZodTypeAny);
+  if (schema instanceof z.ZodOptional) return describeZodType(schema.unwrap());
+  if (schema instanceof z.ZodDefault) return describeZodType(schema.removeDefault());
+  if (schema instanceof z.ZodEffects) return describeZodType(schema.innerType());
+  if (schema instanceof z.ZodNullable) return `${describeZodType(schema.unwrap())} | null`;
+  if (schema instanceof z.ZodString) return "string";
+  if (schema instanceof z.ZodNumber) return "number";
+  if (schema instanceof z.ZodBoolean) return "boolean";
+  if (schema instanceof z.ZodNull) return "null";
+  if (schema instanceof z.ZodLiteral) {
+    return typeof schema.value === "string" ? JSON.stringify(schema.value) : String(schema.value);
   }
-  if (typeName === "ZodNullable") {
-    return `${describeZodType(def.innerType as ZodTypeAny)} | null`;
+  if (schema instanceof z.ZodEnum) {
+    return schema.options.map((value: string) => JSON.stringify(value)).join(" | ");
   }
-  if (typeName === "ZodString") return "string";
-  if (typeName === "ZodNumber") return "number";
-  if (typeName === "ZodBoolean") return "boolean";
-  if (typeName === "ZodArray") {
-    return `${describeZodType(def.type as ZodTypeAny)}[]`;
+  if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) {
+    return schema.options.map(describeZodType).join(" | ");
   }
-  if (typeName === "ZodEnum") {
-    const values = (def.values as string[]) ?? [];
-    return values.map((v) => `"${v}"`).join(" | ");
+  if (schema instanceof z.ZodArray) {
+    const item = describeZodType(schema.element);
+    return item.includes(" | ") ? `(${item})[]` : `${item}[]`;
   }
-  return "any";
+  if (schema instanceof z.ZodRecord) {
+    return `Record<${describeZodType(schema.keySchema)}, ${describeZodType(schema.valueSchema)}>`;
+  }
+  if (schema instanceof z.ZodObject) {
+    const fields = Object.entries(schema.shape as z.ZodRawShape).map(([key, field]) =>
+      `${key}${isOptionalField(field) ? "?" : ""}: ${describeZodType(field)}`
+    );
+    return `{ ${fields.join(", ")} }`;
+  }
+  return schema instanceof z.ZodAny ? "any" : "unknown";
 }
 
 function isOptionalField(schema: ZodTypeAny): boolean {
