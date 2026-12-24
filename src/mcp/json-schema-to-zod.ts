@@ -61,6 +61,51 @@ export function jsonSchemaToZodShape(inputSchema: Record<string, unknown>): ZodR
   return shape;
 }
 
+const promptAnnotations = new Set([
+  "title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly",
+  "$schema", "$id", "$comment", "$defs", "definitions",
+]);
+
+/** Only for the prompt. External tools can constrain a property without declaring a type. */
+function describePromptType(value: unknown, grouped = false): string {
+  if (value === true) return "any";
+  if (value === false) return "never";
+  if (!value || typeof value !== "object") return "unknown";
+  const schema = value as Record<string, unknown>;
+  const join = (types: string[], operator = " | ") => {
+    const text = types.join(operator);
+    return grouped && types.length > 1 ? `(${text})` : text;
+  };
+  if ("const" in schema) return JSON.stringify(schema.const);
+  if (Array.isArray(schema.enum)) return join(schema.enum.map(v => JSON.stringify(v))) || "never";
+  if (Array.isArray(schema.type)) return join(schema.type) || "never";
+  if (typeof schema.type === "string") return schema.type;
+
+  const constraints = Object.entries(schema).filter(([key]) => !promptAnnotations.has(key));
+  if (!constraints.length) return "any";
+  if (schema.properties && typeof schema.properties === "object" &&
+      constraints.every(([key]) => key === "properties" || key === "required")) {
+    return `{ ${summarizeJsonSchemaParams(schema)} }`;
+  }
+  if (constraints.length === 1) {
+    const [key, constraint] = constraints[0];
+    if ((key === "anyOf" || key === "oneOf") && Array.isArray(constraint)) {
+      const options = constraint.map(option => describePromptType(option));
+      if (!options.includes("any")) return join(options) || "never";
+      if (key === "anyOf" || options.length === 1) return "any";
+      // In oneOf an unrestricted branch excludes anything matching a second branch.
+    }
+    if (key === "allOf" && Array.isArray(constraint)) {
+      const parts = constraint.map(option => describePromptType(option, true)).filter(type => type !== "any");
+      return join(parts, " & ") || "any";
+    }
+    if (key === "items") return `${describePromptType(constraint, true)}[]`;
+    if (key === "additionalProperties") return `Record<string, ${describePromptType(constraint)}>`;
+  }
+  // Keep other constraints (e.g. patterns, references and combined conditions) verbatim.
+  return JSON.stringify(Object.fromEntries(constraints));
+}
+
 /**
  * Summarizes an external MCP JSON Schema into a concise parameter signature for LLM prompts.
  */
@@ -78,9 +123,7 @@ export function summarizeJsonSchemaParams(inputSchema: Record<string, unknown>):
   return Object.entries(properties)
     .map(([key, prop]) => {
       const opt = requiredSet.has(key) ? "" : "?";
-      const typeStr = Array.isArray(prop?.enum)
-        ? prop.enum.map((v) => JSON.stringify(v)).join(" | ")
-        : String(prop?.type ?? "any");
+      const typeStr = describePromptType(prop);
       const desc = typeof prop?.description === "string" ? ` /* ${prop.description} */` : "";
       return `${key}${opt}: ${typeStr}${desc}`;
     })

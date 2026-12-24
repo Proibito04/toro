@@ -7,7 +7,7 @@ import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
 function registry() {
   return new ToolRegistry({
     memoryService: {}, calendarService: {}, contactService: {}, noteService: {},
-    t3Service: {}, automations: {}, learning: {}, browserChat: {}, whatsappMedia: {},
+    t3Service: {}, automations: {}, learning: {}, whatsappMedia: {},
     messageHumanizer: {}, chatgptRequests: {}, garminService: {},
   } as unknown as ToolServices);
 }
@@ -43,4 +43,60 @@ it("renders literals, typed records and the input to effects, reserving any for 
   expect(tools.renderToolCatalogForPrompt()).toContain(
     'fixture(input: Record<string, "any" | 0 | false | null>, value?: string | null, anything: any)'
   );
+});
+
+function externalSignature(properties: Record<string, unknown>, required: string[] = []) {
+  const tools = registry();
+  vi.spyOn(tools, "listExternalTools").mockReturnValue([{
+    fullName: "test__lookup", serverName: "test", originalName: "lookup", description: "Lookup",
+    requireApproval: false, inputSchema: { type: "object", properties, required },
+  }]);
+  return tools.renderToolCatalogForPrompt().split("\n").find(line => line.startsWith("- test__lookup("));
+}
+
+it("distinguishes external MCP alternatives and constants from unrestricted parameters", () => {
+  const line = externalSignature({
+    value: { anyOf: [{ type: "string" }, { type: "number" }] },
+    fixed: { const: "any" },
+    free: {},
+    choice: { oneOf: [{ const: false }, { const: 0 }, { const: null }] },
+    mode: { enum: ["exact", "any"] },
+    limit: { type: "integer", description: "Max results" },
+  }, ["value", "fixed", "free"]);
+  expect(line).toBe(
+    '- test__lookup(value: string | number, fixed: "any", free: any, choice?: false | 0 | null, ' +
+    'mode?: "exact" | "any", limit?: integer /* Max results */) [external_mcp]: Lookup'
+  );
+});
+
+it("shows nested external MCP compositions, object properties, records and array items", () => {
+  const line = externalSignature({
+    filter: { allOf: [
+      { properties: { id: { type: ["integer", "string"] } }, required: ["id"] },
+      { properties: { tags: { items: { oneOf: [{ const: "red" }, { const: "blue" }] } } } },
+    ] },
+    flags: { additionalProperties: { type: "boolean" } },
+  });
+  expect(line).toContain('filter?: { id: integer | string } & { tags?: ("red" | "blue")[] }');
+  expect(line).toContain("flags?: Record<string, boolean>");
+});
+
+it("keeps constraints without a type visible and recognizes unrestricted external MCP schemas", () => {
+  const line = externalSignature({
+    code: { pattern: "^A" }, count: { minimum: 1 }, ref: { $ref: "#/$defs/Item" },
+    excluded: { not: { const: "reserved" } }, blocked: false, open: true,
+    annotated: { description: "Any JSON", title: "Payload", default: 42, examples: [1, false] },
+  });
+  expect(line).toContain('code?: {"pattern":"^A"}, count?: {"minimum":1}, ref?: {"$ref":"#/$defs/Item"}');
+  expect(line).toContain('excluded?: {"not":{"const":"reserved"}}, blocked?: never, open?: any, annotated?: any /* Any JSON */');
+});
+
+it("keeps sibling constraints and exclusive alternatives when an external MCP branch is unrestricted", () => {
+  const line = externalSignature({
+    bounded: { allOf: [{}], minimum: 1 }, exclusive: { oneOf: [true, { type: "string" }] },
+    mixed: { allOf: [true, { anyOf: [{ type: "integer" }, { type: "null" }] }, { minimum: 0 }] },
+  });
+  expect(line).toContain('bounded?: {"allOf":[{}],"minimum":1}');
+  expect(line).toContain('exclusive?: {"oneOf":[true,{"type":"string"}]}');
+  expect(line).toContain('mixed?: (integer | null) & {"minimum":0}');
 });
