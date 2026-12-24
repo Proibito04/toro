@@ -496,14 +496,28 @@ async function main() {
   automations?.register(apiServer, {
     notify: privateAutomationOwner ? (message) => telegramBotService.sendOwnerMessage(message) : undefined,
   });
-  await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
-  logger.info(
-    { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
-    "Toro local API + MCP server listening"
-  );
-
-  await telegramBotService.start().catch((err) => {
-    logger.error({ err }, "Failed starting Telegram bot");
+  await approvalService.recoverOnDaemonStart({
+    onRecovery: (recovered) => {
+      logger.warn(
+        { count: recovered.length, actionIds: recovered.map((action) => action.id) },
+        "Marked interrupted approved actions as failed after restart"
+      );
+    },
+    startDecisionServers: async () => {
+      await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
+      logger.info(
+        { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
+        "Toro local API + MCP server listening"
+      );
+    },
+    startNotifier: () => telegramBotService.start(),
+    onNotifierStartError: (err) => {
+      logger.error({ err }, "Failed starting Telegram bot");
+    },
+    notifyOwner: (message) => telegramBotService.sendOwnerMessage(message),
+    onNotifyError: (err) => {
+      logger.warn({ err }, "Could not notify owner about interrupted approvals");
+    },
   });
 
   await telegramUserService.start().catch((err) => {
