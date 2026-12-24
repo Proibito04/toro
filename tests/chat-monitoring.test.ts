@@ -10,7 +10,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { LinkService } from "../src/services/link.service.js";
 import { TriageService, type TriageNotification } from "../src/services/triage.service.js";
-import { TriageQueueStore } from "../src/services/triage-queue.js";
+import { describeMonitoredChats, TriageQueueStore } from "../src/services/triage-queue.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
 
@@ -113,6 +113,51 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
   afterEach(() => {
     vi.useRealTimers();
     database?.close();
+  });
+
+  it("loads the monitor with a fixed number of queries and preserves links without chats", () => {
+    database = createDatabase(":memory:");
+    const { convSvc, project, link, triageSvc, say } = setup(database);
+    const queue = triageSvc.queue;
+    database.sqlite.prepare("INSERT INTO project_links (id, project_id, email_filter, created_at) VALUES (?, ?, ?, ?)")
+      .run("mail", project.id, "subject", new Date().toISOString());
+    for (let i = 0; i < 10; i++) {
+      const chat = convSvc.getOrCreateConversation({ source: "whatsapp", externalId: String(i) });
+      convSvc.linkConversationToProject({ projectId: project.id, conversationId: chat.id, autoTriage: i !== 0 });
+    }
+    expect(convSvc.listProjectLinks(project.id).find(r => r.link.id === "mail")?.conversation).toBeNull();
+    expect(convSvc.listProjectLinks("unrelated")).toEqual([]);
+    queue.enqueue(link.id, say("one").id);
+    const run = { linkId: link.id, messageCount: 2, verdict: "silent" as const, windowStartedAt: new Date().toISOString() };
+    const older = queue.recordRun({ ...run, summary: "old" });
+    database.sqlite.prepare("UPDATE triage_runs SET created_at = ? WHERE id = ?").run("2020-01-01", older.id);
+    queue.recordRun({ ...run, summary: "latest" });
+    const prepare = vi.spyOn(database.sqlite, "prepare");
+    const chats = describeMonitoredChats(convSvc, queue, { monitoringOnly: true });
+    const count = prepare.mock.calls.length;
+    prepare.mockRestore();
+    expect(chats).toHaveLength(10);
+    expect(chats.find(c => c.link_id === link.id)).toMatchObject({
+      monitoring: true, pending_messages: 1, last_check: { messages: 2, summary: "latest" },
+    });
+    expect(chats.filter(c => !c.last_check)).toHaveLength(9);
+    expect(count).toBeLessThanOrEqual(3);
+  });
+
+  it("drains one link in order without expanding the queue into SQL parameters", () => {
+    database = createDatabase(":memory:");
+    const { triageSvc, link, say, project, convSvc } = setup(database);
+    const queue = triageSvc.queue;
+    const chat = convSvc.getOrCreateConversation({ source: "whatsapp", externalId: "other" });
+    const other = convSvc.linkConversationToProject({ projectId: project.id, conversationId: chat.id });
+    const later = say("two", "Test", "2026-01-02");
+    const earlier = say("one", "Test", "2026-01-01");
+    queue.enqueue(link.id, later.id, "2026-01-03");
+    queue.enqueue(link.id, earlier.id, "2026-01-02");
+    queue.enqueue(other.id, convSvc.appendMessage({ conversationId: chat.id, content: "other", role: "member" }).message.id);
+    expect(queue.take(link.id)).toEqual({ messages: [earlier, later], windowStartedAt: "2026-01-02" });
+    expect(queue.take(link.id)).toEqual({ messages: [], windowStartedAt: null });
+    expect(queue.pendingWindow(other.id)?.count).toBe(1);
   });
 
   it("stacks messages in a fixed window that later messages do not extend", async () => {
@@ -222,6 +267,19 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     expect(runs).toHaveLength(0);
     expect(t.aiMock.completeStructured).not.toHaveBeenCalled();
     expect(t.triageSvc.queue.pendingWindows()).toHaveLength(0);
+  });
+
+  it("discards a delayed result if the owner unlinks the chat during triage", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    t.triageSvc.enqueueMessage({ conversation: t.conv, project: t.project, link: t.link, message: t.say("review?") });
+    vi.mocked(t.aiMock.completeStructured).mockImplementationOnce(async () => {
+      t.convSvc.unlinkProjectLink(t.link.id);
+      return { verdict: "notify_only", summary: "stale", reason: "test", needs_reply: true, reply_message_number: 1, proposals: [] } as never;
+    });
+    expect(await t.triageSvc.flushAll()).toEqual([]);
+    expect(t.notifications).toEqual([]);
+    expect(t.triageSvc.queue.listRuns()).toEqual([]);
   });
 
   it("records failed evaluations instead of losing track of them", async () => {

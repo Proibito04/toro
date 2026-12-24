@@ -19,7 +19,8 @@ import type {
  * - `automation_run_steps`: per-step execution ledger, outputs, telemetry, and resume state
  * - `automation_step_approvals`: linkage between workflow steps, pending actions, and deliveries
  * - `automation_run_inputs`: owner input requests for `control.ask_owner`, ambiguity, and error reviews
- * - `automation_workflow_snapshots`: latest persisted step outputs for `control.compare` and `{{previous.*}}`
+ * - `automation_workflow_snapshots`: latest persisted step outputs per automation
+ * - `automation_run_baselines`: the snapshots a run started with, for `control.compare` and `{{previous.*}}`
  */
 export const workflowEngineSql = `
 CREATE TABLE IF NOT EXISTS automation_run_steps (
@@ -111,6 +112,15 @@ CREATE TABLE IF NOT EXISTS automation_workflow_snapshots (
   output_json TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (automation_id, step_id)
+);
+
+-- A run replaces the snapshots above while it works. After a pause, a retry or a crash it
+-- must still compare with the run before it, so it keeps the values it started with.
+CREATE TABLE IF NOT EXISTS automation_run_baselines (
+  run_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  output_json TEXT NOT NULL,
+  PRIMARY KEY (run_id, step_id)
 );
 `;
 
@@ -227,6 +237,11 @@ function safeStringify(value: unknown): string {
 export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
   constructor(private readonly sqlite: Database.Database) {
     migrateWorkflowEngine(sqlite);
+  }
+
+  /** Writes that describe one step result must survive a crash together or not at all. */
+  atomic<T>(write: () => T): T {
+    return this.sqlite.transaction(write).immediate();
   }
 
   // ---- Step execution ledger ----
@@ -456,6 +471,7 @@ export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
     output: unknown,
   ): WorkflowSnapshotRecord {
     const outputJson = safeStringify(output);
+    // A delayed older run may finish after a newer run. Keep the newer comparison for future runs.
     const outputHash = stableJsonHash(output);
     const ts = nowIso();
     this.sqlite
@@ -467,7 +483,11 @@ export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
            run_id = excluded.run_id,
            output_hash = excluded.output_hash,
            output_json = excluded.output_json,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at
+         WHERE NOT EXISTS (
+           SELECT 1 FROM automation_runs saved JOIN automation_runs incoming ON incoming.id = excluded.run_id
+           WHERE saved.id = automation_workflow_snapshots.run_id AND saved.rowid > incoming.rowid
+         )`,
       )
       .run(automationId, stepId, runId, outputHash, outputJson, ts);
     return {
@@ -533,6 +553,44 @@ export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
       output: safeJsonParse<unknown>(row.outputJson, null),
       updatedAt: row.updatedAt,
     }));
+  }
+
+  /** Fixes what a new run compares with. Drops the copies of runs that can no longer continue. */
+  pinBaseline(automationId: string, runId: string): void {
+    this.atomic(() => {
+      this.sqlite.prepare(`
+        DELETE FROM automation_run_baselines WHERE EXISTS (
+          SELECT 1 FROM automation_runs r WHERE r.id = automation_run_baselines.run_id
+            AND r.status IN ('succeeded', 'cancelled', 'rejected', 'expired')
+        )
+      `).run();
+      this.sqlite.prepare(`
+        INSERT OR IGNORE INTO automation_run_baselines (run_id, step_id, output_json)
+        SELECT ?, step_id, output_json FROM automation_workflow_snapshots WHERE automation_id = ?
+      `).run(runId, automationId);
+    });
+  }
+
+  /**
+   * Outputs of the run before this one, by snapshot key. Without a pinned baseline (the first run,
+   * or one started before baselines existed) only snapshots of runs admitted earlier count, never
+   * those written by this run or a later one.
+   */
+  previousOutputs(automationId: string, runId: string): Map<string, unknown> {
+    type Row = { stepId: string; outputJson: string };
+    let rows = this.sqlite
+      .prepare("SELECT step_id AS stepId, output_json AS outputJson FROM automation_run_baselines WHERE run_id = ?")
+      .all(runId) as Row[];
+    if (!rows.length) {
+      rows = this.sqlite.prepare(`
+        SELECT s.step_id AS stepId, s.output_json AS outputJson
+        FROM automation_workflow_snapshots s
+        JOIN automation_runs earlier ON earlier.id = s.run_id
+        JOIN automation_runs current ON current.id = ?
+        WHERE s.automation_id = ? AND earlier.rowid < current.rowid
+      `).all(runId, automationId) as Row[];
+    }
+    return new Map(rows.map((row) => [row.stepId, safeJsonParse<unknown>(row.outputJson, null)]));
   }
 
   // ---- Owner input requests ----

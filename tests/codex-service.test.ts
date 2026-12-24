@@ -88,4 +88,16 @@ if (args[1] === "resume") {
     const msgs = convSvc.getMessages(started.session.conversationId!);
     expect(msgs.length).toBeGreaterThanOrEqual(4);
   });
+
+  it("keeps the reason Codex gave when it stops before reading the prompt", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-codex-test-"));
+    const bin = path.join(tmpDir, "codex");
+    fs.writeFileSync(bin, "#!/bin/sh\nexec 0<&-\necho 'not signed in' >&2\nexit 2\n", { mode: 0o755 });
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:", CODEX_BIN: bin, CODEX_DEFAULT_CWD: tmpDir });
+    const codexSvc = new CodexService(database, new ConversationService(database), config, createLogger("silent"));
+
+    const res = await codexSvc.startSession({ projectSlug: "host", prompt: "x".repeat(1_000_000) });
+    expect(res).toMatchObject({ exitCode: 2, responseText: "Codex failed (exit 2): not signed in", session: { status: "failed" } });
+  });
 });

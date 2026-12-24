@@ -96,6 +96,12 @@ export class ContactService {
 
   async allContacts(addressBook?: string): Promise<ContactItem[]> {
     const books = addressBook ? [await this.resolveAddressBook(addressBook)] : await this.listAddressBooks(true);
+    if (!addressBook) {
+      const active = new Set(books.map((b) => b.href));
+      for (const href of this.cache.keys()) {
+        if (!active.has(href)) this.cache.delete(href);
+      }
+    }
     const out: ContactItem[] = [];
     for (const book of books) out.push(...(await this.contactsOf(book)));
     return out;
@@ -130,9 +136,10 @@ export class ContactService {
   }
 
   private async bookOf(id: string): Promise<DavCollection> {
-    const parent = id.replace(/[^/]+$/, "");
+    const parent = this.client.objectParent(id, "vcf");
+    if (parent === null) throw new Error(`Not a contact id: ${id}`);
     const book = (await this.listAddressBooks(true)).find((c) => sameHref(c.href, parent));
-    if (!book || !/\.vcf$/i.test(id)) throw new Error(`Not a contact id: ${id}`);
+    if (!book) throw new Error(`Not a contact id: ${id}`);
     return book;
   }
 
@@ -161,6 +168,7 @@ export class ContactService {
     const book = await this.bookOf(id);
     const obj = await this.client.getObject(id);
     if (!obj) throw new Error(`Contact not found: ${id}`);
+    if (!parseContact(obj.data)) throw new Error(`Not a contact: ${id}`);
     const data = buildContact(obj.data, "", changes);
     await this.client.putObject(id, data, "text/vcard", { ifMatch: obj.etag ?? "*" });
     this.cache.delete(book.href);

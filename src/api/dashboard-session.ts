@@ -44,7 +44,11 @@ export class DashboardSessions {
     app.post(url, { bodyLimit: 256 }, async (req, reply) => {
       const origin = guard(req.raw, reply);
       if (!origin) return;
-      const peer = String(req.headers["x-forwarded-for"] ?? req.ip);
+      // Only a local TLS terminator supplies the peer. Ignore earlier hops
+      // supplied by the caller and all forwarding headers on direct TLS.
+      const peer = "encrypted" in req.raw.socket && req.raw.socket.encrypted
+        ? req.ip
+        : String(req.headers["x-forwarded-for"] ?? req.ip).split(",").at(-1)!.trim();
       const failures = this.attempts.get(peer);
       if (failures && failures.until > this.now() && failures.count >= 8) {
         return reply.code(429).send({ error: "Too many attempts. Try again in a minute." });

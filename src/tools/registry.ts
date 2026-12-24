@@ -1,5 +1,5 @@
 import path from "node:path";
-import { z, type ZodRawShape, type ZodObject, type ZodTypeAny } from "zod";
+import { z, type ZodTypeAny } from "zod";
 import type { PendingActionRow, ProjectRow } from "../db/schema.js";
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import { validateAttachmentPaths } from "../services/attachment.service.js";
@@ -36,7 +36,7 @@ import {
   summarizeJsonSchemaParams,
   zodShapeToJsonSchema,
 } from "../mcp/json-schema-to-zod.js";
-import { defineTool, type ToolDefinition } from "./define.js";
+import { defineTool, projectIdOf, type ToolDefinition } from "./define.js";
 import { buildAutomationTools, isAutomationAction, withoutAutomationDetails } from "./automations.js";
 import { buildPersonalDataTools } from "./personal-data.tools.js";
 import { buildReminderTools } from "./reminder.tools.js";
@@ -111,6 +111,8 @@ export interface ToolServices {
     created: boolean;
   } | null>;
 }
+
+const MAX_ARGUMENTS_PREVIEW = 3000;
 
 export interface SpawnedCodexTask {
   label: string;
@@ -198,6 +200,30 @@ function progressFor(
 ): ((update: string) => void) | undefined {
   const cb = ctx.onCodexProgress;
   return cb ? (update) => cb(label, update) : undefined;
+}
+
+/** What Edoardo reads before he approves an external tool. It never hides that something is missing. */
+function argumentsPreview(args: Record<string, unknown>): string {
+  const text = JSON.stringify(args, null, 2);
+  const hidden = text.length - MAX_ARGUMENTS_PREVIEW;
+  return hidden > 0 ? `${text.slice(0, MAX_ARGUMENTS_PREVIEW)}…\n⚠️ ${hidden} more characters are not shown` : text;
+}
+
+/**
+ * Codex goes on after the tool has returned, and the chat hears about the result later. The tool returns
+ * once the run really began, so a wrong project or folder is its own error.
+ */
+async function runCodexInBackground(
+  label: string,
+  ctx: ToolExecutionContext,
+  start: (began: () => void) => Promise<CodexExecutionResult>
+): Promise<void> {
+  let began!: () => void;
+  const beginning = new Promise<void>((resolve) => { began = resolve; });
+  const promise = start(began);
+  // This also handles a later failure: the brain reads the task only when its whole turn is over
+  await Promise.race([beginning, promise]);
+  ctx.spawnedCodexTasks.push({ label, promise });
 }
 
 function describeZodType(schema: ZodTypeAny): string {
@@ -315,7 +341,7 @@ export class ToolRegistry {
           actionType: "external_mcp_tool",
           sourceConversationId: ctx.conversationId ?? null,
           payload: { fullName: ext.fullName, args: argsObj },
-          previewText: `Run external MCP tool \`${ext.fullName}\`:\n${JSON.stringify(argsObj, null, 2).slice(0, 500)}`,
+          previewText: `Run external MCP tool \`${ext.fullName}\`:\n${argumentsPreview(argsObj)}`,
           requestedBy: ctx.source,
           ttlMinutes: 120,
         });
@@ -1718,10 +1744,7 @@ export class ToolRegistry {
           limit: z.number().int().min(1).max(100).optional(),
         },
         execute: async (args, ctx) => {
-          // In project mode, default to the active project
-          const projectId = args.project_slug
-            ? codexService.getProjectBySlug(args.project_slug)?.id
-            : ctx.projectScope?.id;
+          const projectId = projectIdOf(codexService, args.project_slug, ctx);
           return memoryService.listMemories({
             category: args.category,
             projectId,
@@ -1742,10 +1765,7 @@ export class ToolRegistry {
           limit: z.number().int().min(1).max(50).optional(),
         },
         execute: async (args, ctx) => {
-          // In project mode, default to the active project
-          const projectId = args.project_slug
-            ? codexService.getProjectBySlug(args.project_slug)?.id
-            : ctx.projectScope?.id;
+          const projectId = projectIdOf(codexService, args.project_slug, ctx);
           return memoryService.searchMemories(args.query, {
             projectId,
             limit: args.limit ?? 15,
@@ -1770,10 +1790,7 @@ export class ToolRegistry {
           pinned: z.boolean().optional(),
         },
         execute: async (args, ctx) => {
-          // In project mode, default to the active project
-          const projectId = args.project_slug
-            ? codexService.getProjectBySlug(args.project_slug)?.id ?? null
-            : (ctx.projectScope?.id ?? null);
+          const projectId = projectIdOf(codexService, args.project_slug, ctx) ?? null;
           return memoryService.saveMemory({
             title: args.title,
             content: args.content,
@@ -1832,10 +1849,7 @@ export class ToolRegistry {
           limit: z.number().int().min(1).max(100).optional(),
         },
         execute: async (args, ctx) => {
-          // In project mode, default to the active project
-          const projectId = args.project_slug
-            ? codexService.getProjectBySlug(args.project_slug)?.id
-            : ctx.projectScope?.id;
+          const projectId = projectIdOf(codexService, args.project_slug, ctx);
           return memoryService.listGoals({
             status: args.status as GoalStatus | undefined,
             projectId,
@@ -1857,10 +1871,7 @@ export class ToolRegistry {
           project_slug: z.string().optional(),
         },
         execute: async (args, ctx) => {
-          // In project mode, default to the active project
-          const projectId = args.project_slug
-            ? codexService.getProjectBySlug(args.project_slug)?.id ?? null
-            : (ctx.projectScope?.id ?? null);
+          const projectId = projectIdOf(codexService, args.project_slug, ctx) ?? null;
           return memoryService.createGoal({
             title: args.title,
             description: args.description,
@@ -2248,7 +2259,7 @@ export class ToolRegistry {
           assertCwdInScope(args.cwd, ctx);
           const label = `${slug}: ${args.title ?? args.prompt.slice(0, 50)}`;
           const shouldWait = args.wait_for_result ?? ctx.source !== "brain";
-          const runPromise = codexService.startSession({
+          const start = (onSessionCreated?: () => void) => codexService.startSession({
             projectSlug: slug,
             cwd: args.cwd,
             prompt: args.prompt,
@@ -2257,13 +2268,11 @@ export class ToolRegistry {
             useWorktree: args.use_worktree,
             attachments: args.attachments,
             onProgress: progressFor(label, ctx),
+            onSessionCreated,
           });
+          if (shouldWait) return start();
 
-          if (shouldWait) {
-            return await runPromise;
-          }
-
-          ctx.spawnedCodexTasks.push({ label, promise: runPromise });
+          await runCodexInBackground(label, ctx, start);
           return {
             status: "started_in_background",
             projectSlug: slug,
@@ -2288,18 +2297,16 @@ export class ToolRegistry {
           assertSessionInScope(codexService, args.session_id, ctx);
           const label = `resume ${args.session_id}`;
           const shouldWait = args.wait_for_result ?? ctx.source !== "brain";
-          const runPromise = codexService.continueSession({
+          const resume = (onRunStarted?: () => void) => codexService.continueSession({
             sessionId: args.session_id,
             prompt: args.prompt,
             attachments: args.attachments,
             onProgress: progressFor(label, ctx),
+            onRunStarted,
           });
+          if (shouldWait) return resume();
 
-          if (shouldWait) {
-            return await runPromise;
-          }
-
-          ctx.spawnedCodexTasks.push({ label, promise: runPromise });
+          await runCodexInBackground(label, ctx, resume);
           return {
             status: "resumed_in_background",
             sessionId: args.session_id,
@@ -2341,6 +2348,7 @@ export class ToolRegistry {
             attachments.length > 0
               ? `\nAttachments: ${attachments.map((p) => p.split("/").pop()).join(", ")}`
               : "";
+          const useWorktree = args.use_worktree ?? proj?.defaultWorktree ?? false;
 
           const action = approvalService.createPendingAction({
             actionType: isResume ? "continue_codex_session" : "start_codex_session",
@@ -2352,12 +2360,12 @@ export class ToolRegistry {
                   projectSlug: slug,
                   prompt: args.prompt,
                   title: args.title ?? args.prompt.slice(0, 70),
-                  useWorktree: args.use_worktree ?? proj?.defaultWorktree ?? false,
+                  useWorktree,
                   attachments,
                 },
             previewText: isResume
               ? `Resume Codex session ${args.session_id}:\n${args.prompt}${attachmentNote}`
-              : `Run Codex on ${slug}${args.use_worktree ? " (worktree)" : ""}: ${args.title ?? args.prompt.slice(0, 70)}\nPrompt: ${args.prompt}${attachmentNote}`,
+              : `Run Codex on ${slug}${useWorktree ? " (worktree)" : ""}: ${args.title ?? args.prompt.slice(0, 70)}\nPrompt: ${args.prompt}${attachmentNote}`,
             requestedBy: ctx.source,
             ttlMinutes: 120,
           });

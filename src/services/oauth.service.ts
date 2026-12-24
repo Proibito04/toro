@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, gt } from "drizzle-orm";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import { oauthAuthCodes, oauthClients, oauthTokens } from "../db/schema.js";
@@ -261,17 +261,15 @@ export class OAuthService {
   listClients(): Array<Omit<OAuthClientRecord, "clientSecretHash"> & { activeTokens: number }> {
     const nowSec = Math.floor(Date.now() / 1000);
     const rows = this.database.db
-      .select()
+      .select({ client: oauthClients, activeTokens: count(oauthTokens.tokenHash) })
       .from(oauthClients)
+      .leftJoin(oauthTokens, and(eq(oauthTokens.clientId, oauthClients.clientId),
+        eq(oauthTokens.revoked, 0), gt(oauthTokens.expiresAt, nowSec)))
+      .groupBy(oauthClients.clientId)
       .orderBy(desc(oauthClients.createdAt))
       .all();
 
-    return rows.map((row) => {
-      const countRow = this.database.sqlite
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM oauth_tokens WHERE client_id = ? AND revoked = 0 AND expires_at > ?`
-        )
-        .get(row.clientId, nowSec) as { cnt: number };
+    return rows.map(({ client: row, activeTokens }) => {
       return {
         clientId: row.clientId,
         clientName: row.clientName,
@@ -280,7 +278,7 @@ export class OAuthService {
         tokenEndpointAuthMethod: row.tokenEndpointAuthMethod,
         scope: row.scope,
         createdAt: row.createdAt,
-        activeTokens: countRow?.cnt ?? 0,
+        activeTokens,
       };
     });
   }
@@ -465,22 +463,9 @@ export class OAuthService {
       throw new OAuthError("invalid_grant", "PKCE code_verifier verification failed");
     }
 
-    // Atomically mark code used
-    const updated = this.database.sqlite
-      .prepare(`UPDATE oauth_auth_codes SET used = 1 WHERE code_hash = ? AND used = 0`)
-      .run(codeHash);
-    if (updated.changes === 0) {
-      this.revokeFamily(row.familyId);
-      throw new OAuthError("invalid_grant", "Authorization code already consumed");
-    }
-
-    const resource = params.resource?.trim() || row.resource;
-    const tokens = this.mintTokenPair({
-      clientId: client.clientId,
-      scope: row.scope,
-      resource,
-      familyId: row.familyId,
-    });
+    const tokens = this.exchangeGrant(row, params.resource, () => this.database.sqlite
+      .prepare("UPDATE oauth_auth_codes SET used = 1 WHERE code_hash = ? AND used = 0")
+      .run(codeHash).changes);
 
     this.logger.info(
       { clientId: client.clientId, clientName: client.clientName, scope: row.scope },
@@ -541,21 +526,34 @@ export class OAuthService {
       throw new OAuthError("invalid_grant", "Refresh token does not belong to this client");
     }
 
-    // Rotate: revoke old refresh token atomically
-    const rotated = this.database.sqlite
-      .prepare(`UPDATE oauth_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0`)
-      .run(tokenHash);
-    if (rotated.changes === 0) {
-      this.revokeFamily(row.familyId);
-      throw new OAuthError("invalid_grant", "Refresh token already rotated");
+    const scope = params.scope?.trim() || row.scope;
+    const granted = new Set(row.scope.split(/\s+/));
+    if (scope.split(/\s+/).some(value => !granted.has(value))) {
+      throw new OAuthError("invalid_scope", "Refresh cannot extend the approved scope");
     }
+    return this.exchangeGrant({ ...row, scope }, params.resource, () => this.database.sqlite
+      .prepare("UPDATE oauth_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0")
+      .run(tokenHash).changes);
+  }
 
-    return this.mintTokenPair({
-      clientId: client.clientId,
-      scope: params.scope?.trim() || row.scope,
-      resource: params.resource?.trim() || row.resource,
-      familyId: row.familyId,
-    });
+  /** Consumption and issuance must commit together, including across daemon processes. */
+  private exchangeGrant(
+    grant: { clientId: string; scope: string; resource: string | null; familyId: string },
+    requestedResource: string | undefined,
+    consume: () => number,
+  ): TokenResponse {
+    const resource = requestedResource?.trim() || grant.resource;
+    if (grant.resource && resource !== grant.resource) {
+      throw new OAuthError("invalid_grant", "Resource differs from the approved resource");
+    }
+    const tokens = this.database.sqlite.transaction(() => {
+      if (consume() === 1) return this.mintTokenPair({ ...grant, resource });
+      // Commit the replay revocation before reporting the error.
+      this.revokeFamily(grant.familyId);
+      return null;
+    }).immediate();
+    if (!tokens) throw new OAuthError("invalid_grant", "Grant already consumed");
+    return tokens;
   }
 
   private authenticateClient(clientId: string, clientSecret?: string): OAuthClientRecord {

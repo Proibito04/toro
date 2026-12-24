@@ -415,12 +415,22 @@ export class ApprovalService {
   }
 
   // T3 owns the prompt. A restart invalidates outstanding proposals.
-  private readonly t3Proposals = new Map<string, { previewText: string; run: ActionHandler }>();
+  private readonly t3Proposals = new Map<string, { previewText: string; run: ActionHandler; timer: NodeJS.Timeout }>();
+
+  private takeProposal(id: string) {
+    const proposal = this.t3Proposals.get(id);
+    if (proposal) {
+      clearTimeout(proposal.timer);
+      this.t3Proposals.delete(id);
+    }
+    return proposal;
+  }
 
   proposeT3Thread(input: CreatePendingActionInput & { actionType: "start_t3_thread" }, run: ActionHandler) {
     const row = this.createPendingAction({ ...input, previewText: "T3 proposal unavailable. Please propose again." });
-    this.t3Proposals.set(row.id, { previewText: input.previewText, run });
-    setTimeout(() => this.t3Proposals.delete(row.id), Math.max(0, Date.parse(row.expiresAt) - Date.now())).unref();
+    const { id } = row;
+    const timer = setTimeout(() => this.t3Proposals.delete(id), Math.max(0, Date.parse(row.expiresAt) - Date.now())).unref();
+    this.t3Proposals.set(id, { previewText: input.previewText, run, timer });
     return this.withPreview(row);
   }
 
@@ -656,9 +666,10 @@ export class ApprovalService {
       .update(pendingActions)
       .set({ status: "expired", resolvedAt: referenceIso })
       .where(and(eq(pendingActions.status, "pending"), lte(pendingActions.expiresAt, referenceIso)))
-      .run();
-    if (res.changes > 0) this.emitChange();
-    return res.changes;
+      .returning({ id: pendingActions.id }).all();
+    for (const { id } of res) this.takeProposal(id);
+    if (res.length > 0) this.emitChange();
+    return res.length;
   }
 
   /** The item exactly as reviewed, about to be edited or approved. Call it before spending a model on it. */
@@ -715,7 +726,7 @@ export class ApprovalService {
     }).immediate();
     this.emitChange();
     if (decision === "reject") {
-      for (const row of claimed) this.t3Proposals.delete(row.id);
+      for (const row of claimed) this.takeProposal(row.id);
       return claimed;
     }
     const resolved: PendingActionRow[] = [];
@@ -815,8 +826,7 @@ export class ApprovalService {
 
   private async executeClaimedAction(action: PendingActionRow): Promise<ActionResolutionResult> {
     const { id } = action;
-    const proposal = this.t3Proposals.get(id);
-    this.t3Proposals.delete(id);
+    const proposal = this.takeProposal(id);
     const handler = proposal?.run ?? this.handlers.get(action.actionType as PendingActionType);
     if (!handler) {
       const errMsg = action.actionType === "start_t3_thread" ? "T3 proposal expired. Please propose again." : `No handler registered for action type: ${action.actionType}`;
@@ -884,7 +894,7 @@ export class ApprovalService {
       )
       .run(ts, id);
     if (res.changes > 0) {
-      this.t3Proposals.delete(id);
+      this.takeProposal(id);
       this.emitChange();
     }
     return this.getAction(id);
@@ -924,10 +934,12 @@ export class ApprovalService {
     const res = this.database.sqlite
       .prepare(
         `UPDATE pending_actions SET status = 'rejected', resolved_at = ? WHERE group_id = ? AND status = 'pending'
-         AND NOT EXISTS (SELECT 1 FROM automation_deliveries WHERE namespace = ? AND action_id = pending_actions.id)`
+         AND NOT EXISTS (SELECT 1 FROM automation_deliveries WHERE namespace = ? AND action_id = pending_actions.id)
+         RETURNING id`
       )
-      .run(ts, groupId, WORKFLOW_DELIVERY_NAMESPACE);
-    if (res.changes > 0) this.emitChange();
-    return res.changes;
+      .all(ts, groupId, WORKFLOW_DELIVERY_NAMESPACE) as { id: string }[];
+    for (const { id } of res) this.takeProposal(id);
+    if (res.length > 0) this.emitChange();
+    return res.length;
   }
 }

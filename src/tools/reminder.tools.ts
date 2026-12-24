@@ -12,7 +12,7 @@ import {
   type ReminderSource,
   type ReminderStatusFilter,
 } from "../services/reminder.service.js";
-import { defineTool, type ToolDefinition } from "./define.js";
+import { defineTool, projectIdOf, requireProjectId, type ToolDefinition } from "./define.js";
 import type { ToolExecutionContext } from "./registry.js";
 
 /**
@@ -60,15 +60,6 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
     ...(r.completedAt ? { completedAt: r.completedAt } : {}),
   });
 
-  const projectIdOf = (slug: string | undefined, ctx: ToolExecutionContext): string | null | undefined => {
-    if (slug) {
-      const project = codexService.getProjectBySlug(slug);
-      if (!project) throw new Error(`Unknown project: ${slug}`);
-      return project.id;
-    }
-    return ctx.projectScope?.id;
-  };
-
   const listSlugOf = async (list: string | undefined): Promise<string | null | undefined> => {
     if (list === undefined) return undefined;
     if (!reminderLists) return list.trim() || null;
@@ -101,7 +92,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
           contactId: args.contact_id,
           listSlug: await listSlugOf(args.list),
           category: args.category,
-          projectId: projectIdOf(args.project_slug, ctx) ?? undefined,
+          projectId: projectIdOf(codexService, args.project_slug, ctx) ?? undefined,
           dueBefore: args.due_before,
           dated: args.dated,
           query: args.query,
@@ -145,7 +136,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
             notes: args.notes,
             recurrence: (args.recurrence as ReminderRecurrence | undefined) ?? "none",
             listSlug: (await listSlugOf(args.list)) ?? null,
-            projectId: projectIdOf(args.project_slug, ctx) ?? null,
+            projectId: projectIdOf(codexService, args.project_slug, ctx) ?? null,
             goalId: args.goal_id ?? null,
             ...(args.source_message_id ? fromMessage(args.source_message_id)
               : { source: sourceOf(ctx), sourceConversationId: ctx.conversationId ?? null }),
@@ -169,7 +160,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
         project_slug: z.string().optional(),
       },
       execute: async (args, ctx) => {
-        const projectId = projectIdOf(args.project_slug, ctx) ?? null;
+        const projectId = projectIdOf(codexService, args.project_slug, ctx) ?? null;
         const origin = args.source_message_id ? fromMessage(args.source_message_id)
           : { source: "toro", sourceLabel: "Toro", sourceConversationId: ctx.conversationId ?? null };
         const action = approvalService.createPendingAction({
@@ -218,12 +209,7 @@ export function buildReminderTools(services: ReminderToolServices): ToolDefiniti
             notes: args.notes,
             recurrence: args.recurrence as ReminderRecurrence | undefined,
             listSlug: await listSlugOf(args.list),
-            projectId:
-              args.project_slug === undefined
-                ? undefined
-                : args.project_slug === null
-                  ? null
-                  : (codexService.getProjectBySlug(args.project_slug)?.id ?? null),
+            projectId: args.project_slug == null ? args.project_slug : requireProjectId(codexService, args.project_slug),
           })
         ),
     }),

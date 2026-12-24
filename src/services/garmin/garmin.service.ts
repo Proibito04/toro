@@ -120,7 +120,7 @@ export class GarminService {
   }
 
   /** Fetches from..to in the windows an endpoint accepts (in parallel, bounded by the client). */
-  private async windowed(q: GarminQuery, from: string, to: string, maxDays: number, fetchWindow: (a: string, b: string) => Promise<unknown>): Promise<unknown[]> {
+  private async windowed(from: string, to: string, maxDays: number, fetchWindow: (a: string, b: string) => Promise<unknown>): Promise<unknown[]> {
     const windows = splitRange(from, to, maxDays);
     const pages = await Promise.all(windows.map(([a, b]) => fetchWindow(a, b)));
     return pages.flatMap((p) => (Array.isArray(p) ? p : p ? [p] : []));
@@ -140,7 +140,7 @@ export class GarminService {
   // ------------------------------------------------------------------ wellness sources
 
   async dailySummaries(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.dailySummaries, async (a, b) => {
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.dailySummaries, async (a, b) => {
       const page = await this.get<Json>(q, "/usersummary-service/v2/dailysummaries", this.ttlFor(b, q), { startDate: a, endDate: b });
       return arr(page?.data ?? page);
     });
@@ -153,7 +153,7 @@ export class GarminService {
   }
 
   async sleeps(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.sleep, (a, b) =>
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.sleep, (a, b) =>
       this.get(q, "/sleep-service/sleep/dailySleepSummariesByDate", this.ttlFor(b, q), { startDate: a, endDate: b })
     );
     return this.byDate(rows, (r) => r.calendarDate);
@@ -164,7 +164,7 @@ export class GarminService {
   }
 
   async hrvSummaries(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.hrv, async (a, b) => {
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.hrv, async (a, b) => {
       const page = await this.get<Json>(q, `/hrv-service/hrv/daily/${a}/${b}`, this.ttlFor(b, q));
       return arr(page?.hrvSummaries);
     });
@@ -180,7 +180,7 @@ export class GarminService {
   }
 
   async bodyBattery(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.bodyBattery, (a, b) =>
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.bodyBattery, (a, b) =>
       this.get(q, "/wellness-service/wellness/bodyBattery/reports/daily", this.ttlFor(b, q), { startDate: a, endDate: b })
     );
     return this.byDate(rows, (r) => r.date);
@@ -214,7 +214,7 @@ export class GarminService {
   }
 
   async vo2max(q: GarminQuery, from: string, to: string, sport?: string[]): Promise<unknown[]> {
-    return this.windowed(q, from, to, MAX_WINDOW_DAYS.vo2max, (a, b) =>
+    return this.windowed(from, to, MAX_WINDOW_DAYS.vo2max, (a, b) =>
       this.get(q, `/metrics-service/metrics/maxmet/daily/${a}/${b}`, this.ttlFor(b, q), sport?.length ? { sport } : undefined)
     );
   }
@@ -224,7 +224,7 @@ export class GarminService {
   }
 
   async wellnessActivities(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.wellnessActivities, (a, b) =>
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.wellnessActivities, (a, b) =>
       this.get(q, `/wellnessactivity-service/activity/summary/range/${a}/${b}`, this.ttlFor(b, q))
     );
     return rows.map((r) => obj(r) ?? {});
@@ -364,10 +364,12 @@ export class GarminService {
 
   private storeFit(id: number, entry: FitCacheEntry): void {
     const max = this.opts.fitCacheMaxBytes ?? 32 * 1024 * 1024;
-    if (entry.size > max) return;
     const old = this.fitCache.get(id);
-    if (old) this.fitCacheBytes -= old.size;
-    this.fitCache.delete(id);
+    if (old) {
+      this.fitCacheBytes -= old.size;
+      this.fitCache.delete(id);
+    }
+    if (entry.size > max) return;
     this.fitCache.set(id, entry);
     this.fitCacheBytes += entry.size;
     for (const [key, e] of this.fitCache) {

@@ -129,9 +129,22 @@ function hrefPath(href: string): string {
 }
 
 /** Collections compare by path: servers may return them encoded or with a host. */
+export function hrefKey(href: string): string {
+  return hrefPath(href).replace(/\/+$/, "");
+}
+
 export function sameHref(a: string, b: string): boolean {
-  const norm = (h: string) => hrefPath(h).replace(/\/+$/, "");
-  return norm(a) === norm(b);
+  return hrefKey(a) === hrefKey(b);
+}
+
+/** Match the first resource, just as a linear sameHref search would. */
+export function indexResources<T extends { href: string }>(resources: T[]) {
+  const index = new Map<string, T>();
+  for (const resource of resources) {
+    const key = hrefKey(resource.href);
+    if (!index.has(key)) index.set(key, resource);
+  }
+  return (href: string) => index.get(hrefKey(href));
 }
 
 export class DavClient {
@@ -146,9 +159,28 @@ export class DavClient {
     this.timeoutMs = options.timeoutMs ?? 15000;
   }
 
-  /** Absolute URL of an href (server-absolute path or full URL) */
+  /** Absolute URL of an href (server-absolute path or full URL on the configured origin) */
   urlOf(href: string): string {
-    return new URL(href, this.options.baseUrl.replace(/\/*$/, "/")).toString();
+    const base = new URL(this.options.baseUrl.replace(/\/*$/, "/"));
+    const resolved = new URL(href, base);
+    if (resolved.origin !== base.origin) {
+      throw new Error("Refusing cross-origin DAV href");
+    }
+    return resolved.toString();
+  }
+
+  /** Object ids must name a single file in an allowed collection. */
+  objectParent(id: string, extension: "ics" | "vcf"): string | null {
+    if (/[?#\\]/.test(id)) return null;
+    try {
+      this.urlOf(id);
+      const start = id.lastIndexOf("/") + 1;
+      const name = decodeURIComponent(id.slice(start));
+      if (/[\/\\\0]/.test(name) || !name.toLowerCase().endsWith("." + extension)) return null;
+      return id.slice(0, start);
+    } catch {
+      return null;
+    }
   }
 
   async request(
@@ -161,12 +193,17 @@ export class DavClient {
       ...(init.body !== undefined ? { "Content-Type": "application/xml; charset=utf-8" } : {}),
       ...init.headers,
     };
-    const res = await this.fetchImpl(this.urlOf(href), {
-      method,
-      headers,
-      body: init.body,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    const signal = AbortSignal.timeout(this.timeoutMs);
+    let url = this.urlOf(href);
+    let res: Response;
+    for (let redirects = 0; ; redirects++) {
+      res = await this.fetchImpl(url, { method, headers, body: init.body, signal, redirect: "manual" });
+      const location = res.headers.get("location");
+      if (!location || ![301, 302, 307, 308].includes(res.status)) break;
+      await res.body?.cancel().catch(() => undefined);
+      if (redirects >= 5) throw new Error("Too many DAV redirects");
+      url = this.urlOf(new URL(location, url).href);
+    }
     const ok = init.okStatuses ? init.okStatuses.includes(res.status) : res.ok;
     if (!ok) {
       const text = await res.text().catch(() => "");
@@ -313,16 +350,18 @@ export class DavClient {
     else if (!options.overwrite) headers["If-None-Match"] = "*";
     const res = await this.request("PUT", href, { body: data, headers });
     const etag = res.headers.get("etag");
+    await res.body?.cancel().catch(() => undefined);
     if (etag) return etag;
     const fresh = await this.propfind(href, "0", "<d:getetag/>");
     return textOf(fresh[0]?.props.getetag)?.trim() || null;
   }
 
   async deleteObject(href: string, ifMatch?: string): Promise<void> {
-    await this.request("DELETE", href, {
+    const res = await this.request("DELETE", href, {
       headers: ifMatch ? { "If-Match": ifMatch } : {},
       okStatuses: [200, 204, 404],
     });
+    await res.body?.cancel().catch(() => undefined);
   }
 
   /** Inventory with ETags, including any resources that a component-specific REPORT would omit. */
@@ -348,6 +387,7 @@ export class DavClient {
       `<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>` +
       `<d:displayname>${xmlEscape(displayName)}</d:displayname>` +
       `</d:prop></d:set></d:mkcol>`;
-    await this.request("MKCOL", href, { body, okStatuses: [201] });
+    const res = await this.request("MKCOL", href, { body, okStatuses: [201] });
+    await res.body?.cancel().catch(() => undefined);
   }
 }

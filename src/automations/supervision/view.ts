@@ -426,7 +426,7 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
 }
 
 /** Waiting = the queue, a retry, the owner or a pause. A step in progress is work. */
-function waited(row: RunRow, events: EventRow[], now: number): number {
+function waited(events: EventRow[], now: number): number {
   let total = 0;
   let from: number | null = null;
   let status: string = "queued";
@@ -504,7 +504,7 @@ export function detail(
       objective: view.goal, verified, attempted: attempted && fact(attempted), next, reason, question, advice,
     },
     elapsedMs: Math.max(0, (finished ?? around.now) - time(row.createdAt)),
-    waitedMs: waited(row, events, finished ?? around.now),
+    waitedMs: waited(events, finished ?? around.now),
     budget,
     sessions,
     timeline: events.slice(-100).map((event) => ({

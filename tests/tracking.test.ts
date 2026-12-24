@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
+import { whatsAppMediaDirectory } from "../src/services/whatsapp-media.js";
 import type { WAMessage } from "@whiskeysockets/baileys";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { loadConfig } from "../src/config/env.js";
@@ -125,6 +128,32 @@ describe("Blacklist", () => {
   let database: ToroDatabase;
   afterEach(() => database?.close());
 
+  it("keeps downloads if disabling a project link rolls back the exclusion", ({ onTestFinished }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "toro-exclusion-"));
+    onTestFinished(() => fs.rmSync(root, { force: true, recursive: true }));
+    database = createDatabase(path.join(root, "fixture.db"));
+    const t = setup(database);
+    const group = t.chat("whatsapp", "group", "Team");
+    const project = t.codexSvc.registerProject({ slug: "demo", rootPath: root });
+    t.convSvc.linkConversationToProject({ projectId: project.id, conversationId: group.id });
+    const dir = whatsAppMediaDirectory(database.sqlite.name);
+    fs.mkdirSync(dir, { recursive: true });
+    const savedPath = path.join(dir, "attachment.txt");
+    fs.writeFileSync(savedPath, "test");
+    t.convSvc.appendMessage({ conversationId: group.id, role: "member", content: "file",
+      metadata: { media: { type: "documentMessage", mediaKey: "test", savedPath } } });
+    database.sqlite.exec(`
+      CREATE TRIGGER reject_unlink BEFORE UPDATE ON project_links
+      BEGIN SELECT RAISE(ABORT, 'link failed'); END;
+    `);
+    expect(() => t.convSvc.excludeChat(group.id)).toThrow("link failed");
+    expect(t.convSvc.getMessages(group.id)).toHaveLength(1);
+    expect(fs.readFileSync(savedPath, "utf8")).toBe("test");
+    database.sqlite.exec("DROP TRIGGER reject_unlink");
+    t.convSvc.excludeChat(group.id);
+    expect(fs.existsSync(savedPath)).toBe(false);
+  });
+
   it("forgets a blacklisted chat, stops storing it, and can track it again", () => {
     database = createDatabase(":memory:");
     const t = setup(database);
@@ -218,6 +247,27 @@ describe("90-day retention", () => {
 describe("Chat context for every tracked chat", () => {
   let database: ToroDatabase;
   afterEach(() => database?.close());
+
+  it("drops delayed context and findings after a chat is ignored or manually edited", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const first = t.chat("whatsapp", "dm", "First");
+    const other = t.chat("telegram_user", "dm", "Second");
+    t.say(first, "old", -30 * MIN);
+    t.say(other, "also old", -31 * MIN);
+    t.setReply(async () => {
+      t.convSvc.excludeChat(first.id);
+      await t.context.updateChatContext(other.id, { context: "edited" });
+      return { chats: ["C1", "C2"].map(chat => ({ chat, context: "stale", alerts: [],
+        reminders: [{ title: "stale", notes: "", due_at: new Date(START + HOUR).toISOString() }] })) };
+    });
+    expect(await t.context.sweep()).toBe(0);
+    expect(t.calls).toHaveLength(1);
+    expect(t.context.getContext(first.id)?.context).toBeNull();
+    expect(t.context.listContexts().map(c => [c.context, c.newMessages])).toEqual([["edited", 0]]);
+    expect(t.notes).toEqual([]);
+    expect(t.approvalSvc.listPendingActions()).toEqual([]);
+  });
 
   it("updates quiet or busy chats together in one AI call, then only with what is new", async () => {
     database = createDatabase(":memory:");

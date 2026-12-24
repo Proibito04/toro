@@ -123,9 +123,9 @@ export class AttachmentService {
 
   save(input: { scope: string; fileName: string; data: Buffer; mimeType?: string }): StoredAttachment {
     const dir = this.scopeDir(input.scope);
-    fs.mkdirSync(this.baseDir, { recursive: true });
+    fs.mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
     if (!fs.lstatSync(this.baseDir).isDirectory()) throw new Error("Invalid attachment directory");
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid attachment directory");
 
     const now = new Date();
@@ -138,7 +138,7 @@ export class AttachmentService {
     // Never follow a pre-existing link or overwrite a concurrent upload.
     fs.writeFileSync(target, input.data, { flag: "wx", mode: 0o600 });
 
-    return this.describe(target, input.mimeType, now);
+    return this.describe(target, input.data.length, now, input.mimeType);
   }
 
   listRecent(scope: string, limit = 8): StoredAttachment[] {
@@ -150,31 +150,28 @@ export class AttachmentService {
     } catch {
       return [];
     }
-    return names
-      .map((n) => path.join(dir, n))
-      .filter((p) => {
-        try {
-          const stat = fs.lstatSync(p);
-          return stat.isFile() && stat.nlink === 1;
-        } catch {
-          return false;
-        }
-      })
-      .map((p) => this.describe(p))
-      .sort((a, b) => b.savedAt.localeCompare(a.savedAt))
-      .slice(0, limit);
+    const files: StoredAttachment[] = [];
+    for (const name of names) {
+      const file = path.join(dir, name);
+      try {
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && stat.nlink === 1) files.push(this.describe(file, stat.size, stat.mtime));
+      } catch {
+        // A concurrent cleanup can remove a file after readdir.
+      }
+    }
+    return files.sort((a, b) => b.savedAt.localeCompare(a.savedAt)).slice(0, limit);
   }
 
-  private describe(filePath: string, mimeType?: string, savedAt?: Date): StoredAttachment {
-    const stat = fs.statSync(filePath);
+  private describe(filePath: string, sizeBytes: number, savedAt: Date, mimeType?: string): StoredAttachment {
     const ext = path.extname(filePath).toLowerCase();
     return {
       path: filePath,
       fileName: path.basename(filePath),
       mimeType: mimeType || MIME_BY_EXT[ext] || "application/octet-stream",
       kind: isImageAttachment(filePath) ? "image" : "file",
-      sizeBytes: stat.size,
-      savedAt: (savedAt ?? stat.mtime).toISOString(),
+      sizeBytes,
+      savedAt: savedAt.toISOString(),
     };
   }
 }

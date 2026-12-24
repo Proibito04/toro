@@ -58,6 +58,9 @@ function listZip(bytes: Uint8Array): ZipEntryInfo[] {
     const nameLength = view.getUint16(offset + 28, true);
     const extraLength = view.getUint16(offset + 30, true);
     const commentLength = view.getUint16(offset + 32, true);
+    if (offset + 46 + nameLength + extraLength + commentLength > bytes.length) {
+      throw new Error("Corrupt ZIP archive (truncated central directory).");
+    }
     entries.push({
       method: view.getUint16(offset + 10, true),
       compressedSize: view.getUint32(offset + 20, true),
@@ -71,13 +74,18 @@ function listZip(bytes: Uint8Array): ZipEntryInfo[] {
 }
 
 function readZipEntry(bytes: Uint8Array, entry: ZipEntryInfo): Uint8Array {
-  if (entry.size > MAX_FILE_BYTES || entry.compressedSize === 0xffffffff) {
+  if (entry.size > MAX_FILE_BYTES || entry.compressedSize > MAX_FILE_BYTES) {
     throw new Error(`The activity file ${entry.name} is too large to process.`);
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const at = entry.localHeaderOffset;
-  if (view.getUint32(at, true) !== 0x04034b50) throw new Error("Corrupt ZIP archive (bad local header).");
+  if (at + 30 > bytes.length || view.getUint32(at, true) !== 0x04034b50) {
+    throw new Error("Corrupt ZIP archive (bad local header).");
+  }
   const start = at + 30 + view.getUint16(at + 26, true) + view.getUint16(at + 28, true);
+  if (start + entry.compressedSize > bytes.length) {
+    throw new Error("Corrupt ZIP archive (truncated entry data).");
+  }
   const raw = bytes.subarray(start, start + entry.compressedSize);
   if (entry.method === 0) return raw;
   if (entry.method === 8) return new Uint8Array(inflateRawSync(raw, { maxOutputLength: MAX_FILE_BYTES }));
@@ -357,6 +365,8 @@ export function distanceSplits(records: FitRecords, splitM: number, family: stri
   let startIdx = -1;
   let startDist = 0;
   let startT = 0;
+  let lastValidDist = 0;
+  let lastValidT = 0;
   let movingMs = 0;
   let hrSum = 0, hrMs = 0, pSum = 0, pMs = 0, cSum = 0, cMs = 0, gain = 0, loss = 0;
   let lastAlt = NaN;
@@ -382,6 +392,8 @@ export function distanceSplits(records: FitRecords, splitM: number, family: stri
   for (let i = 0; i < records.length; i++) {
     const d = dist[i];
     if (!Number.isFinite(d)) continue;
+    lastValidDist = d;
+    lastValidT = records.t[i];
     if (startIdx < 0) {
       startIdx = i;
       startDist = d;
@@ -417,8 +429,7 @@ export function distanceSplits(records: FitRecords, splitM: number, family: stri
     }
   }
   if (startIdx >= 0) {
-    const last = records.length - 1;
-    flush(records.t[last], Number.isFinite(dist[last]) ? dist[last] : startDist, true);
+    flush(lastValidT, lastValidDist, true);
   }
   return out;
 }

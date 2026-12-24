@@ -29,11 +29,7 @@ export class OpenAICompatibleProvider implements AiProvider {
       ? this.baseUrl
       : `${this.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 
-    const controller = new AbortController();
-    const timeoutMs = params.timeoutMs ?? 45_000;
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const onExternalAbort = () => controller.abort();
-    params.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    const timeout = AbortSignal.timeout(params.timeoutMs ?? 45_000);
 
     try {
       const headers: Record<string, string> = {
@@ -46,7 +42,7 @@ export class OpenAICompatibleProvider implements AiProvider {
       const res = await fetch(endpoint, {
         method: "POST",
         headers,
-        signal: controller.signal,
+        signal: params.signal ? AbortSignal.any([params.signal, timeout]) : timeout,
         body: JSON.stringify({
           model: params.model ?? this.model,
           temperature: 0.4,
@@ -89,9 +85,6 @@ export class OpenAICompatibleProvider implements AiProvider {
     } catch (err) {
       this.logger.warn({ err, endpoint }, "OpenAI-compatible style provider call failed");
       throw err;
-    } finally {
-      clearTimeout(timer);
-      params.signal?.removeEventListener("abort", onExternalAbort);
     }
   }
 }

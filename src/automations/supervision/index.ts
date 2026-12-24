@@ -237,10 +237,11 @@ export class Supervision implements RunSource {
   /** Runs that need the owner and that nothing else announces. A key stays the same while its reason lasts. */
   attention(): { key: string; runId: string }[] {
     const since = this.now() - ATTENTION_MS;
+    const working = this.working();
     return this.rows(`WHERE ${ACTIVE_SQL} OR r.status IN ('uncertain', 'failed') ORDER BY r.updated_at DESC LIMIT ?`, MAX_ACTIVE)
       .filter((row) => !row.preview && Date.parse(row.updatedAt) > since)
       .flatMap((row) => {
-        const { state, control, need } = this.card(row);
+        const { state, control, need } = this.card(row, null, working);
         // Sign-in and external-action approvals have their own notices. Task waits do not.
         const elsewhere = row.handler !== TASK_HANDLER && (need?.kind === "login" || need?.kind === "approval");
         const asks = need && control.state === "toro" && !elsewhere;
@@ -263,7 +264,8 @@ export class Supervision implements RunSource {
 
   /** `client` = who asks, so the answer says what that phone or web session may do. */
   list(client: string | null = null): RunList {
-    const cards = (where: string, limit: number) => this.rows(where, limit).map((row) => this.card(row, client));
+    const working = this.working();
+    const cards = (where: string, limit: number) => this.rows(where, limit).map((row) => this.card(row, client, working));
     return {
       // A private handoff can keep Chromium open even after the worker has yielded its slot.
       active: cards(`WHERE ${ACTIVE_SQL} ORDER BY
@@ -667,15 +669,15 @@ export class Supervision implements RunSource {
       const working = this.working();
       for (const id of this.heartbeats.keys()) if (!working.has(id)) this.heartbeats.delete(id);
       for (const id of working) this.heartbeats.set(id, this.iso());
-      for (const row of this.rows("WHERE r.status = 'running' LIMIT ?", MAX_ACTIVE)) this.watch(row);
+      for (const row of this.rows("WHERE r.status = 'running' LIMIT ?", MAX_ACTIVE)) this.watch(row, working);
       if (this.now() - this.prunedAt > 24 * 60 * 60_000) this.write(() => this.prune());
     });
     this.announce();
   }
 
   /** Writes down once that a run stopped moving, and once that it moves again. */
-  private watch(row: RunRow): void {
-    const view = this.card(row);
+  private watch(row: RunRow, working: ReadonlySet<string>): void {
+    const view = this.card(row, null, working);
     const alert = view.health.worker === "lost" ? "worker_lost" : view.state === "stalled" ? "stalled" : null;
     if (alert === row.alert) return;
     this.write(() => {
@@ -719,8 +721,8 @@ export class Supervision implements RunSource {
     return detail(row, this.events(runId), this.around(row, client), sessions, budget);
   }
 
-  private card(row: RunRow, client: string | null = null): RunCard {
-    return card(row, this.events(row.id), this.around(row, client));
+  private card(row: RunRow, client: string | null = null, working?: ReadonlySet<string>): RunCard {
+    return card(row, this.events(row.id), this.around(row, client, working));
   }
 
   private shareable(row: RunRow, live: LiveBrowser | undefined): live is LiveBrowser {
@@ -733,21 +735,22 @@ export class Supervision implements RunSource {
       live.onOrigin() && !this.isPrivate(row.id);
   }
 
-  private around(row: RunRow, client: string | null): Surroundings {
+  private around(row: RunRow, client: string | null, working: ReadonlySet<string> = this.working()): Surroundings {
     const live = this.live.get(row.id);
     const ready = this.shareable(row, live);
-    const inUse = [...this.live.values()].filter((other) => other.runId !== row.id);
+    const waitsForBrowser = row.status === "waiting_for_login" || row.status === "waiting_for_approval";
     return {
       now: this.now(),
       deadlines: this.deadlines,
-      working: this.working().has(row.id),
+      working: working.has(row.id),
       heartbeatAt: this.heartbeats.get(row.id) ?? null,
       session: live?.view() ?? null,
       reachable: ready && !!live.session.check,
       watchable: ready && !!live.page,
-      browserLost: !live && this.get<string>(`SELECT end_reason FROM automation_browser_sessions WHERE run_id = ?
+      browserLost: !live && isActive(row.status) && this.get<string>(`SELECT end_reason FROM automation_browser_sessions WHERE run_id = ?
         ORDER BY opened_at DESC, rowid DESC LIMIT 1`, row.id)?.match(/disconnected|orphaned/) != null,
-      browserWait: inUse.some((other) => this.account(other.runId) === this.account(row.id)) ? "profile_lock" : "browser_slot",
+      browserWait: waitsForBrowser && [...this.live.keys()].some(id => id !== row.id && this.account(id) === this.account(row.id))
+        ? "profile_lock" : "browser_slot",
       otherRunning: row.status === "queued" &&
         this.get("SELECT 1 FROM automation_runs WHERE status = 'running' AND id <> ? LIMIT 1", row.id) !== undefined,
       client,

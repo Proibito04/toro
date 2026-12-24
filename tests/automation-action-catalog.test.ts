@@ -36,6 +36,17 @@ const silentLogger = {
   child: () => silentLogger,
 } as unknown as Logger;
 
+/** Paths of the objects in a JSON schema that allow unknown properties or leave a declared one optional. */
+function openObjects(schema: unknown, at = "$"): string[] {
+  if (!schema || typeof schema !== "object") return [];
+  const { type, properties = {}, required = [], additionalProperties } = schema as {
+    type?: unknown; properties?: object; required?: string[]; additionalProperties?: unknown;
+  };
+  const open = [type].flat().includes("object") &&
+    (additionalProperties !== false || Object.keys(properties).some((name) => !required.includes(name)));
+  return [...(open ? [at] : []), ...Object.entries(schema).flatMap(([key, value]) => openObjects(value, `${at}.${key}`))];
+}
+
 describe("Unified Action Catalog (M3)", () => {
   let tmpDir: string;
   let filesRoot: string;
@@ -536,6 +547,12 @@ describe("Unified Action Catalog (M3)", () => {
       .toMatchObject({ category: "invoice" });
     expect((await catalog.require("ai.compose").execute({ input: {}, instruction: "Write" }, sharedCtx)).output)
       .toBe("Composed output");
+    // Providers with strict structured output refuse a schema with an open object or an optional property.
+    const schemas = vi.mocked(aiProvider.completeStructured).mock.calls.map(([call]) => call);
+    expect(schemas.map((call) => call.schemaName).sort()).toEqual([
+      "workflow_ai_analyze", "workflow_ai_classify", "workflow_ai_compose", "workflow_ai_extract", "workflow_ai_filter", "workflow_ai_select",
+    ]);
+    for (const { schemaName, jsonSchema } of schemas) expect(openObjects(jsonSchema), schemaName).toEqual([]);
 
     // Category 9: control.*
     expect((await catalog.require("control.condition").execute({ condition: { field: "run.preview", op: "falsy" } }, sharedCtx)).output)

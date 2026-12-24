@@ -51,6 +51,7 @@ const PURE_LINK_OR_CODE_RE = /^(https?:\/\/\S+|```[\s\S]*```|`[^`]+`)$/i;
  *   4. Deterministic entity-preservation guardrails (fail-open so sending is never blocked)
  */
 export class MessageHumanizerService {
+  private firstHarvestTimer: NodeJS.Timeout | null = null;
   private harvestTimer: NodeJS.Timeout | null = null;
 
   constructor(
@@ -71,14 +72,14 @@ export class MessageHumanizerService {
   start(): void {
     if (this.harvestTimer || !this.config.STYLE_AUTO_HARVEST_ENABLED) return;
     // Initial gentle harvest shortly after startup
-    const initial = setTimeout(() => {
-      void this.harvestNow({ syncSentEmail: false });
-    }, 20_000);
-    initial.unref?.();
+    const harvest = (syncSentEmail: boolean) => {
+      this.harvestNow({ syncSentEmail }).catch((err) =>
+        this.logger.warn({ err }, "[style] background harvest failed; the next one tries again"));
+    };
+    this.firstHarvestTimer = setTimeout(() => harvest(false), 20_000);
+    this.firstHarvestTimer.unref?.();
 
-    this.harvestTimer = setInterval(() => {
-      void this.harvestNow({ syncSentEmail: true });
-    }, this.config.STYLE_HARVEST_INTERVAL_MS);
+    this.harvestTimer = setInterval(() => harvest(true), this.config.STYLE_HARVEST_INTERVAL_MS);
     this.harvestTimer.unref?.();
     this.logger.info(
       `[style] auto-harvester started (every ${Math.round(this.config.STYLE_HARVEST_INTERVAL_MS / 60_000)}m)`
@@ -86,6 +87,10 @@ export class MessageHumanizerService {
   }
 
   stop(): void {
+    if (this.firstHarvestTimer) {
+      clearTimeout(this.firstHarvestTimer);
+      this.firstHarvestTimer = null;
+    }
     if (this.harvestTimer) {
       clearInterval(this.harvestTimer);
       this.harvestTimer = null;

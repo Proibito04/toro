@@ -87,7 +87,7 @@ export class BrowserTasks implements Host {
   private stopped = false;
 
   constructor(
-    private readonly database: ToroDatabase, private readonly store: RunStore, private readonly hooks: Hooks,
+    database: ToroDatabase, private readonly store: RunStore, private readonly hooks: Hooks,
     dependencies: Partial<Dependencies> = {},
   ) {
     const fixtures = fixtureDependencies(dependencies);

@@ -6,6 +6,10 @@ import { createLogger } from "../src/utils/logger.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { createPersonalDataServices } from "../src/services/personal-data.js";
+import { CalendarService } from "../src/services/calendar.service.js";
+import { ContactService } from "../src/services/contact.service.js";
+import { NoteService } from "../src/services/note.service.js";
+import { NoteSyncService } from "../src/services/note-sync.service.js";
 import { SenderContactService } from "../src/services/sender-contact.service.js";
 import { DavClient } from "../src/services/dav/dav-client.js";
 import { ReminderTaskSyncService } from "../src/services/reminder-task-sync.service.js";
@@ -13,6 +17,7 @@ import { buildPersonalDataTools } from "../src/tools/personal-data.tools.js";
 import {
   buildContact,
   buildEvent,
+  buildJournal,
   buildTask,
   ensureContactUid,
   expandEvents,
@@ -193,6 +198,165 @@ describe("iCalendar / vCard helpers", () => {
 
     const created = parseContact(buildContact(null, "u2", { fullName: "Luca De Santis" }))!;
     expect(created).toMatchObject({ uid: "u2", fullName: "Luca De Santis", givenName: "Luca De", familyName: "Santis" });
+
+    // Updating only givenName or only familyName preserves the other half in FN
+    const renamedGiven = parseContact(buildContact(first.vcard, "", { givenName: "Luigi" }))!;
+    expect(renamedGiven).toMatchObject({ fullName: "Luigi Rossi", givenName: "Luigi", familyName: "Rossi" });
+    const renamedFamily = parseContact(buildContact(first.vcard, "", { familyName: "Verdi" }))!;
+    expect(renamedFamily).toMatchObject({ fullName: "Mario Verdi", givenName: "Mario", familyName: "Verdi" });
+  });
+
+  it("follows DAV redirects within the server and stops before forwarding private data elsewhere", async () => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 307, headers: { location: "/calendar/real" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 308, headers: { location: "https://other.test/" } }));
+    const client = new DavClient({ baseUrl: "https://dav.test/", username: "test", password: "example", fetchImpl });
+    await expect(client.request("PUT", "/calendar/object", { body: "test" })).rejects.toThrow(/cross-origin/);
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual(["https://dav.test/calendar/object", "https://dav.test/calendar/real"]);
+    expect(fetchImpl.mock.calls[0][1].redirect).toBe("manual");
+  });
+
+  it("handles malformed iCalendar safely and blocks cross-origin or path-traversal DAV IDs", async () => {
+    expect(parseTask("NOT VALID ICAL")).toBeNull();
+    expect(expandEvents("NOT VALID ICAL", new Date(0), new Date("2030-01-01"))).toEqual([]);
+
+    const client = new DavClient({
+      baseUrl: "http://127.0.0.1:5232",
+      username: "test",
+      password: "secret",
+      fetchImpl: vi.fn(async () => new Response("<multistatus/>", { status: 207 })),
+    });
+    expect(() => client.urlOf("https://evil.test/edo/main/a.ics")).toThrow(/cross-origin/);
+    expect(() => client.urlOf("//evil.test/edo/main/a.ics")).toThrow(/cross-origin/);
+
+    const cal = new CalendarService(client);
+    vi.spyOn(cal, "primaryCalendar").mockResolvedValue({
+      href: "/edo/main/",
+      kind: "calendar",
+      displayName: "Main",
+      components: ["VEVENT", "VTODO", "VJOURNAL"],
+      color: null,
+      ctag: "c1",
+    });
+    await expect(cal.collectionOf("/edo/main/..%2Fother%2Fsecret.ics")).rejects.toThrow(/Not a calendar item id/);
+    await expect(cal.collectionOf("https://evil.test/edo/main/a.ics")).rejects.toThrow(/Not a calendar item id/);
+    await expect(cal.collectionOf("/edo/main/a.ics?raw=1")).rejects.toThrow(/Not a calendar item id/);
+    await expect(cal.listTasks({ dueBefore: "not-a-date" })).rejects.toThrow(/ISO-8601/);
+
+    const contacts = new ContactService(client, { defaultAddressBookSlug: "contacts" });
+    vi.spyOn(contacts, "listAddressBooks").mockResolvedValue([
+      { href: "/edo/contacts/", kind: "addressbook", displayName: "Contacts", components: [], color: null, ctag: "c1" },
+    ]);
+    await expect(contacts.get("/edo/contacts/..%2Fsecret.vcf")).rejects.toThrow(/Not a contact id/);
+    await expect(contacts.get("https://evil.test/edo/contacts/a.vcf")).rejects.toThrow(/Not a contact id/);
+  });
+
+  it("coalesces sync debounce timers, stops cleanly, and preserves renamed phone tasks", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const memory = new MemoryService(db);
+      const noteService = new NoteService(db);
+      const primary = {
+        href: "/edo/main/",
+        kind: "calendar" as const,
+        displayName: "Main",
+        components: ["VEVENT", "VTODO", "VJOURNAL"],
+        color: null,
+        ctag: "ctag-1",
+      };
+      const objects = new Map<string, { href: string; etag: string; data: string }>();
+      let ctagSeq = 1;
+      const fakeClient = {
+        urlOf: (h: string) => `http://127.0.0.1:5232${h}`,
+        listCollections: vi.fn(async () => [{ ...primary, ctag: `ctag-${ctagSeq}` }]),
+        listCalendarObjects: vi.fn(async (_href: string, comp: string) =>
+          [...objects.values()].filter((o) => o.data.includes(`BEGIN:${comp}`))
+        ),
+        putObject: vi.fn(async (href: string, data: string) => {
+          ctagSeq++;
+          const etag = `"e-${ctagSeq}"`;
+          objects.set(href, { href, etag, data });
+          return etag;
+        }),
+        deleteObject: vi.fn(async (href: string) => {
+          ctagSeq++;
+          objects.delete(href);
+        }),
+        getObject: vi.fn(async (href: string) => objects.get(href) ?? null),
+      } as unknown as DavClient;
+
+      const calendarService = new CalendarService(fakeClient);
+      const reminderSync = new ReminderTaskSyncService(db, memory.reminders, calendarService, createLogger("silent"), {
+        intervalMs: 60_000,
+      });
+      const noteSync = new NoteSyncService(db, noteService, calendarService, createLogger("silent"), {
+        intervalMs: 60_000,
+      });
+
+      // 1. Phone renames a linked VTODO href while preserving X-TORO-REMINDER-ID -> must relink, not delete
+      const rem = memory.reminders.create({ title: "Renew passport", dueAt: "2026-12-20T09:00:00Z" });
+      await reminderSync.syncNow({ force: true });
+      const oldHref = memory.reminders.require(rem.id).taskHref!;
+      const movedObj = objects.get(oldHref)!;
+      objects.delete(oldHref);
+      const newHref = "/edo/main/phone-renamed.ics";
+      objects.set(newHref, { ...movedObj, href: newHref, etag: '"e-renamed"' });
+      ctagSeq++;
+
+      const report = await reminderSync.syncNow({ force: true });
+      expect(report.cancelled).toBe(0);
+      expect(report.deleted).toBe(0);
+      expect(memory.reminders.require(rem.id)).toMatchObject({ status: "pending", taskHref: newHref });
+      expect(objects.has(newHref)).toBe(true);
+
+      // 2. Burst of requestSync() coalesces into one run and stop() cancels pending debounce timer
+      vi.useFakeTimers();
+      try {
+        const noteSyncSpy = vi.spyOn(noteSync, "syncNow").mockResolvedValue({
+          skipped: false, pulled: 0, imported: 0, deletedLocal: 0, pushed: 0, created: 0, deletedRemote: 0, errors: [],
+        });
+        for (let i = 0; i < 10; i++) noteSync.requestSync();
+        await vi.advanceTimersByTimeAsync(350);
+        expect(noteSyncSpy).toHaveBeenCalledTimes(1);
+
+        noteSync.requestSync();
+        noteSync.stop();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(noteSyncSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // 3. External DB write arriving during async Step 3 push is NOT swallowed by lastLocalStamp
+      const n1 = noteService.create({ title: "First note", body: "v1" });
+      let createdDuringPush = false;
+      const origPut = fakeClient.putObject as ReturnType<typeof vi.fn>;
+      origPut.mockImplementationOnce(async (href: string, data: string) => {
+        if (!createdDuringPush) {
+          createdDuringPush = true;
+          // Simulate an external process editing the DB with a newer timestamp during Step 3
+          const n2 = noteService.create({ title: "External note", body: "from stdio" }, "sync");
+          db.sqlite.prepare("UPDATE notes SET updated_at = '2099-01-01T00:00:00.000Z' WHERE id = ?").run(n2.id);
+        }
+        ctagSeq++;
+        const etag = `"e-${ctagSeq}"`;
+        objects.set(href, { href, etag, data });
+        return etag;
+      });
+      const noteSync2 = new NoteSyncService(db, noteService, calendarService, createLogger("silent"), {
+        intervalMs: 60_000,
+      });
+      await noteSync2.syncNow({ force: true });
+      // Keep ctag unchanged on next check: lastLocalStamp mismatch must still trigger sync!
+      const ctagBefore = ctagSeq;
+      const nextReport = await noteSync2.syncNow();
+      expect(ctagBefore).toBeGreaterThan(0);
+      expect(nextReport.skipped).toBe(false);
+      expect(nextReport.created).toBe(1);
+      expect(buildJournal(null, n1.id, { title: "ok" })).toContain("BEGIN:VJOURNAL");
+    } finally {
+      db.close();
+    }
   });
 });
 

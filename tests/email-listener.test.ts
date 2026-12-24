@@ -300,4 +300,20 @@ describe("email listener", () => {
     expect(t.conversations.searchConversations("Tuesday")).toEqual([]);
     expect(t.conversations.searchConversations("Tuesday", { conversationId: t.sender()!.id })).toHaveLength(1);
   });
+
+  it("halts an in-flight queue drain when stop() is called", async () => {
+    const t = emailFixture({ EMAIL_AUTO_DRAFT: "false", EMAIL_LISTENER_ENABLED: "false" });
+    await t.listen();
+    t.inbox({ fromAddr: "One <one@many.test>" });
+    t.inbox({ fromAddr: "Two <two@many.test>" });
+    await t.emails.collectNewMail("home");
+
+    t.answers.sort = () => {
+      t.listener.stop();
+      return sorted({ important: false, needs_reply: false });
+    };
+    await t.listener.processQueue();
+    expect(t.calls).toHaveLength(1);
+    expect(t.outcomes()).toEqual(["done:context", "new:"]);
+  });
 });

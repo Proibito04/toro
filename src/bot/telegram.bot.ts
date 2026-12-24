@@ -10,7 +10,7 @@ import {
   actionVersion, CODING_ACTIONS, isCodingAction, plainFileName, type ActionCard, type ApprovalService,
 } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
-import type { CodexService } from "../services/codex.service.js";
+import type { CodexExecutionResult, CodexService } from "../services/codex.service.js";
 import type { T3Update } from "../services/t3/reports.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
@@ -127,6 +127,7 @@ import {
 /** Bot API limits for files a bot sends, and for their captions. */
 const MAX_BOT_DOCUMENT_BYTES = 50 * 1024 * 1024;
 const MAX_CAPTION_LENGTH = 1024;
+const POLL_RETRY_MS = 30_000;
 
 const SHORT_LABEL: Record<string, string> = { telegram_user: "TG", whatsapp: "WA", email: "Email" };
 
@@ -1104,12 +1105,23 @@ export class TelegramBotService {
     if (this.workflowOwner()) this.workflows?.runs.start();
 
     this.running = true;
-    void bot.start({
-      onStart: () => {
-        this.deps.logger.info({ username: me.username, botId: me.id }, "Telegram private bot started");
-      },
+    void this.poll(bot, () => {
+      this.deps.logger.info({ username: me.username, botId: me.id }, "Telegram private bot started");
     });
     return true;
+  }
+
+  /** grammY stops asking for messages when Telegram refuses it, for example while another process uses the same bot. */
+  private async poll(bot: Bot, onStart: () => void): Promise<void> {
+    while (this.running && this.bot === bot) {
+      try {
+        await bot.start({ onStart });
+        return;
+      } catch (err) {
+        this.deps.logger.error({ err }, "Telegram stopped sending messages; trying again in 30 seconds");
+        await new Promise<void>((resolve) => { setTimeout(resolve, POLL_RETRY_MS).unref?.(); });
+      }
+    }
   }
 
   async stop(): Promise<void> {
@@ -2990,18 +3002,9 @@ export class TelegramBotService {
       const prompt = raw.slice(firstSpace + 1).trim();
       await ctx.reply(`Starting Codex on "${projectSlug}"...`);
 
-      void this.deps.codexService
-        .startSession({ projectSlug, prompt })
-        .then(async (res) => {
-          const diff = gitSummaryMarkdown(res.gitDiffStat);
-          const out = `**Codex finished** (\`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`;
-          await this.sendMarkdown(ctx.chat.id, out, undefined, threadId);
-        })
-        .catch(async (err) => {
-          await ctx.reply(
-            `Codex error on "${projectSlug}": ${err instanceof Error ? err.message : String(err)}`
-          );
-        });
+      void this.reportCodexRun(this.deps.codexService.startSession({ projectSlug, prompt }), {
+        chatId: ctx.chat.id, threadId, failure: `Codex error on "${projectSlug}"`,
+      });
     });
 
     bot.command("reply", async (ctx) => {
@@ -3020,18 +3023,9 @@ export class TelegramBotService {
       }
       await ctx.reply(`Resuming Codex session ${sessionId}...`);
 
-      void this.deps.codexService
-        .continueSession({ sessionId, prompt })
-        .then(async (res) => {
-          const diff = gitSummaryMarkdown(res.gitDiffStat);
-          const out = `**Codex resumed** (\`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`;
-          await this.sendMarkdown(ctx.chat.id, out, undefined, threadId);
-        })
-        .catch(async (err) => {
-          await ctx.reply(
-            `Codex resume error: ${err instanceof Error ? err.message : String(err)}`
-          );
-        });
+      void this.reportCodexRun(this.deps.codexService.continueSession({ sessionId, prompt }), {
+        chatId: ctx.chat.id, threadId, title: "Codex resumed", failure: "Codex resume error",
+      });
     });
 
     bot.command("sessions", async (ctx) => {
@@ -3090,7 +3084,7 @@ export class TelegramBotService {
           job.fail(msg);
           await ctx.reply(`Email sync error: ${msg}`);
         }
-      })();
+      })().catch((err) => this.deps.logger.error({ err }, "Could not show the synced emails"));
     });
 
     bot.command("reminders", async (ctx) => {
@@ -4070,23 +4064,51 @@ export class TelegramBotService {
     });
     void this.syncPinnedProjectBanner(chatId, project, threadId);
 
-    void sessionPromise
-      .finally(() => progress.finish(label))
-      .then(async (res) => {
-        this.recordWorkerResult(conv.id, label, res);
-        const diff = gitSummaryMarkdown(res.gitDiffStat);
-        await this.sendMarkdown(
-          chatId,
-          `**Codex finished** (${label}, session \`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`,
-          undefined,
-          threadId
+    void this.reportCodexRun(sessionPromise, {
+      chatId, threadId, failure: `Codex error on "${project.slug}"`,
+      worker: { label, progress, project, conversationId: conv.id },
+    });
+  }
+
+  /**
+   * Posts how a Codex run ended in the chat it was started from. The handler returned long before, so
+   * nobody else would notice a problem here: it is logged, because an unhandled one stops Toro.
+   */
+  private async reportCodexRun(run: Promise<CodexExecutionResult>, to: {
+    chatId: number | string;
+    threadId?: number;
+    title?: string;
+    /** What the message about an error starts with */
+    failure: string;
+    /** A run that belongs to a chat with Toro, and maybe to a project */
+    worker?: {
+      label: string;
+      progress: ReturnType<typeof createWorkerProgressReporter> | null;
+      project: ProjectRow | null;
+      conversationId: string;
+    };
+  }): Promise<void> {
+    const { chatId, threadId, title = "Codex finished", failure, worker } = to;
+    const outcome = await run.then((res) => ({ res }), (err: unknown) => ({ err }));
+    try {
+      if (worker) await worker.progress?.finish(worker.label);
+      if ("res" in outcome) {
+        const { res } = outcome;
+        if (worker?.project) this.recordWorkerResult(worker.conversationId, worker.label, res);
+        const session = `${worker ? `${worker.label}, session ` : ""}\`${res.session.id}\``;
+        const text = `**${title}** (${session}, exit \`${res.exitCode}\`):\n\n${res.responseText}${gitSummaryMarkdown(res.gitDiffStat)}`;
+        await this.sendMarkdown(chatId, text, undefined, threadId);
+      } else {
+        const { err } = outcome;
+        await this.bot?.api.sendMessage(
+          chatId, `${failure}: ${err instanceof Error ? err.message : String(err)}`,
+          threadId !== undefined ? { message_thread_id: threadId } : {}
         );
-        void this.syncPinnedProjectBanner(chatId, project, threadId);
-      })
-      .catch(async (err) => {
-        await ctx.reply(`Codex error on "${project.slug}": ${err instanceof Error ? err.message : String(err)}`);
-        void this.syncPinnedProjectBanner(chatId, project, threadId);
-      });
+      }
+    } catch (err) {
+      this.deps.logger.error({ err, chatId: String(chatId) }, "Could not report a Codex run in Telegram");
+    }
+    if (worker?.project) void this.syncPinnedProjectBanner(chatId, worker.project, threadId);
   }
 
   private async leaveProjectMode(chatId: number | string, threadId?: number): Promise<void> {
@@ -4241,7 +4263,8 @@ export class TelegramBotService {
 
       if (msg.media_group_id) {
         this.mediaGroups.add(`${ctx.chat.id}:${msg.media_group_id}`, file, caption, (files, text) => {
-          void this.handleIncomingFiles(ctx, files, text);
+          this.handleIncomingFiles(ctx, files, text).catch((err) =>
+            this.deps.logger.error({ err }, "Could not handle a Telegram album"));
         });
         return;
       }
@@ -5069,23 +5092,10 @@ export class TelegramBotService {
       }
 
       for (const task of result.spawnedCodexTasks) {
-        void task.promise
-          .finally(() => progress?.finish(task.label))
-          .then(async (res) => {
-            if (project) this.recordWorkerResult(result.conversationId, task.label, res);
-            const diff = gitSummaryMarkdown(res.gitDiffStat);
-            const msg = `**Codex finished** (${task.label}, session \`${res.session.id}\`, exit \`${res.exitCode}\`):\n\n${res.responseText}${diff}`;
-            await this.sendMarkdown(chatId, msg, undefined, threadId);
-            if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
-          })
-          .catch(async (err) => {
-            await ctx.api.sendMessage(
-              chatId,
-              `Codex failed (${task.label}): ${err instanceof Error ? err.message : String(err)}`,
-              threadOpt
-            );
-            if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
-          });
+        void this.reportCodexRun(task.promise, {
+          chatId, threadId, failure: `Codex failed (${task.label})`,
+          worker: { label: task.label, progress, project, conversationId: result.conversationId },
+        });
       }
     } catch (err) {
       clearInterval(heartbeatInterval);

@@ -437,7 +437,8 @@ function evaluateStructured(
       } else if (left && typeof left === "object" && "changed" in left && typeof (left as { changed?: unknown }).changed === "boolean") {
         matched = (left as { changed: boolean }).changed;
       } else {
-        const prev = resolveExpression(`previous.${path}`, ctx);
+        // `steps.fetch` and `fetch` name the same output. Earlier outputs are stored without the prefix.
+        const prev = resolveExpression(`previous.${path.replace(/^steps\./, "")}`, ctx);
         matched = !prev.found || !deepEqual(left, prev.value);
       }
       break;

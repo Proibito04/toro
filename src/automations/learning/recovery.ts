@@ -83,7 +83,7 @@ export class Recovery implements RecoveryRequest {
     this.run.assertActive();
     if (!this.manual || !this.open || this.finished) throw new LearningStop("recovery_unresolved");
     const { ctx, store, workflowId } = this.run.job;
-    store.endTeaching(workflowId, ctx.config.id);
+    store.endPending(workflowId, "teach", ctx.config.id);
     this.refs.clear();
     this.manual = false;
     if (reason === "return") {

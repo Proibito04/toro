@@ -53,7 +53,7 @@ Look for `"ok":true` and `"service":"toro"`. The separate `aiProvider` check rep
 
 Open [the dashboard](http://127.0.0.1:3456/) on the server and enter the value of `TORO_API_KEY`. This is the single dashboard credential. The browser receives an HttpOnly session cookie that lasts 30 days by default. Set `TORO_DASHBOARD_SESSION_DAYS` to change the lifetime. Sign out from the sidebar to close the session and its browser views.
 
-For browser viewing, teaching and private handoffs, open Toro at its [private HTTPS address](docs/desktop.md). The [dashboard guide](web/README.md) covers setup, available providers and the development server.
+For browser viewing, teaching and private handoffs, open Toro at its [private HTTPS address](docs/integrations.md#private-https). The [dashboard guide](web/README.md) covers setup, available providers and the development server.
 
 ### 3. Save and find a note
 

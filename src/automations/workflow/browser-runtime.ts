@@ -12,7 +12,7 @@ import type { BrowserPilot } from "../navigation/pilot.js";
 import type { SiteDescriptor, SiteRegistry } from "../shared/sites.js";
 import type { AutomationStore } from "../store.js";
 import type { Supervision } from "../supervision/index.js";
-import { browserPlan, type BrowserPlan } from "./browser-scope.js";
+import type { BrowserPlan } from "./browser-scope.js";
 import {
   WorkflowStepError, type WorkflowActionContext, type WorkflowBrowserHandle,
   type WorkflowRuntimeState, type WorkflowServices,

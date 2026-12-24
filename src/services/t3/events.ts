@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { ToroDatabase } from "../../db/client.js";
 import { t3Threads } from "../../db/schema.js";
-import type { T3Client, T3EventName } from "./client.js";
+import { T3Error, type T3Client, type T3EventName } from "./client.js";
 
 const feeds: T3EventName[] = ["thread.run_settled", "thread.needs_input", "thread.input_resolved"];
 const pollMs = 30_000;
@@ -97,7 +97,8 @@ export class T3EventWatcher {
           if (!data.isSubagentChild && typeof data.threadId === "string") this.pending.add(data.threadId);
         }
         this.cursors.set(name, page.cursor);
-        delay = page.hasMore ? 0 : Math.min(delay, page.nextPollMs);
+        // Without a pace from T3, a missing number would mean "at once", again and again
+        delay = page.hasMore ? 0 : Math.min(delay, page.nextPollMs || pollMs);
       } catch (error) {
         this.cursors.delete(name);
         sweep = true;
@@ -117,7 +118,8 @@ export class T3EventWatcher {
       try {
         await this.reconcile(threadId);
       } catch (error) {
-        this.pending.add(threadId);
+        // A deleted thread is looked up again only with the next sweep
+        if (!(error instanceof T3Error && error.code === "thread_not_found")) this.pending.add(threadId);
         this.onError(error);
       }
     }

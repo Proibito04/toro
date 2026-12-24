@@ -355,7 +355,10 @@ export class WorkflowEngine {
       return { status: "failed", result: "invalid_workflow" };
     }
     const isFreshStart = existingSteps.length === 0;
-    this.recovery.initSteps(ctx.run.id, def.checklist);
+    this.recovery.atomic(() => {
+      if (isFreshStart) this.recovery.pinBaseline(ctx.config.id, ctx.run.id);
+      this.recovery.initSteps(ctx.run.id, def.checklist);
+    });
     if (this.services.pauseRequested?.(ctx.run.id)) return { status: "review", result: "workflow_paused" };
 
     if (isFreshStart && notifications.onStart) {
@@ -406,14 +409,11 @@ export class WorkflowEngine {
       }
     }
 
-    const previousMap: Record<string, unknown> = {};
-    const stepById = new Map(def.checklist.map((s) => [s.id, s]));
-    for (const snap of this.recovery.listSnapshots(ctx.config.id)) {
-      previousMap[snap.stepId] = snap.output;
-      const step = stepById.get(snap.stepId);
-      if (step?.output) {
-        previousMap[step.output] = snap.output;
-      }
+    const previousOutputs = this.recovery.previousOutputs(ctx.config.id, ctx.run.id);
+    const previousMap: Record<string, unknown> = Object.fromEntries(previousOutputs);
+    // An output name wins over a step id or compare key, as it does for the current run
+    for (const step of def.checklist) {
+      if (step.output && previousOutputs.has(step.id)) previousMap[step.output] = previousOutputs.get(step.id);
     }
 
     const hydrated = this.recovery.hydrateOutputs(ctx.run.id);
@@ -533,6 +533,7 @@ export class WorkflowEngine {
           templateContext,
           services: this.services,
           recovery: this.recovery,
+          previousSnapshots: previousOutputs,
           runtimeState,
           ownerAnswer: answeredInput?.kind !== "error" ? answeredInput?.answer : undefined,
         };
@@ -682,50 +683,47 @@ export class WorkflowEngine {
             if (isPreview) {
               const sim = await actionDef.simulate(validatedInput, actionCtx);
               const durationMs = Math.round(performance.now() - started);
-              this.recovery.markStepSucceeded(ctx.run.id, step.id, {
-                outputName: step.output,
-                output: sim.output,
-                preview: sim.preview,
-                aiUsed: sim.aiUsed,
-                durationMs,
+              this.recovery.atomic(() => {
+                this.recovery.markStepSucceeded(ctx.run.id, step.id, {
+                  outputName: step.output,
+                  output: sim.output,
+                  preview: sim.preview,
+                  aiUsed: sim.aiUsed,
+                  durationMs,
+                });
+                if (sim.stopWorkflow) this.skipRemaining(ctx.run.id, def.checklist, idx);
               });
               templateContext.steps[step.id] = sim.output;
               if (step.output) templateContext.outputs[step.output] = sim.output;
-              if (sim.stopWorkflow) {
-                for (const pending of def.checklist.slice(idx + 1)) {
-                  this.recovery.markStepSkipped(ctx.run.id, pending.id, "stopped_by_condition");
-                }
-                return { status: "succeeded", result: "condition_not_met" };
-              }
+              if (sim.stopWorkflow) return { status: "succeeded", result: "condition_not_met" };
               break;
             }
 
             const res = await actionDef.execute(validatedInput, actionCtx);
             ctx.guard();
             const durationMs = Math.round(performance.now() - started);
-            this.recovery.markStepSucceeded(ctx.run.id, step.id, {
-              outputName: step.output,
-              output: res.output,
-              outputRef: res.outputRef,
-              preview: res.preview,
-              aiUsed: res.aiUsed,
-              aiModel: res.aiModel,
-              durationMs,
-            });
-            templateContext.steps[step.id] = res.output;
-            if (step.output) templateContext.outputs[step.output] = res.output;
-
-            // Persist snapshot for future control.compare / {{previous.*}} references
             const snapshotKey =
               step.action === "control.compare" && typeof validatedInput.key === "string"
                 ? validatedInput.key
                 : step.id;
-            this.recovery.saveSnapshot(ctx.config.id, snapshotKey, ctx.run.id, res.output);
+            // A resumed run trusts a succeeded step. Its snapshot and an early stop must be there too.
+            this.recovery.atomic(() => {
+              this.recovery.markStepSucceeded(ctx.run.id, step.id, {
+                outputName: step.output,
+                output: res.output,
+                outputRef: res.outputRef,
+                preview: res.preview,
+                aiUsed: res.aiUsed,
+                aiModel: res.aiModel,
+                durationMs,
+              });
+              this.recovery.saveSnapshot(ctx.config.id, snapshotKey, ctx.run.id, res.output);
+              if (res.stopWorkflow) this.skipRemaining(ctx.run.id, def.checklist, idx);
+            });
+            templateContext.steps[step.id] = res.output;
+            if (step.output) templateContext.outputs[step.output] = res.output;
 
             if (res.stopWorkflow) {
-              for (const pending of def.checklist.slice(idx + 1)) {
-                this.recovery.markStepSkipped(ctx.run.id, pending.id, "stopped_by_condition");
-              }
               const code = toDiagnosticCode(res.stopCode, "condition_not_met");
               if (notifications.onSuccess) {
                 await this.emitNotification({
@@ -1293,6 +1291,12 @@ export class WorkflowEngine {
       });
     }
     return { status: "failed", result: code };
+  }
+
+  private skipRemaining(runId: string, checklist: WorkflowStep[], after: number): void {
+    for (const step of checklist.slice(after + 1)) {
+      this.recovery.markStepSkipped(runId, step.id, "stopped_by_condition");
+    }
   }
 
   private async emitNotification(event: WorkflowNotificationEvent): Promise<void> {

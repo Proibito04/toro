@@ -5,6 +5,7 @@ import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { EmailPasswordLinks } from "../src/services/email-password-links.js";
+import { EMAIL_SECRET_FILE } from "../src/services/email-secret.js";
 import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
 import { createLogger } from "../src/utils/logger.js";
 
@@ -128,5 +129,45 @@ describe("setting a new email password", () => {
     login.mockResolvedValue({ imapOk: false, smtpOk: true, loginRefused: true, details: "" });
     expect(await emails.changePassword("uni", "typo")).toMatchObject({ saved: false });
     expect(stored()).toBe("old");
+  });
+
+  it("expires a password page when either mail endpoint changes", async () => {
+    const token = path().split("/").pop()!;
+    db.sqlite.prepare("UPDATE email_accounts SET smtp_host = ?").run("replacement.test");
+    expect(await links.submit(token, GOOD)).toEqual({ status: "expired" });
+    expect(login).not.toHaveBeenCalled();
+  });
+
+  it("does not save a login checked for a different endpoint", async () => {
+    login.mockImplementationOnce(async () => {
+      db.sqlite.prepare("UPDATE email_accounts SET imap_host = ?").run("replacement.test");
+      return { imapOk: true, smtpOk: true, details: "ok" };
+    });
+    expect(await emails.changePassword("uni", GOOD)).toMatchObject({ saved: false });
+    expect(stored()).toBe("old");
+  });
+
+  it("does not submit credentials to a replacement account with the same slug", async () => {
+    const token = path().split("/").pop()!;
+    emails.removeAccount("uni");
+    emails.addAccount({
+      slug: "uni", emailAddress: "new@uni.test", imapHost: "imap.uni.test", smtpHost: "smtp.uni.test",
+      username: "new@uni.test", password: "unchanged",
+    });
+    expect(links.account(token)).toBeNull();
+    expect(await links.submit(token, GOOD)).toEqual({ status: "expired" });
+    expect(login).not.toHaveBeenCalled();
+    expect(stored()).toBe("unchanged");
+  });
+
+  it("rejects the internal secret marker cleanly and expires links for removed accounts", async () => {
+    const url = links.create("uni")!;
+    const token = url.split("/").pop()!;
+    expect(await links.submit(token, EMAIL_SECRET_FILE)).toEqual({ status: "invalid" });
+    expect(login).not.toHaveBeenCalled();
+
+    emails.removeAccount("uni");
+    expect(await links.submit(token, GOOD)).toEqual({ status: "expired" });
+    expect(login).not.toHaveBeenCalled();
   });
 });

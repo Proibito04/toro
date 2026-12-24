@@ -4,7 +4,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { reminders, type ReminderRow } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
-import { DavError, sameHref, type DavCollection, type DavObject } from "./dav/dav-client.js";
+import { DavError, hrefKey, indexResources, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import type { DavStorageWatcher } from "./dav/storage-watcher.js";
 import { buildTask, objectFileName, parseTask, type TaskData } from "./dav/icalendar.js";
 import { isOpenReminder, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
@@ -32,6 +32,7 @@ export interface ReminderTaskSyncReport {
 
 interface RemoteTask extends DavObject {
   list: DavCollection;
+  task: TaskData | null;
 }
 
 function isoSeconds(value: string | null): string {
@@ -84,6 +85,8 @@ export interface ReminderTaskSyncOptions {
 
 export class ReminderTaskSyncService {
   private timer: NodeJS.Timeout | null = null;
+  private debounceTimer: NodeJS.Timeout | null = null;
+  private stopped = false;
   private unwatch: (() => void) | null = null;
   private running: Promise<ReminderTaskSyncReport> | null = null;
   private again = false;
@@ -103,11 +106,13 @@ export class ReminderTaskSyncService {
 
   start(): void {
     if (this.timer) return;
+    this.stopped = false;
     // Local edits (Telegram buttons, tools, API) go to the phone right away
     this.unsubscribe = this.reminderService.onChange((change) => {
       if (change.origin === "local" && change.kind !== "notified") this.requestSync();
     });
     this.timer = setInterval(() => void this.syncNow().catch(() => undefined), this.options.intervalMs);
+    this.timer.unref?.();
     this.unwatch = this.options.watcher?.onChange(() => this.requestSync()) ?? null;
     void this.syncNow({ force: true }).catch(() => undefined);
     this.logger.info(
@@ -117,8 +122,12 @@ export class ReminderTaskSyncService {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.again = false;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
     this.unwatch?.();
     this.unwatch = null;
     this.unsubscribe?.();
@@ -127,12 +136,18 @@ export class ReminderTaskSyncService {
 
   /** Sync soon (something changed); coalesces with a running sync. */
   requestSync(): void {
+    if (this.stopped) return;
     this.dirty = true;
     if (this.running) {
       this.again = true;
       return;
     }
-    setTimeout(() => void this.syncNow().catch(() => undefined), 300);
+    if (this.debounceTimer) return;
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      if (!this.stopped) void this.syncNow().catch(() => undefined);
+    }, 300);
+    this.debounceTimer.unref?.();
   }
 
   async syncNow(options: { force?: boolean } = {}): Promise<ReminderTaskSyncReport> {
@@ -160,7 +175,7 @@ export class ReminderTaskSyncService {
       })
       .finally(() => {
         this.running = null;
-        if (this.again) {
+        if (this.again && !this.stopped) {
           this.again = false;
           this.requestSync();
         }
@@ -184,30 +199,54 @@ export class ReminderTaskSyncService {
     this.dirty = false;
 
     const report = emptyReport();
-    const remote: RemoteTask[] = (await this.calendarService.listTaskObjects(calendar)).map((obj) => ({ ...obj, list: calendar }));
-    const findRemote = (href: string) => remote.find((o) => sameHref(o.href, href));
+    const remote: RemoteTask[] = (await this.calendarService.listTaskObjects(calendar)).map((obj) => ({
+      ...obj,
+      list: calendar,
+      task: parseTask(obj.data),
+    }));
+    const findRemote = indexResources(remote);
     const linked = this.database.db.select().from(reminders).where(isNotNull(reminders.taskHref)).all();
     assertCalendarLinks(calendar, linked.map((r) => r.taskHref));
 
     // ---- 1. Pull what changed on the phone
+    const linkedKeys = new Set(linked.map(row => hrefKey(row.taskHref!)));
+    const claimed = new Set<string>();
     for (const r of linked) {
       try {
-        this.pullOne(r, findRemote(r.taskHref!), report);
+        let obj = findRemote(r.taskHref!);
+        if (!obj) {
+          // A phone app may rename the resource while keeping X-TORO-REMINDER-ID
+          obj = remote.find(
+            (o) => o.task && !claimed.has(o.href) && !linkedKeys.has(hrefKey(o.href)) && o.task.toroReminderId === r.id
+          );
+          if (obj) {
+            claimed.add(obj.href);
+            this.setLink(r.id, { taskHref: obj.href, taskEtag: null });
+            this.pullOne(this.reminderService.require(r.id), obj, report);
+            continue;
+          }
+        }
+        this.pullOne(r, obj, report);
       } catch (err) {
         report.errors.push(`pull ${r.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
     // ---- 2. Tasks added on the phone become reminders
-    const linkedNow = this.database.db.select().from(reminders).where(isNotNull(reminders.taskHref)).all();
+    linkedKeys.clear();
+    const linkedNow = this.database.db.select({ href: reminders.taskHref }).from(reminders).where(isNotNull(reminders.taskHref)).all();
+    for (const row of linkedNow) linkedKeys.add(hrefKey(row.href!));
     for (const obj of remote) {
-      if (linkedNow.some((r) => sameHref(r.taskHref!, obj.href))) continue;
+      if (claimed.has(obj.href) || linkedKeys.has(hrefKey(obj.href))) continue;
       try {
         this.importOne(obj, report);
       } catch (err) {
         report.errors.push(`import ${obj.href}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+
+    // Snapshot after synchronous pull/import so external edits arriving during async pushes are not missed
+    const syncedLocalStamp = this.reminderService.lastUpdatedAt();
 
     // ---- 3. Push what changed in Toro
     for (const r of this.database.db.select().from(reminders).where(isNotNull(reminders.taskHref)).all()) {
@@ -233,7 +272,7 @@ export class ReminderTaskSyncService {
 
     // A concurrent phone edit during a PUT must be seen at the next check.
     this.lastCtag = report.errors.length ? null : calendar.ctag;
-    this.lastLocalStamp = this.reminderService.lastUpdatedAt();
+    this.lastLocalStamp = syncedLocalStamp;
     if (externalLocalChange || report.pulled + report.imported + report.cancelled > 0) {
       // Rows changed outside this process's events (phone, stdio MCP): let the board redraw
       this.reminderService.notify({ kind: "external", reminderId: null, origin: "sync" });
@@ -257,7 +296,7 @@ export class ReminderTaskSyncService {
     }
     if (obj.etag && obj.etag === r.taskEtag) return;
 
-    const task = parseTask(obj.data);
+    const task = obj.task;
     if (!task) return;
 
     // Deleted in Toro: the push step removes the task, whatever changed on it
@@ -321,7 +360,7 @@ export class ReminderTaskSyncService {
   }
 
   private importOne(obj: RemoteTask, report: ReminderTaskSyncReport): void {
-    const task = parseTask(obj.data);
+    const task = obj.task;
     if (!task || task.status === "cancelled") return;
 
     // The task still names its reminder (e.g. the link was lost): link them again
@@ -376,7 +415,10 @@ export class ReminderTaskSyncService {
       try {
         await this.calendarService.client.deleteObject(r.taskHref!, r.taskEtag ?? obj.etag ?? "*");
       } catch (err) {
-        if (err instanceof DavError && err.status === 412) return;
+        if (err instanceof DavError && err.status === 412) {
+          this.dirty = true;
+          return;
+        }
         throw err;
       }
       this.clearLink(r.id);
@@ -387,7 +429,7 @@ export class ReminderTaskSyncService {
     const localHash = hashFields(fieldsOfReminder(r));
     if (localHash === r.taskSyncedHash) return;
 
-    const remoteTask = parseTask(obj.data);
+    const remoteTask = obj.task;
     const data = buildTask(obj.data, remoteTask?.uid ?? r.id, this.taskChanges(r, remoteTask));
     try {
       const etag = await this.calendarService.client.putObject(r.taskHref!, data, "text/calendar", {
@@ -396,7 +438,10 @@ export class ReminderTaskSyncService {
       this.setLink(r.id, { taskEtag: etag, taskSyncedHash: localHash });
       report.pushed++;
     } catch (err) {
-      if (err instanceof DavError && err.status === 412) return; // edited on the phone meanwhile: next sync
+      if (err instanceof DavError && err.status === 412) {
+        this.dirty = true;
+        return; // edited on the phone meanwhile: next sync
+      }
       if (err instanceof DavError && err.status === 404) {
         this.clearLink(r.id);
         return;

@@ -187,6 +187,21 @@ describe("Important-only notifications (attention)", () => {
     expect(t.attention.listActive()).toHaveLength(0);
   });
 
+  it("does not reopen an alert answered while the classifier is working", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const chat = t.chat("telegram_user", "dm", "Luca");
+    t.receive(chat, "riesci alle 18?");
+    vi.mocked(t.aiMock.completeStructured).mockImplementationOnce(async () => {
+      t.receive(chat, "ok", { fromMe: true });
+      return { needs_reply: true, kind: "meeting", summary: "Ci sei?" } as never;
+    });
+    await t.at(BURST);
+    expect(t.aiMock.completeStructured).toHaveBeenCalledOnce();
+    expect(t.attention.listActive()).toEqual([]);
+    expect(t.notes).toEqual([]);
+  });
+
   it("private messages: only questions, requests and meeting proposals, as the AI confirms", async () => {
     database = createDatabase(":memory:");
     const t = setup(database);

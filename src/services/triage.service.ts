@@ -246,7 +246,13 @@ export class TriageService {
   start(): void {
     this.adoptPendingWindows();
     if (!this.sweepTimer) {
-      this.sweepTimer = setInterval(() => this.adoptPendingWindows(), SWEEP_INTERVAL_MS);
+      this.sweepTimer = setInterval(() => {
+        try {
+          this.adoptPendingWindows();
+        } catch (err) {
+          this.logger.error({ err }, "Could not resume pending triage windows");
+        }
+      }, SWEEP_INTERVAL_MS);
       this.sweepTimer.unref?.();
     }
   }
@@ -315,9 +321,7 @@ export class TriageService {
       this.windows.delete(linkId);
     }
 
-    const linked = this.conversationService
-      .listProjectLinks()
-      .find((l) => l.link.id === linkId);
+    const linked = this.conversationService.getProjectLink(linkId);
     if (!linked || !linked.conversation || !linked.link.autoTriage) {
       // Monitoring was switched off (or the chat unlinked) while the window was open.
       this.queue.drop(linkId);
@@ -350,6 +354,10 @@ export class TriageService {
 
     try {
       const outcome = await this.evaluateBatch(entry);
+      if (!outcome || !this.stillMonitored(entry)) {
+        job?.complete("Monitoring stopped");
+        return null;
+      }
       job?.complete(outcome.verdict);
       return this.queue.recordRun({
         linkId,
@@ -363,6 +371,7 @@ export class TriageService {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       job?.fail(msg);
+      if (!this.stillMonitored(entry)) return null;
       this.logger.error(
         { err, project: entry.project.slug, chat: entry.conversation.title },
         "Smart triage evaluation failed"
@@ -390,7 +399,7 @@ export class TriageService {
 
   private openWindow(linkId: string, delayMs: number, label: string, why: string): void {
     const timer = setTimeout(() => {
-      void this.flushLink(linkId);
+      this.flushLink(linkId).catch((err) => this.logger.error({ err, linkId }, "Could not drain triage queue"));
     }, delayMs);
     const dueAt = Date.now() + delayMs;
     this.windows.set(linkId, { timer, dueAt });
@@ -438,12 +447,19 @@ export class TriageService {
     return `${number !== undefined ? `#${number} ` : ""}[${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS)}`;
   }
 
+  /** Recheck after external calls. A removed link also cascades its run history. */
+  private stillMonitored(entry: TriageBatch): boolean {
+    const current = this.conversationService.getProjectLink(entry.link.id);
+    return !!current?.link.autoTriage && current.conversation?.id === entry.conversation.id &&
+      !!this.conversationService.getMessage(entry.messages[0].id);
+  }
+
   private async evaluateBatch(entry: TriageBatch): Promise<{
     verdict: "ignore" | "silent" | "notify_only" | "propose_actions";
     summary: string;
     reason: string;
     groupId: string | null;
-  }> {
+  } | null> {
     const batchIds = new Set(entry.messages.map((m) => m.id));
     const omitted = Math.max(0, entry.messages.length - MAX_BATCH_MESSAGES);
     const shown = this.conversationService.withContacts(entry.conversation.source, entry.messages.slice(omitted));
@@ -471,6 +487,7 @@ export class TriageService {
               }`
           )
           .join("\n") || "(none)";
+    if (t3 && !this.stillMonitored(entry)) return null;
     const combinedNewText = shown.map((m, i) => this.formatLine(m, i + 1)).join("\n");
     const memoryContext = this.memoryService.buildContextDigest(
       clip(shown.map((m) => m.content).join("\n"), 4000),
@@ -536,6 +553,7 @@ export class TriageService {
       schemaName: "triage_decision",
       timeoutMs: 90_000,
     });
+    if (!this.stillMonitored(entry)) return null;
 
     this.logger.info(
       {

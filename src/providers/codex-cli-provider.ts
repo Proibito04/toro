@@ -283,8 +283,9 @@ export class CodexCliProvider implements AiProvider {
         resolve({ stdout, stderr, exitCode: code ?? 1, timedOut, aborted });
       });
 
-      child.stdin.write(stdinText);
-      child.stdin.end();
+      // Codex may stop before it has read everything. Its exit code and stderr say why.
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(stdinText);
     });
   }
 }

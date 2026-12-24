@@ -18,6 +18,34 @@ describe("Smart Triage & Permission Queue", () => {
     database?.close();
   });
 
+  it("releases in-memory T3 proposal timers as soon as each decision settles", async () => {
+    database = createDatabase(":memory:");
+    const approvals = new ApprovalService(database);
+    vi.useFakeTimers();
+    try {
+      const run = vi.fn(async () => "ok");
+      const propose = () => approvals.proposeT3Thread({
+        actionType: "start_t3_thread", groupId: "group", payload: {}, previewText: "private",
+      }, run);
+      const approved = propose();
+      const rejected = propose();
+      const grouped = propose();
+      expect(vi.getTimerCount()).toBe(3);
+      expect((await approvals.approveAction(approved.id)).executed).toBe(true);
+      approvals.rejectAction(rejected.id);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(approvals.rejectGroup("group")).toBe(1);
+      expect(approvals.getAction(grouped.id)?.status).toBe("rejected");
+      expect(vi.getTimerCount()).toBe(0);
+      const expired = propose();
+      expect(approvals.expireStaleActions(expired.expiresAt)).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("debounces bursts, proposes info + Codex actions, and respects selective approval", async () => {
     database = createDatabase(":memory:");
     const config = loadConfig({ TORO_DB_PATH: ":memory:", TRIAGE_WINDOW_MS: "500" });

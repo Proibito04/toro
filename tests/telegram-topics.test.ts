@@ -341,7 +341,7 @@ describe("TelegramBotService subtopics integration", () => {
           linkRequests: [],
         };
       }),
-    } as unknown as BrainService;
+    };
 
     const telegramUserService = {
       setIgnoredBotUserId: vi.fn(),
@@ -354,7 +354,7 @@ describe("TelegramBotService subtopics integration", () => {
       config,
       database,
       logger,
-      brainService,
+      brainService: brainService as unknown as BrainService,
       conversationService,
       memoryService,
       emailService,
@@ -380,6 +380,7 @@ describe("TelegramBotService subtopics integration", () => {
       codexService,
       projectModeService,
       topicsService,
+      brainService,
       brainCalls,
       bot,
       calls,
@@ -1236,5 +1237,72 @@ describe("TelegramBotService subtopics integration", () => {
     );
     expect(sent).toBeDefined();
     expect(sent?.payload.message_thread_id).toBeUndefined();
+  });
+
+  /** Started bot whose API refuses every message that `refuse` matches. `errors` is what Toro logged. */
+  async function botRefusing(refuse: RegExp) {
+    const s = setupBot();
+    const errors: string[] = [];
+    const { logger } = (s.botService as unknown as { deps: { logger: { error: (...args: unknown[]) => void } } }).deps;
+    logger.error = (_data, message) => { errors.push(String(message)); };
+    s.bot.api.config.use(async (prev, method, payload, signal) =>
+      isSendCall({ method, payload: payload as never }) && refuse.test(callText({ method, payload: payload as never }))
+        ? { ok: false, error_code: 403, description: "Forbidden" } as never
+        : prev(method, payload, signal));
+    await s.botService.start();
+    await flushAsync();
+    s.calls.length = 0;
+    let update = 0;
+    const write = async (text: string) => {
+      await s.bot.handleUpdate({ update_id: ++update, message: {
+        message_id: update, date: 1, text, from: { id: 42, is_bot: false, first_name: "Test" }, chat: { id: 42, type: "private", first_name: "Test" },
+        entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }] : [],
+      } });
+      await flushAsync();
+    };
+    return { ...s, errors, write };
+  }
+
+  it("logs a Codex or mail outcome it cannot deliver, instead of stopping Toro", async () => {
+    const s = await botRefusing(/error/i);
+    vi.spyOn(s.codexService, "startSession").mockRejectedValue(new Error("no such folder"));
+    vi.spyOn(s.codexService, "continueSession").mockRejectedValue(new Error("no such session"));
+    vi.spyOn(s.emailService, "syncAllAccounts").mockRejectedValue(new Error("offline"));
+    await s.write("/codex host hello");
+    await s.write("/reply cdx_1 go on");
+    await s.write("/emails");
+    expect(s.errors).toEqual([
+      "Could not report a Codex run in Telegram", "Could not report a Codex run in Telegram", "Could not show the synced emails",
+    ]);
+  });
+
+  it("does not call a finished Codex run failed when its result cannot be delivered", async () => {
+    const s = await botRefusing(/Codex finished/);
+    const finished = Promise.resolve({ session: { id: "cdx_1" }, exitCode: 0, responseText: "done", gitDiffStat: null });
+    s.brainService.handleMessage.mockResolvedValueOnce({
+      conversationId: "conv_mock", reply: "Started", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
+      spawnedCodexTasks: [{ label: "host: hello", promise: finished }], linkRequests: [],
+    } as never);
+    await s.write("start it");
+    expect(s.errors).toEqual(["Could not report a Codex run in Telegram"]);
+    expect(s.calls.filter(isSendCall).map(callText).join()).not.toContain("failed");
+  });
+
+  it("asks Telegram for messages again after it was refused, until it is stopped", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const s = setupBot({ initialTopicsEnabled: false, allowSetMySettings: false });
+      const start = vi.mocked(s.bot.start).mockRejectedValue(new Error("409: Conflict: terminated by other getUpdates request"));
+      await s.botService.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(start).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(start).toHaveBeenCalledTimes(2);
+      await s.botService.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(start).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

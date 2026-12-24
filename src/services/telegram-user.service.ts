@@ -103,6 +103,12 @@ export interface ReadTelegramChatResult {
   context?: string | null;
 }
 
+function mentionsUsername(text: string, username: string | null): boolean {
+  if (!username) return false;
+  const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9_])@${escaped}(?![a-z0-9_])`, "i").test(text);
+}
+
 export class TelegramUserService {
   private client: TelegramClient | null = null;
   private connected = false;
@@ -141,6 +147,8 @@ export class TelegramUserService {
   }
 
   async start(): Promise<boolean> {
+    if (this.client && this.connected) return true;
+
     const apiId = this.config.TELEGRAM_API_ID;
     const apiHash = this.config.TELEGRAM_API_HASH;
     const sessionStr = this.getSessionString();
@@ -163,17 +171,23 @@ export class TelegramUserService {
       baseLogger: new GramJsLogger(LogLevel.ERROR),
     });
 
-    await client.connect();
-    const isAuthorized = await client.isUserAuthorized();
-    if (!isAuthorized) {
-      this.logger.warn(
-        "Saved Telegram session is no longer authorized. Run `npm run cli -- telegram login` again."
-      );
-      await client.disconnect().catch(() => undefined);
-      return false;
-    }
+    let me: Awaited<ReturnType<TelegramClient["getMe"]>>;
+    try {
+      await client.connect();
+      const isAuthorized = await client.isUserAuthorized();
+      if (!isAuthorized) {
+        this.logger.warn(
+          "Saved Telegram session is no longer authorized. Run `npm run cli -- telegram login` again."
+        );
+        await client.disconnect().catch(() => undefined);
+        return false;
+      }
 
-    const me = await client.getMe();
+      me = await client.getMe();
+    } catch (err) {
+      await client.disconnect().catch(() => undefined);
+      throw err;
+    }
     this.selfUserId = me?.id ? String(me.id) : null;
     this.selfUsername = (me as { username?: string })?.username ?? null;
     this.client = client;
@@ -476,7 +490,7 @@ export class TelegramUserService {
     const sentMsg = await this.client.sendMessage(entity, {
       message: input.text,
       ...(input.literal ? { formattingEntities: [], linkPreview: false } : {}),
-      replyTo: replyTo && !Number.isNaN(replyTo) ? replyTo : undefined,
+      replyTo: replyTo !== undefined && Number.isSafeInteger(replyTo) && replyTo > 0 ? replyTo : undefined,
     });
     if (!sentMsg?.id) throw new Error("No Telegram receipt.");
 
@@ -560,10 +574,7 @@ export class TelegramUserService {
 
     // Telegram sets `mentioned` for @tags and for replies to one of my messages
     const mentionsMe =
-      !msg.out &&
-      (Boolean(msg.mentioned) ||
-        (this.selfUsername !== null &&
-          text.toLowerCase().includes(`@${this.selfUsername.toLowerCase()}`)));
+      !msg.out && (Boolean(msg.mentioned) || mentionsUsername(text, this.selfUsername));
 
     const conv = this.conversationService.getOrCreateConversation({
       source: "telegram_user",

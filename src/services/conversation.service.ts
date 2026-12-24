@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNull } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   attentionItems,
@@ -301,22 +301,6 @@ export class ConversationService {
     const ts = nowIso();
     const sentAt = input.sentAt ?? ts;
 
-    if (input.externalMsgId) {
-      const existing = this.database.db
-        .select()
-        .from(messages)
-        .where(
-          and(
-            eq(messages.conversationId, input.conversationId),
-            eq(messages.externalMsgId, input.externalMsgId)
-          )
-        )
-        .get();
-      if (existing) {
-        return { message: existing, inserted: false };
-      }
-    }
-
     const row: MessageRow = {
       id: newId("msg"),
       conversationId: input.conversationId,
@@ -330,18 +314,19 @@ export class ConversationService {
       createdAt: ts,
     };
 
-    this.database.db.insert(messages).values(row).run();
-
-    this.database.db
-      .update(conversations)
-      .set({
-        updatedAt: ts,
-        ...(input.externalMsgId ? { lastSyncedMsgId: input.externalMsgId } : {}),
-      })
-      .where(eq(conversations.id, input.conversationId))
-      .run();
-
-    return { message: row, inserted: true };
+    // Deduplication, searchable content and the sync cursor must agree after a crash.
+    return this.database.sqlite.transaction(() => {
+      if (row.externalMsgId !== null) {
+        const existing = this.findMessage(row.conversationId, row.externalMsgId);
+        if (existing) return { message: existing, inserted: false };
+      }
+      this.database.db.insert(messages).values(row).run();
+      this.database.db.update(conversations)
+        .set({ updatedAt: ts, ...(row.externalMsgId ? { lastSyncedMsgId: row.externalMsgId } : {}) })
+        .where(eq(conversations.id, row.conversationId))
+        .run();
+      return { message: row, inserted: true };
+    }).immediate();
   }
 
   /** Resolve at read time so a manual link also works for earlier messages and queued windows. */
@@ -401,6 +386,13 @@ export class ConversationService {
    * WhatsApp files downloaded from them are deleted too.
    */
   clearConversationMessages(conversationId: string): number {
+    const cleared = this.database.sqlite.transaction(() => this.clearMessageRows(conversationId)).immediate();
+    deleteWhatsAppDownloads(this.database.sqlite.name, cleared.downloads);
+    return cleared.count;
+  }
+
+  /** Only unlink downloads once the entire change (including any exclusion) commits. */
+  private clearMessageRows(conversationId: string) {
     const downloads = this.database.sqlite
       .prepare(`SELECT metadata_json AS metadataJson FROM messages WHERE conversation_id = ? AND metadata_json LIKE '%"savedPath"%'`)
       .all(conversationId) as Array<{ metadataJson: string | null }>;
@@ -416,10 +408,7 @@ export class ConversationService {
         .where(eq(conversations.id, conversationId))
         .run();
     }
-    if (downloads.length > 0) {
-      deleteWhatsAppDownloads(this.database.sqlite.name, downloads.map((d) => d.metadataJson));
-    }
-    return res.changes;
+    return { count: res.changes, downloads: downloads.map(d => d.metadataJson) };
   }
 
   /** Number of stored messages newer than the current context watermark. */
@@ -527,7 +516,7 @@ export class ConversationService {
   } {
     const conversation = this.getConversationById(conversationId);
     if (!conversation) throw new Error(`Conversation not found: ${conversationId}`);
-    return this.database.sqlite.transaction(() => {
+    const { downloads, ...result } = this.database.sqlite.transaction(() => {
       const existing = this.getExclusion(conversation.source, conversation.externalId);
       const exclusion: ChatExclusionRow = existing ?? {
         id: newId("excl"),
@@ -540,31 +529,29 @@ export class ConversationService {
       if (!existing) this.database.db.insert(chatExclusions).values(exclusion).run();
 
       this.database.db.delete(attentionItems).where(eq(attentionItems.conversationId, conversation.id)).run();
-      const deletedMessages = this.clearConversationMessages(conversation.id);
+      const { count: deletedMessages, downloads } = this.clearMessageRows(conversation.id);
       const monitoringStopped: string[] = [];
       for (const { link, project } of this.getLinkedProjectsForConversation(conversation.id)) {
         if (!link.autoTriage) continue;
         this.database.db.update(projectLinks).set({ autoTriage: false }).where(eq(projectLinks.id, link.id)).run();
         monitoringStopped.push(project.slug);
       }
-      return { exclusion, conversation, alreadyExcluded: Boolean(existing), deletedMessages, monitoringStopped };
-    })();
+      return { exclusion, conversation, alreadyExcluded: Boolean(existing), deletedMessages, monitoringStopped, downloads };
+    }).immediate();
+    deleteWhatsAppDownloads(this.database.sqlite.name, downloads);
+    return result;
   }
 
   /** Tracked Telegram/WhatsApp chats with the most messages since `sinceIso` (for /ignore). */
   mostActiveChats(sinceIso: string, limit: number = 10): Array<{ conversation: ConversationRow; messages: number }> {
-    const rows = this.database.sqlite
-      .prepare(
-        `SELECT c.id AS id, COUNT(m.id) AS n
-         FROM conversations c JOIN messages m ON m.conversation_id = c.id AND m.sent_at >= ?
-         WHERE c.source IN ('telegram_user', 'whatsapp')
-           AND NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)
-         GROUP BY c.id ORDER BY n DESC LIMIT ?`
-      )
-      .all(sinceIso, limit) as Array<{ id: string; n: number }>;
-    return rows
-      .map((r) => ({ conversation: this.getConversationById(r.id), messages: r.n }))
-      .filter((r): r is { conversation: ConversationRow; messages: number } => r.conversation !== null);
+    return this.database.db.select({ conversation: conversations, messages: count() })
+      .from(conversations)
+      .innerJoin(messages, eq(messages.conversationId, conversations.id))
+      .leftJoin(chatExclusions, and(eq(chatExclusions.source, conversations.source),
+        eq(chatExclusions.externalId, conversations.externalId)))
+      .where(and(gte(messages.sentAt, sinceIso), inArray(conversations.source, ["telegram_user", "whatsapp"]),
+        isNull(chatExclusions.id)))
+      .groupBy(conversations.id).orderBy(desc(count())).limit(limit).all();
   }
 
   /** Track a blacklisted chat again (from now on: deleted messages do not come back). */
@@ -1214,48 +1201,25 @@ export class ConversationService {
   }
 
   getLinkedProjectsForConversation(conversationId: string): LinkedProjectInfo[] {
-    const links = this.database.db
-      .select()
+    return this.database.db.select({ link: projectLinks, project: projects })
       .from(projectLinks)
+      .innerJoin(projects, eq(projects.id, projectLinks.projectId))
       .where(eq(projectLinks.conversationId, conversationId))
       .all();
+  }
 
-    const results: LinkedProjectInfo[] = [];
-    for (const link of links) {
-      const project = this.database.db
-        .select()
-        .from(projects)
-        .where(eq(projects.id, link.projectId))
-        .get();
-      if (project) {
-        results.push({ link, project });
-      }
-    }
-    return results;
+  private projectLinkDetails() {
+    return this.database.db.select({ link: projectLinks, project: projects, conversation: conversations })
+      .from(projectLinks)
+      .innerJoin(projects, eq(projects.id, projectLinks.projectId))
+      .leftJoin(conversations, eq(conversations.id, projectLinks.conversationId));
+  }
+
+  getProjectLink(linkId: string): ProjectLinkWithDetails | undefined {
+    return this.projectLinkDetails().where(eq(projectLinks.id, linkId)).get();
   }
 
   listProjectLinks(projectId?: string): ProjectLinkWithDetails[] {
-    const links = projectId
-      ? this.database.db
-          .select()
-          .from(projectLinks)
-          .where(eq(projectLinks.projectId, projectId))
-          .all()
-      : this.database.db.select().from(projectLinks).all();
-
-    const out: ProjectLinkWithDetails[] = [];
-    for (const link of links) {
-      const project = this.database.db
-        .select()
-        .from(projects)
-        .where(eq(projects.id, link.projectId))
-        .get();
-      if (!project) continue;
-      const conversation = link.conversationId
-        ? this.getConversationById(link.conversationId)
-        : null;
-      out.push({ link, project, conversation });
-    }
-    return out;
+    return this.projectLinkDetails().where(projectId ? eq(projectLinks.projectId, projectId) : undefined).all();
   }
 }

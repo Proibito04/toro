@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createDatabase } from "../src/db/client.js";
-import { T3Client } from "../src/services/t3/client.js";
+import { T3Client, T3Error } from "../src/services/t3/client.js";
 import { T3EventWatcher, type T3Report } from "../src/services/t3/events.js";
 
 afterEach(() => { vi.useRealTimers(); });
@@ -115,4 +115,41 @@ it("reseeds a rejected cursor and retries delivery before recording the run", as
   expect(onError).toHaveBeenCalledTimes(2);
   await events.stop();
   database.close();
+});
+
+
+it("asks about a thread T3 no longer has only when it goes through all of them again", async () => {
+  const { database, client } = setup();
+  const onError = vi.fn();
+  const events = new T3EventWatcher(database, client, vi.fn(), onError);
+  events.track("gone", "api");
+  const read = vi.spyOn(client, "callTool").mockRejectedValue(new T3Error("T3 does not have this thread", "refused", "thread_not_found"));
+  events.start();
+  await vi.advanceTimersByTimeAsync(4 * 30_000);
+  expect(read).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(7 * 30_000);
+  expect(read).toHaveBeenCalledTimes(2);
+  await events.stop();
+  database.close();
+});
+
+it("keeps its own pace when T3 does not say when to ask again", async () => {
+  const { database, watcher, requests, page } = setup();
+  const events = watcher();
+  delete (page as Partial<typeof page>).nextPollMs;
+  events.start();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(requests).toHaveLength(3);
+  await events.stop();
+  database.close();
+});
+
+it("reports a timeout in the middle of an answer like any other", async () => {
+  const cut = () => new Response(new ReadableStream({
+    pull(controller) { controller.error(new DOMException("The operation was aborted due to timeout", "TimeoutError")); },
+  }), { headers: { "content-type": "application/json" } });
+  const client = new T3Client({ url: "http://fake", accessToken: () => "fake", fetchImpl: async () => cut() });
+  const late = { name: "T3Error", kind: "unreachable", message: "T3 did not answer in time" };
+  await expect(client.callTool("t3_thread_read")).rejects.toMatchObject(late);
+  await expect(client.environment()).rejects.toMatchObject(late);
 });

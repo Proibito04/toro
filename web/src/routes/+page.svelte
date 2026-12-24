@@ -12,6 +12,7 @@
 	let sessionEvents: BroadcastChannel | undefined;
 	const expire = () => {
 		clearTimeout(expiry);
+		forgetBuilders();
 		expiresAt = 0;
 		notice = 'Your session ended. Enter your key to continue.';
 		document.documentElement.classList.remove('dark');
@@ -32,7 +33,6 @@
 	async function signOut() {
 		await api(sessionPath, 'DELETE');
 		sessionEvents?.postMessage('logout');
-		forgetBuilders();
 		expire();
 		notice = '';
 		location.hash = href('overview');
@@ -48,7 +48,7 @@
 		document.addEventListener('visibilitychange', scheduleExpiry);
 		if ('BroadcastChannel' in window) {
 			sessionEvents = new BroadcastChannel('toro-dashboard');
-			sessionEvents.onmessage = e => { if (e.data === 'logout') { forgetBuilders(); expire(); } };
+			sessionEvents.onmessage = e => { if (e.data === 'logout') expire(); };
 		}
 		api<{signedIn: boolean; expiresAt: number}>(sessionPath)
 			.then(s => { if (s.signedIn) unlock(s.expiresAt); })

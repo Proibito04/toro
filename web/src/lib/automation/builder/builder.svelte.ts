@@ -17,6 +17,8 @@ export const isDraftId = (id = '') => id.startsWith('draft_');
 const summaryMark = '\n\nChanges: ';
 const maxTurns = 200;
 const maxTurnLength = 8000;
+// In-flight reads and saves from a closed session must not repopulate its cache.
+let session = 0;
 
 /** The actions this server can run and the accounts it knows. Shared by every page that shows a workflow. */
 class Library {
@@ -26,11 +28,14 @@ class Library {
 	capabilities = $derived(this.catalog?.capabilities);
 	action = (id: string) => this.actions.get(id);
 	load = async () => {
+		const started = session;
 		try {
-			this.catalog = await api<Catalog>(workflowsPath + '/catalog');
+			const catalog = await api<Catalog>(workflowsPath + '/catalog');
+			if (session !== started) return;
+			this.catalog = catalog;
 			this.error = '';
 		} catch (error) {
-			this.error = errorText(error);
+			if (session === started) this.error = errorText(error);
 		}
 	};
 }
@@ -133,6 +138,9 @@ export class Builder {
 	private pending?: Promise<boolean>;
 	private checks = 0;
 	private asked = 0;
+	private readonly opened = session;
+	private closed = false;
+	private get inactive() { return this.closed || this.opened !== session; }
 
 	constructor(start: { definition?: Definition; automationId?: string; sample?: Json; draft?: Draft } = {}) {
 		if (start.draft) this.adopt(start.draft);
@@ -171,6 +179,7 @@ export class Builder {
 	};
 
 	private touch() {
+		if (this.inactive) return;
 		clearTimeout(this.saveTimer);
 		clearTimeout(this.checkTimer);
 		this.validationError = '';
@@ -240,6 +249,7 @@ export class Builder {
 	/** Resolves to whether the server now holds this exact draft. */
 	save = async (): Promise<boolean> => {
 		clearTimeout(this.saveTimer);
+		if (this.inactive) return false;
 		if (this.pending) {
 			await this.pending;
 			return this.dirty && !this.saveError && !this.conflict ? this.save() : !this.dirty;
@@ -261,6 +271,7 @@ export class Builder {
 			const draft = await api<Draft>(draftsPath, 'POST', {
 				...(id ? { id, revision } : automationId && { automationId }), definition, conversation: turns
 			});
+			if (this.inactive) return false;
 			this.synced = { definition, turns };
 			this.id = draft.id;
 			this.revision = draft.revision;
@@ -271,6 +282,7 @@ export class Builder {
 			if (this.dirty) this.saveTimer = setTimeout(() => void this.save(), 1200);
 			return !this.dirty;
 		} catch (error) {
+			if (this.inactive) return false;
 			if (id && conflicted(error)) return await this.reconcile();
 			if (id && missing(error)) this.gone = true;
 			else if (error instanceof ApiError) this.saveError = errorText(error);
@@ -377,7 +389,9 @@ export class Builder {
 			const draft = await api<Draft>(draftsPath, 'POST', {
 				automationId, conversation: turns, definition: from && to ? merge(from, definition, to, 'mine').definition : definition
 			});
+			if (this.inactive) return;
 			await api(draftPath(id!) + '/discard', 'POST', { revision }).catch(() => {});
+			if (this.inactive) return;
 			builders.delete(id!);
 			builders.set(draft.id, this);
 			this.adopt(draft);
@@ -409,11 +423,12 @@ export class Builder {
 	};
 	/** Stops every timer and forgets the draft on this device. */
 	close = () => {
+		this.closed = true;
 		clearTimeout(this.saveTimer);
 		clearTimeout(this.checkTimer);
 		this.checks++;
 		this.asked++;
-		if (this.id) builders.delete(this.id);
+		if (this.id && builders.get(this.id) === this) builders.delete(this.id);
 		if (unsaved === this) unsaved = undefined;
 	};
 
@@ -580,7 +595,10 @@ export async function openBuilder(id: string): Promise<Builder> {
 		void known.sync();
 		return known;
 	}
-	const builder = new Builder({ draft: await api<Draft>(draftPath(id)) });
+	const started = session;
+	const draft = await api<Draft>(draftPath(id));
+	if (session !== started) throw new Error('Your session ended.');
+	const builder = new Builder({ draft });
 	builders.set(id, builder);
 	return builder;
 }
@@ -589,6 +607,9 @@ export const discardDraft = ({ id, revision }: Draft) => builders.get(id)?.disca
 
 /** After signing out, the next person at this browser must not find earlier drafts in memory. */
 export function forgetBuilders() {
+	session++;
+	library.catalog = undefined;
+	library.error = '';
 	for (const builder of [...builders.values()]) builder.close();
 	unsaved?.close();
 }

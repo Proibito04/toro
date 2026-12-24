@@ -1,3 +1,4 @@
+import { resolveProjectId } from "./project-id.js";
 import { registerDashboard } from "./dashboard.js";
 import crypto from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
@@ -291,13 +292,13 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     );
   }
 
+  const projectIdOf = (slug: string | null | undefined) => resolveProjectId(deps.codexService, slug);
+
   // ---- Memories ----
   app.get<{
     Querystring: { category?: string; projectSlug?: string; pinnedOnly?: string; limit?: string };
   }>("/api/memories", async (req) => {
-    const projectId = req.query.projectSlug
-      ? deps.codexService.getProjectBySlug(req.query.projectSlug)?.id
-      : undefined;
+    const projectId = projectIdOf(req.query.projectSlug) ?? undefined;
     return deps.memoryService.listMemories({
       category: req.query.category,
       projectId,
@@ -309,9 +310,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   app.get<{ Querystring: { q: string; projectSlug?: string; limit?: string } }>(
     "/api/memories/search",
     async (req) => {
-      const projectId = req.query.projectSlug
-        ? deps.codexService.getProjectBySlug(req.query.projectSlug)?.id
-        : undefined;
+      const projectId = projectIdOf(req.query.projectSlug) ?? undefined;
       return deps.memoryService.searchMemories(req.query.q ?? "", {
         projectId,
         limit: req.query.limit ? Number(req.query.limit) : undefined,
@@ -329,9 +328,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       pinned?: boolean;
     };
   }>("/api/memories", async (req) => {
-    const projectId = req.body.projectSlug
-      ? deps.codexService.getProjectBySlug(req.body.projectSlug)?.id ?? null
-      : null;
+    const projectId = projectIdOf(req.body.projectSlug) ?? null;
     return deps.memoryService.saveMemory({
       title: req.body.title,
       content: req.body.content,
@@ -348,13 +345,6 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
 
   // ---- Reminders (TODOs): the same ReminderService the Telegram buttons and the tools use ----
   const reminders = deps.memoryService.reminders;
-  const projectIdOf = (slug: string | null | undefined) => {
-    if (slug === undefined) return undefined;
-    if (slug === null || slug === "") return null;
-    const project = deps.codexService.getProjectBySlug(slug);
-    if (!project) throw Object.assign(new Error(`Unknown project: ${slug}`), { statusCode: 400 });
-    return project.id;
-  };
   const listSlugOf = async (list: string | null | undefined) => {
     if (list === undefined) return undefined;
     if (list === null || list === "") return null;
@@ -449,9 +439,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   app.get<{ Querystring: { status?: GoalStatus; projectSlug?: string; limit?: string } }>(
     "/api/goals",
     async (req) => {
-      const projectId = req.query.projectSlug
-        ? deps.codexService.getProjectBySlug(req.query.projectSlug)?.id
-        : undefined;
+      const projectId = projectIdOf(req.query.projectSlug) ?? undefined;
       return deps.memoryService.listGoals({
         status: req.query.status,
         projectId,
@@ -469,9 +457,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       projectSlug?: string;
     };
   }>("/api/goals", async (req) => {
-    const projectId = req.body.projectSlug
-      ? deps.codexService.getProjectBySlug(req.body.projectSlug)?.id ?? null
-      : null;
+    const projectId = projectIdOf(req.body.projectSlug) ?? null;
     return deps.memoryService.createGoal({
       title: req.body.title,
       description: req.body.description,

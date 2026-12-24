@@ -410,6 +410,8 @@ export interface WorkflowActionContext {
   templateContext: WorkflowTemplateContext;
   services: WorkflowServices;
   recovery?: WorkflowRecoveryReader;
+  /** Initial snapshots by raw key, before applying output aliases. */
+  previousSnapshots?: ReadonlyMap<string, unknown>;
   runtimeState: WorkflowRuntimeState;
   ownerAnswer?: unknown;
   sampleData?: Record<string, unknown>;

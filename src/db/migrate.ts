@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { migrateSearchLookups } from "./fts.js";
 import { categoryKey, selectCategories } from "../services/categories.js";
 import { migrateLearning } from "../automations/learning/schema.js";
 import { migrateTasks } from "../automations/tasks/schema.js";
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS project_links (
 CREATE UNIQUE INDEX IF NOT EXISTS project_links_proj_conv_idx
   ON project_links (project_id, conversation_id)
   WHERE conversation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS project_links_conversation_idx ON project_links (conversation_id);
 
 -- Natural-language chat<->project link requests awaiting Edoardo's choice (ambiguous chat or project)
 CREATE TABLE IF NOT EXISTS link_requests (
@@ -187,7 +189,6 @@ CREATE TABLE IF NOT EXISTS chat_exclusions (
   created_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS chat_exclusions_ext_idx ON chat_exclusions (source, external_id);
-CREATE INDEX IF NOT EXISTS messages_conv_sent_idx ON messages (conversation_id, sent_at);
 CREATE INDEX IF NOT EXISTS messages_sent_idx ON messages (sent_at);
 CREATE INDEX IF NOT EXISTS messages_role_sent_idx ON messages (role, sent_at DESC);
 
@@ -464,6 +465,7 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS oauth_tokens_family_idx ON oauth_tokens (family_id);
+CREATE INDEX IF NOT EXISTS oauth_tokens_client_idx ON oauth_tokens (client_id, revoked, expires_at);
 
 -- Personal writing-style learning & humanizer tables (never purged by RetentionService)
 CREATE TABLE IF NOT EXISTS style_profiles (
@@ -529,21 +531,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   content
 );
 
-CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-  INSERT INTO messages_fts (message_id, conversation_id, sender_name, content)
-  VALUES (new.id, new.conversation_id, COALESCE(new.sender_name, ''), new.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-  DELETE FROM messages_fts WHERE message_id = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, sender_name ON messages BEGIN
-  DELETE FROM messages_fts WHERE message_id = old.id;
-  INSERT INTO messages_fts (message_id, conversation_id, sender_name, content)
-  VALUES (new.id, new.conversation_id, COALESCE(new.sender_name, ''), new.content);
-END;
-
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
   memory_id UNINDEXED,
   category,
@@ -597,21 +584,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS email_cache_fts USING fts5(
   subject,
   text_body
 );
-
-CREATE TRIGGER IF NOT EXISTS email_cache_ai AFTER INSERT ON email_cache BEGIN
-  INSERT INTO email_cache_fts (email_id, account_id, from_addr, to_addrs, subject, text_body)
-  VALUES (new.id, new.account_id, new.from_addr, new.to_addrs, new.subject, new.text_body);
-END;
-
-CREATE TRIGGER IF NOT EXISTS email_cache_ad AFTER DELETE ON email_cache BEGIN
-  DELETE FROM email_cache_fts WHERE email_id = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS email_cache_au AFTER UPDATE OF from_addr, to_addrs, subject, text_body ON email_cache BEGIN
-  DELETE FROM email_cache_fts WHERE email_id = old.id;
-  INSERT INTO email_cache_fts (email_id, account_id, from_addr, to_addrs, subject, text_body)
-  VALUES (new.id, new.account_id, new.from_addr, new.to_addrs, new.subject, new.text_body);
-END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS style_examples_fts USING fts5(
   example_id UNINDEXED,
@@ -699,6 +671,7 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   }
   sqlite.transaction(() => {
     migrateColumns(sqlite);
+    migrateSearchLookups(sqlite);
     // Automation state belongs to Toro. Liteque migrates only its own file.
     sqlite.exec(storeSql);
     migrateSupervision(sqlite);

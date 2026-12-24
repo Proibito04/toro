@@ -1,5 +1,5 @@
 import Fastify from "fastify";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerEmailRoutes } from "../src/api/mobile-emails.routes.js";
 import type { ApiServerDeps } from "../src/api/server.js";
 import { proposeAlertReply } from "../src/services/alert-reply.js";
@@ -34,15 +34,7 @@ function reader(env?: Record<string, string>) {
     (await get("?limit=200")).messages.find((m: { subject: string }) => m.subject === subject).id as string;
   const approve = (id: string) =>
     t.approvals.resolveReviewedActions([{ id, version: actionVersion(t.approvals.getAction(id)!) }], "approve");
-  /** What the listener's timer does every minute */
-  const tick = () => (t.listener as unknown as { tick(): Promise<void>; stopped: boolean });
-  const wait = async () => {
-    const timer = tick();
-    timer.stopped = false;
-    await timer.tick();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  };
-  return { ...t, get, post, sync, idOf, approve, wait };
+  return { ...t, get, post, sync, idOf, approve };
 }
 
 describe("readable email text", () => {
@@ -238,24 +230,29 @@ describe("a draft from the email reader", () => {
     expect((await t.post(id, "draft", { text: "Alle nove" })).json().actionId).not.toBe(actionId);
   });
 
-  it("goes away when he answers from another app, also where Toro does not listen", async () => {
+  it("goes away when he answers from another app, also where Toro does not listen", async ({ onTestFinished }) => {
     const t = reader();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    onTestFinished(() => {
+      t.listener.stop();
+      vi.useRealTimers();
+    });
     t.inbox();
     t.inbox({ fromAddr: "Bo <bo@else.test>", subject: "Hi" });
     t.outbox({ subject: "Before", toAddrs: "bo@else.test" });
     await t.sync();
-    await t.wait();
+    t.listener.start();
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(t.database.sqlite.prepare("SELECT COUNT(*) FROM app_settings WHERE key LIKE 'email_sent_position:%'").pluck().get()).toBe(0);
     const { actionId } = (await t.post(await t.idOf("Garden plan"), "draft")).json();
     await t.post(await t.idOf("Hi"), "draft");
-    await t.wait(); // finds the end of Sent
+    await vi.advanceTimersByTimeAsync(60_000); // finds the end of Sent
     expect(t.drafts()).toHaveLength(2);
 
     t.outbox({ textBody: "Venerdì, ci vediamo lì", headers: { inReplyTo: "<inbox-1@mail.test>" }, sentAt: ago(0), receivedAt: ago(0) });
-    await t.wait();
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(t.drafts()).toHaveLength(2); // not more often than EMAIL_POLL_MS
-    t.clock.offset = 6 * 60_000;
-    await t.wait();
+    await vi.advanceTimersByTimeAsync(t.config.EMAIL_POLL_MS - 60_000);
     expect(t.drafts()).toHaveLength(1);
     expect(JSON.parse(t.approvals.getAction(actionId)!.resultJson!)).toEqual({ dismissed: "answered_in_chat" });
     // Only the reply check ran: no email was sorted or turned into an alert
@@ -301,5 +298,17 @@ describe("a draft from the email reader", () => {
     expect((await t.post(id, "draft", { text: "Ciao di nuovo" })).statusCode).toBe(409);
     expect((await t.get(`/${id}`)).context).toBeNull();
     expect(t.calls).toEqual([]);
+  });
+
+  it("normalizes accountSlug for unread counts and escapes LIKE wildcards in sender history", async () => {
+    const t = reader();
+    t.inbox({ fromAddr: "Underscore <a_b@friends.test>", subject: "Exact sender", sentAt: ago(30) });
+    t.inbox({ fromAddr: "Wildcard <axb@friends.test>", subject: "Different sender", sentAt: ago(20) });
+    t.inbox({ fromAddr: "Underscore <a_b@friends.test>", subject: "Follow-up", sentAt: ago(10) });
+    await t.sync();
+
+    expect((await t.get("?account=%20HOME%20")).unread).toBe(3);
+    const mail = await t.get(`/${await t.idOf("Follow-up")}`);
+    expect(mail.history.map((h: { subject: string }) => h.subject)).toEqual(["Exact sender"]);
   });
 });

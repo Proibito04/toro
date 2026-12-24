@@ -113,6 +113,7 @@ export class McpHubService {
   private readonly connected = new Map<string, ConnectedServer>();
   private readonly toolsByFullName = new Map<string, ExternalMcpTool>();
   private readonly statuses = new Map<string, ExternalMcpServerStatus>();
+  private lastReload: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly configPath: string,
@@ -179,17 +180,19 @@ export class McpHubService {
     }
   }
 
-  async reload(): Promise<ExternalMcpServerStatus[]> {
-    await this.stop();
-    await this.start();
-    return this.listServers();
+  /** One at a time: two together would connect every server twice and lose one of the connections. */
+  reload(): Promise<ExternalMcpServerStatus[]> {
+    const reloaded = this.lastReload.then(async () => {
+      await this.stop();
+      await this.start();
+      return this.listServers();
+    });
+    this.lastReload = reloaded.catch(() => undefined);
+    return reloaded;
   }
 
   async stop(): Promise<void> {
-    for (const srv of this.connected.values()) {
-      await srv.client.close().catch(() => undefined);
-      await srv.transport.close().catch(() => undefined);
-    }
+    for (const srv of this.connected.values()) await this.disconnect(srv);
     this.connected.clear();
     this.toolsByFullName.clear();
     this.statuses.clear();
@@ -238,6 +241,25 @@ export class McpHubService {
     return res.content;
   }
 
+  private async disconnect({ client, transport }: Pick<ConnectedServer, "client" | "transport">): Promise<void> {
+    await client.close().catch(() => undefined);
+    await transport.close().catch(() => undefined);
+  }
+
+  private async listAllTools(client: Client) {
+    const tools = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools({ cursor });
+      tools.push(...page.tools);
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) break;
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return tools;
+  }
+
   private async connectServer(name: string, cfg: ExternalMcpServerConfig): Promise<void> {
     const inferredTransport: "stdio" | "http" = cfg.transport ?? (cfg.url ? "http" : "stdio");
 
@@ -253,15 +275,17 @@ export class McpHubService {
       return;
     }
 
+    let opened: Pick<ConnectedServer, "client" | "transport"> | undefined;
     try {
       const { transportType, transport } = this.transportFactory(name, cfg);
       const client = new Client({
         name: `toro-hub-${name}`,
         version: "0.1.0",
       });
+      opened = { client, transport };
 
       await client.connect(transport);
-      const listed = await client.listTools();
+      const listed = await this.listAllTools(client);
 
       const prefix = sanitizePrefix(cfg.prefix ?? name);
       const allowSet = cfg.allowTools.length > 0 ? new Set(cfg.allowTools) : null;
@@ -270,11 +294,17 @@ export class McpHubService {
       const approveAll = approvalSet.has("*");
 
       const tools: ExternalMcpTool[] = [];
-      for (const t of listed.tools) {
+      const taken: string[] = [];
+      for (const t of listed) {
         if (allowSet && !allowSet.has(t.name)) continue;
         if (denySet.has(t.name)) continue;
 
         const fullName = `${prefix}__${t.name}`;
+        // Replacing it would send the call to another server, and drop the approval the first one asks for
+        if (this.toolsByFullName.has(fullName)) {
+          taken.push(fullName);
+          continue;
+        }
         const extTool: ExternalMcpTool = {
           fullName,
           serverName: name,
@@ -306,13 +336,16 @@ export class McpHubService {
         status: "connected",
         toolCount: tools.length,
         tools: tools.map((t) => t.fullName),
+        ...(taken.length ? { error: `Not offered, another server uses the same name: ${taken.join(", ")}. Set a different "prefix".` } : {}),
       });
+      if (taken.length) this.logger.warn({ server: name, tools: taken }, "External MCP tools with a name already in use");
 
       this.logger.info(
         { server: name, transport: transportType, tools: tools.length },
         "Connected external MCP server to Toro Hub"
       );
     } catch (err) {
+      if (opened) await this.disconnect(opened);
       const errMsg = err instanceof Error ? err.message : String(err);
       this.logger.error({ err, server: name }, "Failed connecting external MCP server");
       this.statuses.set(name, {

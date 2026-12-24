@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { EmailService } from "./email.service.js";
+import { EMAIL_SECRET_FILE, emailLoginTarget } from "./email-secret.js";
 
 const TTL_MS = 15 * 60_000;
 const MAX_TRIES = 5;
@@ -11,6 +12,7 @@ export type PasswordSubmitResult =
 
 interface PasswordLink {
   slug: string;
+  target: string;
   expiresAt: number;
   tries: number;
   running: Promise<PasswordSubmitResult> | null;
@@ -38,11 +40,13 @@ export class EmailPasswordLinks {
   /** Null without an HTTPS address: a password must not travel in the clear. */
   create(slug: string): string | null {
     if (!this.baseUrl?.startsWith("https://")) return null;
+    const account = this.emailService.getAccountBySlug(slug);
+    if (!account) return null;
     for (const [token, link] of this.links) {
-      if (link.slug === slug || link.expiresAt <= this.now()) this.links.delete(token);
+      if (link.slug === account.slug || link.expiresAt <= this.now()) this.links.delete(token);
     }
     const token = randomBytes(32).toString("base64url");
-    this.links.set(token, { slug, expiresAt: this.now() + TTL_MS, tries: 0, running: null });
+    this.links.set(token, { slug: account.slug, target: emailLoginTarget(account), expiresAt: this.now() + TTL_MS, tries: 0, running: null });
     return `${this.baseUrl.replace(/\/+$/, "")}/email-password/${token}`;
   }
 
@@ -50,7 +54,7 @@ export class EmailPasswordLinks {
   account(token: string): { slug: string; emailAddress: string } | null {
     const link = this.find(token);
     const account = link && this.emailService.getAccountBySlug(link.slug);
-    return account ? { slug: account.slug, emailAddress: account.emailAddress } : null;
+    return account && emailLoginTarget(account) === link?.target ? { slug: account.slug, emailAddress: account.emailAddress } : null;
   }
 
   async submit(token: string, password: string): Promise<PasswordSubmitResult> {
@@ -72,7 +76,11 @@ export class EmailPasswordLinks {
   }
 
   private async tryPassword(token: string, link: PasswordLink, password: string): Promise<PasswordSubmitResult> {
-    if (!password || /[\r\n\0]/.test(password)) return { status: "invalid" };
+    if (!this.account(token)) {
+      this.links.delete(token);
+      return { status: "expired" };
+    }
+    if (!password || /[\r\n\0]/.test(password) || password === EMAIL_SECRET_FILE) return { status: "invalid" };
     if (++link.tries >= MAX_TRIES) this.links.delete(token);
     const { saved, imapOk, smtpOk, loginRefused } = await this.emailService.changePassword(link.slug, password);
     if (!saved) return { status: loginRefused ? "refused" : "unreachable" };

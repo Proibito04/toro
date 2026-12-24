@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { asc, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   messages,
@@ -63,31 +63,19 @@ export class TriageQueueStore {
   /** Atomically removes and returns the queued messages of one link, oldest first. */
   take(linkId: string): { messages: MessageRow[]; windowStartedAt: string | null } {
     return this.database.sqlite.transaction(() => {
-      const queued = this.database.db
-        .select()
-        .from(triageQueue)
-        .where(eq(triageQueue.linkId, linkId))
-        .all();
-      if (queued.length === 0) return { messages: [], windowStartedAt: null };
+      const window = this.pendingWindow(linkId);
+      if (!window) return { messages: [], windowStartedAt: null };
 
-      const ids = queued.map((q) => q.messageId);
       const rows = this.database.db
-        .select()
-        .from(messages)
-        .where(inArray(messages.id, ids))
+        .select(getTableColumns(messages))
+        .from(triageQueue)
+        .innerJoin(messages, eq(messages.id, triageQueue.messageId))
+        .where(eq(triageQueue.linkId, linkId))
         .orderBy(asc(messages.sentAt), asc(messages.createdAt))
         .all();
-      this.database.db
-        .delete(triageQueue)
-        .where(and(eq(triageQueue.linkId, linkId), inArray(triageQueue.messageId, ids)))
-        .run();
-
-      const windowStartedAt = queued.reduce(
-        (min, q) => (q.enqueuedAt < min ? q.enqueuedAt : min),
-        queued[0].enqueuedAt
-      );
-      return { messages: rows, windowStartedAt };
-    })();
+      this.drop(linkId);
+      return { messages: rows, windowStartedAt: window.windowStartedAt };
+    }).immediate();
   }
 
   drop(linkId: string): number {
@@ -130,6 +118,15 @@ export class TriageQueueStore {
   lastRun(linkId: string): TriageRunRow | null {
     return this.listRuns({ linkId, limit: 1 })[0] ?? null;
   }
+
+  /** One indexed seek per visible link, without reading the full run history. */
+  latestRuns(linkIds: string[]): Map<string, TriageRunRow> {
+    const rows = this.database.db.select().from(triageRuns).where(sql`rowid IN (
+      SELECT (SELECT rowid FROM triage_runs WHERE link_id = links.value ORDER BY created_at DESC LIMIT 1)
+      FROM json_each(${JSON.stringify(linkIds)}) AS links
+    )`).all();
+    return new Map(rows.map(row => [row.linkId, row]));
+  }
 }
 
 export interface MonitoredChatView {
@@ -159,39 +156,41 @@ export function describeMonitoredChats(
   store: TriageQueueStore,
   filter?: { projectId?: string; monitoringOnly?: boolean }
 ): MonitoredChatView[] {
-  const pending = new Map(store.pendingWindows().map((p) => [p.linkId, p]));
-  return conversationService
+  const links = conversationService
     .listProjectLinks(filter?.projectId)
-    .filter((l) => l.link.conversationId && (!filter?.monitoringOnly || l.link.autoTriage))
-    .map(({ link, project, conversation }) => {
-      const win = pending.get(link.id);
-      const last = store.lastRun(link.id);
-      const platform = conversation ? platformOfSource(conversation.source) : null;
-      return {
-        link_id: link.id,
-        project: project.slug,
-        chat: conversation
-          ? {
-              platform: platform ? platformLabel(platform) : conversation.source,
-              title: conversation.title,
-              chat_type: conversation.chatType,
-              conversation_id: conversation.id,
-            }
-          : null,
-        monitoring: link.autoTriage,
-        triage_instructions: link.triageInstructions,
-        pending_messages: win?.count ?? 0,
-        next_check_at: win
-          ? new Date(Date.parse(win.windowStartedAt) + store.windowMs).toISOString()
-          : null,
-        last_check: last
-          ? {
-              at: last.createdAt,
-              messages: last.messageCount,
-              verdict: last.verdict,
-              summary: last.summary,
-            }
-          : null,
-      };
-    });
+    .filter((l) => l.link.conversationId && (!filter?.monitoringOnly || l.link.autoTriage));
+  if (!links.length) return [];
+  const pending = new Map(store.pendingWindows().map((p) => [p.linkId, p]));
+  const latest = store.latestRuns(links.map(l => l.link.id));
+  return links.map(({ link, project, conversation }) => {
+    const win = pending.get(link.id);
+    const last = latest.get(link.id);
+    const platform = conversation ? platformOfSource(conversation.source) : null;
+    return {
+      link_id: link.id,
+      project: project.slug,
+      chat: conversation
+        ? {
+            platform: platform ? platformLabel(platform) : conversation.source,
+            title: conversation.title,
+            chat_type: conversation.chatType,
+            conversation_id: conversation.id,
+          }
+        : null,
+      monitoring: link.autoTriage,
+      triage_instructions: link.triageInstructions,
+      pending_messages: win?.count ?? 0,
+      next_check_at: win
+        ? new Date(Date.parse(win.windowStartedAt) + store.windowMs).toISOString()
+        : null,
+      last_check: last
+        ? {
+            at: last.createdAt,
+            messages: last.messageCount,
+            verdict: last.verdict,
+            summary: last.summary,
+          }
+        : null,
+    };
+  });
 }

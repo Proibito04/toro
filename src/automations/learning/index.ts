@@ -304,8 +304,8 @@ export class Learning {
         definition: { schema: 1, task: TASK, selection: chosen, steps },
         pages: run.pages.filter((page) => steps.some((step) => step.step === page.step)),
       });
-      if (source === "teach") this.store.endTeaching(row.id, run.job.ctx.config.id);
-      else if (source === "discovery" && row.pending === "learn") this.store.setPending(row.id, null, null, null);
+      if (source === "teach") this.store.endPending(row.id, "teach", run.job.ctx.config.id);
+      else if (source === "discovery" && row.pending === "learn") this.store.endPending(row.id, "learn", run.job.ctx.config.id);
       if (this.store.mayPromote(row, version)) this.store.activate(version.id, "toro");
       run.job.hooks.event?.("save_candidate", "verified");
     } catch {

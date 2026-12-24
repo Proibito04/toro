@@ -106,6 +106,20 @@ describe("Local Fastify REST API", () => {
     expect(searchMem.statusCode).toBe(200);
     expect(searchMem.json()).toHaveLength(1);
 
+    // A typo in a project filter must never read or write across projects.
+    for (const resource of ["memories", "memories/search", "goals", "reminders"]) {
+      const read = await app.inject({ method: "GET", url: `/api/${resource}?projectSlug=missing&q=Server` });
+      expect(read.statusCode).toBe(400);
+      expect(read.json().error).toMatch(/Unknown project/);
+    }
+    for (const resource of ["memories", "goals"]) {
+      const write = await app.inject({ method: "POST", url: `/api/${resource}`,
+        payload: { title: "Test", content: "Test", projectSlug: "missing" } });
+      expect(write.statusCode).toBe(400);
+    }
+    expect(memoryService.listMemories()).toHaveLength(1);
+    expect(memoryService.listGoals()).toHaveLength(0);
+
     const chatRes = await app.inject({
       method: "POST",
       url: "/api/chat",

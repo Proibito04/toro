@@ -1,3 +1,4 @@
+import { resolveProjectId } from "./project-id.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { CodexService } from "../services/codex.service.js";
@@ -56,13 +57,7 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 export function registerNoteRoutes(app: FastifyInstance, deps: NoteRouteDeps): void {
   const { noteService, notebooks, codexService } = deps;
 
-  const projectIdOf = (slug: string | null | undefined): string | null | undefined => {
-    if (slug === undefined) return undefined;
-    if (slug === null || slug === "") return null;
-    const project = codexService.getProjectBySlug(slug);
-    if (!project) throw badRequest(`Unknown project: ${slug}`);
-    return project.id;
-  };
+  const projectIdOf = (slug: string | null | undefined) => resolveProjectId(codexService, slug);
   const notebookSlugOf = async (notebook: string | null | undefined): Promise<string | null | undefined> => {
     if (notebook === undefined) return undefined;
     if (notebook === null || notebook.trim() === "") return null;

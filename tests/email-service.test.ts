@@ -2,7 +2,7 @@ import { describe, expect, it, afterEach, vi } from "vitest";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { createLogger } from "../src/utils/logger.js";
 import { ApprovalService } from "../src/services/approval.service.js";
-import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
+import { EmailService, RealEmailTransportAdapter, type EmailTransportAdapter } from "../src/services/email.service.js";
 
 describe("EmailService (multi-account IMAP/SMTP + permission-gated send)", () => {
   let database: ToroDatabase;
@@ -118,5 +118,83 @@ describe("EmailService (multi-account IMAP/SMTP + permission-gated send)", () =>
     const stillSent = await emailSvc.sendEmailDirect({ accountSlug: "own", to: "bob@example.com", subject: "Hi", text: "Hello" });
     expect(stillSent.accepted).toEqual(["bob@example.com"]);
     expect(stillSent.savedToSent).toBeNull();
+  });
+
+  it("normalizes accountSlug in findAnswered and cleans up readMarks on account removal", async () => {
+    database = createDatabase(":memory:");
+    const approvalSvc = new ApprovalService(database);
+    const setReadFlags = vi.fn(async () => undefined);
+    const adapter: EmailTransportAdapter = {
+      fetchMessages: async () => [
+        {
+          uid: 7,
+          messageId: "<ans-1@test>",
+          fromAddr: "Ada <ada@example.test>",
+          toAddrs: "me@company.com",
+          subject: "Hello",
+          textBody: "Body",
+          sentAt: "2026-12-16T08:00:00.000Z",
+          isRead: false,
+          isFlagged: false,
+        },
+      ],
+      sendMessage: async () => ({ messageId: "<s@test>", accepted: [] }),
+      setReadFlags,
+      testConnection: async () => ({ imapOk: true, smtpOk: true, details: "ok" }),
+    };
+    const emailSvc = new EmailService(database, approvalSvc, createLogger("silent"), adapter);
+    emailSvc.addAccount({
+      slug: "work",
+      emailAddress: "me@company.com",
+      imapHost: "imap.company.com",
+      smtpHost: "smtp.company.com",
+      username: "me@company.com",
+      password: "pw",
+    });
+    await emailSvc.syncAccount("work");
+
+    expect(emailSvc.findAnswered(" WORK ", "ans-1@test")).toEqual({
+      messageId: "<ans-1@test>",
+      fromAddr: "Ada <ada@example.test>",
+    });
+
+    const [mail] = emailSvc.listEmails();
+    await emailSvc.setRead(mail.id, true);
+    expect((emailSvc as unknown as { readMarks: Map<string, unknown> }).readMarks.size).toBe(1);
+    expect((emailSvc as unknown as { flagging: Map<string, unknown> }).flagging.size).toBe(0);
+
+    expect(emailSvc.removeAccount("work")).toBe(true);
+    expect((emailSvc as unknown as { readMarks: Map<string, unknown> }).readMarks.size).toBe(0);
+  });
+
+  it("tolerates malformed envelope dates in RealEmailTransportAdapter without throwing", () => {
+    const adapter = new RealEmailTransportAdapter();
+    const readMessage = (adapter as unknown as {
+      readMessage(msg: unknown, clean: (s: string) => string): { sentAt: string; receivedAt?: string };
+    }).readMessage.bind(adapter);
+
+    const parsed = readMessage(
+      {
+        uid: 1,
+        envelope: { date: new Date("invalid"), subject: "Bad Date", from: [{ address: "a@b.test" }], to: [] },
+        internalDate: new Date("2026-12-20T12:00:00Z"),
+        flags: new Set<string>(),
+      },
+      (s) => s
+    );
+    expect(parsed.sentAt).toBe("2026-12-20T12:00:00.000Z");
+    expect(parsed.receivedAt).toBe("2026-12-20T12:00:00.000Z");
+
+    const bothInvalid = readMessage(
+      {
+        uid: 2,
+        envelope: { date: new Date("invalid"), subject: "Both Bad", from: [], to: [] },
+        internalDate: new Date("invalid"),
+        flags: new Set<string>(),
+      },
+      (s) => s
+    );
+    expect(Number.isNaN(Date.parse(bothInvalid.sentAt))).toBe(false);
+    expect(bothInvalid.receivedAt).toBeUndefined();
   });
 });

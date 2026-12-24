@@ -602,7 +602,7 @@ export const aiClassifyAction: ActionDefinition = {
           confidence: { type: "number" },
           reason: { type: "string" },
         },
-        required: ["category", "confidence", "reason"],
+        required: ["category", "categories", "confidence", "reason"],
         additionalProperties: false,
       },
     });

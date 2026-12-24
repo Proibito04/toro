@@ -89,6 +89,8 @@ interface PendingInputEntry {
 const MAX_STATES = 400;
 const INPUT_TTL_MS = 15 * 60_000;
 
+class UnreadableDate extends Error {}
+
 export class ReminderBoardController {
   private readonly states = new Map<string, MessageState>();
   private readonly inputs = new Map<string, PendingInputEntry>();
@@ -443,6 +445,12 @@ export class ReminderBoardController {
     this.inputs.delete(this.inputKey(chatId, threadId));
   }
 
+  private typedDate(text: string): string {
+    const { dueAt } = parseQuickReminder(text, this.now());
+    if (!dueAt) throw new UnreadableDate();
+    return dueAt;
+  }
+
   /** The text Edoardo typed after a ✏️ / 📝 / ⌨️ / ➕ button. True when it was for the board. */
   async consumeInput(chatId: number | string, threadId: number | undefined, text: string): Promise<boolean> {
     const k = this.inputKey(chatId, threadId);
@@ -465,12 +473,7 @@ export class ReminderBoardController {
       }
       if (input.kind === "notes") reminders.update(input.reminderId, { notes: text === "-" ? "" : text });
       if (input.kind === "due") {
-        const parsed = parseQuickReminder(text, this.now());
-        if (!parsed.dueAt) {
-          await this.deps.port.sendHtml(chatId, `<p>I could not read a date in “${escapeText(text)}”. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.</p>`, undefined, threadId);
-          return true;
-        }
-        reminders.update(input.reminderId, { dueAt: parsed.dueAt });
+        reminders.update(input.reminderId, { dueAt: this.typedDate(text) });
       }
       if (input.kind === "newlist") {
         const added = normalizeCategories(text.split(/[,\n]|\s+(?=#)/u)).map(categoryLabel);
@@ -484,15 +487,17 @@ export class ReminderBoardController {
           if (input.kind === "prop_title") {
             Object.assign(payload, taggedTitle(text, reminderInputFromPayload(payload).categories));
           } else {
-            const parsed = parseQuickReminder(text, this.now());
-            if (parsed.dueAt) payload.dueAt = parsed.dueAt;
+            payload.dueAt = this.typedDate(text);
           }
           const due = typeof payload.dueAt === "string" && payload.dueAt ? ` (${payload.dueAt})` : "";
           this.deps.approvalService.updatePendingAction(action.id, payload, `TODO${due}: ${String(payload.title)}`);
         }
       }
     } catch (err) {
-      await this.deps.port.sendHtml(chatId, `<p>⚠️ ${escapeText(err instanceof Error ? err.message : String(err))}</p>`, undefined, threadId);
+      const problem = err instanceof UnreadableDate
+        ? `I could not read a date in “${escapeText(text)}”. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.`
+        : `⚠️ ${escapeText(err instanceof Error ? err.message : String(err))}`;
+      await this.deps.port.sendHtml(chatId, `<p>${problem}</p>`, undefined, threadId);
       return true;
     }
 
@@ -780,6 +785,10 @@ export class ReminderBoardController {
       case "T": {
         const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
         const preset = presetIso(arg ?? "", this.now(), typeof payload.dueAt === "string" ? payload.dueAt : null);
+        if (!preset.found) {
+          await toast("That option expired, pick again");
+          break;
+        }
         payload.dueAt = preset.iso;
         approvals.updatePendingAction(actionId, payload, `TODO${preset.iso ? ` (${preset.iso})` : ""}: ${String(payload.title)}`);
         await toast(preset.iso ? `📅 ${formatDue(preset.iso, this.now())}` : "📅 No date");

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, sql, type SQL } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { notes, type NoteRow } from "../db/schema.js";
@@ -242,35 +242,21 @@ export class NoteService {
     }
     const limit = filter.limit ?? 100;
 
-    // Full-text search: ranked ids first, then the other filters on those rows
-    let ranked: string[] | null = null;
     const query = filter.query?.trim();
     if (query) {
       const fts = toSafeFtsQuery(query, "OR");
       if (fts) {
-        ranked = (
-          this.database.sqlite
-            .prepare(`SELECT note_id AS id FROM notes_fts WHERE notes_fts MATCH ? ORDER BY bm25(notes_fts) LIMIT 500`)
-            .all(fts) as Array<{ id: string }>
-        ).map((r) => r.id);
-        if (ranked.length === 0) return [];
-        conditions.push(inArray(notes.id, ranked));
-      } else {
-        const like = `%${query.toLowerCase()}%`;
-        conditions.push(sql`(lower(${notes.title}) LIKE ${like} OR lower(${notes.body}) LIKE ${like})`);
+        // Filter before limiting, so a busy notebook cannot hide matches in another.
+        return this.database.db.select(getTableColumns(notes)).from(notes)
+          .innerJoin(sql`notes_fts`, sql`notes_fts.note_id = ${notes.id}`)
+          .where(and(...conditions, sql`notes_fts MATCH ${fts}`))
+          .orderBy(sql`notes_fts.rank`).limit(limit).all().map(toNote);
       }
+      const like = `%${query.toLowerCase()}%`;
+      conditions.push(sql`(lower(${notes.title}) LIKE ${like} OR lower(${notes.body}) LIKE ${like})`);
     }
 
-    const base = this.database.db.select().from(notes);
-    const where = conditions.length > 0 ? base.where(and(...conditions)) : base;
-    if (ranked) {
-      const order = new Map(ranked.map((id, i) => [id, i]));
-      return where
-        .all()
-        .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
-        .slice(0, limit)
-        .map(toNote);
-    }
+    const where = this.database.db.select().from(notes).where(and(...conditions));
     // rowid: notes written in the same millisecond keep the order they were written in
     return where.orderBy(desc(notes.updatedAt), sql`rowid DESC`).limit(limit).all().map(toNote);
   }

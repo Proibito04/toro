@@ -17,6 +17,8 @@ import { escapeRichHtml as esc } from "./rich.js";
 
 const MAX_BOARD_ITEMS = 25;
 const URGENT_WAIT_MS = 3 * 3600_000;
+/** Together with its heading, this still fits in an ordinary message. */
+const MAX_REPLY_PREVIEW = 3500;
 
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -195,13 +197,17 @@ export function renderAlertReplyPreview(input: {
     ? `${entry.conversation.title}`
     : (entry.senderName ?? entry.conversation.title);
   const heading = source === "ai" ? "✍️ Draft reply" : "💬 Reply ready";
+  const shown = clipMultiline(text, MAX_REPLY_PREVIEW);
 
   const blocks = [
     `<h3>${heading} · ${esc(clip(target, 50))}</h3>`,
     `<p><i>${esc(entry.platform)}${isGroup && entry.senderName ? ` · replying to ${esc(entry.senderName)}` : ""}</i></p>`,
     ...(destination ? [`<p><i>${esc(clip(destination, 200))}</i></p>`] : []),
-    `<blockquote>${esc(clipMultiline(text, 1500))}</blockquote>`,
+    `<blockquote>${esc(shown)}</blockquote>`,
   ];
+  // Send delivers the whole text, also the part that does not fit here
+  const hidden = text.trim().length - shown.replace(/…$/, "").length;
+  if (shown !== text.trim()) blocks.push(`<p>⚠️ <b>${hidden} more characters are not shown.</b> Send delivers them too.</p>`);
   if (error) {
     blocks.push(`<p>⚠️ <b>Not sent:</b> ${esc(error)}</p>`);
   }

@@ -765,7 +765,8 @@ export class CodexService {
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => stderr.push(chunk));
       child.once("error", reject);
-      child.stdin.on("error", reject);
+      // Codex may stop before it has read the prompt. Its exit code and stderr say why.
+      child.stdin.on("error", () => undefined);
       child.once("close", (code) => {
         clearTimeout(killTimer);
         signal.removeEventListener("abort", stop);

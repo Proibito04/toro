@@ -124,6 +124,12 @@ function unwrapZodToJsonProp(schema: ZodTypeAny): {
       description = description ?? current.description;
       continue;
     }
+    // A schema with an extra check (refine)
+    if (typeName === "ZodEffects") {
+      current = def!.schema as ZodTypeAny;
+      description = description ?? current.description;
+      continue;
+    }
     if (typeName === "ZodNullable") {
       current = def!.innerType as ZodTypeAny;
       description = description ?? current.description;

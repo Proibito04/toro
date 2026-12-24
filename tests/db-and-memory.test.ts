@@ -1,6 +1,7 @@
 import { describe, expect, it, afterEach } from "vitest";
 import os from "node:os";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { bootstrapDatabase } from "../src/db/migrate.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { CodexService } from "../src/services/codex.service.js";
@@ -49,6 +50,65 @@ describe("SQLite, FTS5, Conversations, Project Links & Second Brain", () => {
     expect(hits).toHaveLength(1);
     expect(hits[0].senderName).toBe("Marco");
     expect(hits[0].conversationTitle).toBe("Backend Team");
+  });
+
+  it("rolls back both the message and its search entry if advancing the sync cursor fails", () => {
+    database = createDatabase(":memory:");
+    const chats = new ConversationService(database);
+    const chat = chats.getOrCreateConversation({ source: "telegram_user", externalId: "one" });
+    database.sqlite.exec(`
+      CREATE TRIGGER reject_cursor BEFORE UPDATE OF last_synced_msg_id ON conversations
+      BEGIN SELECT RAISE(ABORT, 'cursor failed'); END;
+    `);
+    const input = { conversationId: chat.id, role: "member" as const, externalMsgId: "42", content: "rollback" };
+    expect(() => chats.appendMessage(input)).toThrow("cursor failed");
+    expect(chats.getMessages(chat.id)).toEqual([]);
+    expect(database.sqlite.prepare("SELECT count(*) FROM messages_fts").pluck().get()).toBe(0);
+    database.sqlite.exec("DROP TRIGGER reject_cursor");
+    expect(chats.appendMessage(input).inserted).toBe(true);
+    expect(chats.getConversationById(chat.id)?.lastSyncedMsgId).toBe("42");
+  });
+
+  it("keeps legacy search rowids through migration, edits, rollback, VACUUM and cascades", () => {
+    database = createDatabase(":memory:");
+    const sql = database.sqlite;
+    const chats = new ConversationService(database);
+    const chat = chats.getOrCreateConversation({ source: "telegram_user", externalId: "one" });
+    const append = (content: string) => chats.appendMessage({ conversationId: chat.id, role: "member", content }).message;
+    const old = append("previous");
+    const keep = append("untouched");
+    sql.exec(`
+      INSERT INTO email_accounts (id, slug, email_address, imap_host, smtp_host, username, password, created_at)
+        VALUES ('account', 'test', 'test@example.test', 'localhost', 'localhost', '', '', '2020');
+      INSERT INTO email_cache (id, account_id, uid, subject, sent_at, fetched_at)
+        VALUES ('mail', 'account', 1, 'previous', '2020', '2020');
+      -- Simulate the old triggers, which allocated independent FTS rowids.
+      DROP TABLE messages_fts_ids;
+      DROP TABLE email_cache_fts_ids;
+      UPDATE messages_fts SET rowid = rowid + 50;
+      UPDATE email_cache_fts SET rowid = 42;
+    `);
+    bootstrapDatabase(sql);
+    bootstrapDatabase(sql);
+    const edit = sql.prepare("UPDATE messages SET content = ? WHERE id = ?");
+    sql.exec("BEGIN");
+    edit.run("rollback", old.id);
+    sql.exec("ROLLBACK");
+    expect(chats.searchConversations("previous").map(x => x.messageId)).toEqual([old.id]);
+    edit.run("replacement", old.id);
+    sql.exec("UPDATE email_cache SET subject = 'replacement' WHERE id = 'mail'");
+    expect(chats.searchConversations("previous")).toEqual([]);
+    expect(chats.searchConversations("replacement").map(x => x.messageId)).toEqual([old.id]);
+    expect(sql.prepare("SELECT email_id FROM email_cache_fts WHERE email_cache_fts MATCH 'replacement'").pluck().all()).toEqual(["mail"]);
+    sql.prepare("DELETE FROM messages WHERE id = ?").run(old.id);
+    sql.exec("VACUUM");
+    append("fresh");
+    expect(chats.searchConversations("untouched")[0]?.messageId).toBe(keep.id);
+    sql.exec("DELETE FROM conversations; DELETE FROM email_accounts");
+    for (const table of ["messages_fts", "messages_fts_ids", "email_cache_fts", "email_cache_fts_ids"]) {
+      expect(sql.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+    }
+    expect(sql.pragma("foreign_key_check")).toEqual([]);
   });
 
   it("manages memories, goals, recurring reminders, snooze, and context digest", () => {

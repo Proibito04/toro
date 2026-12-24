@@ -3,6 +3,7 @@ import { targetsTelegramOwner } from "./automations/workflow/policy.js";
 import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
+import { shutdownServices } from "./utils/shutdown.js";
 import { CodexCliProvider } from "./providers/codex-cli-provider.js";
 import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
 import { ConversationService } from "./services/conversation.service.js";
@@ -533,28 +534,30 @@ async function main() {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
-    senderContacts?.stop();
     logger.info("Shutting down Toro...");
-    pushService?.stop();
-    scheduler.stop();
-    reminderTaskSync?.stop();
-    noteSync?.stop();
-    davWatcher?.stop();
-    triageService.stop();
-    attentionService.stop();
-    chatContextService.stop();
-    emailListener.stop();
-    retentionService.stop();
-    messageHumanizer.stop();
-    await automations?.stop();
-    await t3Watcher?.stop();
-    await mcpHub.stop();
-    await whatsappService.stop();
-    await telegramUserService.stop();
-    await telegramBotService.stop();
-    await apiServer.close();
-    database.close();
-    process.exit(0);
+    const clean = await shutdownServices({
+      senderContacts: () => senderContacts?.stop(),
+      push: () => pushService?.stop(),
+      scheduler: () => scheduler.stop(),
+      reminderTasks: () => reminderTaskSync?.stop(),
+      notes: () => noteSync?.stop(),
+      davWatcher: () => davWatcher?.stop(),
+      triage: () => triageService.stop(),
+      attention: () => attentionService.stop(),
+      chatContext: () => chatContextService.stop(),
+      email: () => emailListener.stop(),
+      retention: () => retentionService.stop(),
+      humanizer: () => messageHumanizer.stop(),
+      automations: () => automations?.stop(),
+      t3Watcher: () => t3Watcher?.stop(),
+      mcp: () => mcpHub.stop(),
+      whatsapp: () => whatsappService.stop(),
+      telegramUser: () => telegramUserService.stop(),
+      telegramBot: () => telegramBotService.stop(),
+      api: () => apiServer.close(),
+      database: () => database.close(),
+    }, logger);
+    process.exit(clean ? 0 : 1);
   };
 
   process.on("SIGINT", () => void shutdown());

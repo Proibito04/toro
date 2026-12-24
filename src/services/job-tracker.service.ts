@@ -228,6 +228,20 @@ export class JobTrackerService {
     this.emitChange();
 
     const isActive = () => this.active.get(id) === internal;
+    // Handles outlive their positions in the rolling history.
+    let firstStep = 0;
+    const appendStep = (step: JobStep) => {
+      const { steps } = internal.data;
+      const handle = firstStep + steps.length;
+      steps.push(step);
+      if (steps.length > MAX_STEPS_PER_JOB) {
+        steps.shift();
+        firstStep++;
+      }
+      internal.data.updatedAt = step.startedAt;
+      this.emitChange();
+      return handle;
+    };
 
     const finish = (status: "completed" | "failed" | "cancelled", opts?: { summary?: string; error?: string }) => {
       if (!isActive()) return;
@@ -274,22 +288,11 @@ export class JobTrackerService {
       },
       startStep: (label) => {
         if (!isActive()) return -1;
-        const ts = Date.now();
-        internal.data.steps.push({
-          label: clip(label, 120),
-          status: "running",
-          startedAt: ts,
-        });
-        if (internal.data.steps.length > MAX_STEPS_PER_JOB) {
-          internal.data.steps.splice(0, internal.data.steps.length - MAX_STEPS_PER_JOB);
-        }
-        internal.data.updatedAt = ts;
-        this.emitChange();
-        return internal.data.steps.length - 1;
+        return appendStep({ label: clip(label, 120), status: "running", startedAt: Date.now() });
       },
       finishStep: (index, status, detail) => {
         if (!isActive()) return;
-        const step = internal.data.steps[index];
+        const step = internal.data.steps[index - firstStep];
         if (!step) return;
         step.status = status;
         step.finishedAt = Date.now();
@@ -300,18 +303,13 @@ export class JobTrackerService {
       addMilestone: (label, status = "done", detail) => {
         if (!isActive()) return;
         const ts = Date.now();
-        internal.data.steps.push({
+        appendStep({
           label: clip(label, 120),
           status,
           startedAt: ts,
           finishedAt: ts,
           ...(detail ? { detail: clip(detail, 120) } : {}),
         });
-        if (internal.data.steps.length > MAX_STEPS_PER_JOB) {
-          internal.data.steps.splice(0, internal.data.steps.length - MAX_STEPS_PER_JOB);
-        }
-        internal.data.updatedAt = ts;
-        this.emitChange();
       },
       setCancel: (fn) => {
         if (!isActive()) return;

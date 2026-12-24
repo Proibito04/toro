@@ -60,8 +60,9 @@ export class T3Client {
   /** Public: answers without a sign-in, so it tells "T3 is down" from "Toro is signed out". */
   async environment(): Promise<T3Environment> {
     const res = await t3Fetch(this.options, "/.well-known/t3/environment", { headers: { accept: "application/json" } });
-    if (!res.ok) throw new T3Error(`T3 answered with error ${res.status}`, "unreachable");
-    return (await res.json()) as T3Environment;
+    const environment = parseJson(await readBody(this.options, res));
+    if (!res.ok || !environment) throw new T3Error(`T3 answered with error ${res.status}`, "unreachable");
+    return environment as T3Environment;
   }
 
   /** Calls one of T3's MCP tools and returns its structured result. */
@@ -113,7 +114,7 @@ export class T3Client {
       await res.body?.cancel();
       throw new T3Error("T3 no longer accepts Toro's sign-in. On the server run: npm run cli -- t3 connect", "signed_out");
     }
-    const body = await res.text();
+    const body = await readBody(this.options, res);
     const reply = messages(res.headers.get("content-type") ?? "", body).find((m) => m.id === id) as
       | { result?: Json; error?: { message?: string } }
       | undefined;
@@ -136,9 +137,18 @@ export async function t3Fetch(
       signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
     });
   } catch (err) {
-    const timedOut = err instanceof Error && err.name === "TimeoutError";
-    throw new T3Error(timedOut ? "T3 did not answer in time" : `T3 is not running at ${options.url}`, "unreachable");
+    throw unreachable(options, err);
   }
+}
+
+/** The connection can also fail, or time out, after the headers arrived. */
+async function readBody(options: { url: string }, res: Response): Promise<string> {
+  return res.text().catch((err) => { throw unreachable(options, err); });
+}
+
+function unreachable({ url }: { url: string }, err: unknown): T3Error {
+  const timedOut = err instanceof Error && err.name === "TimeoutError";
+  return new T3Error(timedOut ? "T3 did not answer in time" : `T3 is not running at ${url}`, "unreachable");
 }
 
 function messages(contentType: string, body: string): Json[] {

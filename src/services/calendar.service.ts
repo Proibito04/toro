@@ -152,9 +152,10 @@ export class CalendarService {
 
   /** The collection an object path belongs to; refuses paths outside Edoardo's calendars. */
   async collectionOf(id: string): Promise<DavCollection> {
-    const parent = id.replace(/[^/]+$/, "");
+    const parent = this.client.objectParent(id, "ics");
+    if (parent === null) throw new Error(`Not a calendar item id: ${id}`);
     const collection = await this.primaryCalendar();
-    if (!sameHref(collection.href, parent) || !/\.ics$/i.test(id)) throw new Error(`Not a calendar item id: ${id}`);
+    if (!sameHref(collection.href, parent)) throw new Error(`Not a calendar item id: ${id}`);
     return collection;
   }
 
@@ -199,6 +200,7 @@ export class CalendarService {
     const list = await this.resolveCollection(filter.list, "VTODO");
     const status = filter.status ?? "open";
     const dueBefore = filter.dueBefore ? new Date(filter.dueBefore).getTime() : null;
+    if (dueBefore !== null && Number.isNaN(dueBefore)) throw new Error("dueBefore must be an ISO-8601 date");
     const q = filter.query ? normalize(filter.query) : null;
 
     const items: TaskItem[] = [];

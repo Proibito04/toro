@@ -4,7 +4,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { notes } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
-import { DavError, sameHref, type DavCollection, type DavObject } from "./dav/dav-client.js";
+import { DavError, hrefKey, indexResources, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import { buildJournal, objectFileName, parseJournal, type JournalData } from "./dav/icalendar.js";
 import type { DavStorageWatcher } from "./dav/storage-watcher.js";
 import { toNote, type Note, type NoteService } from "./note.service.js";
@@ -76,6 +76,8 @@ export interface NoteSyncOptions {
 
 export class NoteSyncService {
   private timer: NodeJS.Timeout | null = null;
+  private debounceTimer: NodeJS.Timeout | null = null;
+  private stopped = false;
   private unwatch: (() => void) | null = null;
   private unsubscribe: (() => void) | null = null;
   private running: Promise<NoteSyncReport> | null = null;
@@ -95,11 +97,13 @@ export class NoteSyncService {
 
   start(): void {
     if (this.timer) return;
+    this.stopped = false;
     // Local edits (tools, API) go to the phone right away
     this.unsubscribe = this.noteService.onChange((change) => {
       if (change.origin === "local") this.requestSync();
     });
     this.timer = setInterval(() => void this.syncNow().catch(() => undefined), this.options.intervalMs);
+    this.timer.unref?.();
     this.unwatch = this.options.watcher?.onChange(() => this.requestSync()) ?? null;
     void this.syncNow({ force: true }).catch(() => undefined);
     this.logger.info(
@@ -109,8 +113,12 @@ export class NoteSyncService {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.again = false;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
     this.unwatch?.();
     this.unwatch = null;
     this.unsubscribe?.();
@@ -119,12 +127,18 @@ export class NoteSyncService {
 
   /** Sync soon (something changed); coalesces with a running sync. */
   requestSync(): void {
+    if (this.stopped) return;
     this.dirty = true;
     if (this.running) {
       this.again = true;
       return;
     }
-    setTimeout(() => void this.syncNow().catch(() => undefined), 300);
+    if (this.debounceTimer) return;
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      if (!this.stopped) void this.syncNow().catch(() => undefined);
+    }, 300);
+    this.debounceTimer.unref?.();
   }
 
   async syncNow(options: { force?: boolean } = {}): Promise<NoteSyncReport> {
@@ -152,7 +166,7 @@ export class NoteSyncService {
       })
       .finally(() => {
         this.running = null;
-        if (this.again) {
+        if (this.again && !this.stopped) {
           this.again = false;
           this.requestSync();
         }
@@ -198,12 +212,12 @@ export class NoteSyncService {
       }
       remote.push({ ...obj, notebook: calendar, journal });
     }
-    const findRemote = (href: string) => remote.find((o) => sameHref(o.href, href));
-    const isLinked = (href: string, linked: Note[]) => linked.some((n) => n.davHref && sameHref(n.davHref, href));
+    const findRemote = indexResources(remote);
 
     // ---- 1. Pull what changed on the phone
-    let linked = this.linkedNotes();
+    const linked = this.linkedNotes();
     assertCalendarLinks(calendar, linked.map((n) => n.davHref));
+    const linkedKeys = new Set(linked.map(row => hrefKey(row.davHref!)));
     const claimed = new Set<string>();
     for (const n of linked) {
       try {
@@ -214,7 +228,7 @@ export class NoteSyncService {
             (o) =>
               o.journal &&
               !claimed.has(o.href) &&
-              !isLinked(o.href, linked) &&
+              !linkedKeys.has(hrefKey(o.href)) &&
               (o.journal.toroNoteId === n.id || (n.davUid !== null && o.journal.uid === n.davUid))
           );
           if (obj) {
@@ -237,15 +251,19 @@ export class NoteSyncService {
     }
 
     // ---- 2. Notes added on the phone become notes
-    linked = this.linkedNotes();
+    linkedKeys.clear();
+    for (const row of this.linkedNotes()) linkedKeys.add(hrefKey(row.davHref!));
     for (const obj of remote) {
-      if (claimed.has(obj.href) || isLinked(obj.href, linked)) continue;
+      if (claimed.has(obj.href) || linkedKeys.has(hrefKey(obj.href))) continue;
       try {
         this.importOne(obj, report);
       } catch (err) {
         report.errors.push(`import ${obj.href}: ${errorText(err)}`);
       }
     }
+
+    // Snapshot after synchronous pull/import so external edits arriving during async pushes are not missed
+    const syncedLocalStamp = this.noteService.lastUpdatedAt();
 
     // ---- 3. Push what changed in Toro
     for (const n of this.linkedNotes()) {
@@ -273,7 +291,7 @@ export class NoteSyncService {
     }
 
     this.lastCtag = report.errors.length ? null : calendar.ctag;
-    this.lastLocalStamp = this.noteService.lastUpdatedAt();
+    this.lastLocalStamp = syncedLocalStamp;
     if (externalLocalChange || report.pulled + report.imported + report.deletedLocal > 0) {
       // Rows changed outside this process's events (phone, stdio MCP)
       this.noteService.notify({ kind: "external", noteId: null, origin: "sync" });
@@ -377,7 +395,10 @@ export class NoteSyncService {
       this.setLink(n.id, { davEtag: etag, davSyncedHash: localHash });
       report.pushed++;
     } catch (err) {
-      if (err instanceof DavError && err.status === 412) return; // edited on the phone meanwhile: next sync
+      if (err instanceof DavError && err.status === 412) {
+        this.dirty = true;
+        return; // edited on the phone meanwhile: next sync
+      }
       if (err instanceof DavError && err.status === 404) {
         this.clearLink(n.id);
         return;
@@ -390,7 +411,10 @@ export class NoteSyncService {
     try {
       await this.calendarService.client.deleteObject(n.davHref!, n.davEtag ?? undefined);
     } catch (err) {
-      if (err instanceof DavError && err.status === 412) return; // changed again on the phone: next sync
+      if (err instanceof DavError && err.status === 412) {
+        this.dirty = true;
+        return; // changed again on the phone: next sync
+      }
       throw err;
     }
     this.clearLink(n.id);

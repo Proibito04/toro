@@ -696,12 +696,13 @@ function stepTarget(type: string | undefined, low: number | undefined, high: num
     if (t.includes("heart")) return v > 100 ? `${v - 100} bpm` : `${v}% max HR`;
     if (t.includes("power")) return v > 1000 ? `${v - 1000} W` : `${v}% FTP`;
     if (t.includes("speed") || t.includes("pace")) {
-      const sec = 1000 / v;
-      return `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, "0")}/km`;
+      if (v <= 0) return undefined;
+      const total = Math.round(1000 / v);
+      return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}/km`;
     }
     return String(v);
   };
-  return { type: t, low: decode(low), high: decode(high) };
+  return clean({ type: t, low: decode(low), high: decode(high) });
 }
 
 export function plannedWorkouts(workouts: unknown): Json[] {

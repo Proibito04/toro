@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { CodexService } from "../services/codex.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
 import { noteDisplayTitle, type Note, type NoteService, type NoteSource, type NoteStatusFilter } from "../services/note.service.js";
-import { defineTool, type ToolDefinition } from "./define.js";
+import { defineTool, projectIdOf, requireProjectId, type ToolDefinition } from "./define.js";
 import type { ToolExecutionContext } from "./registry.js";
 
 /**
@@ -45,15 +45,6 @@ export function buildNoteTools(services: NoteToolServices): ToolDefinition[] {
     };
   };
 
-  const projectIdOf = (slug: string | undefined, ctx: ToolExecutionContext): string | undefined => {
-    if (slug) {
-      const project = codexService.getProjectBySlug(slug);
-      if (!project) throw new Error(`Unknown project: ${slug}`);
-      return project.id;
-    }
-    return ctx.projectScope?.id;
-  };
-
   const notebookSlugOf = async (notebook: string | undefined): Promise<string | null | undefined> => {
     if (notebook === undefined) return undefined;
     if (!notebooks) return notebook.trim() || null;
@@ -81,7 +72,7 @@ export function buildNoteTools(services: NoteToolServices): ToolDefinition[] {
           .list({
             status: (args.status ?? "active") as NoteStatusFilter,
             notebookSlug: await notebookSlugOf(args.notebook),
-            projectId: projectIdOf(args.project_slug, ctx),
+            projectId: projectIdOf(codexService, args.project_slug, ctx),
             tag: args.tag,
             query: args.query,
             dated: args.dated,
@@ -129,7 +120,7 @@ export function buildNoteTools(services: NoteToolServices): ToolDefinition[] {
             body: args.body,
             tags: args.tags,
             notebookSlug: (await notebookSlugOf(args.notebook)) ?? null,
-            projectId: projectIdOf(args.project_slug, ctx) ?? null,
+            projectId: projectIdOf(codexService, args.project_slug, ctx) ?? null,
             date: args.date ?? null,
             source: sourceOf(ctx),
             sourceConversationId: ctx.conversationId ?? null,
@@ -161,16 +152,7 @@ export function buildNoteTools(services: NoteToolServices): ToolDefinition[] {
             tags: args.tags,
             date: args.date,
             notebookSlug: await notebookSlugOf(args.notebook),
-            projectId:
-              args.project_slug === undefined
-                ? undefined
-                : args.project_slug === null
-                  ? null
-                  : (() => {
-                      const project = codexService.getProjectBySlug(args.project_slug!);
-                      if (!project) throw new Error(`Unknown project: ${args.project_slug}`);
-                      return project.id;
-                    })(),
+            projectId: args.project_slug == null ? args.project_slug : requireProjectId(codexService, args.project_slug),
           }),
           false
         ),

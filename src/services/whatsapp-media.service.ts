@@ -178,6 +178,11 @@ export class WhatsAppMediaService {
     const reupload = this.deps.reuploadRequest?.() ?? null;
     const data = await this.fetch(waMessage, reupload);
 
+    // The chat may have been excluded or pruned while the file was downloading
+    if (!conversationService.getMessage(messageId)) {
+      throw new Error(`Message not found: ${messageId}`);
+    }
+
     const saved = this.deps.attachmentService.save({
       scope: WHATSAPP_MEDIA_SCOPE,
       fileName: downloadFileName(media),

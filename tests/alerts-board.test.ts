@@ -557,6 +557,27 @@ describe("Alerts Board v2 & low-noise Attention", () => {
     expect(h.attention.isMuted(noisy)).toBe(false);
   });
 
+  it("shows the whole reply before it is sent, or says how much is missing", async () => {
+    database = createDatabase(":memory:");
+    const h = createHarness(database);
+    await h.board.syncBoards();
+    const boardId = h.getPinnedId()!;
+    h.receive(h.chat("whatsapp", "dm", "Ada", "123@s.whatsapp.net"), "Come è andata?");
+    await h.advance(MIN);
+    await h.board.syncBoards();
+    const itemId = h.attention.listBoardEntries().waiting[0].item.id;
+
+    const type = async (text: string) => {
+      await h.tap(boardId, `ai:rp:${itemId}`);
+      expect(await h.board.consumeInput(42, 77, text)).toBe(true);
+      return h.messages.get(boardId)!.html;
+    };
+    const fits = await type(`${"a".repeat(3000)} FINE`);
+    expect(fits).toContain(" FINE</blockquote>");
+    expect(fits).not.toContain("not shown");
+    expect(await type("b".repeat(4000))).toContain("501 more characters are not shown");
+  });
+
   it("extracts non-text placeholders on Telegram & WhatsApp and clears alerts on outgoing WhatsApp reactions", () => {
     expect(extractTelegramMessageContent({ message: "hello" })).toBe("hello");
     expect(extractTelegramMessageContent({ message: "", voice: {} })).toBe("[voice note]");

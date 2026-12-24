@@ -13,6 +13,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ReminderListCatalog } from "../src/services/reminder-lists.js";
+import { SchedulerService } from "../src/services/scheduler.service.js";
 import {
   ReminderInputError,
   reminderInputFromPayload,
@@ -87,6 +88,45 @@ describe("ReminderService (TODOs)", () => {
     const moved = reminders.update(pinged.id, { dueAt: new Date(Date.now() + 3600_000).toISOString() });
     expect(moved.status).toBe("pending");
     expect(reminders.update(pinged.id, { dueAt: null }).dueAt).toBeNull();
+  });
+
+  it("rolls back completion when the next occurrence cannot be stored", () => {
+    const { reminders } = setup();
+    const task = reminders.create({ title: "Standup", dueAt: "2030-01-01T10:00Z", recurrence: "daily" });
+    database!.sqlite.exec(`
+      CREATE TRIGGER reject_insert BEFORE INSERT ON reminders
+      BEGIN SELECT RAISE(ABORT, 'no room'); END;
+    `);
+    const changed = vi.fn();
+    reminders.onChange(changed);
+    expect(() => reminders.complete(task.id)).toThrow("no room");
+    expect(reminders.require(task.id)).toEqual(task);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("claims a due occurrence only once, without undoing edits during another delivery", async () => {
+    database = createDatabase(":memory:");
+    const memory = new MemoryService(database);
+    const tasks = memory.reminders;
+    const [first, done, removed, later, last] = ["first", "done", "removed", "later", "last"].map(
+      (title, i) => tasks.create({ title, dueAt: new Date(Date.now() - 60_000 + i * 1000).toISOString() })
+    );
+    const sent: string[] = [];
+    const scheduler = new SchedulerService(loadConfig({ TORO_DB_PATH: ":memory:" }), memory,
+      new ApprovalService(database), async (row) => {
+        sent.push(row.title);
+        if (row.id === first.id) {
+          tasks.complete(done.id);
+          tasks.delete(removed.id);
+          tasks.snooze(later.id, 30);
+          tasks.update(last.id, { title: "edited" });
+          await scheduler.tick();
+        }
+      }, logger);
+    await scheduler.tick();
+    expect(sent).toEqual(["first", "edited"]);
+    expect([done, removed, later, last].map(r => tasks.require(r.id).status))
+      .toEqual(["done", "cancelled", "pending", "notified"]);
   });
 
   it("builds TODO proposals from chat payloads with their source", () => {

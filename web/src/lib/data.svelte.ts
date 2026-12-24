@@ -32,8 +32,8 @@ export class Dashboard {
 	runs = $state.raw<Run[]>([]);
 	private allJobs = $state.raw<Job[]>([]);
 	jobs = $derived.by(() => {
-		const ids = this.runs.map(r => r.id);
-		return this.allJobs.filter(j => !ids.includes(j.id));
+		const ids = new Set(this.runs.map(r => r.id));
+		return this.allJobs.filter(j => !ids.has(j.id));
 	});
 	decisions = $state.raw<Decision[]>([]);
 	reminders = $state.raw<Reminder[]>([]);

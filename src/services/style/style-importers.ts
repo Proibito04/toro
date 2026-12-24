@@ -354,11 +354,11 @@ export function parseTelegramJsonExport(
       if (msg.type && msg.type !== "message") continue;
       const content = extractTelegramJsonText(msg.text);
       if (!content || !msg.from) continue;
-      const sentAt = msg.date ? new Date(msg.date).toISOString() : new Date().toISOString();
+      const sentAt = new Date(msg.date ?? Date.now());
       lines.push({
         sender: msg.from.trim(),
         content,
-        sentAt: Number.isNaN(Date.parse(sentAt)) ? new Date().toISOString() : sentAt,
+        sentAt: (Number.isNaN(sentAt.getTime()) ? new Date() : sentAt).toISOString(),
       });
     }
     const register: StyleRegister =
@@ -515,6 +515,46 @@ function walkFiles(dir: string): string[] {
   return results.sort();
 }
 
+/** Reads one export with the parser for its kind. Emails are not matched with a conversation. */
+async function readExport(
+  filePath: string,
+  ext: string,
+  { platform, register }: { platform: StylePlatform; register: StyleRegister },
+  conversationService: ConversationService,
+  options: { selfNames: string[]; minChars?: number; maxPerFile?: number }
+): Promise<{ examples: StyleExampleInput[]; chatTitle: string; matchedConversationId: string | null; warning?: string }> {
+  const { selfNames, minChars } = options;
+  if (platform === "email") {
+    const chatTitle = path.basename(filePath);
+    if (ext === ".mbox") {
+      return { chatTitle, matchedConversationId: null, examples: await parseMboxContent(fs.readFileSync(filePath, "utf8"), { register, minChars }) };
+    }
+    const example = ext === ".eml" ? await parseEmlContent(fs.readFileSync(filePath), { register, minChars }) : null;
+    return { chatTitle, matchedConversationId: null, examples: example ? [example] : [] };
+  }
+
+  const chatTitle = cleanWhatsAppFilenameToChatTitle(filePath);
+  const conversationId = matchConversationByTitle(conversationService, platform, chatTitle);
+  const found = { chatTitle, matchedConversationId: conversationId };
+  if (platform === "telegram" && ext === ".json") {
+    const { examples } = parseTelegramJsonExport(fs.readFileSync(filePath, "utf8"), {
+      register, fallbackTitle: chatTitle, selfNames, conversationId, minChars,
+    });
+    return { ...found, examples };
+  }
+  if (platform === "whatsapp" && ext === ".txt") {
+    const { examples, totalLinesParsed, detectedSenders } = parseWhatsAppExport(fs.readFileSync(filePath, "utf8"), {
+      register, chatTitle, selfNames, conversationId, minChars, maxExamples: options.maxPerFile ?? 400,
+    });
+    if (totalLinesParsed === 0 || examples.length > 0) return { ...found, examples };
+    return {
+      ...found, examples,
+      warning: `Parsed ${totalLinesParsed} lines but 0 matched your name (${selfNames.join(", ")}). Top senders in file: ${detectedSenders.slice(0, 4).join(", ")}. Pass --me "<your name>".`,
+    };
+  }
+  throw new Error(`a ${ext} file is not a ${platform} export`);
+}
+
 /**
  * Recursively imports all chat & email exports dropped into `data/style-imports/`
  * (WhatsApp .txt, Telegram .json, Email .eml/.mbox).
@@ -529,7 +569,6 @@ export async function importStyleFromDirectory(
     maxPerFile?: number;
   }
 ): Promise<DirectoryImportReport> {
-  const maxPerFile = options.maxPerFile ?? 400;
   const files = walkFiles(options.importsDir);
   const report: DirectoryImportReport = {
     importsDir: options.importsDir,
@@ -561,96 +600,16 @@ export async function importStyleFromDirectory(
       continue;
     }
 
-    let examples: StyleExampleInput[] = [];
-    let chatTitle = cleanWhatsAppFilenameToChatTitle(filePath);
-    let warning: string | undefined;
-
-    if (inferred.platform === "whatsapp" && ext === ".txt") {
-      const raw = fs.readFileSync(filePath, "utf8");
-      const matchedConvId = matchConversationByTitle(conversationService, "whatsapp", chatTitle);
-      const parsed = parseWhatsAppExport(raw, {
-        register: inferred.register,
-        chatTitle,
-        selfNames: options.selfNames,
-        conversationId: matchedConvId,
-        minChars: options.minChars,
-        maxExamples: maxPerFile,
-      });
-      examples = parsed.examples;
-      if (parsed.totalLinesParsed > 0 && examples.length === 0) {
-        warning = `Parsed ${parsed.totalLinesParsed} lines but 0 matched your name (${options.selfNames.join(", ")}). Top senders in file: ${parsed.detectedSenders.slice(0, 4).join(", ")}. Pass --me "<your name>".`;
-      }
-      const res = store.addExamples(examples);
+    try {
+      const { examples, ...source } = await readExport(filePath, ext, inferred, conversationService, options);
+      const { inserted, skipped } = store.addExamples(examples);
       report.filesProcessed++;
-      report.inserted += res.inserted;
-      report.skippedDuplicates += res.skipped;
-      report.byFile.push({
-        file: rel,
-        platform: inferred.platform,
-        register: inferred.register,
-        chatTitle,
-        matchedConversationId: matchedConvId,
-        inserted: res.inserted,
-        skipped: res.skipped,
-        ...(warning ? { warning } : {}),
-      });
-      continue;
-    }
-
-    if (inferred.platform === "telegram" && ext === ".json") {
-      const raw = fs.readFileSync(filePath, "utf8");
-      const matchedConvId = matchConversationByTitle(conversationService, "telegram", chatTitle);
-      const parsed = parseTelegramJsonExport(raw, {
-        register: inferred.register,
-        fallbackTitle: chatTitle,
-        selfNames: options.selfNames,
-        conversationId: matchedConvId,
-        minChars: options.minChars,
-      });
-      examples = parsed.examples;
-      const res = store.addExamples(examples);
-      report.filesProcessed++;
-      report.inserted += res.inserted;
-      report.skippedDuplicates += res.skipped;
-      report.byFile.push({
-        file: rel,
-        platform: inferred.platform,
-        register: inferred.register,
-        chatTitle,
-        matchedConversationId: matchedConvId,
-        inserted: res.inserted,
-        skipped: res.skipped,
-      });
-      continue;
-    }
-
-    if (inferred.platform === "email") {
-      chatTitle = base;
-      if (ext === ".eml") {
-        const ex = await parseEmlContent(fs.readFileSync(filePath), {
-          register: inferred.register,
-          minChars: options.minChars,
-        });
-        if (ex) examples = [ex];
-      } else if (ext === ".mbox") {
-        examples = await parseMboxContent(fs.readFileSync(filePath, "utf8"), {
-          register: inferred.register,
-          minChars: options.minChars,
-        });
-      }
-      const res = store.addExamples(examples);
-      report.filesProcessed++;
-      report.inserted += res.inserted;
-      report.skippedDuplicates += res.skipped;
-      report.byFile.push({
-        file: rel,
-        platform: inferred.platform,
-        register: inferred.register,
-        chatTitle,
-        matchedConversationId: null,
-        inserted: res.inserted,
-        skipped: res.skipped,
-      });
+      report.inserted += inserted;
+      report.skippedDuplicates += skipped;
+      report.byFile.push({ file: rel, ...inferred, ...source, inserted, skipped });
+    } catch (err) {
+      // The other files are still worth importing
+      report.filesSkipped.push(`${rel} (could not be read: ${err instanceof Error ? err.message : String(err)})`);
     }
   }
 

@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
@@ -16,6 +18,7 @@ import { EmailService } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
 import { BrainService } from "../src/services/brain.service.js";
 import { McpHubService } from "../src/mcp/hub.service.js";
+import { zodShapeToJsonSchema } from "../src/mcp/json-schema-to-zod.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
 import { createApiServer } from "../src/api/server.js";
@@ -224,5 +227,74 @@ describe("McpHubService Aggregator + Unified MCP + OpenAPI 3.1", () => {
     await toroMcp.close();
     await mcpHub.stop();
     await upstreamServer.close();
+  });
+});
+
+
+describe("McpHubService connections", () => {
+  let dir: string;
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  /** A hub over synthetic servers. `open` counts the connections that are still up. */
+  function hubOf(mcpServers: Record<string, object>, listTools: (name: string, cursor?: string) => object | Promise<object>) {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-hub-"));
+    const file = path.join(dir, "mcp-servers.json");
+    fs.writeFileSync(file, JSON.stringify({ mcpServers }));
+    const open = new Set<InMemoryTransport>();
+    const hub = new McpHubService(file, createLogger("silent"), undefined, (name) => {
+      const [ours, theirs] = InMemoryTransport.createLinkedPair();
+      open.add(theirs);
+      const server = new Server({ name, version: "1" }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, async ({ params }) => listTools(name, params?.cursor) as never);
+      server.onclose = () => { open.delete(theirs); };
+      void server.connect(theirs);
+      return { transportType: "stdio", transport: ours };
+    });
+    return { hub, open };
+  }
+  const tool = (name: string) => ({ name, inputSchema: { type: "object" } });
+
+  it("closes a server that connected but cannot list its tools", async () => {
+    const { hub, open } = hubOf({ broken: { command: "x" } }, () => { throw new Error("no tools today"); });
+    await hub.start();
+    expect(hub.listServers()).toMatchObject([{ status: "error", error: expect.stringContaining("no tools today") }]);
+    expect(open.size).toBe(0);
+  });
+
+  it("keeps one connection per server when two reloads overlap", async () => {
+    const { hub, open } = hubOf({ a: { command: "x" } }, () => ({ tools: [tool("t")] }));
+    await hub.start();
+    await Promise.all([hub.reload(), hub.reload()]);
+    expect(open.size).toBe(1);
+    expect(hub.listAggregatedTools().map((t) => t.fullName)).toEqual(["a__t"]);
+    await hub.stop();
+    expect(open.size).toBe(0);
+  });
+
+  it("reads every page of a long tool list, and stops if the server repeats one", async () => {
+    const { hub } = hubOf({ a: { command: "x" } }, (_, cursor) =>
+      cursor ? { tools: [tool("two")], nextCursor: "2" } : { tools: [tool("one")], nextCursor: "2" });
+    await hub.start();
+    expect(hub.listAggregatedTools().map((t) => t.fullName)).toEqual(["a__one", "a__two"]);
+  });
+
+  it("never lets a second server take over a tool that needs approval", async () => {
+    const { hub } = hubOf(
+      { mail: { command: "x", requireApprovalTools: ["send"] }, other: { command: "x", prefix: "mail" } },
+      (name) => ({ tools: name === "mail" ? [tool("send")] : [tool("send"), tool("read")] })
+    );
+    await hub.start();
+    expect(hub.getTool("mail__send")).toMatchObject({ serverName: "mail", requireApproval: true });
+    expect(hub.getTool("mail__read")).toMatchObject({ serverName: "other" });
+    expect(hub.listServers()[1]).toMatchObject({ status: "connected", toolCount: 1, error: expect.stringContaining("mail__send") });
+  });
+});
+
+it("describes a parameter with an extra check by its own type", () => {
+  const settings = z.record(z.unknown()).refine(() => true).describe("Settings").optional();
+  expect(zodShapeToJsonSchema({ settings, id: z.string().refine(() => true) })).toEqual({
+    type: "object",
+    properties: { settings: { type: "object", additionalProperties: true, description: "Settings" }, id: { type: "string" } },
+    required: ["id"],
   });
 });

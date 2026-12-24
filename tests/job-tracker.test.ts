@@ -22,6 +22,21 @@ import { BrainService, type BrainStatusEvent } from "../src/services/brain.servi
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
 
 describe("JobTrackerService & /jobs formatting", () => {
+  it("keeps step handles stable as milestones roll old entries out of history", () => {
+    const tracker = new JobTrackerService();
+    const job = tracker.startJob({ kind: "brain", title: "test", phase: "working" });
+    const old = job.startStep("old");
+    const live = job.startStep("live");
+    for (let i = 0; i < 11; i++) job.addMilestone("checkpoint");
+    job.finishStep(old, "failed");
+    expect(tracker.getJob(job.id)?.steps[0]).toMatchObject({ label: "live", status: "running" });
+    job.finishStep(live, "done", "result");
+    const steps = tracker.getJob(job.id)!.steps;
+    expect(steps).toHaveLength(12);
+    expect(steps[0]).toMatchObject({ label: "live", status: "done", detail: "result" });
+    expect(steps[1].detail).toBeUndefined();
+  });
+
   it("tracks lifecycle, steps, cancellation, and recent history", () => {
     const tracker = new JobTrackerService();
     let cancelled = false;

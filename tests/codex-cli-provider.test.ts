@@ -57,4 +57,19 @@ if (args[0] === "features") {
   it("refuses untrusted text when the shell cannot be turned off", async () => {
     await expect(run(["apps"], true)).rejects.toThrow(/cannot run without tools/);
   });
+
+  it("reports why Codex stopped before it read the prompt", async () => {
+    const bin = path.join(dir, "codex");
+    fs.writeFileSync(bin, `#!/bin/sh
+[ "$1" = features ] && exit 0
+exec 0<&-
+echo "not signed in" >&2
+exit 2
+`, { mode: 0o755 });
+    const provider = new CodexCliProvider(loadConfig({ TORO_DB_PATH: ":memory:", CODEX_BIN: bin }), createLogger("silent"));
+    // More than a pipe holds, so the write is still under way when Codex exits
+    await expect(provider.completeStructured({
+      systemPrompt: "s", userPrompt: "x".repeat(1_000_000), jsonSchema: {}, schemaName: "t",
+    })).rejects.toThrow(/exit 2\): not signed in/);
+  });
 });

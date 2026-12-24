@@ -124,11 +124,11 @@ export class LearningStore {
       WHERE id = ?`).run(pending, pending && automationId, pending && selection, nowIso(), id);
   }
 
-  endTeaching(id: string, automationId: string): void {
-    // A handback from this run must not cancel another automation's newer request.
+  endPending(id: string, pending: "teach" | "learn", automationId: string): void {
+    // The run that answered a request must not cancel a newer one, or one of another automation.
     this.sqlite.prepare(`UPDATE automation_workflows SET pending = NULL, pending_automation = NULL,
-      pending_selection = NULL, updated_at = ? WHERE id = ? AND pending = 'teach' AND pending_automation = ?`)
-      .run(nowIso(), id, automationId);
+      pending_selection = NULL, updated_at = ? WHERE id = ? AND pending = ? AND pending_automation = ?`)
+      .run(nowIso(), id, pending, automationId);
   }
 
   // ---- Versions ----

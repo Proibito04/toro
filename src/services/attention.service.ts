@@ -928,12 +928,15 @@ export class AttentionService {
         )
         .orderBy(asc(attentionItems.dueAt))
         .all();
-      for (const item of due) {
+      for (const candidate of due) {
         try {
+          // A preceding notification may have waited while the owner snoozed or closed this one.
+          const item = this.getItem(candidate.id);
+          if (!item || item.status !== candidate.status || !item.dueAt || item.dueAt > nowIso) continue;
           if (item.status === "pending") await this.closeWindow(item);
           else await this.handleDueOpenItem(item);
         } catch (err) {
-          this.logger.error({ err, itemId: item.id }, "Attention check failed");
+          this.logger.error({ err, itemId: candidate.id }, "Attention check failed");
         }
       }
 
@@ -1023,6 +1026,12 @@ export class AttentionService {
         summary = mediaSummary(waiting[waiting.length - 1].content);
       } else {
         const decision = await this.classify(conversation, item.reason as AttentionReason, earlier, waiting);
+        const current = this.getItem(item.id);
+        if (current?.status !== "pending" || current.messageId !== item.messageId || this.isMuted(conversation)) return;
+        if (this.hasAnswered(conversation.id, item.firstMessageAt)) {
+          this.update(item.id, { status: "answered", dueAt: null });
+          return;
+        }
         if (!decision.needs_reply) {
           this.update(item.id, { status: "ignored", dueAt: null });
           this.logger.info(

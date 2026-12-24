@@ -339,16 +339,19 @@ export class ReminderService {
       .all());
   }
 
-  markNotified(id: string): ReminderRow | null {
+  markNotified(id: string, expectedDueAt?: string): ReminderRow | null {
     const ts = nowIso();
-    this.database.db
+    // Earlier deliveries can take longer than a poll interval. Claim only the
+    // occurrence we selected, even when another process has edited it.
+    const row = this.database.db
       .update(reminders)
       .set({ status: "notified", notifiedAt: ts, updatedAt: ts })
-      .where(eq(reminders.id, id))
-      .run();
-    const row = this.get(id);
-    if (row) this.notify({ kind: "notified", reminderId: id, origin: "local" });
-    return row;
+      .where(and(eq(reminders.id, id), eq(reminders.status, "pending"),
+        expectedDueAt === undefined ? undefined : eq(reminders.dueAt, expectedDueAt)))
+      .returning().get();
+    if (!row) return null;
+    this.notify({ kind: "notified", reminderId: id, origin: "local" });
+    return this.withSenders([row])[0];
   }
 
   update(id: string, patch: ReminderPatch, origin: ReminderChange["origin"] = "local"): ReminderRow {
@@ -383,8 +386,19 @@ export class ReminderService {
    * reminder, which takes over the phone task (one repeating task on the phone).
    */
   complete(id: string, origin: ReminderChange["origin"] = "local"): { completed: ReminderRow; nextReminder: ReminderRow | null } {
-    const existing = this.require(id);
-    if (existing.status === "done") return { completed: existing, nextReminder: null };
+    // Completing a recurring task and handing off its DAV identity are one write.
+    const result = this.database.sqlite.transaction(() => {
+      const existing = this.require(id);
+      if (existing.status === "done") return { completed: existing, nextReminder: null, changed: false };
+      const nextReminder = this.finishOccurrence(existing);
+      return { completed: this.require(id), nextReminder, changed: true };
+    }).immediate();
+    if (result.changed) this.notify({ kind: "completed", reminderId: id, origin });
+    return { completed: result.completed, nextReminder: result.nextReminder };
+  }
+
+  private finishOccurrence(existing: ReminderRow): ReminderRow | null {
+    const { id } = existing;
     const ts = nowIso();
     this.database.db
       .update(reminders)
@@ -417,8 +431,7 @@ export class ReminderService {
       }
       nextReminder = this.require(next.id);
     }
-    this.notify({ kind: "completed", reminderId: id, origin });
-    return { completed: this.require(id), nextReminder };
+    return nextReminder;
   }
 
   reopen(id: string, origin: ReminderChange["origin"] = "local"): ReminderRow {

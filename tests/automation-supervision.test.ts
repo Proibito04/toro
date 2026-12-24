@@ -50,6 +50,14 @@ async function busy(options: DeskOptions = {}, more: Record<string, null> = { va
 }
 
 describe("what the owner sees", () => {
+  it("takes one job snapshot per list, independent of the number of cards", () => {
+    const desk = new Desk();
+    for (let i = 0; i < 10; i++) desk.add(`Report ${i}`, async () => done);
+    const active = vi.spyOn(desk.jobs, "listActive");
+    expect(desk.supervision.list().active).toHaveLength(10);
+    expect(active).toHaveBeenCalledTimes(1);
+  });
+
   it("lists a run before its browser opens, while it works and after it closed", async () => {
     const desk = new Desk({
       usage: () => ({ mode: "repair", limits: { models: 10 }, models: 5, navigationCalls: 3, reviews: 2, note: "PRIVATE" }),

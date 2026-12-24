@@ -19,17 +19,21 @@ export interface ToroDatabase {
 
 export function createDatabase(dbPath: string): ToroDatabase {
   if (dbPath !== ":memory:") {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   }
 
   const sqlite = new Database(dbPath);
-  if (dbPath !== ":memory:") {
-    sqlite.pragma("journal_mode = WAL");
+  try {
+    if (dbPath !== ":memory:") {
+      sqlite.pragma("journal_mode = WAL");
+    }
+    sqlite.pragma("busy_timeout = 5000");
+    sqlite.pragma("foreign_keys = ON");
+    bootstrapDatabase(sqlite);
+  } catch (error) {
+    sqlite.close();
+    throw error;
   }
-  sqlite.pragma("busy_timeout = 5000");
-  sqlite.pragma("foreign_keys = ON");
-
-  bootstrapDatabase(sqlite);
 
   const db = drizzle(sqlite, { schema });
 

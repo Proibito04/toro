@@ -129,6 +129,18 @@ describe("NoteService", () => {
     return { notes: new NoteService(database), codex };
   }
 
+  it("applies filters before limiting full-text matches, even beyond the first 500", () => {
+    const { notes } = setup();
+    database!.sqlite.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
+      INSERT INTO notes (id, title, created_at, updated_at)
+        SELECT 'n'||i, 'meeting', '2020', '2020' FROM n;
+    `);
+    const match = notes.create({ title: "meeting with the owner", tags: ["work"] });
+    expect(notes.list({ query: "meeting", tag: "work", limit: 1 }).map(note => note.id)).toEqual([match.id]);
+    expect(notes.list({ query: "meeting", limit: 502 })).toHaveLength(502);
+  });
+
   it("needs a title or a body, normalizes tags, and lists newest first", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const { notes } = setup();

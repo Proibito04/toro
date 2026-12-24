@@ -46,8 +46,7 @@ export interface ReplyOptions {
  * Generations of email replies in the order they started, and the last one stored per sender and account:
  * a slow one that started earlier must not take the place of a later one.
  */
-let started = 0;
-const lastStored = new Map<string, number>();
+const generations = new Map<string, { started: number; pending: number; lastStored: number }>();
 
 /** The one reply waiting for approval for an alert. Android, Telegram and the email listener share it. */
 export async function proposeAlertReply(
@@ -110,8 +109,6 @@ export async function proposeReply(
   const { conversation, messageId } = target;
   const account = conversation.source === "email"
     ? emailOriginOfMessage(deps.conversationService.getMessage(messageId))?.accountSlug : undefined;
-  const sender = `${conversation.id}:${account}`;
-  const order = ++started;
   const existing = () => {
     const row = deps.approvalService.getAlertDraft(messageId);
     if (!row || row.status === "expired" || row.status === "rejected") return;
@@ -132,39 +129,54 @@ export async function proposeReply(
   const previous = existing();
   if (previous) return previous;
   requireNoOwnDraft();
-  const draft = text ? null : await target.write();
-  const reply = text ?? draft?.reply;
-  if (!reply) throw new AlertReplyError(409, "Nessuna bozza disponibile.");
-  return deps.database.sqlite.transaction(() => {
-    target.recheck?.();
-    const concurrent = existing();
-    if (concurrent) return concurrent;
-    requireNoOwnDraft();
-    if (draft && account && (lastStored.get(sender) ?? 0) > order) {
-      throw new AlertReplyError(409, "Nel frattempo è arrivata una bozza più recente per questo mittente.");
-    }
-    const message = deps.conversationService.getMessage(messageId);
-    if (!message) throw new AlertReplyError(410, "Il messaggio originale non è più disponibile.");
-    const projects = deps.conversationService.getLinkedProjectsForConversation(conversation.id);
-    const action = proposeChatReply(deps, {
-      text: reply,
-      mobileAlert: true,
-      generated: Boolean(draft),
-      originalText: draft?.originalReply,
-      humanized: draft?.humanized,
-      register: draft?.register,
-      origin: {
-        conversationId: conversation.id, messageId, requester: target.requester,
-        request: message.content, ackReply: "",
-      },
-      projectId: projects.length === 1 ? projects[0].project.id : undefined,
-    });
-    if (!action) throw new AlertReplyError(409, "La chat non accetta risposte.");
-    deps.approvalService.linkAlertDraft(messageId, action.id);
-    if (draft && account) {
-      deps.approvalService.supersedeEmailDrafts(action);
-      lastStored.set(sender, order);
-    }
-    return { actionId: action.id };
-  }).immediate();
+  // Only overlapping generations need to remember which draft won.
+  const sender = account && !text ? `${conversation.id}:${account}` : null;
+  const generation = sender ? generations.get(sender) ?? { started: 0, pending: 0, lastStored: 0 } : null;
+  const order = generation ? ++generation.started : 0;
+  if (sender && generation) {
+    generation.pending++;
+    generations.set(sender, generation);
+  }
+  try {
+    let stored = false;
+    const draft = text ? null : await target.write();
+    const reply = text ?? draft?.reply;
+    if (!reply) throw new AlertReplyError(409, "Nessuna bozza disponibile.");
+    const result = deps.database.sqlite.transaction(() => {
+      target.recheck?.();
+      const concurrent = existing();
+      if (concurrent) return concurrent;
+      requireNoOwnDraft();
+      if (draft && generation && generation.lastStored > order) {
+        throw new AlertReplyError(409, "Nel frattempo è arrivata una bozza più recente per questo mittente.");
+      }
+      const message = deps.conversationService.getMessage(messageId);
+      if (!message) throw new AlertReplyError(410, "Il messaggio originale non è più disponibile.");
+      const projects = deps.conversationService.getLinkedProjectsForConversation(conversation.id);
+      const action = proposeChatReply(deps, {
+        text: reply,
+        mobileAlert: true,
+        generated: Boolean(draft),
+        originalText: draft?.originalReply,
+        humanized: draft?.humanized,
+        register: draft?.register,
+        origin: {
+          conversationId: conversation.id, messageId, requester: target.requester,
+          request: message.content, ackReply: "",
+        },
+        projectId: projects.length === 1 ? projects[0].project.id : undefined,
+      });
+      if (!action) throw new AlertReplyError(409, "La chat non accetta risposte.");
+      deps.approvalService.linkAlertDraft(messageId, action.id);
+      if (draft && account) {
+        deps.approvalService.supersedeEmailDrafts(action);
+        stored = true;
+      }
+      return { actionId: action.id };
+    }).immediate();
+    if (stored && generation) generation.lastStored = order;
+    return result;
+  } finally {
+    if (sender && generation && --generation.pending === 0) generations.delete(sender);
+  }
 }

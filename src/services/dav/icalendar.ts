@@ -249,7 +249,12 @@ export function objectFileName(uid: string, extension: "ics" | "vcf"): string {
 // ---------------------------------------------------------------- tasks
 
 export function parseTask(text: string): TaskData | null {
-  const calendar = parseComponent(text);
+  let calendar: Component;
+  try {
+    calendar = parseComponent(text);
+  } catch {
+    return null;
+  }
   registerTimezones(calendar);
   const todo = masterOf(calendar, "vtodo");
   if (!todo) return null;
@@ -307,14 +312,17 @@ export function buildTask(existing: string | null, uid: string, changes: TaskCha
     const current = timeValue(todo, "due");
     if (changes.due === null) {
       todo.removeAllProperties("due");
-    } else if (current?.isDate && !DATE_ONLY.test(changes.due) && morningOf(current) === new Date(changes.due).toISOString()) {
-      // Unchanged all-day task: keep it date-only instead of turning it into 09:00
     } else {
-      todo.removeAllProperties("due");
-      todo.addPropertyWithValue("due", timeFromInput(changes.due));
-      // DTSTART after DUE is invalid: drop a stale one
-      const start = timeValue(todo, "dtstart");
-      if (start && start.compare(timeFromInput(changes.due)) > 0) todo.removeAllProperties("dtstart");
+      const nextDue = timeFromInput(changes.due);
+      if (current?.isDate && !DATE_ONLY.test(changes.due) && morningOf(current) === toIso(nextDue)) {
+        // Unchanged all-day task: keep it date-only instead of turning it into 09:00
+      } else {
+        todo.removeAllProperties("due");
+        todo.addPropertyWithValue("due", nextDue);
+        // DTSTART after DUE is invalid: drop a stale one
+        const start = timeValue(todo, "dtstart");
+        if (start && start.compare(nextDue) > 0) todo.removeAllProperties("dtstart");
+      }
     }
   }
 
@@ -487,7 +495,12 @@ function occurrenceFrom(
 
 /** Occurrences of the events of one calendar object that overlap [rangeStart, rangeEnd). */
 export function expandEvents(text: string, rangeStart: Date, rangeEnd: Date, maxOccurrences = 500): EventOccurrence[] {
-  const calendar = parseComponent(text);
+  let calendar: Component;
+  try {
+    calendar = parseComponent(text);
+  } catch {
+    return [];
+  }
   registerTimezones(calendar);
   const vevents = calendar.getAllSubcomponents("vevent");
   const master = vevents.find((c) => !c.hasProperty("recurrence-id"));
@@ -642,6 +655,7 @@ export function buildContact(existing: string | null, uid: string, changes: Cont
     card.updatePropertyWithValue("uid", uid);
   }
 
+  let nameParts: string[] | null = null;
   if (changes.givenName !== undefined || changes.familyName !== undefined || !card.hasProperty("n")) {
     const current = card.getFirstPropertyValue("n");
     const parts = Array.isArray(current) ? current.map((p) => String(p ?? "")) : ["", "", "", "", ""];
@@ -653,6 +667,7 @@ export function buildContact(existing: string | null, uid: string, changes: Cont
       parts[1] = words.slice(0, -1).join(" ") || words[0] || "";
       parts[0] = words.length > 1 ? words[words.length - 1]! : "";
     }
+    nameParts = parts;
     card.removeAllProperties("n");
     const prop = new ICAL.Property("n", card);
     prop.setValue(parts as unknown as string);
@@ -662,7 +677,7 @@ export function buildContact(existing: string | null, uid: string, changes: Cont
   const fullName =
     changes.fullName ??
     (changes.givenName !== undefined || changes.familyName !== undefined
-      ? [changes.givenName, changes.familyName].filter(Boolean).join(" ")
+      ? [nameParts?.[1], nameParts?.[0]].filter(Boolean).join(" ")
       : undefined);
   if (fullName !== undefined && fullName.trim()) card.updatePropertyWithValue("fn", fullName.trim());
   if (!card.hasProperty("fn")) card.updatePropertyWithValue("fn", "(senza nome)");

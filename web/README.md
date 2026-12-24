@@ -12,7 +12,7 @@
 
 ## Browser setup
 
-See [browser preflight](../docs/automations.md) for Chromium and sandbox requirements. Run the server on loopback behind a [private HTTPS proxy](../docs/desktop.md). Forward the entire site, including WebSocket upgrades and unbuffered server-sent events. Keep the debugging interface and logs private.
+See [browser preflight](../docs/automations.md#browser-preflight-and-approved-sites) for Chromium and sandbox requirements. Run the server on loopback behind a [private HTTPS proxy](../docs/integrations.md#private-https). Forward the entire site, including WebSocket upgrades and unbuffered server-sent events. Keep the debugging interface and logs private.
 
 To exercise all installed browser features, set a private HTTPS origin and a strong key in the server environment, enable these options and restart Toro.
 
@@ -24,7 +24,7 @@ TORO_AUTOMATION_LEARNING=true
 TORO_NAVIGATION_AGENT=local
 ```
 
-[Supervision](../docs/supervision.md) uses CDP screencasts over authenticated WebSockets. The viewer drops stale frames and clears the canvas when you leave. Open it again after changing tabs. Sign-in and payment views are restricted to the owner. Teaching stores reviewed procedure steps and excludes passwords, keyboard input and video. See [learning](../docs/learning.md) and [task review](../docs/task-owner.md).
+Supervision uses CDP screencasts over authenticated WebSockets. The viewer drops stale frames and clears the canvas when you leave. Open it again after changing tabs. Sign-in and payment views are restricted to the owner. Teaching stores reviewed procedure steps and excludes passwords, keyboard input and video. See [learning](../docs/automations.md#browser-preflight-and-approved-sites) and [task review](../docs/automations.md#approval-recovery-and-storage).
 
 ## Development
 

@@ -1,12 +1,10 @@
-import { and, asc, desc, eq, lte } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   goals,
   memories,
-  reminders,
   type GoalRow,
   type MemoryRow,
-  type ReminderRow,
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { ReminderService } from "./reminder.service.js";

@@ -208,4 +208,60 @@ describe("WhatsAppService (ingestion, fuzzy search, triage & permission-gated re
     expect(sentReplies).toHaveLength(1);
     expect(sentReplies[0].jid).toBe("120363000111@g.us");
   });
+
+  it("handles malformed or string message timestamps and reschedules failed reconnects cleanly", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:" });
+    const logger = createLogger("silent");
+    const convSvc = new ConversationService(database);
+    const waSvc = new WhatsAppService(config, convSvc, {} as TriageService, logger);
+
+    expect(
+      waSvc.ingestMessage(
+        {
+          key: { remoteJid: "393331234567@s.whatsapp.net", id: "wa_bad_ts", fromMe: false },
+          messageTimestamp: Number.NaN,
+          message: { conversation: "Fallback timestamp" },
+        } as unknown as WAMessage,
+        false
+      )
+    ).toBe(true);
+
+    expect(
+      waSvc.ingestMessage(
+        {
+          key: { remoteJid: "393331234567@s.whatsapp.net", id: "wa_str_ts", fromMe: false },
+          messageTimestamp: "1766000000" as unknown as number,
+          message: { conversation: "String timestamp" },
+        } as unknown as WAMessage,
+        false
+      )
+    ).toBe(true);
+
+    const chat = convSvc.getConversationByExternalId("whatsapp", "393331234567@s.whatsapp.net")!;
+    const msgs = convSvc.getMessages(chat.id);
+    expect(msgs.map((m) => m.content)).toContain("Fallback timestamp");
+    expect(msgs.find((m) => m.externalMsgId === "wa_str_ts")?.sentAt).toBe(new Date(1766000000 * 1000).toISOString());
+
+    // Failed reconnect reschedules with backoff, and stop() cancels pending reconnect timers
+    vi.useFakeTimers();
+    try {
+      const connectSpy = vi
+        .spyOn(waSvc as unknown as { connectSocket(): Promise<void> }, "connectSocket")
+        .mockRejectedValue(new Error("offline"));
+      (waSvc as unknown as { scheduleReconnect(code?: number): void }).scheduleReconnect(408);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(connectSpy).toHaveBeenCalledTimes(1);
+      // Backoff doubled to 10s
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(connectSpy).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(connectSpy).toHaveBeenCalledTimes(2);
+      await waSvc.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(connectSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

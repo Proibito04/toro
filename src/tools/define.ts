@@ -1,6 +1,20 @@
 import { z, type ZodObject, type ZodRawShape } from "zod";
 import type { ToolExecutionContext } from "./registry.js";
 
+type Projects = { getProjectBySlug(slug: string): { id: string } | null };
+
+/** An unknown project is an error: reading or saving without one would silently mean something else. */
+export function requireProjectId(projects: Projects, slug: string): string {
+  const project = projects.getProjectBySlug(slug);
+  if (!project) throw new Error(`Unknown project: ${slug}`);
+  return project.id;
+}
+
+/** The project a tool works on: the one it names, or the active one in project mode. */
+export function projectIdOf(projects: Projects, slug: string | undefined, ctx: ToolExecutionContext): string | undefined {
+  return slug ? requireProjectId(projects, slug) : ctx.projectScope?.id;
+}
+
 /** Extra MCP content blocks (e.g. an image), sent after the JSON result. */
 export type McpExtraContent =
   | { type: "text"; text: string }

@@ -64,6 +64,7 @@ function harness(overrides: Record<string, string> = {}) {
   const state = {
     signIn: "signed_in" as "signed_in" | "login" | "mismatch",
     interrupt: false, loseResponse: false, unavailable: false, duplicate: false, label: "Download PDF", override: undefined as Buffer | undefined,
+    onDocument: undefined as (() => void) | undefined,
     field: { tagName: "INPUT", name: "period", type: "search", autocomplete: "off" }, matches: 1,
   };
   const observer = {
@@ -120,6 +121,7 @@ function harness(overrides: Record<string, string> = {}) {
         requested();
         const doc = catalog.documents[selected];
         calls.push(doc.number);
+        state.onDocument?.();
         if (state.unavailable) throw new BrowserError("portal_unavailable");
         if (state.loseResponse) throw new Error("Untrusted raw failure /private/documents");
         return state.override ?? doc.pdf;
@@ -366,6 +368,21 @@ describe("workflow browser sessions and document procedures", () => {
     expect(h.learning.command("list", {})).toMatchObject([
       { task: "monthly:requested", candidates: 1 }, { task: "other:latest", candidates: 0 },
     ]);
+  });
+
+  it("keeps a learning request made while another automation answers its own", async () => {
+    const h = harness();
+    const [first, second] = [h.publish(), h.publish()];
+    const pending = () => database.sqlite.prepare("SELECT pending, pending_automation AS automation FROM automation_workflows").all();
+    h.learning.command("learn", { automationId: first.id });
+    h.state.onDocument = () => {
+      h.state.onDocument = undefined;
+      h.learning.command("learn", { automationId: second.id });
+    };
+    expect(await h.run(h.admit(first.id))).toMatchObject({ status: "succeeded" });
+    expect(pending()).toEqual([{ pending: "learn", automation: second.id }]);
+    expect(await h.run(h.admit(second.id))).toMatchObject({ status: "succeeded" });
+    expect(pending()).toEqual([{ pending: null, automation: null }]);
   });
 
   it("uses a closed AI schema and rejects malformed, missing, unexpected or unsafe extraction keys", async () => {

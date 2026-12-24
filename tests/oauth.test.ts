@@ -302,6 +302,43 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
     await app.close();
   });
 
+  it("keeps the approved grant on storage failure and never broadens it during rotation", async () => {
+    const { app, oauthService } = setupApp();
+    try {
+      const redirectUri = "https://client.test/callback";
+      const resource = publicOrigin + "/mcp";
+      const { client_id } = oauthService.registerClient({ redirect_uris: [redirectUri] });
+      const pkce = makePkce();
+      const code = oauthService.issueAuthorizationCode({
+        client: oauthService.getClient(client_id)!, redirectUri, resource,
+        codeChallenge: pkce.challenge, scope: "mcp:read",
+      });
+      const initial = { client_id, code, redirect_uri: redirectUri, code_verifier: pkce.verifier, grant_type: "authorization_code" };
+      const failInsert = () => database.sqlite.exec(`
+        CREATE TRIGGER reject_token BEFORE INSERT ON oauth_tokens
+        BEGIN SELECT RAISE(ABORT, 'no room'); END;
+      `);
+      const resume = () => database.sqlite.exec("DROP TRIGGER reject_token");
+      failInsert();
+      await expect(oauthService.exchangeToken(initial)).rejects.toThrow("no room");
+      resume();
+      expect(oauthService.listClients()[0].activeTokens).toBe(0);
+      const pair = await oauthService.exchangeToken(initial);
+      const refresh = { client_id, grant_type: "refresh_token", refresh_token: pair.refresh_token };
+      await expect(oauthService.exchangeToken({ ...refresh, scope: "mcp:write" })).rejects.toMatchObject({ oauthError: "invalid_scope" });
+      await expect(oauthService.exchangeToken({ ...refresh, resource: "https://other.test/mcp" })).rejects.toMatchObject({ oauthError: "invalid_grant" });
+      failInsert();
+      await expect(oauthService.exchangeToken(refresh)).rejects.toThrow("no room");
+      resume();
+      expect(oauthService.listClients()[0].activeTokens).toBe(2);
+      const rotated = await oauthService.exchangeToken(refresh);
+      expect(oauthService.validateAccessToken(rotated.access_token)).toMatchObject({ scope: "mcp:read", resource });
+      expect(oauthService.listClients()[0].activeTokens).toBe(3);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("rotates refresh tokens, detects refresh reuse, and supports RFC 7009 revocation", async () => {
     const { app, oauthService } = setupApp();
 

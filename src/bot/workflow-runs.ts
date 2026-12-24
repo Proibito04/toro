@@ -7,7 +7,7 @@ import { canRetry } from "./automation-board.view.js";
 import { escapeRichHtml as esc } from "./rich.js";
 import type { ActionLookup } from "./workflow-changes.js";
 import {
-  pieces, placeKey, readTap, showAt, type Place, type Tap, type WorkflowPort, type WorkflowView,
+  pieces, placeKey, readTap, showAt, type Place, type Tap, type WorkflowPort,
 } from "./workflow-port.js";
 import {
   isPermission, renderApproval, renderCancel, renderRun, reviewText, showsWhole, versionToken, VERSION_TOKEN,

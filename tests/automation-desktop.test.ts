@@ -38,6 +38,7 @@ describe("one dashboard secret", () => {
     const login = (headers: Record<string, string>) => app.inject({ method: "POST", url: SESSION, headers });
     for (let i = 0; i < 8; i++) expect((await login(SAME)).statusCode).toBe(401);
     expect((await login({ ...SAME, ...HEADERS })).statusCode).toBe(429);
+    expect((await login({ ...SAME, ...HEADERS, "x-forwarded-for": "10.0.0.8, " + PROXY["x-forwarded-for"] })).statusCode).toBe(429);
     expect((await login({ ...SAME, ...HEADERS, "x-forwarded-for": "10.0.0.3" })).statusCode).toBe(200);
     vi.setSystemTime(Date.now() + MINUTE);
     expect((await login({ ...SAME, ...HEADERS })).statusCode).toBe(200);

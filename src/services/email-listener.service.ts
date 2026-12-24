@@ -94,7 +94,8 @@ interface AccountWatch {
  */
 export class EmailListenerService {
   private timer: NodeJS.Timeout | null = null;
-  private stopped = true;
+  // Manual checks work before start. stop() also interrupts a manual drain.
+  private stopped = false;
   private readonly accounts = new Map<string, AccountWatch>();
   private readonly checking = new Map<string, { again: boolean; done: Promise<void> }>();
   private readonly settle = new Map<string, NodeJS.Timeout>();
@@ -148,7 +149,7 @@ export class EmailListenerService {
   /** Turns an account on or off and applies it right away. */
   setListening(slug: string, enabled: boolean): void {
     this.emailService.setListening(slug, enabled);
-    if (!this.stopped) void this.tick();
+    if (this.timer) void this.tick();
   }
 
   /** One line per listened account, plus what happened to the emails of the last 24 hours. */
@@ -175,10 +176,15 @@ export class EmailListenerService {
   // ------------------------------------------------------------------ connections
 
   private async tick(): Promise<void> {
-    if (this.stopped) return;
+    if (!this.timer) return;
     const wanted = new Set(this.emailService.listListening().map((a) => a.slug));
     for (const [slug, account] of this.accounts) {
       if (wanted.has(slug)) continue;
+      const pendingSettle = this.settle.get(slug);
+      if (pendingSettle) {
+        clearTimeout(pendingSettle);
+        this.settle.delete(slug);
+      }
       account.watch?.close();
       this.accounts.delete(slug);
     }
@@ -232,7 +238,7 @@ export class EmailListenerService {
     try {
       const watch = await this.emailService.watchInbox(slug, () => this.mailArrived(slug));
       // Turned off, or shut down, while connecting
-      if (this.stopped || this.accounts.get(slug) !== account) return watch.close();
+      if (!this.timer || this.accounts.get(slug) !== account) return watch.close();
       account.watch = watch;
       account.lastError = null;
       this.logger.info(`[email] watching the inbox of "${slug}"`);
@@ -259,7 +265,7 @@ export class EmailListenerService {
   }
 
   private mailArrived(slug: string): void {
-    if (this.stopped || this.settle.has(slug)) return;
+    if (!this.timer || this.settle.has(slug)) return;
     const timer = setTimeout(() => {
       this.settle.delete(slug);
       void this.checkAccount(slug);
@@ -281,7 +287,7 @@ export class EmailListenerService {
       do {
         check.again = false;
         await this.runCheck(slug);
-      } while (check.again);
+      } while (check.again && !this.stopped);
     })().finally(() => this.checking.delete(slug));
     return check.done;
   }
@@ -357,7 +363,7 @@ export class EmailListenerService {
 
     for (const [from, items] of bySender) {
       for (let i = 0; i < items.length; i += MAX_EMAILS_PER_CALL) {
-        if (this.stopped && this.timer) return;
+        if (this.stopped) return;
         if (!this.maySort()) {
           this.logger.warn("[email] hourly limit reached: the remaining emails wait");
           return;

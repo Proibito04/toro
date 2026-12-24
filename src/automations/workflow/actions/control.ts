@@ -270,17 +270,17 @@ export const controlCompareAction: ActionDefinition = {
   async execute(rawInput, ctx) {
     const input = controlCompareSchema.parse(rawInput);
     const snapshotKey = input.key ?? ctx.step.id;
-    const prevRecord = ctx.recovery?.getSnapshot(ctx.automationId, snapshotKey) ?? null;
-    const prevRaw = prevRecord
-      ? prevRecord.output &&
-        typeof prevRecord.output === "object" &&
-        "current" in (prevRecord.output as Record<string, unknown>) &&
-        "changed" in (prevRecord.output as Record<string, unknown>)
-        ? (prevRecord.output as { current: unknown }).current
-        : prevRecord.output
+    const saved = ctx.previousSnapshots;
+    const fallback = saved ? null : ctx.recovery?.getSnapshot(ctx.automationId, snapshotKey);
+    const hasSnapshot = saved?.has(snapshotKey) ?? !!fallback;
+    const prevOutput = saved ? saved.get(snapshotKey) : fallback?.output;
+    const prevRaw = hasSnapshot
+      ? prevOutput && typeof prevOutput === "object" && "current" in prevOutput && "changed" in prevOutput
+        ? prevOutput.current
+        : prevOutput
       : ctx.templateContext.previous[snapshotKey];
 
-    const hasPrevious = prevRecord !== null || Object.hasOwn(ctx.templateContext.previous, snapshotKey);
+    const hasPrevious = hasSnapshot || Object.hasOwn(ctx.templateContext.previous, snapshotKey);
     const comparablePrev = hasPrevious ? projectComparable(prevRaw, input.fields) : undefined;
     const comparableCurr = projectComparable(input.input, input.fields);
     const diff = summarizeDiff(comparablePrev, comparableCurr);
