@@ -148,7 +148,9 @@ export class ChatgptRequestService {
     if (kind === "decision") {
       const action = this.approvals.getAction(id);
       if (!action) throw new ChatgptRequestError(404, "Proposta non trovata.");
-      if (action.requestedBy === "automation" || !outgoingChannel(action.actionType)) throw new ChatgptRequestError(400, "ChatGPT può aiutare solo con le risposte.");
+      if (action.requestedBy === "automation" || this.approvals.isWorkflowAction(id) || !outgoingChannel(action.actionType)) {
+        throw new ChatgptRequestError(400, "ChatGPT può aiutare solo con le risposte.");
+      }
       const payload = safeJsonParse<Record<string, unknown>>(action.payloadJson, {});
       const messageId = parseOrigin(payload.origin)?.messageId ?? this.approvals.getReplyLink(id)?.messageId ??
         (typeof payload.sourceMessageId === "string" ? payload.sourceMessageId : null);
@@ -192,8 +194,22 @@ export class ChatgptRequestService {
   private obstacle(target: Target): keyof typeof OBSTACLES | null {
     const { message, conversation, draft } = target;
     if (draft && draft.status !== "pending") return "handled";
+    if (this.isExcludedTarget(target)) return "gone";
     if (message && conversation && this.conversations.hasOwnMessageAfter(conversation.id, message.sentAt)) return "answered";
     return draft || this.newReply(target, "") ? null : "gone";
+  }
+
+  private isExcludedTarget({ conversation, draft }: Target): boolean {
+    if (conversation && this.conversations.isExcluded(conversation.source, conversation.externalId)) return true;
+    if (!draft) return false;
+    const payload = safeJsonParse<Record<string, unknown>>(draft.payloadJson, {});
+    if (draft.actionType === "send_telegram_message" && typeof payload.externalChatId === "string") {
+      return this.conversations.isExcluded("telegram_user", payload.externalChatId);
+    }
+    if (draft.actionType === "send_whatsapp_message" && typeof payload.jid === "string") {
+      return this.conversations.isExcluded("whatsapp", payload.jid);
+    }
+    return false;
   }
 
   private requireAnswerable(target: Target): void {
@@ -207,6 +223,7 @@ export class ChatgptRequestService {
 
   private newReply({ request, message, conversation }: Target, text: string): ReplyAction | null {
     if (message && conversation) {
+      if (this.conversations.isExcluded(conversation.source, conversation.externalId)) return null;
       return chatReplyAction(conversation, message, text, { requester: senderLabel(message) });
     }
     const mail = this.email(request.emailId);
@@ -226,8 +243,9 @@ export class ChatgptRequestService {
   }
 
   private rewrite(draft: PendingActionRow, text: string): PendingActionRow {
-    // The Telegram card can flip between the styled and the original text: neither is current anymore
-    const { showingOriginal: _shown, styledText: _styled, ...payload } =
+    // The Telegram card can flip between the styled and the original text: neither is current anymore.
+    // Dropping autoDraft marks the reply as owner-confirmed via ChatGPT so auto-drafts never overwrite it.
+    const { showingOriginal: _shown, styledText: _styled, autoDraft: _auto, ...payload } =
       safeJsonParse<Record<string, unknown>>(draft.payloadJson, {});
     const updated = this.approvals.updatePendingAction(
       draft.id, { ...payload, text, originalText: payload.originalText ?? payload.text },

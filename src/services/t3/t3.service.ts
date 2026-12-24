@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { AppConfig } from "../../config/env.js";
+import type { ProjectRow } from "../../db/schema.js";
 import type { ProjectService } from "../project.service.js";
 import { T3Auth, type T3AuthOptions } from "./auth.js";
 import { T3Client } from "./client.js";
@@ -196,11 +197,12 @@ export class T3Service {
   /** Every project of both apps, joined by folder. */
   async listProjects(): Promise<T3ProjectView[]> {
     const ownProjects = this.projects.listProjects();
+    const ownByFolder = projectsByFolder(ownProjects);
     const inT3 = await this.rawProjects();
     const t3Folders = new Set(inT3.map((p) => path.resolve(p.workspaceRoot)));
     return [
       ...inT3.map((p) => {
-        const own = ownProjects.find((o) => sameFolder(o.rootPath, p.workspaceRoot));
+        const own = ownByFolder.get(path.resolve(p.workspaceRoot));
         return { slug: own?.slug ?? null, name: own?.name ?? p.title, folder: p.workspaceRoot, t3ProjectId: p.id };
       }),
       ...ownProjects
@@ -238,7 +240,8 @@ export class T3Service {
       ...(filter.cursor ? { cursor: filter.cursor } : {}),
       limit: filter.limit ?? 20,
     });
-    return { threads: page.threads.map((t) => this.threadView(t, inT3)), total: page.total, nextCursor: page.nextCursor };
+    const projectIndex = this.indexProjects(inT3);
+    return { threads: page.threads.map((t) => this.threadView(t, projectIndex)), total: page.total, nextCursor: page.nextCursor };
   }
 
   /** Newest threads as prompt lines. Never throws: a prompt must not fail because T3 is down. */
@@ -266,8 +269,9 @@ export class T3Service {
       this.rawProjects(),
     ]);
     const { thread } = read;
+    const projectIndex = this.indexProjects(inT3);
     return {
-      ...this.threadView(thread, inT3),
+      ...this.threadView(thread, projectIndex),
       waitingForInput: (thread.pendingQuestionRequestIds?.length ?? 0) > 0 || thread.status === "waiting",
       branch: thread.branch,
       worktreePath: thread.worktreePath,
@@ -286,9 +290,15 @@ export class T3Service {
     };
   }
 
-  private threadView(thread: RawThread, inT3: RawProject[]): T3ThreadView {
-    const project = inT3.find((p) => p.id === thread.projectId);
-    const own = project && this.projects.listProjects().find((o) => sameFolder(o.rootPath, project.workspaceRoot));
+  private indexProjects(inT3: RawProject[]): Map<string, { project: RawProject; own?: ProjectRow }> {
+    const ownByFolder = projectsByFolder(this.projects.listProjects());
+    return new Map(inT3.map((project) => [project.id, { project, own: ownByFolder.get(path.resolve(project.workspaceRoot)) }]));
+  }
+
+  private threadView(thread: RawThread, projectIndex: Map<string, { project: RawProject; own?: ProjectRow }>): T3ThreadView {
+    const match = projectIndex.get(thread.projectId);
+    const project = match?.project;
+    const own = match?.own;
     return {
       threadId: thread.threadId,
       title: thread.title,
@@ -322,7 +332,9 @@ export class T3Service {
         await this.client.callTool("t3_project_list", { cursor, limit: 100 });
       all.push(...page.projects);
       // A page that does not move forward would never end
-      cursor = page.nextCursor !== null && page.nextCursor > cursor ? page.nextCursor : null;
+      cursor = typeof page.nextCursor === "number" && Number.isSafeInteger(page.nextCursor) && page.nextCursor > cursor
+        ? page.nextCursor
+        : null;
     }
     return all;
   }
@@ -330,6 +342,16 @@ export class T3Service {
 
 function invalid(message: string) {
   return Object.assign(new Error(message), { statusCode: 400 });
+}
+
+/** Preserve the first matching slug when several projects refer to the same checkout. */
+function projectsByFolder(projects: ProjectRow[]) {
+  const index = new Map<string, ProjectRow>();
+  for (const project of projects) {
+    const folder = path.resolve(project.rootPath);
+    if (!index.has(folder)) index.set(folder, project);
+  }
+  return index;
 }
 
 function sameFolder(a: string, b: string): boolean {

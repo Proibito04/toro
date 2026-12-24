@@ -28,6 +28,7 @@ import { StyleAnalyzerService } from "../src/services/style/style-analyzer.servi
 import { MessageHumanizerService } from "../src/services/style/message-humanizer.service.js";
 import {
   ensureStyleImportFolders,
+  exportStyleJsonl,
   importStyleFromDirectory,
   parseTelegramJsonExport,
   parseWhatsAppExport,
@@ -91,6 +92,41 @@ describe("Personal Style Learning & Outgoing Message Humanizer", () => {
     expect(dropped.ok).toBe(false);
     expect(dropped.missing).toContain("https://example.com/pr/42");
     expect(dropped.missing).toContain("18:30");
+  });
+
+  it("sees a number that became another number", () => {
+    const ok = (original: string, rewritten: string) => checkEntityPreservation(original, rewritten).ok;
+    expect(ok("Ci vediamo alle 15", "dai alle 15:30")).toBe(false);
+    expect(ok("Ti devo 15 euro", "ti devo 150 euro")).toBe(false);
+    expect(ok("Ti devo 15 euro", "ti devo 1,15 euro")).toBe(false);
+    expect(ok("Ci vediamo alle 15:00", "dai alle 15:30")).toBe(false);
+    expect(ok("Ci vediamo il 19/12", "ci vediamo il 19/12/2027")).toBe(false);
+    expect(ok("Ci vediamo alle 15", "dai alle 15:00!")).toBe(true);
+    expect(ok("Ci vediamo alle 15:00", "dai alle 15.")).toBe(true);
+    expect(ok("Sono 20 euro, alle 18:30", "20€ alle 18:30, ok")).toBe(true);
+  });
+
+  it("exports every example and correction, not only the latest", () => {
+    database = createDatabase(":memory:");
+    const store = new StyleStoreService(database);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-export-"));
+    try {
+      const at = "2026-12-01T10:00:00.000Z";
+      const insert = database.sqlite.prepare(`
+        INSERT INTO style_examples (id, content_hash, platform, register, my_reply, language, origin, sent_at, created_at)
+        VALUES (?, ?, 'whatsapp', 'casual_dm', 'ok dai', 'it', 'test', ?, ?)`);
+      database.sqlite.transaction(() => {
+        for (let i = 0; i < 2100; i++) insert.run(`ex_${i}`, `hash_${i}`, at, at);
+      })();
+      for (let i = 0; i < 510; i++) {
+        store.recordCorrection({ platform: "whatsapp", register: "casual_dm", rawDraft: "Ciao", humanizedDraft: `Ciao ${i}`, finalText: `we ${i}` });
+      }
+      const file = path.join(dir, "style.jsonl");
+      expect(exportStyleJsonl(store, file)).toEqual({ examples: 2100, corrections: 510 });
+      expect(fs.readFileSync(file, "utf8").trim().split("\n")).toHaveLength(2610);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("parses Android/iOS WhatsApp exports, Telegram JSON, and .eml/.mbox directories idempotently", async () => {
@@ -240,6 +276,47 @@ describe("Personal Style Learning & Outgoing Message Humanizer", () => {
 
     // Durable style_examples survives even after raw messages are purged
     expect(store.getStats().totalExamples).toBe(1);
+  });
+
+  it("keeps the example hash consistent when a conversation changes register twice", () => {
+    database = createDatabase(":memory:");
+    const store = new StyleStoreService(database);
+    const chat = new ConversationService(database).getOrCreateConversation({
+      source: "whatsapp", externalId: "1@s.whatsapp.net", chatType: "dm", title: "Luca",
+    });
+    const reply = {
+      platform: "whatsapp", register: "casual_dm", conversationId: chat.id, chatTitle: "Luca",
+      myReply: "Ciao, ci vediamo al bar", contextText: "A dopo", origin: "db_harvest",
+      sentAt: "2026-10-10T12:00:00.000Z",
+    } as const;
+    const initial = store.addExample(reply).example;
+    const work = store.addExample({ ...reply, register: "work_dm", contextText: "" }).example;
+    expect(work.contentHash).not.toBe(initial.contentHash);
+    expect(store.addExample(reply)).toEqual({ inserted: false, example: initial });
+    expect(store.listExamples()).toEqual([initial]);
+  });
+
+  it("harvests long replies behind many short ones, and each reply once", () => {
+    database = createDatabase(":memory:");
+    const conversations = new ConversationService(database);
+    const store = new StyleStoreService(database);
+    const T = Date.parse("2026-12-01T08:00:00.000Z");
+    const chat = conversations.getOrCreateConversation({ source: "whatsapp", externalId: "1@s.whatsapp.net", chatType: "dm", title: "Luca" });
+    const say = (role: "user" | "member", content: string, minutes: number) => conversations.appendMessage({
+      conversationId: chat.id, role, senderName: role === "user" ? "Me" : "Luca", content, sentAt: new Date(T + minutes * 60_000).toISOString(),
+    }).message;
+    const question = say("member", "allora com'è andata?", 0);
+    say("user", "bene dai, ti racconto tutto stasera", 1);
+    for (let i = 0; i < 900; i++) say("user", "ok", 10 + i * 2);
+
+    expect(store.harvestFromDatabase(conversations)).toMatchObject({ chatInserted: 1 });
+    // Retention deleted the question, and the chat now belongs to a project
+    database.sqlite.prepare("DELETE FROM messages WHERE id = ?").run(question.id);
+    vi.spyOn(store, "classifyChatRegister").mockReturnValue("work_dm");
+    expect(store.harvestFromDatabase(conversations)).toMatchObject({ chatInserted: 0, chatSkipped: 1 });
+    expect(store.listExamples()).toEqual([
+      expect.objectContaining({ myReply: "bene dai, ti racconto tutto stasera", register: "work_dm", contextText: "Luca: allora com'è andata?" }),
+    ]);
   });
 
   it("humanizes propose_send_*, AttentionService.draftReply, enforces entity guardrails, learns from edits, and exposes MCP style tools", async () => {

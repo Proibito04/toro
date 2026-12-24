@@ -97,7 +97,8 @@ export class EmailReaderService {
       conversation, messageId: message.id, requester: conversation.title, again: true,
       write: async () => {
         const draft = await attentionService.draftEmailReply(conversation, message);
-        this.saveContext(conversation.id, message.sentAt, draft.context);
+        // Excluded or cleared while the AI was writing: its messages are gone, and so is the context
+        if (conversationService.getMessage(message.id)) this.saveContext(conversation.id, message.sentAt, draft.context);
         return draft;
       },
     }, { text });

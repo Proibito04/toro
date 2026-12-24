@@ -21,7 +21,7 @@ describe("shared Codex project threads", () => {
   let server: WebSocketServer;
   let worker: CodexThread;
   let projectId: string;
-  let behavior: "complete" | "disconnect" | "wait" | "fail";
+  let behavior: "complete" | "disconnect" | "wait" | "fail" | "omit-items" | "turn-start-error";
   const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
   const calls = (method: string) => requests.filter((r) => r.method === method);
   const threads = new Map<string, CodexThread>();
@@ -79,6 +79,9 @@ describe("shared Codex project threads", () => {
         }
         if (method === "turn/start") {
           if (behavior === "disconnect") return ws.terminate();
+          if (behavior === "turn-start-error") {
+            return ws.send(JSON.stringify({ id, error: { code: -32000 } }));
+          }
           const turnId = "my-turn";
           const turn = { id: turnId, status: "inProgress", items: [] };
           // Unrelated notifications and server requests can share the socket.
@@ -93,7 +96,9 @@ describe("shared Codex project threads", () => {
           notify("item/completed", { threadId, turnId: "other", item: { type: "agentMessage", text: "wrong" } });
           notify("turn/completed", { threadId, turn: behavior === "fail"
             ? { ...turn, status: "failed", error: { message: "model unavailable" } }
-            : { ...turn, status: "completed" } });
+            : behavior === "omit-items"
+              ? { id: turnId, status: "completed", durationMs: 12 }
+              : { ...turn, status: "completed" } });
           return;
         }
         reply({});
@@ -229,5 +234,24 @@ describe("shared Codex project threads", () => {
     expect(service.getSession("cdx_running")?.codexThreadId).toBe("running");
     expect(calls("turn/start")).toHaveLength(0);
     expect(calls("thread/fork")).toHaveLength(1);
+  });
+
+  it("handles turn/completed notifications without items and throwing progress listeners", async () => {
+    behavior = "omit-items";
+    const result = await service.startSession({
+      projectSlug: "shop",
+      prompt: "Check",
+      onProgress: () => { throw new Error("UI listener exploded"); },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.responseText).toBe("OK");
+  });
+
+  it("records RPC errors without error.message and cleans up turn/start failures", async () => {
+    behavior = "turn-start-error";
+    const result = await service.startSession({ projectSlug: "shop", prompt: "Check" });
+    expect(result.exitCode).toBe(1);
+    expect(result.session.status).toBe("failed");
+    expect(result.responseText).toContain("-32000");
   });
 });

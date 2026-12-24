@@ -1,10 +1,9 @@
-import { and, desc, eq, gt, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { reminderSourceOfConversation } from "./reminder.service.js";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
 import {
   conversations,
-  chatExclusions,
   messages,
   type ConversationRow,
   type PendingActionRow,
@@ -15,9 +14,9 @@ import type { Logger } from "../utils/logger.js";
 import { formatDuration } from "../utils/time.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttentionService } from "./attention.service.js";
-import type { ConversationService, ConversationSource } from "./conversation.service.js";
+import type { ConversationService, ContextListOptions } from "./conversation.service.js";
 import type { ImportanceRulesStore } from "./importance-rules.js";
-import { sourceLabel, TRACKED_SOURCES } from "./link.service.js";
+import { sourceLabel } from "./link.service.js";
 import type { TelegramUserService } from "./telegram-user.service.js";
 import { mentionsMe } from "./triage.service.js";
 import { senderLabel, type ChatMessage, type SenderContact } from "./sender-contact.service.js";
@@ -95,6 +94,12 @@ export function buildChatContextView(
     coversUntil: conversation.summaryUntil,
     newMessages,
   };
+}
+
+/** The REST endpoint also works without the background summarizer. */
+export function listStoredContexts(service: ConversationService, options?: ContextListOptions, now = Date.now()): ChatContextView[] {
+  return service.listContextRows(options, now)
+    .map(({ conversation, fresh }) => buildChatContextView(service, conversation, fresh));
 }
 
 interface DueChat {
@@ -327,33 +332,8 @@ export class ChatContextService {
     return buildChatContextView(this.conversationService, c);
   }
 
-  listContexts(options?: {
-    source?: ConversationSource;
-    sinceHours?: number;
-    limit?: number;
-    includeEmpty?: boolean;
-  }): ChatContextView[] {
-    const sinceIso =
-      options?.sinceHours !== undefined
-        ? new Date(this.now() - options.sinceHours * 3600_000).toISOString()
-        : null;
-    const rows = this.database.db.select({
-      conversation: conversations,
-      fresh: sql<number>`(SELECT count(*) FROM messages m
-        WHERE m.conversation_id = ${conversations.id} AND m.sent_at > coalesce(${conversations.summaryUntil}, ''))`,
-    }).from(conversations)
-      .leftJoin(chatExclusions, and(eq(chatExclusions.source, conversations.source),
-        eq(chatExclusions.externalId, conversations.externalId)))
-      .where(and(
-        options?.source ? eq(conversations.source, options.source) : inArray(conversations.source, [...TRACKED_SOURCES]),
-        isNull(chatExclusions.id),
-        options?.includeEmpty ? undefined : sql`${conversations.summary} <> ''`,
-        sinceIso ? gte(conversations.summaryUpdatedAt, sinceIso) : undefined
-      ))
-      .orderBy(desc(sql`coalesce(${conversations.summaryUntil}, ${conversations.summaryUpdatedAt}, '')`),
-        desc(conversations.updatedAt))
-      .limit(options?.limit ?? 20).all();
-    return rows.map(({ conversation, fresh }) => buildChatContextView(this.conversationService, conversation, fresh));
+  listContexts(options?: ContextListOptions): ChatContextView[] {
+    return listStoredContexts(this.conversationService, options, this.now());
   }
 
   // ---------------------------------------------------------------------------
@@ -597,11 +577,16 @@ export class ChatContextService {
     const muted = this.attention?.isMuted(chat.conversation) ?? false;
     const alerts: ContextAlert[] = [];
     const used = new Set<string>();
+    // A rebuild also reads messages that an earlier update already covered
+    const covered = (message: ChatMessage | undefined) =>
+      Boolean(message && chat.previousSummaryUntil && message.sentAt <= chat.previousSummaryUntil);
+    // He wrote in the chat while the AI was reading it
+    const answered = this.conversationService.hasOwnMessageAfter(chat.conversation.id, chat.fresh[chat.fresh.length - 1].sentAt);
     if (!muted) {
       for (const a of r.alerts ?? []) {
         const message = chat.fresh[a.message_number - 1];
         if (!message || message.role === "user" || used.has(message.id)) continue;
-        if (chat.previousSummaryUntil && message.sentAt <= chat.previousSummaryUntil) continue;
+        if (covered(message) || (a.needs_reply && answered)) continue;
         if (now - Date.parse(message.sentAt) > ALERT_MAX_AGE_MS) continue; // history, not news
         used.add(message.id);
         alerts.push({ text: a.text.trim(), needsReply: a.needs_reply, message });
@@ -610,7 +595,7 @@ export class ChatContextService {
 
     const reminders = (r.reminders ?? []).filter((rem) => {
       const due = Date.parse(rem.due_at);
-      return rem.title.trim() && Number.isFinite(due) && due > now;
+      return rem.title.trim() && Number.isFinite(due) && due > now && !covered(chat.fresh[rem.message_number - 1]);
     });
 
     const title = chat.conversation.title;

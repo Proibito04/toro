@@ -1,15 +1,14 @@
-import { existsSync } from "node:fs";
 import type { Locator } from "playwright";
 import { z } from "zod";
 import { BrowserError } from "../../browser/errors.js";
 import type { SiteAutomation, SiteSession } from "../../browser/session.js";
-import { MAX_DOCUMENT_BYTES, readVerifiedDocument, sha256, writeAtomicPrivateFile } from "../../shared/files.js";
+import { MAX_DOCUMENT_BYTES, sha256 } from "../../shared/files.js";
 import { classifySiteUrl } from "../../shared/sites.js";
 import { approvedRoute, browserInputs, executionPlan, filename } from "../browser-inputs.js";
 import { assertSignedIn, needsClarification, withBrowser, type BrowserStep } from "../browser-runtime.js";
 import { WorkflowStepError, type ActionDefinition, type WorkflowActionContext, type WorkflowBrowserHandle } from "../types.js";
 import { runFencedAiCompletion } from "./ai.js";
-import { safeResolveInFilesRoot } from "./files.js";
+import { saveWorkflowFile } from "./files.js";
 
 export { validateBrowserWorkflow } from "../browser-inputs.js";
 
@@ -263,17 +262,10 @@ export const browserDownloadAction: ActionDefinition = {
       ctx.guard();
       const digest = sha256(bytes);
       const name = filename.parse(input.filename ?? suggested ?? ("document-" + digest.slice(0, 20) + ".pdf"));
-      const file = safeResolveInFilesRoot(root, { folder: input.saveToFolder ?? "downloads", filename: name });
-      if (existsSync(file.fullPath)) {
-        if (!readVerifiedDocument(file.directory, file.fullPath, digest)) {
-          throw new WorkflowStepError("file_exists", "A different file already uses this name. Choose a new filename.");
-        }
-      } else {
-        writeAtomicPrivateFile(file.directory, file.fullPath, bytes);
-      }
-      const result = { filename: name, fileRef: file.relativeRef, sizeBytes: bytes.length, sha256: digest, mimeType: "application/pdf" };
+      const saved = saveWorkflowFile(ctx, { folder: input.saveToFolder ?? "downloads", filename: name }, bytes, false);
+      const result = { filename: saved.filename, fileRef: saved.fileRef, sizeBytes: saved.sizeBytes, sha256: saved.sha256, mimeType: "application/pdf" };
       return {
-        output: result, outputRef: file.relativeRef, preview: { action: "browser.download", ...result },
+        output: result, outputRef: saved.fileRef, preview: { action: "browser.download", ...result },
         aiUsed: usage() > before, ...(usage() > before && { aiModel: "local" }),
       };
     });

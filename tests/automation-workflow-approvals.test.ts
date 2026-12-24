@@ -249,4 +249,182 @@ describe("workflow approval coordinator across owner clients", () => {
       bytes: Buffer.from("revised"), filename: "report.pdf", recipient: "owner", caption: "Ready", chatId: undefined,
     });
   });
+
+  it("reconciles stale open deliveries inside propose() so rejections are never bypassed and uncertain/executed rows never collide", async () => {
+    const makeCoord = (step: WorkflowStep) => {
+      const db = createDatabase(":memory:");
+      const store = new AutomationStore(db);
+      const actions = new ApprovalService(db);
+      const recovery = new WorkflowRecoveryStore(db.sqlite);
+      // autoReconcileOnChange: false simulates a crash or race before reconcile() runs.
+      const coordinator = new WorkflowStepApprovals(db, store, actions, recovery, {
+        autoReconcileOnChange: false,
+      });
+      const automation = store.create(toAutomationDefinition({
+        name: "Race", handler: "workflow", version: 1, mode: "live", trigger: { kind: "manual" },
+        parameters: {}, checklist: [step], policy: resolvePolicy({ onError: "fail" }), notifications: resolveNotifications(),
+      }), null);
+      store.setState(automation.id, automation.revision, "resume");
+      cleanups.push(async () => {
+        coordinator.dispose();
+        db.close();
+      });
+      const claimRun = (eventKey: string) => {
+        const run = store.admit(automation.id, automation.revision, eventKey);
+        const dispatch = store.due(20).find(item => item.runId === run.id)!;
+        const claim = store.claim(dispatch, 60_000)!;
+        return {
+          run,
+          claim,
+          ctx: {
+            ...claim,
+            signal: new AbortController().signal,
+            guard() { if (!store.owns(claim)) throw new Error("Claim lost"); },
+            checkpoint(code: string) { store.checkpoint(claim, code); },
+          },
+        };
+      };
+      return { db, store, actions, recovery, coordinator, claimRun };
+    };
+
+    const step: WorkflowStep = { id: "send", action: "whatsapp.send", jid, text: "Exact text", dedupKey: "k1" };
+    const req = (text = "Exact text") => ({
+      actionType: "send_whatsapp_message" as const,
+      channel: "whatsapp",
+      recipient: jid,
+      text,
+      previewText: `Send: ${text}`,
+      summary: { recipientName: jid, jid, hasAttachment: false },
+      payload: { jid, text },
+      dedupKey: "k1",
+    });
+
+    // The rejection can arrive before the first run has persisted its wait.
+    {
+      const t = makeCoord(step);
+      const first = t.claimRun("ev:1");
+      const proposal = t.coordinator.propose(first.ctx, step, req());
+      if (proposal.kind !== "waiting") throw new Error("Missing proposal");
+      t.actions.rejectExternalAction(proposal.actionId, actionVersion(t.actions.getAction(proposal.actionId)!));
+      const second = t.claimRun("ev:2");
+      expect(t.coordinator.propose(second.ctx, step, req("New text"))).toEqual({
+        kind: "settled", outcome: { status: "review", result: "action_already_proposed" },
+      });
+      t.store.finish(first.claim, { status: "waiting_for_approval", result: "waiting_for_owner" });
+      t.coordinator.reconcile();
+      expect(t.store.run(first.run.id).status).toBe("rejected");
+      expect(t.actions.listPendingActions()).toHaveLength(0);
+    }
+
+    // 1. Rejected before reconcile() -> same payload must stay rejected (never re-proposed).
+    {
+      const t = makeCoord(step);
+      const r1 = t.claimRun("ev:1");
+      const first = t.coordinator.propose(r1.ctx, step, req());
+      expect(first.kind).toBe("waiting");
+      const actionId = (first as { actionId: string }).actionId;
+      t.store.finish(r1.claim, { status: "waiting_for_approval", result: "waiting_for_owner" });
+      t.actions.rejectExternalAction(actionId, actionVersion(t.actions.getAction(actionId)!));
+      // automation_deliveries row is still 'proposed' (reconcile has not run).
+      const r2 = t.claimRun("ev:2");
+      const second = t.coordinator.propose(r2.ctx, step, req());
+      expect(second).toEqual({ kind: "settled", outcome: { status: "rejected", result: "owner_rejected" } });
+      expect(t.actions.listPendingActions()).toHaveLength(0);
+    }
+
+    // 2. Crash mid-send (status='approved', !isSending, delivery state='sending') before reconcile()
+    //    -> both same and different payloads must settle as uncertain instead of throwing UNIQUE errors.
+    {
+      const t = makeCoord(step);
+      const r1 = t.claimRun("ev:1");
+      const first = t.coordinator.propose(r1.ctx, step, req());
+      const actionId = (first as { actionId: string }).actionId;
+      t.store.finish(r1.claim, { status: "waiting_for_approval", result: "waiting_for_owner" });
+      t.db.sqlite.prepare("UPDATE automation_deliveries SET state = 'sending' WHERE action_id = ?").run(actionId);
+      t.db.sqlite.prepare("UPDATE pending_actions SET status = 'approved' WHERE id = ?").run(actionId);
+      const r2 = t.claimRun("ev:2");
+      expect(t.coordinator.propose(r2.ctx, step, req())).toEqual({
+        kind: "settled", outcome: { status: "review", result: "earlier_delivery_uncertain" },
+      });
+      expect(t.coordinator.state(actionId)).toBe("uncertain");
+      const r3 = t.claimRun("ev:3");
+      expect(t.coordinator.propose(r3.ctx, step, req("Different text"))).toEqual({
+        kind: "settled", outcome: { status: "review", result: "earlier_delivery_uncertain" },
+      });
+    }
+
+    // 3. Executed before reconcile() -> same payload deduplicates, different payload stops for review.
+    {
+      const t = makeCoord(step);
+      const r1 = t.claimRun("ev:1");
+      const first = t.coordinator.propose(r1.ctx, step, req());
+      const actionId = (first as { actionId: string }).actionId;
+      t.store.finish(r1.claim, { status: "waiting_for_approval", result: "waiting_for_owner" });
+      t.db.sqlite.prepare("UPDATE automation_deliveries SET state = 'sending' WHERE action_id = ?").run(actionId);
+      t.db.sqlite.prepare("UPDATE pending_actions SET status = 'executed', result_json = ? WHERE id = ?")
+        .run(JSON.stringify({ sent: true, messageId: "m1" }), actionId);
+      const r2 = t.claimRun("ev:2");
+      expect(t.coordinator.propose(r2.ctx, step, req())).toMatchObject({
+        kind: "duplicate", output: { sent: true, messageId: "m1" },
+      });
+      const r3 = t.claimRun("ev:3");
+      expect(t.coordinator.propose(r3.ctx, step, req("Changed"))).toEqual({
+        kind: "settled", outcome: { status: "review", result: "action_already_executed" },
+      });
+    }
+  });
+
+  it("isolates per-record errors in reconcile() and backs off failed approval notifications", async () => {
+    const t = fixture([
+      { id: "send", action: "whatsapp.send", jid, text: "Valid approval" },
+    ]);
+    expect(await t.execute()).toBe("waiting_for_approval");
+
+    // Insert a corrupted open approval pointing at a nonexistent automation/run ahead of the valid one.
+    const orphan = t.actions.createPendingAction({
+      actionType: "send_whatsapp_message", requestedBy: "automation",
+      payload: { jid, text: "orphan" }, previewText: "Orphan",
+    });
+    const ts = new Date().toISOString();
+    t.db.sqlite.prepare(`
+      INSERT INTO automation_deliveries
+        (id, namespace, business_key, payload_hash, run_id, automation_id, revision, action_id, action_version, state, created_at, settled_at)
+      VALUES ('dlv_orphan', 'workflow', 'orphan', 'h', 'run_missing', 'auto_missing', 1, ?, ?, 'proposed', ?, NULL)
+    `).run(orphan.id, actionVersion(orphan), ts);
+    t.db.sqlite.prepare(`
+      INSERT INTO automation_step_approvals
+        (rowid, action_id, run_id, step_id, automation_id, revision, delivery_key, payload_hash, summary_json, outcome, created_at, settled_at)
+      VALUES (0, ?, 'run_missing', 'send', 'auto_missing', 1, 'orphan', 'h', '{}', NULL, ?, NULL)
+    `).run(orphan.id, ts);
+
+    const coordinator = new WorkflowStepApprovals(t.db, t.store, t.actions, t.recovery, {
+      autoReconcileOnChange: false,
+      announceRetryMs: 40,
+    });
+    cleanups.push(async () => coordinator.dispose());
+
+    const announced: string[] = [];
+    let failOnce = true;
+    coordinator.onProposed(async (actionId) => {
+      announced.push(actionId);
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("telegram offline");
+      }
+    });
+
+    // Orphan record throws inside reconcile(), yet the healthy approval still gets announced.
+    expect(() => coordinator.reconcile()).toThrow(AggregateError);
+    await vi.waitFor(() => expect(announced).toHaveLength(1));
+
+    // Immediate reconcile ticks during backoff must NOT re-spam the listener.
+    expect(() => coordinator.reconcile()).toThrow(AggregateError);
+    expect(() => coordinator.reconcile()).toThrow(AggregateError);
+    expect(announced).toHaveLength(1);
+
+    // After backoff expires, reconcile retries and succeeds.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(() => coordinator.reconcile()).toThrow(AggregateError);
+    await vi.waitFor(() => expect(announced).toHaveLength(2));
+  });
 });

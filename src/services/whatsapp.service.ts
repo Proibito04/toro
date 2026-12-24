@@ -10,6 +10,7 @@ import {
   jidDecode,
   makeWASocket,
   useMultiFileAuthState,
+  type BaileysEventMap,
   type WAMessage,
   type WASocket,
 } from "@whiskeysockets/baileys";
@@ -432,15 +433,12 @@ export class WhatsAppService {
 
   listChats(limit: number = 40): WhatsAppChatSummary[] {
     const convs = this.conversationService.listConversations({ source: "whatsapp", limit });
-    return convs.map((c) => ({
+    return this.conversationService.withLinkedProjects(convs.map((c) => ({
       externalId: c.externalId,
       conversationId: c.id,
       title: c.title,
       chatType: c.chatType as ChatType,
-      linkedProjects: this.conversationService
-        .getLinkedProjectsForConversation(c.id)
-        .map((l) => l.project.slug),
-    }));
+    })));
   }
 
   findChatsByQuery(query: string, limit: number = 10): WhatsAppChatSummary[] {
@@ -574,13 +572,12 @@ export class WhatsAppService {
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
     });
 
-    const { message: sentRecord } = this.conversationService.appendMessage({
+    const sentRecord = this.conversationService.appendSentByToro({
       conversationId: conv.id,
       externalMsgId: msgId || null,
-      role: "user",
       senderName: "Me",
       content,
-      metadata: { sentByToroApproved: true, ...metadata },
+      metadata,
     });
     this.attentionService?.onIncoming({
       platform: "whatsapp",
@@ -836,31 +833,7 @@ export class WhatsAppService {
       }
     });
 
-    sock.ev.on("messaging-history.set", ({ chats, contacts, messages: histMsgs }) => {
-      for (const c of contacts ?? []) {
-        const name = c.name || c.notify || c.verifiedName;
-        if (c.id && name) this.contactNameCache.set(c.id, name);
-      }
-      for (const chat of chats ?? []) {
-        if (!chat.id || chat.id.endsWith("@broadcast")) continue;
-        const isGrp = Boolean(isJidGroup(chat.id));
-        const name = chat.name || this.contactNameCache.get(chat.id) || jidToFallbackTitle(chat.id);
-        if (isGrp && chat.name) this.groupNameCache.set(chat.id, chat.name);
-        this.conversationService.getOrCreateConversation({
-          source: "whatsapp",
-          externalId: chat.id,
-          chatType: isGrp ? "group" : "dm",
-          title: name,
-        });
-      }
-      let synced = 0;
-      for (const m of histMsgs ?? []) {
-        if (this.ingestMessage(m, false)) synced++;
-      }
-      if (synced > 0) {
-        this.logger.info({ synced }, "Synced WhatsApp message history into SQLite");
-      }
-    });
+    sock.ev.on("messaging-history.set", (history) => this.ingestHistory(history));
 
     sock.ev.on("messages.upsert", ({ messages: upserted, type }) => {
       const isLive = type === "notify";
@@ -872,6 +845,38 @@ export class WhatsAppService {
         }
       }
     });
+  }
+
+  private ingestHistory({ chats, contacts, messages }: Pick<BaileysEventMap["messaging-history.set"], "chats" | "contacts" | "messages">): void {
+    for (const c of contacts ?? []) {
+      const name = c.name || c.notify || c.verifiedName;
+      if (c.id && name) this.contactNameCache.set(c.id, name);
+    }
+    for (const chat of chats ?? []) {
+      if (!chat.id || chat.id.endsWith("@broadcast")) continue;
+      const isGrp = Boolean(isJidGroup(chat.id));
+      if (isGrp && chat.name) this.groupNameCache.set(chat.id, chat.name);
+      // The bare number is only for a new chat: it must not replace a name stored earlier
+      const title = chat.name || this.resolveChatTitle(chat.id) ||
+        (this.conversationService.getConversationByExternalId("whatsapp", chat.id) ? undefined : jidToFallbackTitle(chat.id));
+      this.conversationService.getOrCreateConversation({
+        source: "whatsapp",
+        externalId: chat.id,
+        chatType: isGrp ? "group" : "dm",
+        ...(title ? { title } : {}),
+      });
+    }
+    let synced = 0;
+    for (const m of messages ?? []) {
+      try {
+        if (this.ingestMessage(m, false)) synced++;
+      } catch (err) {
+        this.logger.error({ err }, "Failed ingesting WhatsApp message");
+      }
+    }
+    if (synced > 0) {
+      this.logger.info({ synced }, "Synced WhatsApp message history into SQLite");
+    }
   }
 
   private async refreshGroupMetadata(sock: WASocket): Promise<void> {

@@ -1,6 +1,6 @@
 import { childEnvironment } from "../utils/child-env.js";
+import { writePrivateFile } from "../utils/private-file.js";
 import fs from "node:fs";
-import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -53,14 +53,13 @@ export interface ExternalMcpServerStatus {
   error?: string;
 }
 
-interface ConnectedServer {
-  name: string;
-  config: ExternalMcpServerConfig;
-  transportType: "stdio" | "http";
+interface Connection {
   client: Client;
   transport: Transport;
-  tools: ExternalMcpTool[];
+  ended: boolean;
 }
+
+type ListedTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
 
 export type ExternalTransportFactory = (
   name: string,
@@ -104,16 +103,22 @@ function defaultTransportFactory(
     args: cfg.args,
     env: mergedEnv,
     cwd: cfg.cwd,
-    stderr: "pipe",
+    // A pipe that nobody reads fills up, and the server then hangs on its next log line
+    stderr: "ignore",
   });
   return { transportType, transport };
 }
 
 export class McpHubService {
-  private readonly connected = new Map<string, ConnectedServer>();
+  private readonly connected = new Map<string, Connection>();
+  /** Connections on their way, so that a stop does not have to wait for a server that does not answer */
+  private readonly opening = new Set<Connection>();
+  /** What each server was started with, also after it ended on its own */
+  private readonly configs = new Map<string, ExternalMcpServerConfig>();
   private readonly toolsByFullName = new Map<string, ExternalMcpTool>();
   private readonly statuses = new Map<string, ExternalMcpServerStatus>();
-  private lastReload: Promise<unknown> = Promise.resolve();
+  private lastChange: Promise<unknown> = Promise.resolve();
+  private generation = 0;
 
   constructor(
     private readonly configPath: string,
@@ -140,8 +145,11 @@ export class McpHubService {
   }
 
   saveConfigFile(file: McpServersFile): void {
-    fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
-    fs.writeFileSync(this.configPath, `${JSON.stringify(file, null, 2)}\n`, "utf8");
+    // Configurations can contain tokens. Keep a configured symlink in place
+    // and replace its target atomically. A broken link must not be overwritten.
+    const target = fs.lstatSync(this.configPath, { throwIfNoEntry: false })?.isSymbolicLink()
+      ? fs.realpathSync(this.configPath) : this.configPath;
+    writePrivateFile(target, `${JSON.stringify(file, null, 2)}\n`);
   }
 
   async addServerConfig(name: string, entry: Partial<ExternalMcpServerConfig>): Promise<void> {
@@ -153,14 +161,41 @@ export class McpHubService {
 
   async removeServerConfig(name: string): Promise<boolean> {
     const file = this.loadConfigFile();
-    if (!(name in file.mcpServers)) return false;
+    if (!Object.hasOwn(file.mcpServers, name)) return false;
     delete file.mcpServers[name];
     this.saveConfigFile(file);
     await this.reload();
     return true;
   }
 
+  /** One at a time: two together would connect every server twice and lose one of the connections. */
+  private inTurn<T>(change: () => Promise<T>): Promise<T> {
+    const done = this.lastChange.then(change);
+    this.lastChange = done.catch(() => undefined);
+    return done;
+  }
+
   async start(): Promise<void> {
+    await this.reload();
+  }
+
+  reload(): Promise<ExternalMcpServerStatus[]> {
+    const generation = this.generation;
+    return this.inTurn(async () => {
+      await this.disconnectAll();
+      if (generation === this.generation) await this.connectAll(generation);
+      return this.listServers();
+    });
+  }
+
+  async stop(): Promise<void> {
+    this.generation++;
+    const stopped = this.inTurn(() => this.disconnectAll());
+    await Promise.all([...this.opening].map((connection) => this.disconnect(connection)));
+    await stopped;
+  }
+
+  private async connectAll(generation: number): Promise<void> {
     let parsed: McpServersFile;
     try {
       parsed = this.loadConfigFile();
@@ -175,27 +210,23 @@ export class McpHubService {
       return;
     }
 
-    for (const [name, cfg] of entries) {
-      await this.connectServer(name, cfg);
+    // Bound startup memory on the Pi. File order decides which server owns a duplicate name.
+    const parallel = 3;
+    for (let i = 0; i < entries.length && generation === this.generation; i += parallel) {
+      const batch = entries.slice(i, i + parallel);
+      const opened = await Promise.all(batch.map(([name, cfg]) => this.open(name, cfg)));
+      batch.forEach(([name, cfg], index) => this.register(name, cfg, opened[index]));
     }
   }
 
-  /** One at a time: two together would connect every server twice and lose one of the connections. */
-  reload(): Promise<ExternalMcpServerStatus[]> {
-    const reloaded = this.lastReload.then(async () => {
-      await this.stop();
-      await this.start();
-      return this.listServers();
-    });
-    this.lastReload = reloaded.catch(() => undefined);
-    return reloaded;
-  }
-
-  async stop(): Promise<void> {
-    for (const srv of this.connected.values()) await this.disconnect(srv);
+  private async disconnectAll(): Promise<void> {
+    const connections = [...this.connected.values()];
+    // Cleared first: a connection that ends here did not end on its own
     this.connected.clear();
+    this.configs.clear();
     this.toolsByFullName.clear();
     this.statuses.clear();
+    for (const connection of connections) await this.disconnect(connection);
   }
 
   listServers(): ExternalMcpServerStatus[] {
@@ -211,13 +242,22 @@ export class McpHubService {
   }
 
   async callToolDirect(fullName: string, args: Record<string, unknown>): Promise<unknown> {
+    const known = this.toolsByFullName.get(fullName);
+    // A server that ended is started again before the call. A call that was already on its way is never repeated.
+    if (known && !this.connected.has(known.serverName)) {
+      const cfg = this.configs.get(known.serverName);
+      await this.reconnect(known.serverName);
+      if (this.configs.get(known.serverName) !== cfg || this.getTool(fullName)?.serverName !== known.serverName) {
+        throw new Error("The external MCP configuration changed. Review the tool again.");
+      }
+    }
     const tool = this.toolsByFullName.get(fullName);
     if (!tool) {
       throw new Error(`External MCP tool not found: ${fullName}`);
     }
     const server = this.connected.get(tool.serverName);
     if (!server) {
-      throw new Error(`External MCP server "${tool.serverName}" is not connected`);
+      throw new Error(`External MCP server "${tool.serverName}" is not connected: ${this.statuses.get(tool.serverName)?.error ?? "unknown error"}`);
     }
 
     const res = await server.client.callTool({
@@ -241,7 +281,16 @@ export class McpHubService {
     return res.content;
   }
 
-  private async disconnect({ client, transport }: Pick<ConnectedServer, "client" | "transport">): Promise<void> {
+  private reconnect(name: string): Promise<void> {
+    const generation = this.generation;
+    return this.inTurn(async () => {
+      if (generation !== this.generation) return;
+      const cfg = this.configs.get(name);
+      if (cfg && !this.connected.has(name)) this.register(name, cfg, await this.open(name, cfg));
+    });
+  }
+
+  private async disconnect({ client, transport }: Connection): Promise<void> {
     await client.close().catch(() => undefined);
     await transport.close().catch(() => undefined);
   }
@@ -260,104 +309,114 @@ export class McpHubService {
     return tools;
   }
 
-  private async connectServer(name: string, cfg: ExternalMcpServerConfig): Promise<void> {
-    const inferredTransport: "stdio" | "http" = cfg.transport ?? (cfg.url ? "http" : "stdio");
-
-    if (!cfg.enabled) {
-      this.statuses.set(name, {
-        name,
-        transport: inferredTransport,
-        enabled: false,
-        status: "disabled",
-        toolCount: 0,
-        tools: [],
-      });
-      return;
-    }
-
-    let opened: Pick<ConnectedServer, "client" | "transport"> | undefined;
+  /** Null for a server that is switched off, an error for one that cannot be used. */
+  private async open(
+    name: string, cfg: ExternalMcpServerConfig
+  ): Promise<{ connection: Connection; transportType: "stdio" | "http"; listed: ListedTool[] } | { error: unknown } | null> {
+    if (!cfg.enabled) return null;
+    let connection: Connection | undefined;
     try {
       const { transportType, transport } = this.transportFactory(name, cfg);
       const client = new Client({
         name: `toro-hub-${name}`,
         version: "0.1.0",
       });
-      opened = { client, transport };
-
+      const opened: Connection = { client, transport, ended: false };
+      connection = opened;
+      client.onclose = () => {
+        opened.ended = true;
+        this.markEnded(name, opened);
+      };
+      this.opening.add(opened);
       await client.connect(transport);
-      const listed = await this.listAllTools(client);
+      return { connection: opened, transportType, listed: await this.listAllTools(client) };
+    } catch (error) {
+      if (connection) await this.disconnect(connection);
+      return { error };
+    } finally {
+      if (connection) this.opening.delete(connection);
+    }
+  }
 
-      const prefix = sanitizePrefix(cfg.prefix ?? name);
-      const allowSet = cfg.allowTools.length > 0 ? new Set(cfg.allowTools) : null;
-      const denySet = new Set(cfg.denyTools);
-      const approvalSet = new Set(cfg.requireApprovalTools);
-      const approveAll = approvalSet.has("*");
-
-      const tools: ExternalMcpTool[] = [];
-      const taken: string[] = [];
-      for (const t of listed) {
-        if (allowSet && !allowSet.has(t.name)) continue;
-        if (denySet.has(t.name)) continue;
-
-        const fullName = `${prefix}__${t.name}`;
-        // Replacing it would send the call to another server, and drop the approval the first one asks for
-        if (this.toolsByFullName.has(fullName)) {
-          taken.push(fullName);
-          continue;
-        }
-        const extTool: ExternalMcpTool = {
-          fullName,
-          serverName: name,
-          originalName: t.name,
-          description: `[${name}] ${t.description ?? t.name}`,
-          inputSchema: (t.inputSchema as Record<string, unknown>) ?? {
-            type: "object",
-            properties: {},
-          },
-          requireApproval: approveAll || approvalSet.has(t.name),
-        };
-        tools.push(extTool);
-        this.toolsByFullName.set(fullName, extTool);
-      }
-
-      this.connected.set(name, {
-        name,
-        config: cfg,
-        transportType,
-        client,
-        transport,
-        tools,
-      });
-
-      this.statuses.set(name, {
-        name,
-        transport: transportType,
-        enabled: true,
-        status: "connected",
-        toolCount: tools.length,
-        tools: tools.map((t) => t.fullName),
-        ...(taken.length ? { error: `Not offered, another server uses the same name: ${taken.join(", ")}. Set a different "prefix".` } : {}),
-      });
-      if (taken.length) this.logger.warn({ server: name, tools: taken }, "External MCP tools with a name already in use");
-
-      this.logger.info(
-        { server: name, transport: transportType, tools: tools.length },
-        "Connected external MCP server to Toro Hub"
-      );
-    } catch (err) {
-      if (opened) await this.disconnect(opened);
-      const errMsg = err instanceof Error ? err.message : String(err);
+  private register(name: string, cfg: ExternalMcpServerConfig, opened: Awaited<ReturnType<McpHubService["open"]>>): void {
+    const transport: "stdio" | "http" = cfg.transport ?? (cfg.url ? "http" : "stdio");
+    if (!opened) {
+      this.statuses.set(name, { name, transport, enabled: false, status: "disabled", toolCount: 0, tools: [] });
+      return;
+    }
+    if ("error" in opened) {
+      const { error: err } = opened;
       this.logger.error({ err, server: name }, "Failed connecting external MCP server");
       this.statuses.set(name, {
-        name,
-        transport: inferredTransport,
-        enabled: true,
-        status: "error",
-        toolCount: 0,
-        tools: [],
-        error: errMsg,
+        name, transport, enabled: true, status: "error", toolCount: 0, tools: [],
+        error: err instanceof Error ? err.message : String(err),
       });
+      return;
     }
+
+    const { connection, listed, transportType } = opened;
+    const prefix = sanitizePrefix(cfg.prefix ?? name);
+    const allowSet = cfg.allowTools.length > 0 ? new Set(cfg.allowTools) : null;
+    const denySet = new Set(cfg.denyTools);
+    const approvalSet = new Set(cfg.requireApprovalTools);
+    const approveAll = approvalSet.has("*");
+
+    // After a restart these are the ones from before
+    for (const [fullName, tool] of this.toolsByFullName) if (tool.serverName === name) this.toolsByFullName.delete(fullName);
+    const tools: ExternalMcpTool[] = [];
+    const taken: string[] = [];
+    for (const t of listed) {
+      if (allowSet && !allowSet.has(t.name)) continue;
+      if (denySet.has(t.name)) continue;
+
+      const fullName = `${prefix}__${t.name}`;
+      // Replacing it would send the call to another server, and drop the approval the first one asks for
+      if (this.toolsByFullName.has(fullName)) {
+        taken.push(fullName);
+        continue;
+      }
+      const extTool: ExternalMcpTool = {
+        fullName,
+        serverName: name,
+        originalName: t.name,
+        description: `[${name}] ${t.description ?? t.name}`,
+        inputSchema: (t.inputSchema as Record<string, unknown>) ?? {
+          type: "object",
+          properties: {},
+        },
+        requireApproval: approveAll || approvalSet.has(t.name),
+      };
+      tools.push(extTool);
+      this.toolsByFullName.set(fullName, extTool);
+    }
+
+    this.configs.set(name, cfg);
+    this.connected.set(name, connection);
+    this.statuses.set(name, {
+      name,
+      transport: transportType,
+      enabled: true,
+      status: "connected",
+      toolCount: tools.length,
+      tools: tools.map((t) => t.fullName),
+      ...(taken.length ? { error: `Not offered, another server uses the same name: ${taken.join(", ")}. Set a different "prefix".` } : {}),
+    });
+    if (taken.length) this.logger.warn({ server: name, tools: taken }, "External MCP tools with a name already in use");
+    this.logger.info(
+      { server: name, transport: transportType, tools: tools.length },
+      "Connected external MCP server to Toro Hub"
+    );
+    // It may have ended while the others were still connecting
+    if (connection.ended) this.markEnded(name, connection);
+  }
+
+  /** The server stopped by itself. Its tools stay on offer: the next call starts it again. */
+  private markEnded(name: string, connection: Connection): void {
+    if (this.connected.get(name) !== connection) return;
+    this.connected.delete(name);
+    const status = this.statuses.get(name);
+    if (status) this.statuses.set(name, { ...status, status: "error", error: "The server ended. It starts again when one of its tools is used." });
+    this.logger.warn({ server: name }, "External MCP server ended");
   }
 
   private extractContentText(content: unknown): string {

@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createDatabase } from "../src/db/client.js";
+import { T3Auth } from "../src/services/t3/auth.js";
 import { T3Client, T3Error } from "../src/services/t3/client.js";
 import { T3EventWatcher, type T3Report } from "../src/services/t3/events.js";
 
@@ -152,4 +156,141 @@ it("reports a timeout in the middle of an answer like any other", async () => {
   const late = { name: "T3Error", kind: "unreachable", message: "T3 did not answer in time" };
   await expect(client.callTool("t3_thread_read")).rejects.toMatchObject(late);
   await expect(client.environment()).rejects.toMatchObject(late);
+});
+
+it("classifies 5xx responses and OAuth mid-body timeouts as unreachable, and rejects invalid expiresAt", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-t3-auth-"));
+  const sessionFile = path.join(dir, "session.json");
+  try {
+    const server503 = new T3Client({
+      url: "http://fake",
+      accessToken: () => "fake",
+      fetchImpl: async () => new Response("gateway restarting", { status: 503 }),
+    });
+    await expect(server503.callTool("t3_thread_read")).rejects.toMatchObject({
+      name: "T3Error", kind: "unreachable", statusCode: 503,
+    });
+
+    const timeoutAuth = new T3Auth({
+      url: "http://fake",
+      sessionFile,
+      fetchImpl: async () => new Response(new ReadableStream({
+        pull(controller) { controller.error(new DOMException("Timed out", "TimeoutError")); },
+      }), { headers: { "content-type": "application/json" } }),
+    });
+    await expect(timeoutAuth.signIn("CODE")).rejects.toMatchObject({
+      name: "T3Error", kind: "unreachable", message: "T3 did not answer in time",
+    });
+
+    fs.chmodSync(dir, 0o700);
+    fs.writeFileSync(sessionFile, JSON.stringify({ url: "http://fake", accessToken: "tok", expiresAt: "not-a-date" }), { mode: 0o600 });
+    expect(() => timeoutAuth.accessToken()).toThrow();
+    const revoke = vi.fn(async () => new Response(null, { status: 204 }));
+    const auth = new T3Auth({ url: "http://fake", sessionFile, fetchImpl: revoke });
+    expect(await auth.signOut()).toBe(true);
+    expect(revoke).toHaveBeenCalledWith("http://fake/oauth/mcp/revoke", expect.objectContaining({ method: "POST" }));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("skips per-thread reads during a full T3 outage or sign-out and sweeps on recovery", async () => {
+  const { database, client, reports } = setup();
+  const onError = vi.fn();
+  const events = new T3EventWatcher(database, client, (e) => { reports.push(e); }, onError);
+  events.track("t1", "api");
+  events.track("t2", "api");
+  events.track("t3", "api");
+
+  const pollSpy = vi.spyOn(client, "pollEvents").mockRejectedValue(new T3Error("T3 is not running at http://fake", "unreachable"));
+  const callSpy = vi.spyOn(client, "callTool");
+
+  events.start();
+  await vi.advanceTimersByTimeAsync(0);
+  // Outage across all feeds: must not hammer T3 with 3 sequential thread reads
+  expect(callSpy).not.toHaveBeenCalled();
+
+  // When T3 recovers, the very next tick sweeps and reconciles all tracked threads
+  pollSpy.mockRestore();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(reports.map((r) => r.threadId).sort()).toEqual(["t1", "t2", "t3"]);
+  await events.stop();
+  database.close();
+});
+
+it("stops reconciling remaining threads when T3 becomes unreachable mid-sweep", async () => {
+  const { database, client, reports } = setup();
+  const onError = vi.fn();
+  const events = new T3EventWatcher(database, client, (e) => { reports.push(e); }, onError);
+  events.track("t1", "api");
+  events.track("t2", "api");
+  events.track("t3", "api");
+
+  const callSpy = vi.spyOn(client, "callTool").mockRejectedValueOnce(new T3Error("T3 did not answer in time", "unreachable"));
+  events.start();
+  await vi.advanceTimersByTimeAsync(0);
+  // Broke out on first unreachable instead of hammering t2 and t3 too
+  expect(callSpy).toHaveBeenCalledTimes(1);
+
+  callSpy.mockRestore();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(reports.map((r) => r.threadId).sort()).toEqual(["t1", "t2", "t3"]);
+  await events.stop();
+  database.close();
+});
+
+it("does not overlap a previous poll when restarted with an outstanding response", async () => {
+  const { database, client, page, watcher } = setup();
+  const events = watcher();
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const poll = vi.spyOn(client, "pollEvents").mockImplementationOnce(async () => {
+    await slow;
+    return page;
+  });
+  try {
+    events.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const stopping = events.stop();
+    events.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(poll).toHaveBeenCalledTimes(3);
+    release();
+    await stopping;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(poll).toHaveBeenCalledTimes(6);
+  } finally {
+    release();
+    await events.stop();
+    database.close();
+  }
+});
+
+it("guards against invalid nextPollMs, duplicate stop/start loops, and reordered question IDs", async () => {
+  const { database, client, thread, page, reports } = setup();
+  const pollSpy = vi.spyOn(client, "pollEvents");
+  const events = new T3EventWatcher(database, client, (e) => { reports.push(e); }, (err) => { throw err; });
+  events.track("a", "api");
+  (thread as Record<string, unknown>).pendingRequestCount = 2;
+  (thread as Record<string, unknown>).pendingQuestionRequestIds = ["q2", "q1"];
+  thread.status = "waiting";
+  page.nextPollMs = Number.NaN;
+
+  // Rapid start -> stop -> start must leave only one polling loop active
+  events.start();
+  void events.stop();
+  events.start();
+  await vi.advanceTimersByTimeAsync(0);
+  await vi.advanceTimersByTimeAsync(10_000);
+  // Only 1 poll cycle (3 feeds), not spinning at 0ms or doubled
+  expect(pollSpy).toHaveBeenCalledTimes(3);
+  expect(reports).toHaveLength(1);
+
+  // Reordered question IDs on next poll must not duplicate needs_input notification
+  (thread as Record<string, unknown>).pendingQuestionRequestIds = ["q1", "q2"];
+  page.events = [{ data: { threadId: "a" } }];
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(reports).toHaveLength(1);
+  await events.stop();
+  database.close();
 });

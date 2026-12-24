@@ -10,7 +10,7 @@ import {
   type StepApprovalRequest,
   type WorkflowActionContext,
 } from "../types.js";
-import { loadWorkflowFile } from "./files.js";
+import { decodeWorkflowBase64, loadWorkflowFile } from "./files.js";
 
 export interface ResolvedAttachment {
   filename: string;
@@ -56,7 +56,7 @@ function resolveAttachmentInput(
   let filename: string;
   let digest: string;
   if (ref.contentBase64 && !ref.fileRef) {
-    bytes = Buffer.from(ref.contentBase64, "base64");
+    bytes = decodeWorkflowBase64(ref.contentBase64);
     digest = sha256(bytes);
     filename = ref.filename ?? "attachment.bin";
   } else {
@@ -80,9 +80,9 @@ function resolveAttachmentInput(
   };
 }
 
-function phoneToWhatsAppJid(phone: string): string {
+function phoneToWhatsAppJid(phone: string): string | null {
   const digits = phone.replace(/[^0-9]/g, "");
-  return `${digits}@s.whatsapp.net`;
+  return digits ? `${digits}@s.whatsapp.net` : null;
 }
 
 async function resolveWhatsAppCandidate(
@@ -128,7 +128,7 @@ async function resolveWhatsAppCandidate(
       const primaryPhone = contact.phones[0]?.value;
       if (!primaryPhone) continue;
       const jid = phoneToWhatsAppJid(primaryPhone);
-      if (!seenJids.has(jid)) {
+      if (jid && !seenJids.has(jid)) {
         seenJids.add(jid);
         candidates.push({ jid, name: contact.fullName, source: "contacts" });
       }

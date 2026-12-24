@@ -208,8 +208,11 @@ export function parseQuickReminder(input: string, now: Date = new Date()): Quick
     take(`${B}(?:il|entro\\s+il)\\s+(\\d{1,2})${E}(?!\\s*[:.]\\d)`, (m) => {
       const d = Number(m[1]);
       if (d < 1 || d > 31) return false;
+      // The next month that has this day: "il 31" said in November is 31 December
       let candidate = new Date(now.getFullYear(), now.getMonth(), d);
-      if (candidate.getTime() < startOfDay(now).getTime()) candidate = new Date(now.getFullYear(), now.getMonth() + 1, d);
+      for (let ahead = 1; candidate.getDate() !== d || candidate.getTime() < startOfDay(now).getTime(); ahead++) {
+        candidate = new Date(now.getFullYear(), now.getMonth() + ahead, d);
+      }
       parts.day = ymd(candidate);
     });
   }
@@ -266,14 +269,15 @@ function nextWeekday(now: Date, weekday: number, allowToday = false): Date {
   return addDays(startOfDay(now), diff === 0 && !allowToday ? 7 : diff);
 }
 
+/** A day the month does not have ("31/04") is its last day. */
 function withYear(now: Date, month: number, day: number, yearText: string | undefined) {
+  const dateIn = (y: number) => new Date(y, month, Math.min(day, new Date(y, month + 1, 0).getDate()));
   if (yearText) {
     const y = Number(yearText);
-    return { y: y < 100 ? 2000 + y : y, m: month, d: day };
+    return ymd(dateIn(y < 100 ? 2000 + y : y));
   }
-  let candidate = new Date(now.getFullYear(), month, day);
-  if (candidate.getTime() < startOfDay(now).getTime()) candidate = new Date(now.getFullYear() + 1, month, day);
-  return ymd(candidate);
+  const candidate = dateIn(now.getFullYear());
+  return ymd(candidate.getTime() < startOfDay(now).getTime() ? dateIn(now.getFullYear() + 1) : candidate);
 }
 
 function clockOf(hText: string, minText: string | undefined, ampm: string | undefined): { h: number; min: number } | null {

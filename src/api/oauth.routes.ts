@@ -244,6 +244,7 @@ export function registerOAuthRoutes(
       resource?: string;
     };
   }>("/oauth/authorize", async (req, reply) => {
+    reply.header("Referrer-Policy", "no-referrer");
     try {
       const validated = oauthService.validateAuthorizeParams(req.query ?? {});
       const html = renderConsentHtml({
@@ -283,6 +284,7 @@ export function registerOAuthRoutes(
       decision?: string;
     };
   }>("/oauth/authorize", async (req, reply) => {
+    reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
     const body = req.body ?? {};
     let validated;
     try {
@@ -315,7 +317,6 @@ export function registerOAuthRoutes(
       return reply
         .code(401)
         .header("Content-Type", "text/html; charset=utf-8")
-        .header("Cache-Control", "no-store")
         .header("X-Frame-Options", "DENY")
         .send(html);
     }

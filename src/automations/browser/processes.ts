@@ -40,8 +40,23 @@ export function killGroup(group: number | undefined): void {
 export async function terminate(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): Promise<void> {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
   const ended = once(child, "exit");
-  child.kill(signal);
-  const force = setTimeout(() => child.kill("SIGKILL"), 2_000);
-  await ended;
-  clearTimeout(force);
+  ended.catch(() => {});
+  try {
+    child.kill(signal);
+  } catch {
+    return;
+  }
+  const force = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }, 2_000);
+  force.unref();
+  try {
+    await ended;
+  } finally {
+    clearTimeout(force);
+  }
 }

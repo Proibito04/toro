@@ -37,7 +37,8 @@ export class T3EventWatcher {
   private readonly inputs = new Map<string, string>();
   private timer?: ReturnType<typeof setTimeout>;
   private running = false;
-  private cycle?: Promise<void>;
+  private generation = 0;
+  private cycle: Promise<void> = Promise.resolve();
   private sweepAt = 0;
 
   constructor(
@@ -59,22 +60,30 @@ export class T3EventWatcher {
     if (this.running) return;
     this.running = true;
     this.sweepAt = 0;
-    this.schedule(0);
+    const gen = ++this.generation;
+    this.schedule(0, gen);
   }
 
   async stop(): Promise<void> {
     this.running = false;
+    this.generation++;
     clearTimeout(this.timer);
+    this.timer = undefined;
     await this.cycle;
   }
 
-  private schedule(delay: number): void {
+  private schedule(delay: number, gen: number): void {
+    clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      this.cycle = this.poll().catch((error) => {
+      this.timer = undefined;
+      // A caller can restart before stop() has finished draining the previous poll.
+      this.cycle = this.cycle.then(() => {
+        return this.running && gen === this.generation ? this.poll() : pollMs;
+      }).catch((error) => {
         this.onError(error);
         return pollMs;
       }).then((next) => {
-        if (this.running) this.schedule(next);
+        if (this.running && gen === this.generation) this.schedule(next, gen);
       });
     }, delay);
     this.timer.unref();
@@ -88,6 +97,8 @@ export class T3EventWatcher {
     }
     let delay = pollMs;
     let sweep = Date.now() >= this.sweepAt;
+    let signedOut = false;
+    let unreachableCount = 0;
     await Promise.all(feeds.map(async (name) => {
       const cursor = this.cursors.get(name) ?? null;
       try {
@@ -97,17 +108,29 @@ export class T3EventWatcher {
           if (!data.isSubagentChild && typeof data.threadId === "string") this.pending.add(data.threadId);
         }
         this.cursors.set(name, page.cursor);
-        // Without a pace from T3, a missing number would mean "at once", again and again
-        delay = page.hasMore ? 0 : Math.min(delay, page.nextPollMs || pollMs);
+        // Without a positive finite pace from T3, a missing/invalid value would spin at 0ms.
+        const pace = typeof page.nextPollMs === "number" && Number.isFinite(page.nextPollMs) && page.nextPollMs > 0
+          ? page.nextPollMs
+          : pollMs;
+        delay = page.hasMore ? 0 : Math.min(delay, pace);
       } catch (error) {
         this.cursors.delete(name);
         sweep = true;
+        if (error instanceof T3Error) {
+          if (error.kind === "signed_out") signedOut = true;
+          else if (error.kind === "unreachable") unreachableCount++;
+        }
         this.onError(error);
       }
     }));
 
     // Seed before reading so a change during reconciliation lands in the next page.
     if (!this.running) return delay;
+    if (signedOut || unreachableCount === feeds.length) {
+      // Skip per-thread reads during a full T3 outage or sign-out; sweep immediately on recovery.
+      this.sweepAt = 0;
+      return delay;
+    }
     if (sweep) {
       this.sweepAt = Date.now() + 10 * pollMs;
       for (const row of this.database.db.select().from(t3Threads).all()) this.pending.add(row.threadId);
@@ -119,8 +142,16 @@ export class T3EventWatcher {
         await this.reconcile(threadId);
       } catch (error) {
         // A deleted thread is looked up again only with the next sweep
-        if (!(error instanceof T3Error && error.code === "thread_not_found")) this.pending.add(threadId);
+        if (error instanceof T3Error && error.code === "thread_not_found") {
+          this.inputs.delete(threadId);
+          this.onError(error);
+          continue;
+        }
+        this.pending.add(threadId);
         this.onError(error);
+        if (error instanceof T3Error && (error.kind === "unreachable" || error.kind === "signed_out")) {
+          break;
+        }
       }
     }
     return delay;
@@ -130,7 +161,10 @@ export class T3EventWatcher {
     const { db } = this.database;
     const match = eq(t3Threads.threadId, threadId);
     const row = db.select().from(t3Threads).where(match).get();
-    if (!row) return;
+    if (!row) {
+      this.inputs.delete(threadId);
+      return;
+    }
     const { thread } = await this.client.callTool<{ thread: Thread }>("t3_thread_read", {
       threadId, limit: 1, runLimit: 1, maxCharsPerItem: 1,
     });
@@ -138,7 +172,8 @@ export class T3EventWatcher {
     if (!this.running || !runId || thread.relationshipToParent === "subagent") return;
     const { origin } = row;
     if (thread.pendingRequestCount > 0) {
-      const key = JSON.stringify([runId, thread.pendingQuestionRequestIds, thread.pendingRequestCount]);
+      const sortedIds = thread.pendingQuestionRequestIds ? [...thread.pendingQuestionRequestIds].sort() : undefined;
+      const key = JSON.stringify([runId, sortedIds, thread.pendingRequestCount]);
       if (this.inputs.get(threadId) !== key) {
         await this.report({ type: "needs_input", threadId, origin, runId, status: thread.status });
         this.inputs.set(threadId, key);

@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, inArray, isNull } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   attentionItems,
@@ -29,6 +29,16 @@ export type ConversationSource =
   | "codex";
 export type ChatType = "dm" | "group" | "supergroup" | "channel" | "bot" | "codex";
 export type MessageRole = "user" | "assistant" | "member" | "system" | "tool";
+
+/** Conversations Toro keeps a running context of. */
+export const TRACKED_SOURCES: readonly string[] = ["telegram_user", "whatsapp", "email"];
+
+export interface ContextListOptions {
+  source?: ConversationSource;
+  sinceHours?: number;
+  limit?: number;
+  includeEmpty?: boolean;
+}
 
 export interface UpsertConversationInput {
   source: ConversationSource;
@@ -279,22 +289,44 @@ export class ConversationService {
   }
 
   listConversations(filter?: { source?: ConversationSource; limit?: number }): ConversationRow[] {
-    const limit = filter?.limit ?? 50;
-    if (filter?.source) {
-      return this.database.db
-        .select()
-        .from(conversations)
-        .where(eq(conversations.source, filter.source))
-        .orderBy(desc(conversations.updatedAt))
-        .limit(limit)
-        .all();
-    }
-    return this.database.db
-      .select()
-      .from(conversations)
+    return this.database.db.select().from(conversations)
+      .where(filter?.source ? eq(conversations.source, filter.source) : undefined)
       .orderBy(desc(conversations.updatedAt))
-      .limit(limit)
-      .all();
+      .limit(filter?.limit ?? 50).all();
+  }
+
+  private trackedFilter(sources: readonly string[]) {
+    return and(inArray(conversations.source, [...sources]), sql`NOT EXISTS (
+      SELECT 1 FROM chat_exclusions e
+      WHERE e.source = ${conversations.source} AND e.external_id = ${conversations.externalId}
+    )`);
+  }
+
+  listTrackedConversations(limit: number, sources = TRACKED_SOURCES): ConversationRow[] {
+    return this.database.db.select().from(conversations)
+      .where(this.trackedFilter(sources))
+      .orderBy(desc(conversations.updatedAt)).limit(limit).all();
+  }
+
+  /** Apply scope, exclusions and recency before the limit, including for tool callers. */
+  listContextRows(options?: ContextListOptions & { orderByMessage?: boolean }, now = Date.now()) {
+    const sinceIso =
+      options?.sinceHours !== undefined
+        ? new Date(now - options.sinceHours * 3600_000).toISOString()
+        : null;
+    return this.database.db.select({
+      conversation: conversations,
+      fresh: sql<number>`(SELECT count(*) FROM messages m
+        WHERE m.conversation_id = ${conversations.id} AND m.sent_at > coalesce(${conversations.summaryUntil}, ''))`,
+    }).from(conversations)
+      .where(and(
+        this.trackedFilter(options?.source ? [options.source] : TRACKED_SOURCES),
+        options?.includeEmpty ? undefined : sql`${conversations.summary} <> ''`,
+        sinceIso ? gte(conversations.summaryUpdatedAt, sinceIso) : undefined
+      ))
+      .orderBy(desc(options?.orderByMessage ? conversations.summaryUntil : sql`coalesce(${conversations.summaryUntil}, ${conversations.summaryUpdatedAt}, '')`),
+        desc(conversations.updatedAt))
+      .limit(options?.limit ?? 20).all();
   }
 
   appendMessage(input: AppendMessageInput): { message: MessageRow; inserted: boolean } {
@@ -369,6 +401,18 @@ export class ConversationService {
       : rows;
   }
 
+  /**
+   * Stores a message Toro sent for Edoardo. The platform can deliver its echo first: that row gets the
+   * mark too, or the message would pass for one he wrote himself.
+   */
+  appendSentByToro(input: Omit<AppendMessageInput, "role">): MessageRow {
+    const metadata = { sentByToroApproved: true, ...input.metadata };
+    const { message, inserted } = this.appendMessage({ ...input, role: "user", metadata });
+    if (inserted) return message;
+    this.mergeMessageMetadata(message.id, metadata);
+    return this.getMessage(message.id) ?? message;
+  }
+
   /** Shallow-merges keys into a message's metadata (e.g. where its WhatsApp file was downloaded). */
   mergeMessageMetadata(messageId: string, patch: Record<string, unknown>): void {
     const row = this.database.db.select().from(messages).where(eq(messages.id, messageId)).get();
@@ -400,14 +444,14 @@ export class ConversationService {
       .delete(messages)
       .where(eq(messages.conversationId, conversationId))
       .run();
-    if (res.changes > 0) {
-      pruneSenderPhones(this.database);
-      this.database.db
-        .update(conversations)
-        .set({ summary: null, summaryUntil: null, summaryUpdatedAt: null, updatedAt: nowIso() })
-        .where(eq(conversations.id, conversationId))
-        .run();
-    }
+    if (res.changes > 0) pruneSenderPhones(this.database);
+    // The context can outlive its messages (retention): it is forgotten either way
+    this.database.db
+      .update(conversations)
+      .set({ summary: null, summaryUntil: null, summaryUpdatedAt: null, updatedAt: nowIso() })
+      .where(and(eq(conversations.id, conversationId), res.changes > 0 ? undefined
+        : or(isNotNull(conversations.summary), isNotNull(conversations.summaryUntil))))
+      .run();
     return { count: res.changes, downloads: downloads.map(d => d.metadataJson) };
   }
 
@@ -946,12 +990,6 @@ export class ConversationService {
       params.push(options.until);
     }
 
-    const parsedCursor = parseCursor(options.cursor);
-    if (parsedCursor) {
-      clauses.push(`(m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))`);
-      params.push(parsedCursor.sentAt, parsedCursor.sentAt, parsedCursor.id);
-    }
-
     let fromClause = `FROM messages m JOIN conversations c ON c.id = m.conversation_id`;
     if (options.query?.trim()) {
       const fts = toSafeFtsQuery(options.query, "OR");
@@ -959,6 +997,20 @@ export class ConversationService {
       fromClause = `FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id JOIN conversations c ON c.id = m.conversation_id`;
       clauses.unshift(`messages_fts MATCH ?`);
       params.unshift(fts);
+    }
+
+    // Edoardo's next bubbles in a chat after a given one, whatever page they are on
+    const newerStmt = this.database.sqlite.prepare(
+      `SELECT m.content AS content, m.sent_at AS sentAt ${fromClause}
+       WHERE ${clauses.join(" AND ")} AND m.conversation_id = ? AND (m.sent_at > ? OR (m.sent_at = ? AND m.id > ?))
+       ORDER BY m.sent_at ASC, m.id ASC LIMIT 5`
+    );
+    const newerParams = [...params];
+
+    const parsedCursor = parseCursor(options.cursor);
+    if (parsedCursor) {
+      clauses.push(`(m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))`);
+      params.push(parsedCursor.sentAt, parsedCursor.sentAt, parsedCursor.id);
     }
 
     // Over-fetch raw user bubbles so coalescing + filtering still yields `limit` full pairs
@@ -1011,6 +1063,22 @@ export class ConversationService {
        LIMIT 4`
     );
 
+    // One reply: bubbles close in time with no message from anyone else in between
+    const betweenStmt = this.database.sqlite.prepare(
+      `SELECT 1 FROM messages
+       WHERE conversation_id = ? AND role != 'user' AND sent_at > ? AND sent_at < ?
+       LIMIT 1`
+    );
+    const sameReply = (convId: string, earlier: string, later: string) => {
+      const gap = Date.parse(later) - Date.parse(earlier);
+      return gap >= 0 && gap <= coalesceMs && !betweenStmt.get(convId, earlier, later);
+    };
+    // When the raw limit cut the list, older bubbles of a reply near the end may be missing
+    const truncated = rawRows.length >= rawLimit;
+    const oldestMs = truncated ? Date.parse(rawRows[rawRows.length - 1].sentAt) : NaN;
+    const position = new Map(rawRows.map((row, i) => [row.id, i]));
+    let firstIncomplete = Infinity;
+
     const pairs: ReplyPairRecord[] = [];
     for (const [convId, convRowsDesc] of byConv) {
       const convRows = [...convRowsDesc].reverse();
@@ -1028,29 +1096,11 @@ export class ConversationService {
 
       for (const row of convRows) {
         const last = clusters[clusters.length - 1];
-        const prevMs = last ? Date.parse(last.lastSentAt) : NaN;
-        const currMs = Date.parse(row.sentAt);
-        const canMerge =
-          last &&
-          Number.isFinite(prevMs) &&
-          Number.isFinite(currMs) &&
-          currMs - prevMs >= 0 &&
-          currMs - prevMs <= coalesceMs;
-        if (canMerge) {
-          // Ensure no incoming member message intervened between bubbles
-          const between = this.database.sqlite
-            .prepare(
-              `SELECT 1 FROM messages
-               WHERE conversation_id = ? AND role != 'user' AND sent_at > ? AND sent_at < ?
-               LIMIT 1`
-            )
-            .get(convId, last.lastSentAt, row.sentAt);
-          if (!between) {
-            last.parts.push(row.content.trim());
-            last.ids.push(row.id);
-            last.lastSentAt = row.sentAt;
-            continue;
-          }
+        if (last && sameReply(convId, last.lastSentAt, row.sentAt)) {
+          last.parts.push(row.content.trim());
+          last.ids.push(row.id);
+          last.lastSentAt = row.sentAt;
+          continue;
         }
         clusters.push({
           firstSentAt: row.sentAt,
@@ -1059,6 +1109,21 @@ export class ConversationService {
           parts: [row.content.trim()],
           meta: row,
         });
+      }
+
+      const newest = clusters[clusters.length - 1];
+      if (parsedCursor && newest) {
+        const next = (newerStmt.all(...newerParams, convId, newest.lastSentAt, newest.lastSentAt, newest.ids.at(-1)) as
+          Array<{ content: string; sentAt: string }>)
+          .find((m) => m.content.trim() && !isMediaPlaceholderText(m.content.trim()));
+        // The end of this reply was on the page before, which already gave all of it
+        if (next && sameReply(convId, newest.lastSentAt, next.sentAt)) clusters.pop();
+      }
+      const oldest = clusters[0];
+      // Position 0 cannot wait for the next page: it would be cut there too
+      const oldestEnd = oldest ? position.get(oldest.ids.at(-1)!)! : 0;
+      if (truncated && oldestEnd > 0 && Date.parse(oldest.firstSentAt) - oldestMs <= coalesceMs) {
+        firstIncomplete = Math.min(firstIncomplete, oldestEnd);
       }
 
       for (const cluster of clusters) {
@@ -1098,11 +1163,14 @@ export class ConversationService {
       }
     }
 
-    pairs.sort((a, b) => b.sentAt.localeCompare(a.sentAt) || b.messageIds[0].localeCompare(a.messageIds[0]));
-    const hasMore = pairs.length > limit || rawRows.length >= rawLimit;
-    const page = pairs.slice(0, limit);
-    const tail = page[page.length - 1];
-    const nextCursor = hasMore && tail ? encodeCursor(tail.sentAt, tail.messageIds[0]) : null;
+    // Newest reply first, in the order of the bubbles that end them: the cursor continues after one of those
+    const endOf = (pair: ReplyPairRecord) => position.get(pair.messageIds.at(-1)!)!;
+    const complete = pairs.filter((pair) => endOf(pair) < firstIncomplete).sort((a, b) => endOf(a) - endOf(b));
+    const page = complete.slice(0, limit);
+    const hasMore = complete.length > limit || truncated;
+    const resumeAfter = complete.length > limit ? endOf(page[page.length - 1])
+      : Math.min(firstIncomplete, rawRows.length) - 1;
+    const nextCursor = hasMore ? encodeCursor(rawRows[resumeAfter].sentAt, rawRows[resumeAfter].id) : null;
 
     return {
       pairs: page,
@@ -1198,6 +1266,24 @@ export class ConversationService {
       )
       .run();
     return res.changes > 0;
+  }
+
+  /** Fetch only the slugs needed for a list, with one parameter regardless of list size. */
+  withLinkedProjects<T extends { conversationId: string }>(rows: T[]): Array<T & { linkedProjects: string[] }> {
+    if (!rows.length) return [];
+    const ids = JSON.stringify(rows.map(row => row.conversationId));
+    const links = this.database.db.select({ id: projectLinks.conversationId, slug: projects.slug })
+      .from(projectLinks)
+      .innerJoin(projects, eq(projects.id, projectLinks.projectId))
+      .where(sql`${projectLinks.conversationId} IN (SELECT value FROM json_each(${ids}))`).all();
+    const byId = new Map<string, string[]>();
+    for (const { id, slug } of links) {
+      if (!id) continue;
+      const slugs = byId.get(id);
+      if (slugs) slugs.push(slug);
+      else byId.set(id, [slug]);
+    }
+    return rows.map(row => ({ ...row, linkedProjects: byId.get(row.conversationId) ?? [] }));
   }
 
   getLinkedProjectsForConversation(conversationId: string): LinkedProjectInfo[] {

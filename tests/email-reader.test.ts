@@ -137,6 +137,18 @@ describe("opening an email", () => {
     expect((await t.get()).unread).toBe(1);
   });
 
+  it("does not mark as read a new email that got the same number after the mailbox was rebuilt", async () => {
+    const t = reader();
+    t.inbox({ messageId: "<old@mail.test>" });
+    await t.sync();
+    t.server.down = true;
+    await t.post(await t.idOf("Garden plan"), "read");
+    t.boxes.INBOX = { uidValidity: "2", mails: [] };
+    t.inbox({ messageId: "<new@mail.test>", subject: "New plan" });
+    await t.sync();
+    expect((await t.get()).messages).toMatchObject([{ subject: "New plan", isRead: false }]);
+  });
+
   it("is not undone by a sync that was already reading, and keeps the last choice", async () => {
     const t = reader();
     t.inbox();
@@ -298,6 +310,20 @@ describe("a draft from the email reader", () => {
     expect((await t.post(id, "draft", { text: "Ciao di nuovo" })).statusCode).toBe(409);
     expect((await t.get(`/${id}`)).context).toBeNull();
     expect(t.calls).toEqual([]);
+  });
+
+  it("learns nothing about a sender he excludes while the AI writes", async () => {
+    const t = reader();
+    t.inbox();
+    await t.sync();
+    t.answers.context = "Plans the garden with Edoardo.";
+    t.answers.draft = () => {
+      t.conversations.excludeChat(t.sender()!.id);
+      return "Ciao";
+    };
+    expect((await t.post(await t.idOf("Garden plan"), "draft")).statusCode).toBe(410);
+    expect(t.sender()?.summary).toBeNull();
+    expect(t.drafts()).toEqual([]);
   });
 
   it("normalizes accountSlug for unread counts and escapes LIKE wildcards in sender history", async () => {

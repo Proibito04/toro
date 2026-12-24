@@ -352,6 +352,35 @@ describe("Chat context for every tracked chat", () => {
     expect(t.attention.listActive()[0]).toMatchObject({ reason: "context", status: "open" });
   });
 
+  it("does not ask for an answer he gave while the AI was reading, nor repeat old reminders on a rebuild", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const luca = t.chat("whatsapp", "dm", "Luca");
+    t.say(luca, "mi confermi la cena?", -25 * MIN, "Luca");
+    const finding = (message_number: number, title: string) => ({ title, notes: "", message_number,
+      due_at: new Date(START + 48 * HOUR).toISOString() });
+    t.setReply(() => {
+      t.say(luca, "confermo!", 0, "Me", "user");
+      return { chats: [{ chat: "C1", context: "Cena", reminders: [finding(1, "Cena")], alerts: [
+        { message_number: 1, needs_reply: true, text: "Conferma la cena" },
+      ] }] };
+    });
+    await t.context.sweep();
+    expect(t.notes).toHaveLength(1);
+    expect(t.notes[0]).toMatchObject({ alerts: [], attentionItemId: null });
+    expect(t.notes[0].actions).toHaveLength(1);
+    expect(t.attention.listActive()).toEqual([]);
+
+    // A rebuild reads the covered messages again: only the new one can bring a reminder
+    t.say(luca, "e domenica pranzo da me", 5 * MIN, "Luca");
+    t.setClock(10 * MIN);
+    t.setReply(() => ({ chats: [{ chat: "C1", context: "Cena e pranzo", alerts: [],
+      reminders: [finding(1, "Cena"), finding(3, "Pranzo")] }] }));
+    await t.context.refreshChat(luca.id, { force: true });
+    expect(t.calls.at(-1)?.userPrompt).toContain("mi confermi la cena?");
+    expect(t.notes.at(-1)?.actions.map((a) => JSON.parse(a.payloadJson).title)).toEqual(["Pranzo"]);
+  });
+
   it("monitored chats only get their context here, and a failed call backs off", async () => {
     database = createDatabase(":memory:");
     const t = setup(database);

@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import Fastify from "fastify";
+import { registerAutomationRoutes } from "../src/api/automations.routes.js";
+import { createLogger } from "../src/utils/logger.js";
 import type { Execution } from "../src/automations/contracts.js";
 import { BrowserError } from "../src/automations/browser/errors.js";
 import { migrateSupervision, SupervisionStop } from "../src/automations/supervision/index.js";
@@ -56,6 +59,23 @@ describe("what the owner sees", () => {
     const active = vi.spyOn(desk.jobs, "listActive");
     expect(desk.supervision.list().active).toHaveLength(10);
     expect(active).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the checkpoint reference and latest sequence on a compact history card", async () => {
+    const desk = new Desk();
+    const id = desk.add("Riepilogo", async (ctx, { supervision }) => {
+      ctx.checkpoint("archive");
+      supervision.event(ctx.run.id, "browser_snapshot", "verified", "agent");
+      return done;
+    });
+    desk.dispatcher.start();
+    await desk.until(id, (run) => expect(run.status).toBe("succeeded"));
+    const detail = desk.supervision.snapshot(id);
+    const [card] = desk.supervision.list().history;
+    expect(detail).toMatchObject(card);
+    expect(card.step?.ref).toMatch(/^E\d+$/);
+    expect(card.seq).toBe(detail.timeline.at(-1)?.seq);
+    expect(card.step?.ref).not.toBe(`E${card.seq}`);
   });
 
   it("lists a run before its browser opens, while it works and after it closed", async () => {
@@ -360,6 +380,44 @@ describe("what the owner sees", () => {
     expect(desk.card(safe)).toMatchObject({ state: "finished", allowed: ["retry"] });
     expect((await desk.control(unsafe, "retry")).json().error).toBe("not_allowed");
     expect(desk.supervision.attention().map((item) => item.runId)).toEqual([unsafe]);
+  });
+
+  it("keeps earlier effects and partial success when the event window rolls over", async () => {
+    const desk = new Desk();
+    const run = desk.add("Invio", async (ctx, { supervision }) => {
+      supervision.event(ctx.run.id, "validate", "verified", "worker");
+      supervision.event(ctx.run.id, "submit_invoice", "attempted", "worker");
+      desk.database.sqlite.prepare(`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 1000)
+        INSERT INTO automation_run_events (run_id, at, attempt, kind, code, actor)
+        SELECT ?, ?, 1, 'browser', 'page_changed', 'worker' FROM n
+      `).run(ctx.run.id, new Date().toISOString());
+      return { status: "failed", result: "handler_error" };
+    });
+    desk.dispatcher.start();
+    await desk.until(run, (view) => expect(view.status).toBe("failed"));
+    const expected = { state: "unverified", result: { outcome: "unverified", partial: true }, allowed: [] };
+    expect(desk.supervision.list().history[0]).toMatchObject(expected);
+    expect(desk.card(run)).toMatchObject(expected);
+    expect((await desk.control(run, "retry")).statusCode).toBe(409);
+    // Reviewing the automation definition is not verification of the external effect.
+    const app = Fastify();
+    registerAutomationRoutes(app, desk.controls, {
+      logger: createLogger("silent"), requireOwner: async () => {}, supervision: desk.supervision,
+    });
+    const { automationId, revision } = desk.store.run(run);
+    try {
+      const retry = await app.inject({
+        method: "POST", url: `/api/automations/runs/${run}/retry`,
+        payload: { automationId, revision, mode: "live", next: [] },
+      });
+      expect(retry.statusCode).toBe(409);
+      expect(retry.json().error).toMatch(/uncertain/);
+    } finally {
+      await app.close();
+    }
+    desk.supervision.event(run, "submit_invoice", "blocked", "worker");
+    expect(desk.card(run)).toMatchObject({ state: "finished", allowed: ["retry"], result: { partial: true } });
   });
 
   it("clears unverified status once the owner reconciles the last effect, without claiming success", async () => {

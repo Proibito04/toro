@@ -193,4 +193,40 @@ describe("Ask ChatGPT", () => {
     });
     expect(outcome.ok).toBe(false);
   });
+
+  it("marks a ChatGPT-confirmed auto-draft as owner-owned so newer emails do not supersede it", async () => {
+    const t = await withEmail();
+    const [prepared] = t.drafts();
+    const originalText = (JSON.parse(prepared.payload_json) as { text: string }).text;
+    const { id } = await t.ask("alert", t.alert().item.id);
+    // Submitting the exact same text via ChatGPT still clears autoDraft
+    await t.call("submit_reply_draft", { request_id: id, text: originalText });
+    const updated = t.approvals.getAction(prepared.id)!;
+    expect(JSON.parse(updated.payloadJson)).not.toHaveProperty("autoDraft");
+
+    // A newer email from Ada must not overwrite the draft Edoardo confirmed via ChatGPT
+    t.inbox({ textBody: "Also let me know the time." });
+    await t.check();
+    expect(t.approvals.getAction(prepared.id)?.status).toBe("pending");
+  });
+
+  it("blocks excluded chats even for existing decision requests", async () => {
+    const t = await setup();
+    const chat = t.conversations.getOrCreateConversation({
+      source: "telegram_user", externalId: "-100999", chatType: "group", title: "Noisy Group",
+    });
+    const draft = t.approvals.createPendingAction({
+      actionType: "send_telegram_message",
+      sourceConversationId: chat.id,
+      payload: { externalChatId: "-100999", text: "Initial" },
+      previewText: 'Reply in "Noisy Group":\nInitial',
+    });
+    const { id } = await t.ask("decision", draft.id);
+    expect(await t.call("get_reply_request", { request_id: id })).toMatchObject({ current_draft: "Initial" });
+
+    // Exclude the chat: reading or submitting the draft is immediately blocked
+    t.conversations.excludeChat(chat.id);
+    expect((await t.call("get_reply_request", { request_id: id })).error).toContain("no longer available");
+    expect((await t.call("submit_reply_draft", { request_id: id, text: "New" })).error).toContain("no longer available");
+  });
 });

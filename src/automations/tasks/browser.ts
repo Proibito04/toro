@@ -236,6 +236,11 @@ class TaskSession implements TaskBrowser {
     }
   }
 
+  private releaseRefs(stale: Map<string, ElementHandle> = this.refs): void {
+    if (stale === this.refs) this.refs = new Map();
+    for (const handle of stale.values()) void handle.dispose().catch(() => {});
+  }
+
   read(): Promise<Page> {
     return this.run(async () => {
       if (!URL.canParse(this.tab.url()) || new URL(this.tab.url()).origin !== this.origin) {
@@ -246,23 +251,46 @@ class TaskSession implements TaskBrowser {
         await this.settle();
         return this.tab.evaluateHandle(SNAPSHOT);
       });
-      const data = await (await result.getProperty("data")).jsonValue() as Raw;
-      const elements = await (await result.getProperty("elements")).getProperties();
-      this.refs = new Map();
-      const refs = data.controls.map((_, index) => {
-        const ref = randomUUID();
-        const element = elements.get(String(index))?.asElement();
-        if (element) this.refs.set(ref, element as ElementHandle);
-        return ref;
-      });
-      return {
-        ...data,
-        controls: data.controls.map((control, index) => ({ ...control, ref: refs[index] })),
-        rows: data.rows.map((row) => ({
-          lines: row.lines, text: row.lines.join(" · "), controls: row.controls.map((index) => refs[index]),
-        })),
-        details: Object.fromEntries(data.details),
-      };
+      let dataHandle: Awaited<ReturnType<typeof result.getProperty>> | undefined;
+      let elementsHandle: Awaited<ReturnType<typeof result.getProperty>> | undefined;
+      try {
+        dataHandle = await result.getProperty("data");
+        elementsHandle = await result.getProperty("elements");
+        const data = await dataHandle.jsonValue() as Raw;
+        const elements = await elementsHandle.getProperties();
+        const nextRefs = new Map<string, ElementHandle>();
+        const kept = new Set<string>();
+        const refs = data.controls.map((_, index) => {
+          const ref = randomUUID();
+          const key = String(index);
+          const element = elements.get(key)?.asElement();
+          if (element) {
+            nextRefs.set(ref, element as ElementHandle);
+            kept.add(key);
+          }
+          return ref;
+        });
+        for (const [key, handle] of elements) {
+          if (!kept.has(key)) void handle.dispose().catch(() => {});
+        }
+        const previous = this.refs;
+        this.refs = nextRefs;
+        this.releaseRefs(previous);
+        return {
+          ...data,
+          controls: data.controls.map((control, index) => ({ ...control, ref: refs[index] })),
+          rows: data.rows.map((row) => ({
+            lines: row.lines, text: row.lines.join(" · "), controls: row.controls.map((index) => refs[index]),
+          })),
+          details: Object.fromEntries(data.details),
+        };
+      } finally {
+        await Promise.allSettled([
+          dataHandle?.dispose(),
+          elementsHandle?.dispose(),
+          result.dispose(),
+        ]);
+      }
     });
   }
 
@@ -363,9 +391,24 @@ class TaskSession implements TaskBrowser {
       if (typeof link !== "string" || !URL.canParse(link) || new URL(link).origin !== this.origin) return null;
       const encoded = await this.tab.evaluate(async ({ url, max }) => {
         const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
-        if (!response.ok || !response.headers.get("content-type")?.startsWith("application/pdf")) return null;
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        return bytes.length > max ? null : (bytes as unknown as { toBase64(): string }).toBase64();
+        if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("application/pdf")) {
+          await response.body?.cancel();
+          return null;
+        }
+        const reader = response.body.getReader();
+        const chunks: Uint8Array<ArrayBuffer>[] = [];
+        for (let size = 0; ;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > max) {
+            await reader.cancel();
+            return null;
+          }
+          chunks.push(value);
+        }
+        const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+        return (bytes as unknown as { toBase64(): string }).toBase64();
       }, { url: link, max: MAX_DOCUMENT_BYTES });
       const bytes = Buffer.from(encoded ?? "", "base64");
       return bytes.subarray(0, 5).toString("latin1") === "%PDF-" ? bytes : null;
@@ -379,7 +422,7 @@ class TaskSession implements TaskBrowser {
   /** Takes effect before the first await: a late tap from the owner's screen cannot reach Toro's page. */
   async control(who: "owner" | "toro"): Promise<void> {
     this.owner = who === "owner";
-    this.refs = new Map();
+    this.releaseRefs();
     this.denied = [];
     if (who === "toro") {
       await this.endView();
@@ -424,6 +467,7 @@ class TaskSession implements TaskBrowser {
   }
 
   close(): Promise<void> {
+    this.releaseRefs();
     this.closed ??= Promise.resolve().then(() => Promise.all([this.endView().catch(() => {}), this.dispose()])).then(() => {});
     return this.closed;
   }

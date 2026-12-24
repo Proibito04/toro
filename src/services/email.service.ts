@@ -24,6 +24,8 @@ import { EMAIL_SECRET_FILE, emailLoginTarget, emailPassword, writeEmailSecret } 
 import { ASK_PATTERN } from "./attention-patterns.js";
 import { emailAddresses, readEmailHeaders, threadReferences, type EmailHeaders } from "./email-headers.js";
 
+/** Toro reads text only: no HTML made from it, no pictures copied into the HTML as base64 */
+const TEXT_ONLY = { skipTextToHtml: true, skipImageLinks: true };
 const TRIAGE_PREFIX = "email_triage:";
 const LISTEN_PREFIX = "email_listen:";
 const SENT_PREFIX = "email_sent_position:";
@@ -280,7 +282,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
   }
 
   private async parseMessage(msg: FetchMessageObject, clean: (text: string) => string): Promise<FetchedImapMessage> {
-    return this.readMessage(msg, clean, msg.source && await simpleParser(msg.source));
+    return this.readMessage(msg, clean, msg.source && await simpleParser(msg.source, TEXT_ONLY));
   }
 
   private readMessage(msg: FetchMessageObject, clean: (text: string) => string, parsed?: ParsedMail): FetchedImapMessage {
@@ -420,7 +422,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       }, { uid: true });
       if (!msg || !msg.source) throw missing();
       if (msg.source.length > MAX_ORIGINAL_BYTES) throw new MailRefused("mail_too_large");
-      const parsed = await simpleParser(msg.source, { skipTextToHtml: true, skipImageLinks: true });
+      const parsed = await simpleParser(msg.source, TEXT_ONLY);
       return {
         ...this.readMessage(msg, clean, parsed),
         attachments: parsed.attachments.map(({ filename, contentType, content }) => ({ filename, contentType, content })),
@@ -871,9 +873,8 @@ export class EmailService {
           }).onConflictDoNothing().run().changes;
           queued += added;
           if (mailbox !== "INBOX") continue;
-          // email_cache predates UIDVALIDITY. After a rebuild a newly arrived message
-          // can reuse a cached UID and its old intake row. The automation reference
-          // is unique by mailbox generation, so capture that new identity as well.
+          // After a rebuild a new email without a Message-ID can still land on a cached UID and its
+          // old intake row. The automation reference is unique by mailbox generation, so capture it.
           if (!added && (!state.inbox || state.inbox.uidValidity !== cursor.uidValidity ||
               mail.uid <= state.inbox.lastUid || row.messageId === mail.messageId)) continue;
           for (const listener of this.intakeListeners) listener({ account: acct, uidValidity: cursor.uidValidity, mail });
@@ -976,6 +977,11 @@ export class EmailService {
           replyTo: mail.headers.replyTo ?? null, threadRefs: threadReferences(mail.headers, mail.messageId),
         } : {}),
       };
+      // A rebuilt mailbox gives old numbers to new mail: another Message-ID is another email. Its copy
+      // goes with what the listener noted, or the new email would count as already sorted.
+      this.database.sqlite.prepare(`
+        DELETE FROM email_cache WHERE account_id = ? AND mailbox = ? AND uid = ? AND message_id IS NOT ?
+      `).run(acct.id, mailbox, mail.uid, mail.messageId ?? null);
       const row = this.database.db.insert(emailCache)
         .values({ id: newId("mail"), accountId: acct.id, mailbox, uid: mail.uid, messageId: mail.messageId ?? null, ...values })
         .onConflictDoUpdate({ target: [emailCache.accountId, emailCache.mailbox, emailCache.uid], set: values })
@@ -1072,7 +1078,7 @@ export class EmailService {
     const startedAt = Date.now();
     const fetched = this.keepReadMarks(acct.id, mailbox, startedAt, await this.transport.fetchMessages(acct, { mailbox, limit }));
     const ts = nowIso();
-    this.storeMessages(acct, mailbox, fetched, ts, options?.keepOld);
+    this.database.sqlite.transaction(() => this.storeMessages(acct, mailbox, fetched, ts, options?.keepOld)).immediate();
 
     if (mailbox === "INBOX") this.updateBriefingTriage(acct.id);
     this.database.db
@@ -1141,7 +1147,8 @@ export class EmailService {
     return fetched.map((mail) => {
       const key = `${accountId}:${mailbox}:${mail.uid}`;
       const mark = this.readMarks.get(key);
-      if (!mark) return mail;
+      // A rebuilt mailbox gives the same number to another email
+      if (!mark || (mark.messageId && mail.messageId && mark.messageId !== mail.messageId)) return mail;
       if (mark.savedAt === null || mark.savedAt >= startedAt) return { ...mail, isRead: mark.isRead };
       this.readMarks.delete(key);
       return mail;

@@ -462,14 +462,17 @@ export class TriageService {
   } | null> {
     const batchIds = new Set(entry.messages.map((m) => m.id));
     const omitted = Math.max(0, entry.messages.length - MAX_BATCH_MESSAGES);
-    const shown = this.conversationService.withContacts(entry.conversation.source, entry.messages.slice(omitted));
+    const queued = this.conversationService.withContacts(entry.conversation.source, entry.messages.slice(omitted));
     const firstSentAt = entry.messages[0].sentAt;
 
     // Context = what was said right before this window (the window itself is shown separately)
-    const recentHistory = this.conversationService
+    const recent = this.conversationService
       .getMessages(entry.conversation.id, entry.messages.length + HISTORY_BEFORE_BATCH + 20)
-      .filter((m) => !batchIds.has(m.id) && m.sentAt <= firstSentAt)
-      .slice(-HISTORY_BEFORE_BATCH);
+      .filter((m) => !batchIds.has(m.id));
+    const recentHistory = recent.filter((m) => m.sentAt <= firstSentAt).slice(-HISTORY_BEFORE_BATCH);
+    // Not every chat queues what Edoardo writes, and the AI must see that he already answered
+    const shown = [...queued, ...recent.filter((m) => m.role === "user" && m.sentAt > firstSentAt && m.sentAt >= queued[0].sentAt)]
+      .sort((a, b) => a.sentAt.localeCompare(b.sentAt));
 
     const t3 = this.t3?.inUse ? this.t3 : null;
     const agent = t3 ? T3_AGENT : CODEX_AGENT;
@@ -540,7 +543,7 @@ export class TriageService {
       "Earlier messages (context only, already seen):",
       recentHistory.length > 0 ? recentHistory.map((m) => this.formatLine(m)).join("\n") : "(none)",
       "",
-      `NEW messages from this window to evaluate (${entry.messages.length}${
+      `NEW messages from this window to evaluate (${shown.length + omitted}${
         omitted > 0 ? `, oldest ${omitted} omitted` : ""
       }):`,
       combinedNewText,
@@ -554,6 +557,9 @@ export class TriageService {
       timeoutMs: 90_000,
     });
     if (!this.stillMonitored(entry)) return null;
+    // He wrote in the chat while the AI was reading it: nothing is waiting for him any more
+    const needsReply = decision.needs_reply &&
+      !this.conversationService.hasOwnMessageAfter(entry.conversation.id, shown[shown.length - 1].sentAt);
 
     this.logger.info(
       {
@@ -561,15 +567,15 @@ export class TriageService {
         chat: entry.conversation.title,
         messages: entry.messages.length,
         verdict: decision.verdict,
-        needsReply: decision.needs_reply,
+        needsReply,
         proposals: decision.proposals.length,
       },
-      decision.needs_reply
+      needsReply
         ? `Triage of "${entry.conversation.title}": you need to answer, notifying you`
         : `Triage of "${entry.conversation.title}": nothing needs your answer, no notification`
     );
 
-    if (!decision.needs_reply) {
+    if (!needsReply) {
       // Only questions/requests for Edoardo are pushed; the summary stays in triage_runs.
       return {
         verdict: decision.verdict === "ignore" ? "ignore" : "silent",

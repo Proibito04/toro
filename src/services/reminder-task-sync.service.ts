@@ -4,7 +4,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { reminders, type ReminderRow } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
-import { DavError, hrefKey, indexResources, type DavCollection, type DavObject } from "./dav/dav-client.js";
+import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import type { DavStorageWatcher } from "./dav/storage-watcher.js";
 import { buildTask, objectFileName, parseTask, type TaskData } from "./dav/icalendar.js";
 import { isOpenReminder, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
@@ -32,7 +32,7 @@ export interface ReminderTaskSyncReport {
 
 interface RemoteTask extends DavObject {
   list: DavCollection;
-  task: TaskData | null;
+  readonly task: TaskData | null;
 }
 
 function isoSeconds(value: string | null): string {
@@ -199,11 +199,10 @@ export class ReminderTaskSyncService {
     this.dirty = false;
 
     const report = emptyReport();
-    const remote: RemoteTask[] = (await this.calendarService.listTaskObjects(calendar)).map((obj) => ({
-      ...obj,
-      list: calendar,
-      task: parseTask(obj.data),
-    }));
+    const remote: RemoteTask[] = (await this.calendarService.listTaskObjects(calendar)).map((obj) => {
+      const task = parsedOnce(() => parseTask(obj.data));
+      return { ...obj, list: calendar, get task() { return task(); } };
+    });
     const findRemote = indexResources(remote);
     const linked = this.database.db.select().from(reminders).where(isNotNull(reminders.taskHref)).all();
     assertCalendarLinks(calendar, linked.map((r) => r.taskHref));
@@ -217,7 +216,7 @@ export class ReminderTaskSyncService {
         if (!obj) {
           // A phone app may rename the resource while keeping X-TORO-REMINDER-ID
           obj = remote.find(
-            (o) => o.task && !claimed.has(o.href) && !linkedKeys.has(hrefKey(o.href)) && o.task.toroReminderId === r.id
+            (o) => !claimed.has(o.href) && !linkedKeys.has(hrefKey(o.href)) && o.task?.toroReminderId === r.id
           );
           if (obj) {
             claimed.add(obj.href);
@@ -298,6 +297,7 @@ export class ReminderTaskSyncService {
 
     const task = obj.task;
     if (!task) return;
+    if (task.invalidDue) throw new Error("Unreadable task due date");
 
     // Deleted in Toro: the push step removes the task, whatever changed on it
     if (r.status === "cancelled") {
@@ -326,8 +326,11 @@ export class ReminderTaskSyncService {
     }
 
     if (task.status === "completed") {
-      // Update the categories before copying the next occurrence of a recurring task.
-      this.reminderService.update(r.id, { categories: task.categories }, "sync");
+      // What he changed before completing it, also for the next occurrence of a recurring task. The date
+      // and the repetition stay: the next occurrence is counted from them.
+      this.reminderService.update(
+        r.id, { title: task.title || r.title, notes: task.notes, categories: task.categories }, "sync"
+      );
       if (isOpenReminder(r)) {
         const res = this.reminderService.complete(r.id, "sync");
         // Recurring: the next occurrence now owns the task and gets pushed with its new due time
@@ -430,6 +433,7 @@ export class ReminderTaskSyncService {
     if (localHash === r.taskSyncedHash) return;
 
     const remoteTask = obj.task;
+    if (remoteTask?.invalidDue) return;
     const data = buildTask(obj.data, remoteTask?.uid ?? r.id, this.taskChanges(r, remoteTask));
     try {
       const etag = await this.calendarService.client.putObject(r.taskHref!, data, "text/calendar", {

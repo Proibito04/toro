@@ -38,12 +38,11 @@ function resolveChatQueryToIds(
   const candidates = linkService
     ? linkService.findChatCandidates(query, plat)
     : conversationService
-        .listConversations({ limit: 5000 })
+        .listTrackedConversations(5000, ["telegram_user", "whatsapp"])
         .map((c) => {
           const p = platformOfSource(c.source);
           if (!p) return null;
           if (plat !== "any" && p !== plat) return null;
-          if (conversationService.isExcluded(c.source, c.externalId)) return null;
           const raw = query.trim();
           let score = Math.max(scoreText(raw, c.title), scoreText(raw, c.username ?? ""));
           if (c.externalId.toLowerCase() === raw.toLowerCase()) score = 100;

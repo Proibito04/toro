@@ -1,3 +1,4 @@
+import ICAL from "ical.js";
 import { makeCalendar } from "./dav-fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
@@ -26,6 +27,24 @@ import {
   parseTask,
   splitVcards,
 } from "../src/services/dav/icalendar.js";
+
+const ROME = [
+  "BEGIN:VTIMEZONE",
+  "TZID:Europe/Rome",
+  "BEGIN:STANDARD",
+  "DTSTART:19701025T030000",
+  "TZOFFSETFROM:+0200",
+  "TZOFFSETTO:+0100",
+  "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+  "END:STANDARD",
+  "BEGIN:DAYLIGHT",
+  "DTSTART:19700329T020000",
+  "TZOFFSETFROM:+0100",
+  "TZOFFSETTO:+0200",
+  "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+  "END:DAYLIGHT",
+  "END:VTIMEZONE",
+];
 
 describe("iCalendar / vCard helpers", () => {
   it("requests uncompressed address books so large card reports do not crash Node's HTTP parser", async () => {
@@ -99,21 +118,7 @@ describe("iCalendar / vCard helpers", () => {
     const ics = [
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
-      "BEGIN:VTIMEZONE",
-      "TZID:Europe/Rome",
-      "BEGIN:STANDARD",
-      "DTSTART:19701025T030000",
-      "TZOFFSETFROM:+0200",
-      "TZOFFSETTO:+0100",
-      "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
-      "END:STANDARD",
-      "BEGIN:DAYLIGHT",
-      "DTSTART:19700329T020000",
-      "TZOFFSETFROM:+0100",
-      "TZOFFSETTO:+0200",
-      "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
-      "END:DAYLIGHT",
-      "END:VTIMEZONE",
+      ...ROME,
       "BEGIN:VEVENT",
       "UID:standup",
       "SUMMARY:Standup",
@@ -137,6 +142,97 @@ describe("iCalendar / vCard helpers", () => {
       ["Standup", "2026-12-17T08:30:00.000Z"],
     ]);
     expect(occ[0]!.recurring).toBe(true);
+  });
+
+  it("finds an occurrence moved into the range from after it, and events without a duration", () => {
+    const ics = [
+      "BEGIN:VCALENDAR", "VERSION:2.0",
+      "BEGIN:VEVENT", "UID:a", "SUMMARY:Corso", "DTSTART:20270104T170000Z", "DTEND:20270104T180000Z", "RRULE:FREQ=WEEKLY", "END:VEVENT",
+      "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270118T170000Z", "SUMMARY:Corso anticipato",
+      "DTSTART:20270113T170000Z", "DTEND:20270113T180000Z", "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    const titles = (from: string, to: string) => expandEvents(ics, new Date(from), new Date(to)).map((o) => [o.title, o.start]);
+    expect(titles("2027-01-10T00:00:00Z", "2027-01-15T00:00:00Z")).toEqual([
+      ["Corso", "2027-01-11T17:00:00.000Z"], ["Corso anticipato", "2027-01-13T17:00:00.000Z"],
+    ]);
+    expect(titles("2027-01-10T00:00:00Z", "2027-01-20T00:00:00Z")).toHaveLength(2);
+    expect(titles("2027-01-15T00:00:00Z", "2027-01-20T00:00:00Z")).toEqual([]);
+
+    const moment = ics.replace(/RRULE:FREQ=WEEKLY\r\n/, "").replace(/DTEND:20270104T180000Z\r\n/, "").replace(/BEGIN:VEVENT\r\nUID:a\r\nREC[^]*?END:VEVENT\r\n/, "");
+    expect(expandEvents(moment, new Date("2027-01-04T17:00:00Z"), new Date("2027-01-05"))).toHaveLength(1);
+    expect(expandEvents(moment, new Date("2027-01-03"), new Date("2027-01-04T17:00:00Z"))).toEqual([]);
+  });
+
+  it("skips an event with an unreadable date instead of failing the whole list", () => {
+    const ics = ["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:a", "SUMMARY:x", "DTSTART:garbage", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+    expect(expandEvents(ics, new Date("2027-01-01"), new Date("2028-01-01"))).toEqual([]);
+  });
+
+  it("keeps the local hour of a repeating event when the clocks change", () => {
+    vi.stubEnv("TZ", "Europe/Rome");
+    try {
+      const starts = (ics: string) => expandEvents(ics, new Date("2027-03-15"), new Date("2027-04-12")).map((o) => o.start);
+      const before = ["2027-03-15T18:00:00.000Z", "2027-03-22T18:00:00.000Z"];
+      const after = ["2027-03-29T17:00:00.000Z", "2027-04-05T17:00:00.000Z"];
+      const weekly = buildEvent(null, "e", { title: "Palestra", start: "2027-03-15T19:00:00+01:00", recurrence: "weekly" });
+      expect(starts(weekly)).toEqual([...before, ...after]);
+      expect(weekly).toContain("DTSTART;TZID=Europe/Rome:20270315T190000");
+      expect(weekly.match(/BEGIN:VTIMEZONE/g)).toHaveLength(1);
+
+      // Repeated later, or moved: the same
+      const once = buildEvent(null, "e", { title: "Palestra", start: "2027-03-15T19:00:00+01:00" });
+      expect(once).toContain("DTSTART:20270315T180000Z");
+      expect(starts(buildEvent(once, "e", { recurrence: "weekly" }))).toEqual([...before, ...after]);
+      const later = buildEvent(weekly, "e", { start: "2027-03-15T20:00:00+01:00" });
+      expect(starts(later)).toEqual([...before, ...after].map((at) => new Date(Date.parse(at) + 3600_000).toISOString()));
+      expect(later.match(/BEGIN:VTIMEZONE/g)).toHaveLength(1);
+      expect(starts(buildEvent(weekly, "e", { recurrence: "none" }))).toEqual(["2027-03-15T18:00:00.000Z"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    // Another server zone: its own clock changes, or none at all
+    for (const [zone, start, expected] of [
+      ["America/New_York", "2027-03-08T09:00:00-05:00", ["2027-03-08T14:00:00.000Z", "2027-03-15T13:00:00.000Z"]],
+      ["UTC", "2027-03-08T09:00:00Z", ["2027-03-08T09:00:00.000Z", "2027-03-15T09:00:00.000Z"]],
+    ] as const) {
+      vi.stubEnv("TZ", zone);
+      try {
+        const ics = buildEvent(null, "e", { title: "x", start, recurrence: "weekly" });
+        expect(expandEvents(ics, new Date("2027-03-08"), new Date("2027-03-20")).map((o) => o.start)).toEqual(expected);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+  });
+
+  it("preserves exclusions on existing UTC series when editing their start", () => {
+    vi.stubEnv("TZ", "Europe/Rome");
+    try {
+      const series = [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:e", "SUMMARY:Meeting",
+        "DTSTART:20270315T180000Z", "DTEND:20270315T190000Z", "RRULE:FREQ=WEEKLY",
+        "EXDATE:20270329T180000Z", "END:VEVENT", "END:VCALENDAR",
+      ].join("\r\n");
+      const edited = buildEvent(series, "e", { start: "2027-03-22T18:00:00Z" });
+      expect(expandEvents(edited, new Date("2027-03-20"), new Date("2027-04-10")).map(o => o.start))
+        .toEqual(["2027-03-22T18:00:00.000Z", "2027-04-05T18:00:00.000Z"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps the time zone the phone gave to an event", () => {
+    const ics = [
+      "BEGIN:VCALENDAR", "VERSION:2.0", ...ROME, "BEGIN:VEVENT", "UID:p", "SUMMARY:Cena",
+      "DTSTART;TZID=Europe/Rome:20270315T200000", "DTEND;TZID=Europe/Rome:20270315T220000", "RRULE:FREQ=WEEKLY", "END:VEVENT", "END:VCALENDAR",
+    ].join("\r\n");
+    const longer = buildEvent(ics, "p", { end: "2027-03-15T23:00:00+01:00" });
+    expect(longer).toContain("DTSTART;TZID=Europe/Rome:20270315T200000");
+    expect(longer).toContain("DTEND;TZID=Europe/Rome:20270315T230000");
+    const moved = buildEvent(ics, "p", { start: "2027-03-15T18:00:00Z" });
+    expect(moved).toContain("DTSTART;TZID=Europe/Rome:20270315T190000");
+    expect(moved).toContain("DTEND;TZID=Europe/Rome:20270315T210000");
   });
 
   it("builds events: default 1h duration, all-day, moving start keeps duration", () => {
@@ -360,6 +456,117 @@ describe("iCalendar / vCard helpers", () => {
   });
 });
 
+describe("phone sync without a server", () => {
+  let db: ToroDatabase;
+  afterEach(() => db.close());
+
+  /** One calendar in memory. `edit` is the phone writing an item. */
+  function phone() {
+    db = createDatabase(":memory:");
+    const objects = new Map<string, { href: string; etag: string; data: string }>();
+    let seq = 0;
+    const put = async (href: string, data: string) => {
+      const etag = `"e-${++seq}"`;
+      objects.set(href, { href, etag, data });
+      return etag;
+    };
+    const client = {
+      listCollections: async () => [{
+        href: "/edo/main/", kind: "calendar", displayName: "Main", components: ["VEVENT", "VTODO", "VJOURNAL"],
+        color: null, ctag: `c-${seq}`,
+      }],
+      listCalendarObjects: async (_href: string, kind: string) => [...objects.values()].filter((o) => o.data.includes(`BEGIN:${kind}`)),
+      putObject: put,
+      deleteObject: async (href: string) => void (seq++, objects.delete(href)),
+      getObject: async (href: string) => objects.get(href) ?? null,
+    } as unknown as DavClient;
+    const calendar = new CalendarService(client);
+    const { reminders } = new MemoryService(db);
+    const notes = new NoteService(db);
+    const logger = createLogger("silent");
+    const options = { intervalMs: 60_000 };
+    return {
+      objects, reminders, notes, calendar,
+      tasks: new ReminderTaskSyncService(db, reminders, calendar, logger, options),
+      journals: new NoteSyncService(db, notes, calendar, logger, options),
+      edit: put,
+    };
+  }
+
+  const vtodo = (uid: string, ...lines: string[]) =>
+    ["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VTODO", `UID:${uid}`, ...lines, "END:VTODO", "END:VCALENDAR", ""].join("\r\n");
+
+  it("keeps syncing when a task has an unreadable date", async () => {
+    const t = phone();
+    await t.edit("/edo/main/broken.ics", vtodo("broken", "SUMMARY:Senza data", "DUE:garbage", "LAST-MODIFIED:x"));
+    await t.edit("/edo/main/good.ics", vtodo("good", "SUMMARY:Pagare", "DUE:20270110T090000Z"));
+    const mine = t.reminders.create({ title: "Da Toro" });
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ imported: 2, created: 1, errors: [] });
+    expect(t.reminders.list().map((r) => [r.title, r.dueAt])).toEqual(expect.arrayContaining([
+      ["Senza data", null], ["Pagare", "2027-01-10T09:00:00.000Z"], ["Da Toro", null],
+    ]));
+    expect(t.reminders.require(mine.id).taskHref).not.toBeNull();
+    expect((await t.calendar.listTasks()).map((task) => task.title).sort()).toEqual(["Da Toro", "Pagare", "Senza data"]);
+  });
+
+  it("distinguishes malformed dates on linked items from intentionally removed dates", async () => {
+    const t = phone();
+    const r = t.reminders.create({ title: "Due", dueAt: "2027-01-10T09:00:00Z" });
+    const n = t.notes.create({ title: "Dated", date: "2027-01-10" });
+    await t.tasks.syncNow({ force: true });
+    await t.journals.syncNow({ force: true });
+    const task = t.reminders.require(r.id);
+    const note = t.notes.require(n.id);
+    const rawTask = t.objects.get(task.taskHref!)!.data;
+    const rawNote = t.objects.get(note.davHref!)!.data;
+    await t.edit(task.taskHref!, rawTask.replace(/^DUE.*$/m, "DUE:garbage"));
+    await t.edit(note.davHref!, rawNote.replace(/^DTSTART.*$/m, "DTSTART:garbage"));
+    await t.tasks.syncNow();
+    await t.journals.syncNow();
+    expect(t.reminders.require(r.id)).toMatchObject({ dueAt: task.dueAt, taskEtag: task.taskEtag });
+    expect(t.notes.require(n.id)).toMatchObject({ date: note.date, davEtag: note.davEtag });
+    await t.edit(task.taskHref!, buildTask(rawTask, r.id, { due: null }));
+    await t.edit(note.davHref!, buildJournal(rawNote, n.id, { date: null }));
+    await t.tasks.syncNow();
+    await t.journals.syncNow();
+    expect(t.reminders.require(r.id).dueAt).toBeNull();
+    expect(t.notes.require(n.id).date).toBeNull();
+  });
+
+  it("keeps what he changed on the phone when he also completed the task there", async () => {
+    const t = phone();
+    const r = t.reminders.create({ title: "Chiamare Rossi", notes: "ufficio", dueAt: "2027-01-10T09:00:00Z" });
+    await t.tasks.syncNow({ force: true });
+    const href = t.reminders.require(r.id).taskHref!;
+    await t.edit(href, buildTask(t.objects.get(href)!.data, r.id, { title: "Chiamare Bianchi", notes: "cellulare", status: "completed" }));
+    await t.tasks.syncNow();
+    expect(t.reminders.require(r.id)).toMatchObject({ title: "Chiamare Bianchi", notes: "cellulare", status: "done" });
+    expect(parseTask(t.objects.get(href)!.data)).toMatchObject({ title: "Chiamare Bianchi", notes: "cellulare", status: "completed" });
+  });
+
+  it("reads again only the items that changed", async () => {
+    const t = phone();
+    for (let i = 0; i < 5; i++) {
+      t.reminders.create({ title: `Task ${i}` });
+      t.notes.create({ title: `Note ${i}` });
+    }
+    await t.tasks.syncNow({ force: true });
+    await t.journals.syncNow({ force: true });
+    const task = t.reminders.list()[0]!;
+    await t.edit(task.taskHref!, buildTask(t.objects.get(task.taskHref!)!.data, task.id, { title: "Nuovo" }));
+    const note = t.notes.list()[0]!;
+    await t.edit(note.davHref!, buildJournal(t.objects.get(note.davHref!)!.data, note.id, { title: "Nuova" }));
+    const parse = vi.spyOn(ICAL, "parse");
+    try {
+      expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 1, pushed: 0 });
+      expect(await t.journals.syncNow({ force: true })).toMatchObject({ pulled: 1, pushed: 0 });
+      expect(parse).toHaveBeenCalledTimes(2);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+});
+
 /**
  * Against a real Radicale. Start a throwaway one (no auth) and point the test at it:
  *   docker run -d --rm --name radicale-test -p 127.0.0.1:5299:5232 ghcr.io/kozea/radicale:stable
@@ -426,11 +633,12 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     const dailyTask = tasks.find((t) => t.title === "Vitamine")!;
     await calendarService.updateTask(dailyTask.id, { status: "completed" });
     // Complete it on its due date. Late completions skip every missed occurrence.
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-18T08:00:00Z"));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-18T08:00:00Z"));
     try {
       await sync.syncNow();
     } finally {
-      clock.mockRestore();
+      vi.useRealTimers();
     }
     expect(reminders.require(daily.id).status).toBe("done");
     const next = reminders.list({ status: "open" }).find((r) => r.title === "Vitamine")!;

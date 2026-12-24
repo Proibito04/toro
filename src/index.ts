@@ -217,7 +217,6 @@ async function main() {
   let telegramBotServiceRef: TelegramBotService | null = null;
   // A group ID or a chat remembered from /start cannot receive private workflow output.
   const privateAutomationOwner = /^[1-9]\d*$/.test(config.TELEGRAM_OWNER_CHAT_ID ?? "");
-  let telegramBotReady = false;
 
   const reminderService = memoryService.reminders;
   const reminderLists = new ReminderListCatalog(reminderService);
@@ -265,7 +264,7 @@ async function main() {
           aiProvider: (await aiProvider.healthCheck().catch(() => ({ ok: false }))).ok ? aiProvider : undefined,
           calendar: calendarService, contacts: contactService, reminders: reminderService, whatsapp: whatsappService,
           telegram: {
-            isConfigured: () => privateAutomationOwner && telegramBotReady,
+            isConfigured: () => privateAutomationOwner && !!telegramBotServiceRef?.isReady(),
             canSendExternal: () => telegramUserService.isConnected(),
             sendMessage: ({ chatId, text }) => telegramUserService.sendMessage({ externalChatId: chatId, text, literal: true }),
             async sendOwnerMessage(text) {
@@ -276,7 +275,7 @@ async function main() {
               if (!bytes) throw new Error("A Telegram document requires verified file bytes.");
               const target = chatId ?? recipient ?? "owner";
               if (!targetsTelegramOwner({ chatId, recipient })) return telegramUserService.sendDocument(target, bytes, filename, caption);
-              if (!privateAutomationOwner || !telegramBotReady || !telegramBotServiceRef) throw new Error("Telegram is unavailable.");
+              if (!privateAutomationOwner || !telegramBotServiceRef?.isReady()) throw new Error("Telegram is unavailable.");
               const receipt = await telegramBotServiceRef.sendOwnerDocument({ data: bytes, fileName: filename, caption });
               if (!receipt.sent || receipt.messageId === null) throw new Error("No Telegram receipt.");
               return { sent: true, messageId: receipt.messageId };
@@ -503,9 +502,8 @@ async function main() {
     "Toro local API + MCP server listening"
   );
 
-  telegramBotReady = await telegramBotService.start().catch((err) => {
+  await telegramBotService.start().catch((err) => {
     logger.error({ err }, "Failed starting Telegram bot");
-    return false;
   });
 
   await telegramUserService.start().catch((err) => {

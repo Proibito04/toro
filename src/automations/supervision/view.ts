@@ -338,7 +338,6 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
     return wait?.reason === "model" ? "waiting_model" : wait?.reason === "site" ? "waiting_site" : "running";
   })();
 
-  const evidence = steps(events).some((event) => event.outcome === "verified");
   const result = ((): RunCard["result"] => {
     if (isActive(row.status)) return null;
     const outcome = row.status === "succeeded" ? "success" : unverified ? "unverified"
@@ -347,7 +346,8 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
     const label = [unverified ? statusLabel("uncertain") : statusLabel(row.status),
       outcome === "success" || (row.status === "cancelled" && !receipt) ? null : resultLabel(code)]
       .filter(Boolean).join(". ");
-    return { outcome, code, label, partial: receipt || (outcome !== "success" && evidence) };
+    const partial = receipt || (outcome !== "success" && events.some(event => event.outcome === "verified"));
+    return { outcome, code, label, partial };
   })();
 
   const mine = row.controller !== null && row.controller === around.client;
@@ -374,6 +374,7 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
   })();
 
   const acting = session?.tabs.find((tab) => tab.acting);
+  const checkpoint = running && last ? last : recent.findLast(event => event.code === row.step);
   return {
     id: row.id,
     automationId: row.automationId,
@@ -402,9 +403,8 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
       label: need === "review" ? resultLabel(code) ?? NEED_LABELS.review : NEED_LABELS[need],
     },
     wait,
-    step: running && last ? { ...fact(last), deadlineAt } : row.step ? {
-      ...(recent.findLast((event) => event.code === row.step) ? fact(recent.findLast((event) => event.code === row.step)!)
-        : { code: isCode(row.step) ? row.step : "step", label: stepLabel(row.step), at: row.updatedAt, ref: "" }),
+    step: checkpoint ? { ...fact(checkpoint), deadlineAt } : row.step ? {
+      code: isCode(row.step) ? row.step : "step", label: stepLabel(row.step), at: row.updatedAt, ref: "",
       deadlineAt: null,
     } : null,
     page: session ? { origin: acting ? acting.origin : session.origin, label: acting?.label ?? null } : null,

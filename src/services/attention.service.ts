@@ -302,6 +302,8 @@ export class AttentionService {
   private readonly listeners = new Set<(event: AttentionChangeEvent) => void>();
   private readonly handledListeners = new Set<(event: ChatHandledEvent) => void>();
   private ticking = false;
+  /** tick() evaluates one window at a time. Capture the first question that missed its prompt. */
+  private judging?: { id: string; late?: { message: MessageRow; reason: AttentionReason } };
   private readonly rules: ImportanceRulesStore;
   private messageHumanizer: MessageHumanizerService | null = null;
 
@@ -908,7 +910,9 @@ export class AttentionService {
           this.emit({ kind: "answered", itemId: item.id, conversationId: item.conversationId, pingMessageIds: pingIds });
           continue;
         }
-        const anchor = Date.parse(item.notifiedAt ?? item.firstMessageAt);
+        // updatedAt: a snooze that ends or a newer question starts the 72h again
+        const anchor = Math.max(...[item.notifiedAt ?? item.firstMessageAt, item.updatedAt, item.snoozedUntil ?? ""]
+          .map((iso) => Date.parse(iso)).filter(Number.isFinite));
         if (Number.isFinite(anchor) && nowMs - anchor >= NORMAL_EXPIRE_MS) {
           const pingIds = item.pingMessageId ? [item.pingMessageId] : [];
           this.update(item.id, { status: "done", dueAt: null, snoozedUntil: null, pingMessageId: null });
@@ -954,6 +958,7 @@ export class AttentionService {
     const pending = this.findItem(conversation.id, "pending");
     if (pending) {
       // The open window already collects every message of this chat until it closes.
+      if (this.judging?.id === pending.id) this.judging.late ??= { message, reason };
       const patch: Partial<Omit<AttentionItemRow, "id" | "createdAt">> = {};
       if (RANK[reason] > RANK[pending.reason as AttentionReason]) {
         patch.reason = reason;
@@ -1025,7 +1030,15 @@ export class AttentionService {
       if (allMedia) {
         summary = mediaSummary(waiting[waiting.length - 1].content);
       } else {
-        const decision = await this.classify(conversation, item.reason as AttentionReason, earlier, waiting);
+        this.judging = { id: item.id };
+        const check = this.judging;
+        let decision: AttentionDecision;
+        try {
+          decision = await this.classify(conversation, item.reason as AttentionReason, earlier, waiting);
+        } finally {
+          this.judging = undefined;
+        }
+        const { late } = check;
         const current = this.getItem(item.id);
         if (current?.status !== "pending" || current.messageId !== item.messageId || this.isMuted(conversation)) return;
         if (this.hasAnswered(conversation.id, item.firstMessageAt)) {
@@ -1037,6 +1050,7 @@ export class AttentionService {
           this.logger.info(
             `[timer] closed: nothing in "${conversation.title}" needs your answer (${waiting.length} message(s) checked)`
           );
+          if (late) this.openWindow(conversation, late.message, late.reason);
           return;
         }
         summary = decision.summary;

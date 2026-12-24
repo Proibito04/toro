@@ -1,6 +1,6 @@
-import { timingSafeEqual } from "node:crypto";
+import { hasOwnerKey } from "./api-key.js";
 import path from "node:path";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { PendingActionRow } from "../db/schema.js";
 import { actionVersion, hasStoredPrompt, isCodingAction, ReviewConflict, type ReviewedAction } from "../services/approval.service.js";
@@ -36,16 +36,6 @@ function parse<T>(schema: z.ZodType<T>, body: unknown) {
 
 function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
-}
-
-// server.ts protects individual automation decisions. The mixed list must
-// also be safe when general API authentication is disabled or uses a query key.
-function isOwner(req: FastifyRequest, deps: ApiServerDeps): boolean {
-  const expected = Buffer.from(deps.config?.TORO_API_KEY ?? "");
-  const header = req.headers.authorization?.trim().replace(/^Bearer /i, "") || req.headers["x-api-key"];
-  if (!expected.length || typeof header !== "string") return false;
-  const supplied = Buffer.from(header.trim());
-  return expected.length === supplied.length && timingSafeEqual(expected, supplied);
 }
 
 function editableField(row: PendingActionRow) {
@@ -171,7 +161,7 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
   const present = (row: PendingActionRow) => mobileDecision(deps, row);
   app.get(base, async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const owner = isOwner(req, deps);
+    const owner = hasOwnerKey(req, deps.config?.TORO_API_KEY);
     return actions.listPendingActions(200).filter(row =>
       row.requestedBy !== "automation" || (owner && actions.isWorkflowAction(row.id))
     ).map(present);
@@ -180,7 +170,7 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
     reply.header("Cache-Control", "no-store");
     actions.expireStaleActions();
     const row = actions.getAction(req.params.id);
-    if (!row || (row.requestedBy === "automation" && (!isOwner(req, deps) || !actions.isWorkflowAction(row.id)))) {
+    if (!row || (row.requestedBy === "automation" && (!hasOwnerKey(req, deps.config?.TORO_API_KEY) || !actions.isWorkflowAction(row.id)))) {
       throw new ReviewConflict(404);
     }
     return present(row);
@@ -202,7 +192,7 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
 
   app.post<Item>(base + "/:id/approve", async (req) => {
     if (actions.isWorkflowAction(req.params.id)) {
-      if (!isOwner(req, deps)) throw new ReviewConflict(403);
+      if (!hasOwnerKey(req, deps.config?.TORO_API_KEY)) throw new ReviewConflict(403);
       const { version } = parse(review, req.body);
       const result = await actions.approveExternalAction(req.params.id, version);
       if (!result.executed && !result.uncertain) {
@@ -228,7 +218,7 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
   app.post<Item>(base + "/:id/reject", async (req) => {
     const { version } = parse(review, req.body);
     if (actions.isWorkflowAction(req.params.id)) {
-      if (!isOwner(req, deps)) throw new ReviewConflict(403);
+      if (!hasOwnerKey(req, deps.config?.TORO_API_KEY)) throw new ReviewConflict(403);
       return present(actions.rejectExternalAction(req.params.id, version));
     }
     const [row] = await actions.resolveReviewedActions([{ id: req.params.id, version }], "reject");

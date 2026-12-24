@@ -264,4 +264,37 @@ describe("WhatsAppService (ingestion, fuzzy search, triage & permission-gated re
       vi.useRealTimers();
     }
   });
+
+  it("syncs the rest of the history after a message it cannot store, and keeps the names it knows", () => {
+    database = createDatabase(":memory:");
+    const conversations = new ConversationService(database);
+    const wa = new WhatsAppService(loadConfig({ TORO_DB_PATH: ":memory:" }), conversations, {} as TriageService, createLogger("silent"));
+    const known = conversations.getOrCreateConversation({ source: "whatsapp", externalId: "393331234567@s.whatsapp.net", chatType: "dm", title: "Luca Rossi" });
+    const message = (id: string, text: string) => ({ key: { remoteJid: known.externalId, id, fromMe: false },
+      messageTimestamp: 1766000000, message: { conversation: text } }) as WAMessage;
+    const broken = { ...message("bad", "x"), get message(): never { throw new Error("cannot decode"); } } as unknown as WAMessage;
+    (wa as unknown as { ingestHistory(h: unknown): void }).ingestHistory({
+      chats: [{ id: known.externalId }, { id: "393339999999@s.whatsapp.net" }, { id: "120363000111@g.us", name: "Calcetto" }],
+      contacts: [],
+      messages: [message("a", "prima"), broken, message("b", "dopo")],
+    });
+    expect(conversations.getMessages(known.id).map((m) => m.content).sort()).toEqual(["dopo", "prima"]);
+    expect(conversations.getConversationById(known.id)?.title).toBe("Luca Rossi");
+    expect(conversations.getConversationByExternalId("whatsapp", "393339999999@s.whatsapp.net")?.title).toContain("393339999999");
+    expect(conversations.getConversationByExternalId("whatsapp", "120363000111@g.us")).toMatchObject({ title: "Calcetto", chatType: "group" });
+  });
+
+  it("marks a message of Toro that WhatsApp echoed before the send returned", async () => {
+    database = createDatabase(":memory:");
+    const conversations = new ConversationService(database);
+    const wa = new WhatsAppService(loadConfig({ TORO_DB_PATH: ":memory:" }), conversations, {} as TriageService, createLogger("silent"));
+    const jid = "393331234567@s.whatsapp.net";
+    Object.assign(wa, { connected: true, sock: { sendMessage: async () => {
+      wa.ingestMessage({ key: { remoteJid: jid, id: "sent1", fromMe: true }, messageTimestamp: 1766000000, message: { conversation: "arrivo" } } as WAMessage, true);
+      return { key: { id: "sent1" } };
+    } } });
+    await wa.sendMessage({ jid, text: "arrivo" });
+    const chat = conversations.getConversationByExternalId("whatsapp", jid)!;
+    expect(conversations.getMessages(chat.id).map((m) => JSON.parse(m.metadataJson ?? "{}"))).toEqual([{ sentByToroApproved: true }]);
+  });
 });

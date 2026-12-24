@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Bot } from "grammy";
+import { Bot, HttpError } from "grammy";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import type { PendingActionRow } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
@@ -26,6 +26,7 @@ import {
   type TelegramTopicsApi,
 } from "../src/services/telegram-topics.service.js";
 import { TelegramBotService } from "../src/bot/telegram.bot.js";
+import { createWorkerProgressReporter, downloadTelegramFile } from "../src/bot/project-mode.helpers.js";
 import { TOPIC_BUTTONS } from "../src/bot/topic-keyboards.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import type { BrainService } from "../src/services/brain.service.js";
@@ -1253,10 +1254,11 @@ describe("TelegramBotService subtopics integration", () => {
     await flushAsync();
     s.calls.length = 0;
     let update = 0;
-    const write = async (text: string) => {
+    const write = async (text: string, threadId?: number) => {
       await s.bot.handleUpdate({ update_id: ++update, message: {
         message_id: update, date: 1, text, from: { id: 42, is_bot: false, first_name: "Test" }, chat: { id: 42, type: "private", first_name: "Test" },
-        entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }] : [],
+        entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(/\s/)[0].length }] : [],
+        ...(threadId !== undefined ? { message_thread_id: threadId, is_topic_message: true as const } : {}),
       } });
       await flushAsync();
     };
@@ -1304,5 +1306,134 @@ describe("TelegramBotService subtopics integration", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("tells how a Codex run ended also when the reply that announced it was lost", async () => {
+    const s = await botRefusing(/^Started$/);
+    const finished = Promise.resolve({ session: { id: "cdx_1" }, exitCode: 0, responseText: "all green", gitDiffStat: null });
+    s.brainService.handleMessage.mockResolvedValueOnce({
+      conversationId: "conv_mock", reply: "Started", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
+      spawnedCodexTasks: [{ label: "host: hello", promise: finished }], linkRequests: [],
+    } as never);
+    await s.write("start it");
+    expect(s.calls.filter(isSendCall).map(callText).join("\n")).toContain("all green");
+  });
+
+  it("goes on with the next message after one that could not even start", async () => {
+    const s = await botRefusing(/never/);
+    const inner = s.botService as unknown as { brainTurnTarget: () => unknown };
+    vi.spyOn(inner, "brainTurnTarget").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    let release = () => {};
+    s.brainService.handleMessage.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return { conversationId: "c", reply: "second", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null, spawnedCodexTasks: [], linkRequests: [] };
+    });
+    await s.write("first");
+    expect(s.errors).toEqual(["A Telegram request could not start"]);
+    expect(s.calls.filter(isSendCall).map(callText).join("\n")).toContain("database is locked");
+    await s.write("second");
+    release();
+    await flushAsync();
+    expect(s.calls.filter(isSendCall).map(callText)).toContain("second");
+  });
+
+  it("takes a Codex prompt that starts on its own line", async () => {
+    const s = await botRefusing(/never/);
+    const start = vi.spyOn(s.codexService, "startSession").mockRejectedValue(new Error("not in a test"));
+    const resume = vi.spyOn(s.codexService, "continueSession").mockRejectedValue(new Error("not in a test"));
+    await s.write("/codex host\nFix the login\nand the tests");
+    await s.write("/reply cdx_1\nGo on");
+    await s.write("/codex host");
+    expect(start.mock.calls).toEqual([[{ projectSlug: "host", prompt: "Fix the login\nand the tests" }]]);
+    expect(resume.mock.calls).toEqual([[{ sessionId: "cdx_1", prompt: "Go on" }]]);
+  });
+
+  it("lists more projects than fit in one message", async () => {
+    const s = await botRefusing(/never/);
+    for (let i = 0; i < 60; i++) s.codexService.registerProject({ slug: `project-${i}`, rootPath: s.shopRoot });
+    s.calls.length = 0;
+    await s.write("/projects");
+    const sent = s.calls.filter(isSendCall).map(callText);
+    expect(sent.every((text) => text.length <= 4096)).toBe(true);
+    for (let i = 0; i < 60; i++) expect(sent.join("\n")).toContain(`- project-${i} (`);
+  });
+
+  it("clears the alerts chat with all the others, and stays in it on /exit", async () => {
+    const s = await botRefusing(/never/);
+    const alerts = s.conversationService.getOrCreateConversation({
+      source: "telegram_bot", externalId: "42:topic:alerts", chatType: "bot", title: "Alerts",
+    });
+    s.conversationService.appendMessage({ conversationId: alerts.id, role: "user", content: "who is waiting?" });
+    const topic = (await s.topicsService.ensureAlertsTopic(s.bot.api, 42))!.topic;
+    s.calls.length = 0;
+    await s.write("/exit", topic.threadId);
+    expect(s.calls.filter(isSendCall).map(callText).join()).toContain("fixed **🔔 Alerts** subtopic");
+    expect(JSON.stringify(s.calls)).not.toContain("remove_keyboard");
+    await s.write("/clear all");
+    expect(s.conversationService.getMessages(alerts.id, 5)).toEqual([]);
+  });
+
+  describe("without a network when Toro starts", () => {
+    const offline = () => new HttpError("Network request for 'getMe' failed!", new Error("ENOTFOUND"));
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("connects by itself once Telegram answers", async () => {
+      const s = setupBot();
+      const getMe = vi.spyOn(s.bot.api, "getMe").mockRejectedValueOnce(offline()).mockRejectedValueOnce(offline());
+      expect(await s.botService.start()).toBe(true);
+      expect(s.botService.isReady()).toBe(false);
+      expect(s.bot.start).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(s.bot.start).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(s.bot.start).toHaveBeenCalledTimes(1);
+      expect(s.botService.isReady()).toBe(true);
+      const asked = getMe.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(getMe).toHaveBeenCalledTimes(asked);
+      await s.botService.stop();
+    });
+
+    it("does not come back after it was stopped", async () => {
+      const s = setupBot();
+      const getMe = vi.spyOn(s.bot.api, "getMe").mockRejectedValue(offline());
+      await s.botService.start();
+      await s.botService.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(getMe).toHaveBeenCalledTimes(1);
+    });
+
+    it("still reports a token that Telegram refuses", async () => {
+      const s = setupBot();
+      vi.spyOn(s.bot.api, "getMe").mockRejectedValue(new Error("401: Unauthorized"));
+      await expect(s.botService.start()).rejects.toThrow("Unauthorized");
+    });
+  });
+});
+
+describe("files and progress of a project chat", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("gives up on a download that stalls", async () => {
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason as Error));
+    }));
+    const api = { getFile: async () => ({ file_path: "documents/a.pdf" }) };
+    await expect(downloadTelegramFile(api as never, "123:TEST", "file", 20)).rejects.toThrow(/timeout/i);
+  });
+
+  it("shows the last five steps of a worker", async () => {
+    const edits: string[] = [];
+    const api = {
+      sendMessage: async () => ({ message_id: 1 }),
+      editMessageText: async (_chat: number, _id: number, text: string) => { edits.push(text); },
+      deleteMessage: async () => true,
+    };
+    const progress = createWorkerProgressReporter(api as never, 42, { minEditIntervalMs: 0 });
+    for (let i = 1; i <= 8; i++) progress.update("host: hello", `step ${i}`);
+    await vi.waitFor(() => expect(edits).toHaveLength(1));
+    expect(edits[0].match(/step \d/g)).toEqual(["step 4", "step 5", "step 6", "step 7", "step 8"]);
+    await progress.finish("host: hello");
   });
 });

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z, type ZodTypeAny } from "zod";
-import type { PendingActionRow, ProjectRow } from "../db/schema.js";
+import type { ConversationRow, PendingActionRow, ProjectRow } from "../db/schema.js";
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import { validateAttachmentPaths } from "../services/attachment.service.js";
 import { whatsAppAttachmentSummary, withoutMediaKeys } from "../services/whatsapp-media.js";
@@ -22,7 +22,6 @@ import {
   platformLabel,
   platformOfSource,
   sourceLabel,
-  TRACKED_SOURCES,
   scoreText,
   type LinkOutcome,
   type LinkService,
@@ -36,6 +35,7 @@ import {
   summarizeJsonSchemaParams,
   zodShapeToJsonSchema,
 } from "../mcp/json-schema-to-zod.js";
+import { pickChat } from "./chat-match.js";
 import { defineTool, projectIdOf, type ToolDefinition } from "./define.js";
 import { buildAutomationTools, isAutomationAction, withoutAutomationDetails } from "./automations.js";
 import { buildPersonalDataTools } from "./personal-data.tools.js";
@@ -123,6 +123,8 @@ export interface ToolExecutionContext {
   source: "brain" | "mcp" | "api";
   conversationId?: string;
   createdPendingActions: PendingActionRow[];
+  /** Only proposals already pending at the start of this conversational turn. */
+  approvalVersions?: ReadonlyMap<string, string>;
   spawnedCodexTasks: SpawnedCodexTask[];
   /** Chat<->project link requests created or answered in this turn (the bot renders choice buttons) */
   linkRequestIds?: string[];
@@ -173,7 +175,7 @@ function assertCwdInScope(cwd: string | undefined, ctx: ToolExecutionContext): v
   const scope = ctx.projectScope;
   if (!scope || !cwd) return;
   const rel = path.relative(path.resolve(scope.rootPath), path.resolve(cwd));
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(`cwd must be inside the project root ${scope.rootPath} while in project mode`);
   }
 }
@@ -200,6 +202,12 @@ function progressFor(
 ): ((update: string) => void) | undefined {
   const cb = ctx.onCodexProgress;
   return cb ? (update) => cb(label, update) : undefined;
+}
+
+/** Who a message goes to, for its approval. The model's own name for an address Toro does not know never stands alone. */
+function recipientLabel(chat: ConversationRow | null, address: string, claimed?: string): string {
+  const name = (text?: string) => text?.replace(/\s+/g, " ").trim();
+  return name(chat?.title) || (name(claimed) ? `${name(claimed)} · ${address}` : address);
 }
 
 /** What Edoardo reads before he approves an external tool. It never hides that something is missing. */
@@ -530,6 +538,8 @@ export class ToolRegistry {
       conversation_id?: string;
       external_chat_id?: string;
       platform?: "telegram" | "whatsapp" | "email" | "any";
+      /** For what cannot be undone: a chat that only shares a word with the name is offered, not taken */
+      sure?: boolean;
     }):
       | { status: "found"; conversationId: string }
       | { status: "needs_choice" | "not_found"; [k: string]: unknown } => {
@@ -590,8 +600,7 @@ export class ToolRegistry {
           });
       // People often have both: a chat wins unless Edoardo said "email"
       const candidates = chats.length > 0 || (plat !== "email" && plat !== "any") ? chats : stored((source) => source === "email");
-      const exact = candidates.filter((c) => c.score >= 95);
-      const pick = exact.length === 1 ? exact[0] : candidates.length === 1 ? candidates[0] : null;
+      const pick = pickChat<{ conversationId: string; score: number }>(candidates, args.sure);
       if (pick) return { status: "found", conversationId: pick.conversationId };
       if (candidates.length === 0) {
         return { status: "not_found", hint: `No chat or email sender matches "${args.chat_query}".` };
@@ -606,7 +615,7 @@ export class ToolRegistry {
           chat_type: c.chatType,
         })),
         instruction:
-          "Several chats match: ask Edoardo which one (say Telegram/WhatsApp), then call again with its conversation_id. Never guess.",
+          "No single chat certainly matches: ask Edoardo which one (say Telegram/WhatsApp), then call again with its conversation_id. Never guess.",
       };
     };
 
@@ -618,6 +627,7 @@ export class ToolRegistry {
       platform?: "telegram" | "whatsapp" | "email" | "any";
       sync_latest?: boolean;
       sync_limit?: number;
+      sure?: boolean;
     }) => {
       const first = resolveChat(args);
       if (first.status !== "not_found") return first;
@@ -811,7 +821,7 @@ export class ToolRegistry {
             "telegram_user",
             args.external_chat_id
           );
-          const label = args.chat_title || conv?.title || args.external_chat_id;
+          const label = recipientLabel(conv, args.external_chat_id, args.chat_title);
           const humanized =
             messageHumanizer && args.humanize !== false
               ? await messageHumanizer.humanize({
@@ -1011,7 +1021,7 @@ export class ToolRegistry {
         },
         execute: async (args, ctx) => {
           const conv = conversationService.getConversationByExternalId("whatsapp", args.jid);
-          const label = args.chat_title || conv?.title || args.jid;
+          const label = recipientLabel(conv, args.jid, args.chat_title);
           const humanized =
             messageHumanizer && args.humanize !== false
               ? await messageHumanizer.humanize({
@@ -1484,7 +1494,7 @@ export class ToolRegistry {
             return { status: "tracked_again", chat: entry.title, note: "Messages deleted when it was blacklisted do not come back." };
           }
 
-          const found = resolveChat(args);
+          const found = resolveChat({ ...args, sure: true });
           if (found.status !== "found") return found;
           const res = conversationService.excludeChat(found.conversationId);
           return {
@@ -1604,7 +1614,7 @@ export class ToolRegistry {
             .describe("Optional guidance for the AI when refreshing the context"),
         },
         execute: async (args) => {
-          const found = await resolveChatLive(args);
+          const found = await resolveChatLive({ ...args, sure: args.context !== undefined });
           if (found.status !== "found") return found;
           const conv = conversationService.getConversationById(found.conversationId)!;
           if (conversationService.isExcluded(conv.source, conv.externalId)) {
@@ -1680,18 +1690,10 @@ export class ToolRegistry {
           limit: z.number().int().min(1).max(50).optional(),
         },
         execute: async (args) => {
-          const sinceIso = new Date(Date.now() - (args.since_hours ?? 24) * 3600_000).toISOString();
-          const rows = conversationService
-            .listConversations({ limit: 5000 })
-            .filter(
-              (c) =>
-                TRACKED_SOURCES.includes(c.source) &&
-                c.summary &&
-                (c.summaryUpdatedAt ?? "") >= sinceIso
-            )
-            .sort((a, b) => (b.summaryUntil ?? "").localeCompare(a.summaryUntil ?? ""))
-            .slice(0, args.limit ?? 20);
-          return rows.map((c) => ({
+          const rows = conversationService.listContextRows({
+            sinceHours: args.since_hours ?? 24, limit: args.limit, orderByMessage: true,
+          });
+          return rows.map(({ conversation: c }) => ({
             conversation_id: c.id,
             title: c.title,
             contact: conversationService.directContact(c),
@@ -2400,13 +2402,20 @@ export class ToolRegistry {
           action_id: z.string().optional().describe("Specific pending action ID (act_...)"),
           group_id: z.string().optional().describe("Group ID (grp_...) to approve all actions in that batch"),
         },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
           assertNotAutomation(args);
+          // A yes can only be about something Edoardo has already seen, whatever the message being read says
+          const asked = args.group_id ? approvalService.listGroupActions(args.group_id).map((row) => row.id) : [args.action_id];
+          if (ctx.createdPendingActions.some(({ id }) => asked.includes(id))) {
+            throw new Error("Edoardo has not seen this proposal yet: it was made in this turn. End the turn. He decides with its buttons or in his next message.");
+          }
           if (args.group_id) {
-            return approvalService.approveGroup(args.group_id);
+            return approvalService.approveGroup(args.group_id, ctx.approvalVersions);
           }
           if (args.action_id) {
-            return approvalService.approveAction(args.action_id);
+            const version = ctx.approvalVersions?.get(args.action_id);
+            if (ctx.approvalVersions && !version) throw new Error("Review this new proposal before approving it.");
+            return approvalService.approveAction(args.action_id, version);
           }
           throw new Error("Provide either action_id or group_id");
         },

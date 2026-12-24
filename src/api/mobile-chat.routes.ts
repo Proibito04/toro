@@ -1,4 +1,5 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { hasOwnerKey } from "./api-key.js";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -75,9 +76,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ApiServerDeps, re
     const externalId = mobile ? chatKey(project) : (body.conversationKey ?? "local-api");
     const requestId = mobile ? body.requestId ?? randomUUID() : undefined;
     if (deps.browserChat && !project && !body.attachments?.length && deps.browserChat.accepts(body.text)) {
-      const key = Buffer.from(deps.config.TORO_API_KEY ?? "");
-      const supplied = Buffer.from(req.headers.authorization?.replace(/^Bearer /i, "") ?? String(req.headers["x-api-key"] ?? ""));
-      if (!key.length || key.length !== supplied.length || !timingSafeEqual(key, supplied)) mobileError(401, "Accesso riservato.");
+      if (!hasOwnerKey(req, deps.config.TORO_API_KEY)) mobileError(401, "Accesso riservato.");
       const id = requestId ?? randomUUID();
       const duplicate = receipts.status(id,"chat").status === "completed";
       if (!duplicate) receipts.begin(id,"chat",externalId);

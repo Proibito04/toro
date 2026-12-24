@@ -496,4 +496,41 @@ describe("Telegram project mode", () => {
     expect(s.conversationService.getMessages(normalConv.id)).toHaveLength(1);
     expect(s.memoryService.listMemories({ limit: 10 }).map((m) => m.title)).toContain("Keep memory");
   });
+
+  it("rejects empty slugs, does not match all projects on punctuation queries, and ignores empty-slug folders", () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-project-mode-"));
+    const s = setup(tmpDir);
+    database = s.database;
+    fs.mkdirSync(path.join(tmpDir, "projects", "!!!"));
+
+    expect(() => s.codexService.registerProject({ slug: "   ", rootPath: s.shopRoot })).toThrow(/slug is required/i);
+    expect(s.projectModeService.listOptions().every((o) => o.slug.length > 0)).toBe(true);
+    expect(s.projectModeService.resolveProject("")).toMatchObject({ status: "not_found" });
+    expect(s.projectModeService.resolveProject("!!!")).toMatchObject({ status: "not_found" });
+    expect(() => s.projectModeService.resolveProject("!!!", s.shopRoot)).toThrow(/slug is required/i);
+  });
+
+  it("blocks doc symlinks escaping the project root, bounds huge docs, and preserves git status columns", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-project-mode-"));
+    const s = setup(tmpDir);
+    database = s.database;
+    const project = s.codexService.registerProject({ slug: "shop-app", rootPath: s.shopRoot });
+
+    // Create a secret file outside the project root and symlink AGENTS.md to it
+    const secretFile = path.join(tmpDir, "secret-token.txt");
+    fs.writeFileSync(secretFile, "TOP-SECRET-TOKEN-DO-NOT-LEAK");
+    fs.symlinkSync(secretFile, path.join(s.shopRoot, "AGENTS.md"));
+    // Replace README.md with a >64 KiB file to verify bounded excerpt reading
+    fs.writeFileSync(path.join(s.shopRoot, "README.md"), `# Huge Doc\n${"A".repeat(80_000)}`);
+    // Modify tracked file to verify unstaged leading-space column in `git status --short`
+    fs.writeFileSync(path.join(s.shopRoot, "src", "checkout.ts"), "export const total = 99;\n");
+
+    const gitSnap = await s.projectModeService.getGitSnapshot(project.rootPath);
+    expect(gitSnap?.status).toContain(" M src/checkout.ts");
+
+    const ctx = await s.projectModeService.buildContext(project, { query: "docs", conversationId: "conv_1" });
+    expect(ctx).not.toContain("TOP-SECRET-TOKEN-DO-NOT-LEAK");
+    expect(ctx).toContain("--- README.md ---");
+    expect(ctx).toContain("truncated from");
+  });
 });

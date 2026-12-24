@@ -4,7 +4,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { notes } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
-import { DavError, hrefKey, indexResources, type DavCollection, type DavObject } from "./dav/dav-client.js";
+import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import { buildJournal, objectFileName, parseJournal, type JournalData } from "./dav/icalendar.js";
 import type { DavStorageWatcher } from "./dav/storage-watcher.js";
 import { toNote, type Note, type NoteService } from "./note.service.js";
@@ -36,7 +36,7 @@ export interface NoteSyncReport {
 
 interface RemoteJournal extends DavObject {
   notebook: DavCollection;
-  journal: JournalData | null;
+  readonly journal: JournalData | null;
 }
 
 function isoSeconds(value: string | null): string {
@@ -202,16 +202,10 @@ export class NoteSyncService {
     this.dirty = false;
 
     const report = emptyReport();
-    const remote: RemoteJournal[] = [];
-    for (const obj of await this.calendarService.listJournalObjects(calendar)) {
-      let journal: JournalData | null = null;
-      try {
-        journal = parseJournal(obj.data);
-      } catch {
-        journal = null;
-      }
-      remote.push({ ...obj, notebook: calendar, journal });
-    }
+    const remote: RemoteJournal[] = (await this.calendarService.listJournalObjects(calendar)).map((obj) => {
+      const journal = parsedOnce(() => parseJournal(obj.data));
+      return { ...obj, notebook: calendar, get journal() { return journal(); } };
+    });
     const findRemote = indexResources(remote);
 
     // ---- 1. Pull what changed on the phone
@@ -226,9 +220,9 @@ export class NoteSyncService {
           // The phone may rename the resource while preserving its UID
           obj = remote.find(
             (o) =>
-              o.journal &&
               !claimed.has(o.href) &&
               !linkedKeys.has(hrefKey(o.href)) &&
+              o.journal &&
               (o.journal.toroNoteId === n.id || (n.davUid !== null && o.journal.uid === n.davUid))
           );
           if (obj) {
@@ -303,6 +297,7 @@ export class NoteSyncService {
     if (!movedOnPhone && obj.etag && obj.etag === n.davEtag) return;
     const journal = obj.journal;
     if (!journal) return;
+    if (journal.invalidDate) throw new Error("Unreadable journal date");
 
     // Deleted in Toro: the push step removes it from the phone, whatever changed there
     if (n.status === "deleted") {
@@ -386,7 +381,7 @@ export class NoteSyncService {
 
   private async pushOne(n: Note, obj: RemoteJournal, report: NoteSyncReport): Promise<void> {
     const localHash = hashNoteFields(n);
-    if (localHash === n.davSyncedHash) return;
+    if (localHash === n.davSyncedHash || obj.journal?.invalidDate) return;
     const data = buildJournal(obj.data, obj.journal?.uid || n.davUid || n.id, this.changesOf(n));
     try {
       const etag = await this.calendarService.client.putObject(n.davHref!, data, "text/calendar", {

@@ -718,11 +718,11 @@ export class Supervision implements RunSource {
       closed_at AS closedAt, end_reason AS endReason FROM automation_browser_sessions
       WHERE run_id = ? AND closed_at IS NOT NULL ORDER BY opened_at DESC LIMIT 10`).all(runId) as Omit<SessionView, "tabs">[];
     const sessions = [...past.reverse().map((session) => ({ ...session, tabs: [] })), ...(current ? [current] : [])];
-    return detail(row, this.events(runId), this.around(row, client), sessions, budget);
+    return detail(row, this.events(row), this.around(row, client), sessions, budget);
   }
 
   private card(row: RunRow, client: string | null = null, working?: ReadonlySet<string>): RunCard {
-    return card(row, this.events(row.id), this.around(row, client, working));
+    return card(row, this.events(row, true), this.around(row, client, working));
   }
 
   private shareable(row: RunRow, live: LiveBrowser | undefined): live is LiveBrowser {
@@ -786,8 +786,37 @@ export class Supervision implements RunSource {
     return new Set(this.jobs.listActive().filter((job) => job.kind === "automation").map((job) => job.id));
   }
 
-  private events(runId: string): EventRow[] {
-    return (this.prepare(`${EVENT_SQL} WHERE run_id = ? ORDER BY seq DESC LIMIT ?`).all(runId, MAX_EVENTS) as EventRow[]).reverse();
+  private events(row: RunRow, summary = false): EventRow[] {
+    // These cards only display a checkpoint and the stream cursor. The latest
+    // event can be a status change or a browser event after that checkpoint.
+    const simple = row.status === "succeeded" || row.status === "queued" ||
+      row.status === "waiting_for_login" || row.status === "waiting_for_approval";
+    if (summary && simple && row.control === "toro") {
+      return this.prepare(`${EVENT_SQL} WHERE seq IN (
+        (SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id),
+        (SELECT MAX(seq) FROM automation_run_events WHERE @step <> '' AND run_id = @id
+          AND attempt = @attempt AND kind = 'step' AND code = @step)
+      ) ORDER BY seq`).all({ id: row.id, step: row.step, attempt: row.attempts }) as EventRow[];
+    }
+
+    const recent = (this.prepare(`${EVENT_SQL} WHERE run_id = ? ORDER BY seq DESC LIMIT ?`)
+      .all(row.id, MAX_EVENTS) as EventRow[]).reverse();
+    if (recent.length < MAX_EVENTS || row.status === "running") return recent;
+
+    // The timeline is bounded, but a long run must not lose evidence of an
+    // unconfirmed effect and become retryable. The last decisive outcome per
+    // code suffices for openEffect. Keep the last verification for partial
+    // success, even if a later attempt of that step failed.
+    const older = this.prepare(`${EVENT_SQL} WHERE seq IN (
+      SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id AND seq < @before
+        AND outcome IN ('attempted', 'blocked', 'verified') GROUP BY code
+      UNION ALL
+      SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id AND seq < @before AND outcome = 'verified'
+      UNION ALL
+      SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id AND seq < @before
+        AND attempt = @attempt AND kind = 'step' AND code = @step
+    ) ORDER BY seq`).all({ id: row.id, before: recent[0].seq, step: row.step, attempt: row.attempts }) as EventRow[];
+    return older.concat(recent);
   }
 
   private rows(where: string, limit: number): RunRow[] {

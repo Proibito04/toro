@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { readPrivateFile, writePrivateFile } from "../../utils/private-file.js";
-import { T3Error, t3Fetch } from "./client.js";
+import { parseJson, readT3Body, T3Error, t3Fetch } from "./client.js";
 
 /**
  * What Toro may do in T3. Only `full-access` may add projects and work in full-access threads, and
@@ -19,6 +19,7 @@ const REDIRECT_URI = "http://127.0.0.1/toro/t3/callback";
 const sessionSchema = z.object({
   url: z.string(),
   accessToken: z.string().min(1),
+  // Keep the token readable for revocation even when the expiry is damaged.
   expiresAt: z.string(),
 });
 export type T3Session = z.infer<typeof sessionSchema>;
@@ -58,7 +59,7 @@ export class T3Auth {
   accessToken(): string {
     const session = this.session();
     if (!session) throw new T3Error("Toro is not signed in to T3. On the server run: npm run cli -- t3 connect", "signed_out");
-    if (Date.parse(session.expiresAt) <= Date.now()) {
+    if (!(Date.parse(session.expiresAt) > Date.now())) {
       throw new T3Error("Toro's T3 sign-in has expired. On the server run: npm run cli -- t3 connect", "signed_out");
     }
     return session.accessToken;
@@ -137,10 +138,17 @@ export class T3Auth {
       ...(form ? {} : { headers: { "content-type": "application/json" } }),
       body: form ? body : JSON.stringify(body),
     });
-    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    const parsedBody = parseJson(await readT3Body(this.options, res));
+    const data =
+      typeof parsedBody === "object" && parsedBody !== null && !Array.isArray(parsedBody)
+        ? (parsedBody as Record<string, unknown>)
+        : null;
     if (!res.ok) {
       const reason = data?.message ?? data?.error_description ?? data?.error;
-      throw new T3Error(typeof reason === "string" ? reason : `T3 answered with error ${res.status}`, "refused");
+      throw new T3Error(
+        typeof reason === "string" ? reason : `T3 answered with error ${res.status}`,
+        res.status >= 500 ? "unreachable" : "refused"
+      );
     }
     const parsed = schema.safeParse(data);
     if (!parsed.success) throw new T3Error("T3 sent an unexpected sign-in answer", "refused");

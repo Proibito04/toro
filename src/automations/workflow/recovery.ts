@@ -604,8 +604,24 @@ export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
   }): WorkflowRunInputRecord {
     return this.sqlite.transaction(() => {
       const existing = this.getPendingInput(input.runId, input.stepId);
-      if (existing && existing.question === input.question) {
+      const optionsJson = input.options ? JSON.stringify(input.options) : null;
+      if (
+        existing &&
+        existing.kind === input.kind &&
+        existing.question === input.question &&
+        JSON.stringify(existing.options ?? null) === (optionsJson ?? "null")
+      ) {
         return existing;
+      }
+      if (existing) {
+        // Supersede older pending prompts for the same step so store.retry() cannot be
+        // permanently blocked by an unanswerable stale question.
+        this.sqlite
+          .prepare(
+            `UPDATE automation_run_inputs SET status = 'cancelled'
+             WHERE run_id = ? AND step_id = ? AND status = 'pending'`,
+          )
+          .run(input.runId, input.stepId);
       }
       const id = newId("winp");
       const ts = nowIso();
@@ -621,7 +637,7 @@ export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
           input.stepId,
           input.kind,
           input.question,
-          input.options ? JSON.stringify(input.options) : null,
+          optionsJson,
           ts,
         );
       return this.getInput(id)!;

@@ -73,16 +73,24 @@ export interface IncomingTelegramFile {
   sizeBytes?: number;
 }
 
+/** Updates are handled one after the other, so a download that stalls would silence the whole bot. */
+const DOWNLOAD_TIMEOUT_MS = 120_000;
+/** Lines of a worker's progress that are shown */
+const PROGRESS_LINES = 5;
+
 export async function downloadTelegramFile(
   api: Api,
   token: string,
-  fileId: string
+  fileId: string,
+  timeoutMs = DOWNLOAD_TIMEOUT_MS
 ): Promise<Buffer> {
   const file = await api.getFile(fileId);
   if (!file.file_path) {
     throw new Error("Telegram did not return a download path for this file");
   }
-  const res = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`);
+  const res = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (!res.ok) {
     throw new Error(`Telegram file download failed (HTTP ${res.status})`);
   }
@@ -187,7 +195,7 @@ export function createWorkerProgressReporter(
   >();
 
   const render = (label: string, lines: string[]) =>
-    [`⚙️ Codex worker running — ${label}`, ...lines.slice(-5).map((l) => `• ${l}`)].join("\n");
+    [`⚙️ Codex worker running — ${label}`, ...lines.map((l) => `• ${l}`)].join("\n");
 
   const pretty = (update: string) =>
     (update.startsWith("cmd: ") ? `$ ${update.slice(5)}` : update).slice(0, 160);
@@ -208,7 +216,7 @@ export function createWorkerProgressReporter(
         });
         return;
       }
-      existing.lines.push(line);
+      existing.lines = [...existing.lines, line].slice(-PROGRESS_LINES);
       if (existing.timer) return;
       const wait = Math.max(0, minInterval - (Date.now() - existing.lastEdit));
       existing.timer = setTimeout(() => {

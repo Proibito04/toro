@@ -97,18 +97,42 @@ export function normalizeDueAt(value: string | null | undefined): string | null 
 }
 
 export function advanceRecurrence(isoDate: string, recurrence: ReminderRecurrence, after = Date.now()): string | null {
+  return nextOccurrence(isoDate, recurrence, after, null)?.dueAt ?? null;
+}
+
+// Count local calendar days so a change of UTC offset doesn't shift the reminder's wall time.
+function localDay(date: Date): number {
+  return Math.floor((date.getTime() - date.getTimezoneOffset() * 60_000) / 86_400_000);
+}
+
+function nextOccurrence(isoDate: string, recurrence: ReminderRecurrence, after: number, anchor: number | null) {
   if (recurrence === "none") return null;
-  const d = new Date(isoDate);
-  if (Number.isNaN(d.getTime())) return null;
-  // Step at least once, then until the next occurrence is in the future (an overdue daily
-  // reminder completed three days late goes to tomorrow, not to yesterday)
-  for (let i = 0; i < 1000; i++) {
-    if (recurrence === "daily") d.setDate(d.getDate() + 1);
-    else if (recurrence === "weekly") d.setDate(d.getDate() + 7);
-    else d.setMonth(d.getMonth() + 1);
-    if (d.getTime() > after) break;
-  }
-  return d.toISOString();
+  const start = new Date(isoDate);
+  const reference = new Date(after);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(reference.getTime())) return null;
+
+  // Jump directly to the current period, always advancing at least once for early completions.
+  const day = recurrence === "monthly" ? anchor ?? start.getDate() : null;
+  const interval = recurrence === "weekly" ? 7 : 1;
+  const elapsed = day !== null
+    ? (reference.getFullYear() - start.getFullYear()) * 12 + reference.getMonth() - start.getMonth()
+    : Math.floor((localDay(reference) - localDay(start)) / interval);
+  const occurrence = (period: number) => {
+    const date = new Date(start);
+    if (day !== null) {
+      const month = start.getMonth() + period;
+      const end = new Date(start);
+      end.setMonth(month + 1, 0);
+      date.setMonth(month, Math.min(day, end.getDate()));
+    } else {
+      date.setDate(start.getDate() + period * interval);
+    }
+    return date;
+  };
+  const period = Math.max(1, elapsed);
+  let next = occurrence(period);
+  if (next.getTime() <= after) next = occurrence(period + 1);
+  return { dueAt: next.toISOString(), anchor: day !== null && day > next.getDate() ? day : null };
 }
 
 export function isOpenReminder(r: Pick<ReminderRow, "status">): boolean {
@@ -400,21 +424,21 @@ export class ReminderService {
   private finishOccurrence(existing: ReminderRow): ReminderRow | null {
     const { id } = existing;
     const ts = nowIso();
-    this.database.db
+    const { anchor } = this.database.db
       .update(reminders)
       .set({ status: "done", completedAt: ts, updatedAt: ts })
       .where(eq(reminders.id, id))
-      .run();
+      .returning({ anchor: sql<number | null>`monthly_anchor_day` }).get()!;
 
     let nextReminder: ReminderRow | null = null;
-    const nextDue = existing.dueAt
-      ? advanceRecurrence(existing.dueAt, existing.recurrence as ReminderRecurrence)
+    const occurrence = existing.dueAt
+      ? nextOccurrence(existing.dueAt, existing.recurrence as ReminderRecurrence, Date.now(), anchor)
       : null;
-    if (nextDue) {
+    if (occurrence) {
       const next: ReminderRow = {
         ...existing,
         id: newId("rem"),
-        dueAt: nextDue,
+        dueAt: occurrence.dueAt,
         status: "pending",
         notifiedAt: null,
         completedAt: null,
@@ -422,6 +446,10 @@ export class ReminderService {
         updatedAt: ts,
       };
       this.database.db.insert(reminders).values(next).run();
+      if (occurrence.anchor !== null) {
+        this.database.sqlite.prepare("UPDATE reminders SET monthly_anchor_day = ? WHERE id = ?")
+          .run(occurrence.anchor, next.id);
+      }
       if (existing.taskHref) {
         this.database.db
           .update(reminders)

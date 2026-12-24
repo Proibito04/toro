@@ -646,6 +646,17 @@ describe("Dispatcher", () => {
         await dispatcher.stop();
         expect(store.run("run-1")).toMatchObject({ status: "uncertain", result: "checkpoint_failed" });
       });
+
+      it("prunes cancelled terminal runs from unrecorded instead of polling forever", async () => {
+        await running();
+        store.cancel("run-1");
+        finish.mockRestore();
+        const owns = vi.spyOn(store, "owns");
+        await advance(TIMING.tickMs);
+        owns.mockClear();
+        await advance(TIMING.tickMs * 3);
+        expect(owns).not.toHaveBeenCalled();
+      });
     });
 
     it("ends uncertain when another connection really locks the database", async () => {

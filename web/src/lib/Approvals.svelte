@@ -33,6 +33,9 @@
 	}
 	// Polling refreshes the objects even while an owner is editing a draft.
 	let proposal = $derived(item && item.id + '/' + item.version);
+	// Each version includes its proposal ID. Keep the dialog across identical
+	// refreshes, but require a new confirmation after any edit or membership change.
+	let groupVersion = $derived(group.map(g => g.version).join('/'));
 	let draft = $derived(proposal ? untrack(() => item?.text ?? '') : '');
 	let due = $derived(proposal ? untrack(() => local(item?.dueAt)) : '');
 	async function decide(action:'approve'|'reject'|'save'|'restyle', bulk=false) {
@@ -44,9 +47,12 @@
 		try {
 			const root = '/api/mobile/decisions/';
 			if (bulk) {
-				await api(root + 'groups/' + encodeURIComponent(item.groupId!) + '/' + action, 'POST', {
+				const results = await api<Decision[]>(root + 'groups/' + encodeURIComponent(item.groupId!) + '/' + action, 'POST', {
 					items: group.map(({id,version}) => ({id,version}))
 				});
+				if (results.some(result => result.status === 'failed')) {
+					data.notice = 'Toro could not confirm every action in this group. Check each destination before trying again.';
+				}
 			} else {
 				const edit = action === 'save' || action === 'restyle';
 				const changes = action === 'reject' ? {} : action === 'restyle' ? {restyle:true} : {
@@ -110,9 +116,11 @@
 				<div class="panel stack">
 					<h2>Related approvals</h2>
 					{#each group as g (g.id)}<a href={href('approvals',g.id)} class="record">{g.recipient ?? g.projectSlug ?? humanize(g.actionType)} · {g.previewText}</a>{/each}
-					<div class="row">{#each ['approve','reject'] as action (action)}
-						<Confirm label={humanize(action) + ' group'} disabled={busy} description={'Apply this decision to all ' + group.length + ' saved proposals? Unsaved edits are excluded.'} confirm={() => decide(action === 'approve' ? 'approve' : 'reject',true)} />
-					{/each}</div>
+					{#key groupVersion}
+						<div class="row">{#each ['approve','reject'] as action (action)}
+							<Confirm label={humanize(action) + ' group'} disabled={busy} description={'Apply this decision to all ' + group.length + ' saved proposals? Unsaved edits are excluded.'} confirm={() => decide(action === 'approve' ? 'approve' : 'reject',true)} />
+						{/each}</div>
+					{/key}
 				</div>
 			{/if}
 		{:else if !data.busy}<p class="notice">This action is no longer pending.</p>{/if}

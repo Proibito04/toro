@@ -60,8 +60,10 @@ export class T3Client {
   /** Public: answers without a sign-in, so it tells "T3 is down" from "Toro is signed out". */
   async environment(): Promise<T3Environment> {
     const res = await t3Fetch(this.options, "/.well-known/t3/environment", { headers: { accept: "application/json" } });
-    const environment = parseJson(await readBody(this.options, res));
-    if (!res.ok || !environment) throw new T3Error(`T3 answered with error ${res.status}`, "unreachable");
+    const environment = parseJson(await readT3Body(this.options, res));
+    if (!res.ok || typeof environment !== "object" || environment === null || Array.isArray(environment)) {
+      throw new T3Error(`T3 answered with error ${res.status}`, "unreachable");
+    }
     return environment as T3Environment;
   }
 
@@ -114,12 +116,14 @@ export class T3Client {
       await res.body?.cancel();
       throw new T3Error("T3 no longer accepts Toro's sign-in. On the server run: npm run cli -- t3 connect", "signed_out");
     }
-    const body = await readBody(this.options, res);
+    const body = await readT3Body(this.options, res);
     const reply = messages(res.headers.get("content-type") ?? "", body).find((m) => m.id === id) as
       | { result?: Json; error?: { message?: string } }
       | undefined;
     if (reply?.error) throw new T3Error(reply.error.message ?? `T3 refused ${method}`, "refused");
-    if (!res.ok || !reply?.result) throw new T3Error(`T3 answered with error ${res.status}`, "refused");
+    if (!res.ok || !reply?.result) {
+      throw new T3Error(`T3 answered with error ${res.status}`, res.status >= 500 ? "unreachable" : "refused");
+    }
     return reply.result;
   }
 }
@@ -130,11 +134,12 @@ export async function t3Fetch(
   path: string,
   init: RequestInit = {}
 ): Promise<Response> {
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 20_000);
   try {
     return await (options.fetchImpl ?? fetch)(`${options.url}${path}`, {
       ...init,
       redirect: "error",
-      signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
+      signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
     });
   } catch (err) {
     throw unreachable(options, err);
@@ -142,7 +147,7 @@ export async function t3Fetch(
 }
 
 /** The connection can also fail, or time out, after the headers arrived. */
-async function readBody(options: { url: string }, res: Response): Promise<string> {
+export async function readT3Body(options: { url: string }, res: Response): Promise<string> {
   return res.text().catch((err) => { throw unreachable(options, err); });
 }
 
@@ -159,7 +164,7 @@ function messages(contentType: string, body: string): Json[] {
   return parts.map(parseJson).filter((m): m is Json => typeof m === "object" && m !== null);
 }
 
-function parseJson(text: string | undefined): unknown {
+export function parseJson(text: string | undefined): unknown {
   if (!text) return undefined;
   try {
     return JSON.parse(text);

@@ -500,7 +500,9 @@ export const filesOrganizeAction: ActionDefinition = {
       const srcDir = privateDirectory(path.resolve(root), sourceFolder);
       if (fs.existsSync(srcDir)) {
         for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-          if (entry.isFile()) fileRefs.push(relativeFile({ folder: sourceFolder, filename: entry.name }).relativeRef);
+          if (entry.isFile() && !entry.name.startsWith(".toro-") && !entry.name.endsWith(".part")) {
+            fileRefs.push(relativeFile({ folder: sourceFolder, filename: entry.name }).relativeRef);
+          }
         }
       }
     }

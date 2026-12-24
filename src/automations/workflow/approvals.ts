@@ -14,6 +14,7 @@ import type { Execution, Outcome, RunStatus, RunStore } from "../contracts.js";
 import {
   checkDeliveryDeduplication,
   getDeliveryByActionId,
+  getLatestDelivery,
   insertDelivery,
   migrateSharedDedup,
   transitionDeliveryState,
@@ -30,6 +31,7 @@ import type {
 } from "./types.js";
 
 const DEFAULT_TTL_MINUTES = 48 * 60;
+const ANNOUNCE_RETRY_MS = 60_000;
 const ACTIVE_RUN_STATUSES: readonly RunStatus[] = [
   "queued",
   "running",
@@ -135,6 +137,8 @@ export interface WorkflowStepApprovalsOptions {
     reason: string,
   ) => boolean;
   autoReconcileOnChange?: boolean;
+  /** Backoff before retrying a failed approval notification (defaults to 60s). */
+  announceRetryMs?: number;
 }
 
 export type ProposeStepApprovalResult =
@@ -165,6 +169,8 @@ export type ProposeStepApprovalResult =
 export class WorkflowStepApprovals {
   private readonly listeners = new Set<WorkflowApprovalListener>();
   private readonly announced = new Set<string>();
+  private readonly retryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly announceRetryMs: number;
   private readonly enabled: () => boolean;
   private readonly transportReady: (actionType: PendingActionType) => boolean;
   private readonly requeueRun: (
@@ -173,6 +179,7 @@ export class WorkflowStepApprovals {
     reason: string,
   ) => boolean;
   private draining = false;
+  private disposed = false;
   private readonly unsubscribeChange?: () => void;
 
   constructor(
@@ -197,6 +204,7 @@ export class WorkflowStepApprovals {
       END;
     `);
     approvals.registerHandler("workflow_step", async () => ({ authorized: true }));
+    this.announceRetryMs = options.announceRetryMs ?? ANNOUNCE_RETRY_MS;
     this.enabled = options.enabled ?? (() => true);
     this.transportReady = options.transportReady ?? (() => true);
     this.requeueRun =
@@ -213,6 +221,9 @@ export class WorkflowStepApprovals {
   }
 
   dispose(): void {
+    this.disposed = true;
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
     this.unsubscribeChange?.();
   }
 
@@ -291,18 +302,72 @@ export class WorkflowStepApprovals {
 
         // A permission belongs only to this run and step. If its inputs changed, never
         // resurrect an older grant, even if a subsequent edit reverts to the old value.
-        const latest = this.recovery.getLatestStepApproval(ctx.run.id, step.id);
+        let latest = this.recovery.getLatestStepApproval(ctx.run.id, step.id);
         const deliveryKey = permission
           ? latest?.payloadHash === canonicalHash ? latest.deliveryKey : newId("permission")
           : options.preventDuplicates === false ? `${businessKey}:run:${ctx.run.id}` : businessKey;
         if (latest && !latest.outcome && latest.deliveryKey !== deliveryKey) {
           const previous = getDeliveryByActionId(this.database.sqlite, latest.actionId);
-          if (!previous || this.effectiveState(previous) !== "proposed") {
-            return { result: {
-              kind: "settled", outcome: { status: "review", result: "action_already_proposed" },
-            } satisfies ProposeStepApprovalResult };
+          const previousState = previous ? this.effectiveState(previous) : "uncertain";
+          if (!previous || previousState === "uncertain") {
+            if (previous && previous.settledAt === null) this.settleDeliveryRow(previous, true);
+            else this.recovery.settleStepApproval(latest.actionId, "uncertain");
+            return {
+              result: {
+                kind: "settled",
+                outcome: { status: "uncertain", result: "delivery_uncertain" },
+              } satisfies ProposeStepApprovalResult,
+            };
           }
-          this.withdraw(previous);
+          if (previousState === "proposed") {
+            this.withdraw(previous);
+          } else if (previousState === "sending") {
+            return {
+              result: {
+                kind: "settled",
+                outcome: { status: "review", result: "action_already_proposed" },
+              } satisfies ProposeStepApprovalResult,
+            };
+          } else {
+            if (previous.settledAt === null) this.settleDeliveryRow(previous, true);
+            else this.recovery.settleStepApproval(latest.actionId, previousState, previous.settledAt);
+            if (previousState === "executed") {
+              return {
+                result: {
+                  kind: "settled",
+                  outcome: { status: "review", result: "action_already_executed" },
+                } satisfies ProposeStepApprovalResult,
+              };
+            }
+          }
+          latest = this.recovery.getLatestStepApproval(ctx.run.id, step.id);
+        }
+
+        // Reconcile any open delivery on this key whose underlying action already reached a
+        // terminal state before checking deduplication, so stale 'proposed'/'sending' rows
+        // never bypass an owner rejection or collide on the active-key unique index.
+        const prior = getLatestDelivery(
+          this.database.sqlite,
+          WORKFLOW_DELIVERY_NAMESPACE,
+          deliveryKey,
+        );
+        if (prior && prior.settledAt === null) {
+          const liveState = this.effectiveState(prior);
+          if (liveState !== "proposed" && liveState !== "sending") {
+            // The owner can reject while a different run is still preparing its wait.
+            // Keep its delivery open so reconciliation can resolve that wait.
+            const ownerStatus = prior.runId !== ctx.run.id ? this.store.run(prior.runId).status : null;
+            if (ownerStatus && ownerStatus !== "waiting_for_approval" && ACTIVE_RUN_STATUSES.includes(ownerStatus)) {
+              return {
+                result: {
+                  kind: "settled",
+                  outcome: { status: "review", result: "action_already_proposed" },
+                } satisfies ProposeStepApprovalResult,
+              };
+            }
+            this.settleDeliveryRow(prior, prior.runId === ctx.run.id);
+            latest = this.recovery.getLatestStepApproval(ctx.run.id, step.id);
+          }
         }
 
         const check = checkDeliveryDeduplication(
@@ -502,7 +567,7 @@ export class WorkflowStepApprovals {
     }
     this.recovery.settleStepApproval(delivery.actionId, "withdrawn");
     transitionDeliveryState(this.database.sqlite, delivery.id, "withdrawn");
-    this.announced.delete(delivery.actionId);
+    this.clearAnnouncement(delivery.actionId);
   }
 
   /**
@@ -550,43 +615,51 @@ export class WorkflowStepApprovals {
   reconcile(): void {
     this.approvals.expireStaleActions();
     const open = this.recovery.listOpenStepApprovals();
+    const errors: unknown[] = [];
     for (const record of open) {
-      const announceLater = this.database.sqlite
-        .transaction(() => {
-          const delivery = getDeliveryByActionId(this.database.sqlite, record.actionId);
-          if (!delivery) {
-            this.recovery.settleStepApproval(record.actionId, "uncertain");
+      try {
+        const announceLater = this.database.sqlite
+          .transaction(() => {
+            const delivery = getDeliveryByActionId(this.database.sqlite, record.actionId);
+            if (!delivery) {
+              this.recovery.settleStepApproval(record.actionId, "uncertain");
+              return null;
+            }
+            if (delivery.settledAt !== null) {
+              this.recovery.settleStepApproval(
+                record.actionId,
+                delivery.state as WorkflowStepApprovalOutcome,
+                delivery.settledAt,
+              );
+              return null;
+            }
+            if (this.effectiveState(delivery) === "proposed" && this.isStale(delivery)) {
+              this.approvals.withdrawExternalAction(record.actionId, "automation_changed");
+            }
+            this.settleDeliveryRow(delivery);
+            const refreshed = getDeliveryByActionId(this.database.sqlite, record.actionId);
+            const action = this.approvals.getAction(record.actionId);
+            if (
+              refreshed &&
+              action &&
+              this.effectiveState(refreshed) === "proposed" &&
+              this.refusal(refreshed, action) === null
+            ) {
+              return record;
+            }
             return null;
-          }
-          if (delivery.settledAt !== null) {
-            this.recovery.settleStepApproval(
-              record.actionId,
-              delivery.state as WorkflowStepApprovalOutcome,
-              delivery.settledAt,
-            );
-            return null;
-          }
-          if (this.effectiveState(delivery) === "proposed" && this.isStale(delivery)) {
-            this.approvals.withdrawExternalAction(record.actionId, "automation_changed");
-          }
-          this.settleDeliveryRow(delivery);
-          const refreshed = getDeliveryByActionId(this.database.sqlite, record.actionId);
-          const action = this.approvals.getAction(record.actionId);
-          if (
-            refreshed &&
-            action &&
-            this.effectiveState(refreshed) === "proposed" &&
-            this.refusal(refreshed, action) === null
-          ) {
-            return record;
-          }
-          return null;
-        })
-        .immediate();
+          })
+          .immediate();
 
-      if (announceLater) {
-        this.announce(announceLater);
+        if (announceLater) {
+          this.announce(announceLater);
+        }
+      } catch (err) {
+        errors.push(err);
       }
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(errors, `Could not reconcile ${errors.length} workflow approval(s)`);
     }
   }
 
@@ -654,7 +727,7 @@ export class WorkflowStepApprovals {
         this.recovery.settleStepApproval(record.actionId, "executed", ts);
       }
       transitionDeliveryState(this.database.sqlite, delivery.id, "executed", ts);
-      if (actionId) this.announced.delete(actionId);
+      if (actionId) this.clearAnnouncement(actionId);
 
       const hasMore = record
         ? this.recovery.hasRemainingSteps(record.runId, record.stepId)
@@ -713,7 +786,7 @@ export class WorkflowStepApprovals {
       });
       this.recovery.settleStepApproval(record.actionId, state, ts);
     }
-    if (actionId) this.announced.delete(actionId);
+    if (actionId) this.clearAnnouncement(actionId);
     transitionDeliveryState(this.database.sqlite, delivery.id, state, ts);
   }
 
@@ -764,14 +837,43 @@ export class WorkflowStepApprovals {
     );
   }
 
+  private clearAnnouncement(actionId: string): void {
+    this.announced.delete(actionId);
+    const timer = this.retryTimers.get(actionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.retryTimers.delete(actionId);
+    }
+  }
+
   private announce(record: WorkflowStepApprovalRecord): void {
-    if (this.listeners.size === 0 || this.announced.has(record.actionId) || this.approvals.hasCard(record.actionId)) {
+    if (
+      this.disposed ||
+      this.listeners.size === 0 ||
+      this.announced.has(record.actionId) ||
+      this.approvals.hasCard(record.actionId)
+    ) {
       return;
     }
     this.announced.add(record.actionId);
     const deliveries = [...this.listeners].map(async (listener) => listener(record.actionId, record));
     void Promise.all(deliveries).catch(() => {
-      this.announced.delete(record.actionId);
+      if (this.disposed) {
+        this.announced.delete(record.actionId);
+        return;
+      }
+      if (this.announceRetryMs <= 0) {
+        this.announced.delete(record.actionId);
+        return;
+      }
+      const existing = this.retryTimers.get(record.actionId);
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        this.retryTimers.delete(record.actionId);
+        this.announced.delete(record.actionId);
+      }, this.announceRetryMs);
+      timer.unref();
+      this.retryTimers.set(record.actionId, timer);
     });
   }
 }

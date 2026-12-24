@@ -111,6 +111,61 @@ describe("SQLite, FTS5, Conversations, Project Links & Second Brain", () => {
     expect(sql.pragma("foreign_key_check")).toEqual([]);
   });
 
+  it("pages through reply pairs without cutting a reply in two or getting stuck", () => {
+    database = createDatabase(":memory:");
+    const svc = new ConversationService(database);
+    const T = Date.parse("2026-12-10T10:00:00.000Z");
+    const chats = ["Luca", "Marta"].map((title) =>
+      svc.getOrCreateConversation({ source: "whatsapp", externalId: title, chatType: "dm", title }));
+    const say = (chat: number, role: "user" | "member", content: string, seconds: number) =>
+      svc.appendMessage({ conversationId: chats[chat].id, role, senderName: role === "user" ? "Me" : chats[chat].title,
+        content, sentAt: new Date(T + seconds * 1000).toISOString() });
+    const expected: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      // Two chats answered at the same time, each reply in three bubbles
+      for (const chat of [0, 1]) {
+        say(chat, "member", `domanda ${i}`, i * 600 + chat);
+        for (const part of ["prima", "seconda", "terza"]) say(chat, "user", `${part} parte ${i} per ${chat}`, i * 600 + 10 + chat + ["prima", "seconda", "terza"].indexOf(part) * 40);
+        expected.push(["prima", "seconda", "terza"].map((part) => `${part} parte ${i} per ${chat}`).join("\n"));
+      }
+    }
+    for (const limit of [1, 3, 7, 50]) {
+      const found: string[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 100; page++) {
+        const res = svc.getReplyPairs({ limit, cursor, minChars: 10 });
+        expect(res.pairs.length).toBeLessThanOrEqual(limit);
+        found.push(...res.pairs.map((p) => p.myReply));
+        expect(Boolean(res.nextCursor)).toBe(res.hasMore);
+        if (!res.nextCursor) break;
+        cursor = res.nextCursor;
+      }
+      expect(found.length, `limit ${limit}`).toBe(expected.length);
+      expect([...found].sort()).toEqual([...expected].sort());
+    }
+
+    // Many short answers in a row must not hide the longer ones before them
+    for (let i = 0; i < 200; i++) say(0, "user", "ok", 100_000 + i * 200);
+    const first = svc.getReplyPairs({ limit: 5, minChars: 10 });
+    expect(first).toMatchObject({ pairs: [], hasMore: true });
+    let cursor = first.nextCursor;
+    let pairs = first.pairs;
+    for (let page = 0; page < 20 && cursor && !pairs.length; page++) {
+      ({ pairs, nextCursor: cursor } = svc.getReplyPairs({ limit: 5, minChars: 10, cursor }));
+    }
+    expect(pairs[0]?.myReply).toBe(expected.at(-1));
+  });
+
+  it("forgets the context of an ignored chat that has no stored messages left", () => {
+    database = createDatabase(":memory:");
+    const svc = new ConversationService(database);
+    const chat = svc.getOrCreateConversation({ source: "whatsapp", externalId: "x@g.us", chatType: "group", title: "Gruppo" });
+    svc.setConversationContext(chat.id, { context: "Parlano di un viaggio", coversUntil: "2026-12-10T10:00:00.000Z" });
+    expect(svc.getConversationById(chat.id)?.summary).toBe("Parlano di un viaggio");
+    svc.excludeChat(chat.id);
+    expect(svc.getConversationById(chat.id)).toMatchObject({ summary: null, summaryUntil: null, summaryUpdatedAt: null });
+  });
+
   it("manages memories, goals, recurring reminders, snooze, and context digest", () => {
     database = createDatabase(":memory:");
     const memSvc = new MemoryService(database);

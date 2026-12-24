@@ -351,4 +351,67 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
     expect(launchedCodexRuns[0].projectSlug).toBe("orders-api");
     expect(turn2.reply).toContain("Work Group");
   });
+
+  it("handles undefined tool output, missing tool_calls, pre-aborted signals, and skips Codex session query on T3", async () => {
+    database = createDatabase(":memory:");
+    const config = loadConfig({ TORO_DB_PATH: ":memory:" });
+    const logger = createLogger("silent");
+    const convSvc = new ConversationService(database);
+    const memSvc = new MemoryService(database);
+    const approvalSvc = new ApprovalService(database);
+    const emailSvc = new EmailService(database, approvalSvc, logger);
+    const codexSvc = new CodexService(database, convSvc, config, logger);
+    const listSessionsSpy = vi.spyOn(codexSvc, "listSessions");
+    const registry = new ToolRegistry({
+      conversationService: convSvc,
+      memoryService: memSvc,
+      emailService: emailSvc,
+      codexService: codexSvc,
+      approvalService: approvalSvc,
+      t3Service: {
+        inUse: true,
+        describeThreads: async () => "- (none yet)",
+      } as never,
+    });
+    vi.spyOn(registry, "invoke").mockResolvedValueOnce({ ok: true, data: undefined });
+
+    let call = 0;
+    const aiMock: AiProvider = {
+      name: "mock-edge",
+      healthCheck: async () => ({ ok: true, details: "ok" }),
+      completeStructured: vi.fn(async () => {
+        call++;
+        if (call === 1) {
+          return {
+            action: "call_tools",
+            thought: "run a void tool",
+            tool_calls: [{ name: "list_memories", arguments_json: "{}" }],
+            reply: "",
+          };
+        }
+        // Intentionally omit tool_calls to ensure defensive handling
+        return { action: "respond", thought: "done", reply: "All set." } as never;
+      }) as unknown as AiProvider["completeStructured"],
+    };
+
+    const brain = new BrainService(config, aiMock, registry, convSvc, memSvc, emailSvc, codexSvc, approvalSvc, logger);
+
+    // Pre-aborted signal must fail fast without appending messages or calling AI
+    await expect(
+      brain.handleMessage({ source: "api", externalId: "aborted", text: "never run", signal: AbortSignal.abort() })
+    ).rejects.toThrow("Request cancelled.");
+    expect(aiMock.completeStructured).not.toHaveBeenCalled();
+    expect(convSvc.listConversations({ source: "api" })).toHaveLength(0);
+
+    // Undefined tool return + omitted tool_calls succeed cleanly; T3 mode skips Codex listSessions query
+    const res = await brain.handleMessage({ source: "api", externalId: "ok-edge", text: "check" });
+    expect(res.reply).toBe("All set.");
+    expect(res.toolCallsExecuted[0]).toMatchObject({ name: "list_memories", ok: true, resultPreview: "null" });
+    expect(listSessionsSpy).not.toHaveBeenCalled();
+    for (const invalid of [null, {}, { action: "call_tools", tool_calls: [] }, { action: "respond", reply: 42 }]) {
+      vi.mocked(aiMock.completeStructured).mockResolvedValueOnce(invalid);
+      await expect(brain.handleMessage({ source: "api", externalId: "bad", text: "check" }))
+        .rejects.toThrow(/invalid.*response/i);
+    }
+  });
 });

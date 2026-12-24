@@ -311,9 +311,9 @@ export class SiteSession implements BrowserSession {
       if (this.reauthenticate) {
         if (this.guard) return "login";
         const destination = this.reauthenticate;
-        this.reauthenticate = undefined;
         const response = await this.page.goto(destination, { waitUntil: "domcontentloaded", timeout: 10_000 });
         if (!response?.ok()) throw new BrowserError("portal_unavailable");
+        this.reauthenticate = undefined;
       }
       if (this.interruptedNavigation) {
         await this.home();
@@ -469,6 +469,7 @@ export class SiteSession implements BrowserSession {
               return false;
             }
             if (response.status !== 200 || !response.body || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/pdf") {
+              await response.body?.cancel();
               return null;
             }
             const reader = response.body.getReader();

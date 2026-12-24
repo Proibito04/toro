@@ -1,4 +1,5 @@
-import { spawn, execFile } from "node:child_process";
+import { execFile } from "node:child_process";
+import { spawnWorker, terminateWorker } from "../utils/child-process.js";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -407,7 +408,7 @@ export class CodexService {
     }
 
     const cwd = path.resolve(input.cwd ?? project?.rootPath ?? this.config.CODEX_DEFAULT_CWD);
-    if (!fs.existsSync(cwd)) {
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
       throw new Error(`Working directory does not exist: ${cwd}`);
     }
     const attachments = validateAttachmentPaths(input.attachments);
@@ -418,9 +419,8 @@ export class CodexService {
       (project?.defaultSandbox as CodexSandboxMode | undefined) ??
       this.config.CODEX_DEFAULT_SANDBOX;
     const isGitRepo = await this.isInsideGitRepo(cwd);
-    const useWorktree = isGitRepo
-      ? (input.useWorktree ?? project?.defaultWorktree ?? false)
-      : false;
+    const useWorktree = input.useWorktree ?? project?.defaultWorktree ?? false;
+    if (useWorktree && !isGitRepo) throw new Error("Cannot verify the Git repository for the requested worktree.");
 
     const ts = nowIso();
     const sessionId = newId("cdx");
@@ -451,7 +451,17 @@ export class CodexService {
     };
 
     this.database.db.insert(codexSessions).values(sessionRow).run();
-    input.onSessionCreated?.(sessionRow);
+    try {
+      input.onSessionCreated?.(sessionRow);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.database.db
+        .update(codexSessions)
+        .set({ status: "failed", lastResponse: msg, updatedAt: nowIso() })
+        .where(eq(codexSessions.id, sessionId))
+        .run();
+      throw err;
+    }
 
     return this.runSession(sessionRow, prompt, attachments, isGitRepo, input);
   }
@@ -563,197 +573,236 @@ export class CodexService {
       })
       .run();
 
-    if (!params.server) this.activeRuns.get(params.session.id)!.localTurnId = runId;
-    params.onRunStarted?.();
-    this.logger.info(
-      { sessionId: params.session.id, backend: params.server ? "app-server" : "exec" },
-      "Starting Codex run"
-    );
-
-    const parsed: ParsedCodexJsonl = {
-      threadId: params.session.codexThreadId,
-      lastAssistantMessage: "",
-      eventsSummary: [],
-      worktreePath: params.session.worktreePath,
-    };
-
-    const projectSlug = params.session.projectId
-      ? (this.getProjectById(params.session.projectId)?.slug ?? "project")
-      : "host";
-    const job: JobHandle | undefined = this.jobTracker?.startJob({
-      kind: "codex",
-      title: `Codex [${projectSlug}]: ${params.session.title}`,
-      phase: "Starting Codex worker…",
-      meta: { projectSlug, sessionId: params.session.id },
-      cancel: () => {
-        params.controller.abort(new Error("Codex cancelled"));
-      },
-    });
-
-    const reportProgress = (update: string) => {
-      if (job) {
-        const pretty = update.startsWith("cmd: ") ? `$ ${update.slice(5)}` : update;
-        job.setPhase(pretty);
-        job.addMilestone(pretty, "done");
-      }
-      params.onProgress?.(update);
-    };
-
-    const stderrChunks: string[] = [];
-    const fallbackStdoutLines: string[] = [];
-
-    const { session, server, controller, model, cwd } = params;
-    const { signal } = controller;
-    const timer = setTimeout(() => {
-      controller.abort(new Error(`Codex timed out after ${this.config.CODEX_TIMEOUT_MS}ms`));
-    }, this.config.CODEX_TIMEOUT_MS);
-    let exitCode = 1;
+    let job: JobHandle | undefined;
+    let persisted = false;
     try {
-      signal.throwIfAborted();
-      if (server) {
-        const thread = await server.open({
-          threadId: session.codexThreadId ?? undefined,
-          cwd, model,
-          // A Codex-created chat retains its own settings, including approvals.
-          sandbox: session.backend === "external" ? undefined
-            : this.config.CODEX_BYPASS_SANDBOX ? "danger-full-access" : session.sandboxMode,
-        });
-        if (thread.status.type === "active") throw new Error("Codex thread is already active");
-        if (thread.cwd !== cwd || (session.codexThreadId && session.codexThreadId !== thread.id)) {
-          throw new Error("Codex opened a different thread or project");
+      if (!params.server) this.activeRuns.get(params.session.id)!.localTurnId = runId;
+      params.onRunStarted?.();
+      this.logger.info(
+        { sessionId: params.session.id, backend: params.server ? "app-server" : "exec" },
+        "Starting Codex run"
+      );
+
+      const parsed: ParsedCodexJsonl = {
+        threadId: params.session.codexThreadId,
+        lastAssistantMessage: "",
+        eventsSummary: [],
+        worktreePath: params.session.worktreePath,
+      };
+
+      const projectSlug = params.session.projectId
+        ? (this.getProjectById(params.session.projectId)?.slug ?? "project")
+        : "host";
+      job = this.jobTracker?.startJob({
+        kind: "codex",
+        title: `Codex [${projectSlug}]: ${params.session.title}`,
+        phase: "Starting Codex worker…",
+        meta: { projectSlug, sessionId: params.session.id },
+        cancel: () => {
+          params.controller.abort(new Error("Codex cancelled"));
+        },
+      });
+
+      const reportProgress = (update: string) => {
+        if (job) {
+          const pretty = update.startsWith("cmd: ") ? `$ ${update.slice(5)}` : update;
+          job.setPhase(pretty);
+          job.addMilestone(pretty, "done");
         }
-        parsed.threadId = thread.id;
-        parsed.eventsSummary.push(`thread.started (${thread.id})`);
-        if (!session.codexThreadId) {
-          this.database.db.update(codexSessions)
-            .set({ backend: "app-server", codexThreadId: thread.id })
-            .where(eq(codexSessions.id, session.id)).run();
-          await server.rename(thread.id, session.title).catch((err) =>
-            this.logger.warn({ err, threadId: thread.id }, "Could not name Codex thread"));
+        try {
+          params.onProgress?.(update);
+        } catch (err) {
+          this.logger.warn({ err, sessionId: params.session.id }, "Codex progress callback failed");
         }
-        parsed.lastAssistantMessage = await server.runTurn({
-          threadId: thread.id, prompt: params.prompt, images: splitAttachmentPaths(params.attachments).images,
-          signal, model,
-          onProgress: (update) => {
-            parsed.eventsSummary.push(update);
-            reportProgress(update);
-          },
-        });
-        parsed.eventsSummary.push("turn.completed");
-        exitCode = 0;
-      } else {
-        const args = session.codexThreadId
-          ? ["exec", "resume", session.codexThreadId, ...imageArgs(params.attachments), "--json"]
-          : ["exec", ...imageArgs(params.attachments), "--json", "-C", cwd];
-        if (this.config.CODEX_BYPASS_SANDBOX) args.push("--dangerously-bypass-approvals-and-sandbox");
-        else if (!session.codexThreadId) args.push("-s", session.sandboxMode);
-        if (!session.codexThreadId && session.useWorktree) args.push("--worktree");
-        if (!params.isGitRepo) args.push("--skip-git-repo-check");
-        if (model) args.push("-m", model);
-        args.push("-");
-        exitCode = await this.runCli(args, cwd, params.prompt, signal, stderrChunks, (line) =>
-          this.handleJsonlLine(line, parsed, fallbackStdoutLines, reportProgress));
+      };
+
+      const stderrChunks: string[] = [];
+      const fallbackStdoutLines: string[] = [];
+
+      const { session, server, controller, model, cwd } = params;
+      const { signal } = controller;
+      const timer = setTimeout(() => {
+        controller.abort(new Error(`Codex timed out after ${this.config.CODEX_TIMEOUT_MS}ms`));
+      }, this.config.CODEX_TIMEOUT_MS);
+      timer.unref?.();
+      let exitCode = 1;
+      try {
+        signal.throwIfAborted();
+        if (server) {
+          const thread = await server.open({
+            threadId: session.codexThreadId ?? undefined,
+            cwd, model,
+            // A Codex-created chat retains its own settings, including approvals.
+            sandbox: session.backend === "external" ? undefined
+              : this.config.CODEX_BYPASS_SANDBOX ? "danger-full-access" : session.sandboxMode,
+          });
+          if (thread.status.type === "active") throw new Error("Codex thread is already active");
+          if (thread.cwd !== cwd || (session.codexThreadId && session.codexThreadId !== thread.id)) {
+            throw new Error("Codex opened a different thread or project");
+          }
+          parsed.threadId = thread.id;
+          parsed.eventsSummary.push(`thread.started (${thread.id})`);
+          if (!session.codexThreadId) {
+            this.database.db.update(codexSessions)
+              .set({ backend: "app-server", codexThreadId: thread.id })
+              .where(eq(codexSessions.id, session.id)).run();
+            signal.throwIfAborted();
+            await server.rename(thread.id, session.title).catch((err) =>
+              this.logger.warn({ err, threadId: thread.id }, "Could not name Codex thread"));
+          }
+          parsed.lastAssistantMessage = await server.runTurn({
+            threadId: thread.id, prompt: params.prompt, images: splitAttachmentPaths(params.attachments).images,
+            signal, model,
+            onProgress: (update) => {
+              parsed.eventsSummary.push(update);
+              reportProgress(update);
+            },
+          });
+          parsed.eventsSummary.push("turn.completed");
+          exitCode = 0;
+        } else {
+          const args = session.codexThreadId
+            ? ["exec", "resume", session.codexThreadId, ...imageArgs(params.attachments), "--json"]
+            : ["exec", ...imageArgs(params.attachments), "--json", "-C", cwd];
+          if (this.config.CODEX_BYPASS_SANDBOX) args.push("--dangerously-bypass-approvals-and-sandbox");
+          else if (!session.codexThreadId) args.push("-s", session.sandboxMode);
+          if (!session.codexThreadId && session.useWorktree) args.push("--worktree");
+          if (!params.isGitRepo) args.push("--skip-git-repo-check");
+          if (model) args.push("-m", model);
+          args.push("-");
+          exitCode = await this.runCli(args, cwd, params.prompt, signal, stderrChunks, (line) =>
+            this.handleJsonlLine(line, parsed, fallbackStdoutLines, reportProgress));
+        }
+      } catch (err) {
+        const error = signal.aborted ? signal.reason : err;
+        stderrChunks.push(error instanceof Error ? error.message : String(error));
+        parsed.eventsSummary.push(`error: ${stderrChunks.at(-1)}`);
+      } finally {
+        clearTimeout(timer);
       }
-    } catch (err) {
-      const error = signal.aborted ? signal.reason : err;
-      stderrChunks.push(error instanceof Error ? error.message : String(error));
-      parsed.eventsSummary.push(`error: ${stderrChunks.at(-1)}`);
-    } finally {
-      clearTimeout(timer);
-    }
 
-    const durationMs = Date.now() - startedMs;
-    const finishedAt = nowIso();
-    const stderrText = stderrChunks.join("").trim();
-    const responseText =
-      parsed.lastAssistantMessage ||
-      fallbackStdoutLines.join("\n").trim() ||
-      (exitCode !== 0 ? `Codex failed (exit ${exitCode}): ${stderrText}` : "(No assistant response)");
+      const durationMs = Date.now() - startedMs;
+      const finishedAt = nowIso();
+      const stderrText = stderrChunks.join("").trim();
+      const responseText =
+        parsed.lastAssistantMessage ||
+        fallbackStdoutLines.join("\n").trim() ||
+        (exitCode !== 0 ? `Codex failed (exit ${exitCode}): ${stderrText}` : "(No assistant response)");
 
-    if (exitCode === 0) {
-      job?.complete(`exit 0 (${params.session.id})`);
-    } else if (!job?.isFinished()) {
-      job?.fail(stderrText || `exit ${exitCode}`);
-    }
+      if (exitCode === 0) {
+        job?.complete(`exit 0 (${params.session.id})`);
+      } else if (!job?.isFinished()) {
+        job?.fail(stderrText || `exit ${exitCode}`);
+      }
 
-    const gitDiffStat = params.isGitRepo
-      ? await this.getGitSummary(parsed.worktreePath ?? params.cwd)
-      : null;
+      const gitDiffStat = params.isGitRepo
+        ? await this.getGitSummary(parsed.worktreePath ?? params.cwd)
+        : null;
 
-    const finalStatus = exitCode === 0 ? "idle" : "failed";
+      const finalStatus = exitCode === 0 ? "idle" : "failed";
 
-    this.database.db
-      .update(codexRuns)
-      .set({
+      this.database.db
+        .update(codexRuns)
+        .set({
+          responseText,
+          eventsSummaryJson: JSON.stringify(parsed.eventsSummary),
+          gitDiffStat,
+          exitCode,
+          durationMs,
+          finishedAt,
+        })
+        .where(eq(codexRuns.id, runId))
+        .run();
+
+      this.database.db
+        .update(codexSessions)
+        .set({
+          codexThreadId: parsed.threadId ?? params.session.codexThreadId,
+          worktreePath: parsed.worktreePath ?? params.session.worktreePath,
+          status: finalStatus,
+          lastResponse: responseText,
+          updatedAt: finishedAt,
+        })
+        .where(eq(codexSessions.id, params.session.id))
+        .run();
+      persisted = true;
+
+      if (params.session.conversationId) {
+        const logContent = gitDiffStat
+          ? `${responseText}\n\n[Git summary]\n${gitDiffStat}`
+          : responseText;
+        this.conversationService.appendMessage({
+          conversationId: params.session.conversationId,
+          role: "assistant",
+          senderName: "Codex",
+          content: logContent,
+          metadata: { exitCode, durationMs, threadId: parsed.threadId },
+        });
+      }
+
+      const updatedSession = this.getSession(params.session.id)!;
+      const updatedRun = this.database.db
+        .select()
+        .from(codexRuns)
+        .where(eq(codexRuns.id, runId))
+        .get()!;
+
+      return {
+        session: updatedSession,
+        run: updatedRun,
         responseText,
-        eventsSummaryJson: JSON.stringify(parsed.eventsSummary),
         gitDiffStat,
         exitCode,
-        durationMs,
-        finishedAt,
-      })
-      .where(eq(codexRuns.id, runId))
-      .run();
-
-    this.database.db
-      .update(codexSessions)
-      .set({
-        codexThreadId: parsed.threadId ?? params.session.codexThreadId,
-        worktreePath: parsed.worktreePath ?? params.session.worktreePath,
-        status: finalStatus,
-        lastResponse: responseText,
-        updatedAt: finishedAt,
-      })
-      .where(eq(codexSessions.id, params.session.id))
-      .run();
-
-    if (params.session.conversationId) {
-      const logContent = gitDiffStat
-        ? `${responseText}\n\n[Git summary]\n${gitDiffStat}`
-        : responseText;
-      this.conversationService.appendMessage({
-        conversationId: params.session.conversationId,
-        role: "assistant",
-        senderName: "Codex",
-        content: logContent,
-        metadata: { exitCode, durationMs, threadId: parsed.threadId },
-      });
+      };
+    } catch (err) {
+      if (!persisted) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const finishedAt = nowIso();
+        const durationMs = Date.now() - startedMs;
+        if (job && !job.isFinished()) job.fail(msg);
+        this.database.db
+          .update(codexRuns)
+          .set({ responseText: msg, exitCode: 1, durationMs, finishedAt })
+          .where(eq(codexRuns.id, runId))
+          .run();
+        this.database.db
+          .update(codexSessions)
+          .set({ status: "failed", lastResponse: msg, updatedAt: finishedAt })
+          .where(eq(codexSessions.id, params.session.id))
+          .run();
+      }
+      throw err;
     }
-
-    const updatedSession = this.getSession(params.session.id)!;
-    const updatedRun = this.database.db
-      .select()
-      .from(codexRuns)
-      .where(eq(codexRuns.id, runId))
-      .get()!;
-
-    return {
-      session: updatedSession,
-      run: updatedRun,
-      responseText,
-      gitDiffStat,
-      exitCode,
-    };
   }
 
   private runCli(
     args: string[], cwd: string, prompt: string, signal: AbortSignal,
     stderr: string[], onLine: (line: string) => void
   ): Promise<number> {
+    if (signal.aborted) return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
-      const child = spawn(this.config.CODEX_BIN, args, { cwd, env: childEnvironment(), stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawnWorker(this.config.CODEX_BIN, args, cwd);
       let killTimer: NodeJS.Timeout | undefined;
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+        signal.removeEventListener("abort", stop);
+      };
       const stop = () => {
-        child.kill("SIGTERM");
-        killTimer = setTimeout(() => {
-          child.kill("SIGKILL");
+        if (settled) return;
+        killTimer = terminateWorker(child, () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(signal.reason);
-        }, 4000);
+        });
       };
       signal.addEventListener("abort", stop, { once: true });
       let buffer = "";
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
+        if (settled) return;
         buffer += chunk;
         let idx;
         while ((idx = buffer.indexOf("\n")) !== -1) {
@@ -763,13 +812,21 @@ export class CodexService {
         }
       });
       child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk: string) => stderr.push(chunk));
-      child.once("error", reject);
+      child.stderr.on("data", (chunk: string) => {
+        if (!settled) stderr.push(chunk);
+      });
+      child.once("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
       // Codex may stop before it has read the prompt. Its exit code and stderr say why.
       child.stdin.on("error", () => undefined);
       child.once("close", (code) => {
-        clearTimeout(killTimer);
-        signal.removeEventListener("abort", stop);
+        if (settled) return;
+        settled = true;
+        cleanup();
         if (buffer.trim()) onLine(buffer.trim());
         if (signal.aborted) reject(signal.reason);
         else resolve(code ?? 1);
@@ -817,7 +874,9 @@ export class CodexService {
 
   private async sameRepository(a: string, b: string): Promise<boolean> {
     const commonDir = async (cwd: string) => {
-      const { stdout } = await execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, env: childEnvironment() });
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+        cwd, env: childEnvironment(), timeout: 10_000,
+      });
       return fs.realpathSync(stdout.trim());
     };
     try {
@@ -830,7 +889,7 @@ export class CodexService {
   private async isInsideGitRepo(dir: string): Promise<boolean> {
     try {
       const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
-        cwd: dir, env: childEnvironment(),
+        cwd: dir, env: childEnvironment(), timeout: 10_000,
       });
       return stdout.trim() === "true";
     } catch {
@@ -840,13 +899,13 @@ export class CodexService {
 
   private async getGitSummary(dir: string): Promise<string | null> {
     // Git can run programs named in the configuration of a repository that Codex just edited
-    const options = { cwd: dir, env: childEnvironment() };
+    const options = { cwd: dir, env: childEnvironment(), timeout: 10_000 };
     try {
       const [statusRes, diffRes] = await Promise.all([
         execFileAsync("git", ["status", "--short"], options),
         execFileAsync("git", ["diff", "--stat"], options),
       ]);
-      const parts = [statusRes.stdout.trim(), diffRes.stdout.trim()].filter(Boolean);
+      const parts = [statusRes.stdout.trimEnd(), diffRes.stdout.trim()].filter(Boolean);
       return parts.length > 0 ? parts.join("\n") : null;
     } catch {
       return null;

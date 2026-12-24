@@ -5,7 +5,8 @@ import { z } from "zod";
 import { approvedSites } from "../automations/browser/sites.js";
 import { overrides as navigationOverrides } from "../automations/navigation/budget.js";
 
-loadDotenv();
+// A developer's private account configuration must stay out of test workers.
+if (!process.env.VITEST) loadDotenv();
 
 const emptyToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((v) => (typeof v === "string" && v.trim() === "" ? undefined : v), schema);

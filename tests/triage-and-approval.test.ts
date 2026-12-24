@@ -18,6 +18,35 @@ describe("Smart Triage & Permission Queue", () => {
     database?.close();
   });
 
+  it("publishes each proposal batch once, only after every item and attachment commits", () => {
+    database = createDatabase(":memory:");
+    const approvals = new ApprovalService(database);
+    const seen: string[][] = [];
+    approvals.onChange(() => seen.push(approvals.listPendingActions().map(row => row.previewText).sort()));
+    const note = { actionType: "save_memory", payload: {}, previewText: "Note" } as const;
+    expect(() => approvals.createActionBatch([
+      note, { ...note, projectId: "missing" },
+    ])).toThrow(/foreign key/i);
+    expect(approvals.listPendingActions()).toEqual([]);
+    expect(seen).toEqual([]);
+    const { actions } = approvals.createActionBatch([note, { ...note, previewText: "Other" }]);
+    expect(seen).toEqual([["Note", "Other"]]);
+    expect(approvals.listGroupActions(actions[0].groupId!)).toHaveLength(2);
+  });
+
+  it("publishes T3 proposals after the in-memory preview is available", () => {
+    database = createDatabase(":memory:");
+    const approvals = new ApprovalService(database);
+    const seen: string[] = [];
+    approvals.onChange(() => seen.push(...approvals.listPendingActions().map(row => row.previewText)));
+    const row = approvals.proposeT3Thread({
+      actionType: "start_t3_thread", payload: {}, previewText: "Reviewed prompt",
+    }, async () => {});
+    approvals.rejectAction(row.id);
+    expect(seen).toEqual(["Reviewed prompt"]);
+    expect(approvals.getAction(row.id)?.previewText).not.toContain("Reviewed prompt");
+  });
+
   it("releases in-memory T3 proposal timers as soon as each decision settles", async () => {
     database = createDatabase(":memory:");
     const approvals = new ApprovalService(database);

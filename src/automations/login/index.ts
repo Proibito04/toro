@@ -260,7 +260,13 @@ export class LoginBroker {
     if (!isActive(ctx)) throw new LoginError(409, "automation_inactive");
     this.siteOverrides.set(ctx.run.id, site);
     this.start();
-    const held = await this.exclusive(() => this.acquire(ctx, site), ctx.signal);
+    let held: Held | null;
+    try {
+      held = await this.exclusive(() => this.acquire(ctx, site), ctx.signal);
+    } catch (error) {
+      if (this.held?.runId !== ctx.run.id) this.forgetUnusedOverride(ctx.run.id);
+      throw error;
+    }
     if (!held) return { status: "waiting_for_login" };
     let kept = false;
     try {
@@ -285,7 +291,10 @@ export class LoginBroker {
       kept = this.keep(held, ctx, cause);
       throw cause;
     } finally {
-      if (!kept) await this.release(held, VIEWER_CLOSE.superseded);
+      if (!kept) {
+        await this.release(held, VIEWER_CLOSE.superseded);
+        this.forgetUnusedOverride(ctx.run.id);
+      }
     }
   }
 
@@ -931,8 +940,9 @@ export class LoginBroker {
     for (const [runId, { at }] of this.ended) if (at < old) this.ended.delete(runId);
     for (const [runId, { began }] of this.attempts) if (began < old) this.attempts.delete(runId);
     for (const { runId, state } of this.rows()) {
+      if (this.held?.runId === runId) continue;
       const job = this.job(runId);
-      if (!job || this.held?.runId === runId) continue;
+      if (!job) continue; // A transient store failure is not proof of cancellation.
       if (!["queued", "running", "waiting_for_login"].includes(job.run.status)) {
         this.forget(runId);
         this.siteOverrides.delete(runId);
@@ -998,10 +1008,21 @@ export class LoginBroker {
       done = resolve;
     });
     this.turn = previous.then(() => mine);
+    let onAbort: (() => void) | undefined;
     try {
-      await (signal ? Promise.race([previous, aborted(signal)]) : previous);
+      if (signal) {
+        const cancelled = new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason as Error);
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        });
+        await Promise.race([previous, cancelled]);
+      } else {
+        await previous;
+      }
       return await work();
     } finally {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       done();
     }
   }
@@ -1041,14 +1062,18 @@ export class LoginBroker {
       .run();
   }
 
+  private forgetUnusedOverride(runId: string): void {
+    if (!this.siteOverrides.has(runId) || this.held?.runId === runId) return;
+    try {
+      const row = this.database.db.select({ runId: automationLogins.runId })
+        .from(automationLogins).where(eq(automationLogins.runId, runId)).get();
+      if (!row) this.siteOverrides.delete(runId);
+    } catch {
+      // Preserve the original failure and any resumable sign-in on an unavailable store.
+    }
+  }
+
   private forget(runId: string): void {
     this.database.db.delete(automationLogins).where(eq(automationLogins.runId, runId)).run();
   }
-}
-
-function aborted(signal: AbortSignal): Promise<never> {
-  return new Promise((_, reject) => {
-    if (signal.aborted) reject(signal.reason as Error);
-    else signal.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
-  });
 }

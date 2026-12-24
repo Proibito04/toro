@@ -8,6 +8,7 @@ import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js"
 import qrcode from "qrcode-terminal";
 import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
+import { shutdownServices } from "./utils/shutdown.js";
 import { createLogger } from "./utils/logger.js";
 import { ConversationService } from "./services/conversation.service.js";
 import { ApprovalService } from "./services/approval.service.js";
@@ -65,6 +66,23 @@ async function createT3PairingCode(bin: string): Promise<string> {
   } catch (err) {
     const reason = (err as { code?: string }).code === "ENOENT" ? `"${bin}" was not found (set T3_BIN)` : `"${bin} auth pairing create" failed`;
     throw new Error(`${reason}. Create a pairing code in T3 yourself and pass it with --code.`);
+  }
+}
+
+function fail(message?: string): void {
+  if (message) console.error(message);
+  process.exitCode = 1;
+}
+
+async function ask(prompt: string, hidden = false): Promise<string> {
+  const output = hidden ? new Writable({ write: (_chunk, _encoding, done) => done() }) : process.stdout;
+  const rl = readline.createInterface({ input: process.stdin, output, terminal: process.stdin.isTTY });
+  try {
+    if (hidden) process.stdout.write(prompt);
+    return await rl.question(hidden ? "" : prompt);
+  } finally {
+    rl.close();
+    if (hidden) process.stdout.write("\n");
   }
 }
 
@@ -141,10 +159,8 @@ async function main() {
     }
     if (group === "telegram" && cmd === "login") {
       if (!config.TELEGRAM_API_ID || !config.TELEGRAM_API_HASH) {
-        console.error("Set TELEGRAM_API_ID and TELEGRAM_API_HASH in .env first.");
-        process.exit(1);
+        return fail("Set TELEGRAM_API_ID and TELEGRAM_API_HASH in .env first.");
       }
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
       const client = new TelegramClient(
         new StringSession(""),
         config.TELEGRAM_API_ID,
@@ -155,34 +171,34 @@ async function main() {
         }
       );
 
-      await client.start({
-        phoneNumber: async () => (await rl.question("Phone number (with country code, e.g. +39...): ")).trim(),
-        password: async () => (await rl.question("2FA Password (if enabled): ")).trim(),
-        phoneCode: async () => (await rl.question("Telegram login code: ")).trim(),
-        onError: (err) => console.error("Telegram login error:", err.message),
-      });
+      try {
+        await client.start({
+          phoneNumber: async () => (await ask("Phone number (with country code, e.g. +39...): ")).trim(),
+          password: async () => (await ask("2FA Password (if enabled): ", true)).trim(),
+          phoneCode: async () => (await ask("Telegram login code: ", true)).trim(),
+          onError: (err) => console.error("Telegram login error:", err.message),
+        });
 
-      const sessionString = String(client.session.save());
-      database.setSetting("telegram_session_string", sessionString);
-      console.log("\nLogged in successfully! Session saved to SQLite (app_settings.telegram_session_string).");
-      console.log("You can now run `npm run dev` and Toro will listen to your Telegram chats as you (read-only).");
-      await client.disconnect();
-      rl.close();
+        const sessionString = String(client.session.save());
+        database.setSetting("telegram_session_string", sessionString);
+        console.log("\nLogged in successfully! Session saved to SQLite (app_settings.telegram_session_string).");
+        console.log("You can now run `npm run dev` and Toro will listen to your Telegram chats as you (read-only).");
+      } finally {
+        await client.disconnect();
+      }
       return;
     }
 
     if (group === "telegram" && cmd === "chats") {
       const ok = await telegramUserService.start();
       if (!ok) {
-        console.error("Not logged in. Run `npm run cli -- telegram login` first.");
-        process.exit(1);
+        return fail("Not logged in. Run `npm run cli -- telegram login` first.");
       }
       const dialogs = await telegramUserService.listDialogs(50);
       for (const d of dialogs) {
         const links = d.linkedProjects.length > 0 ? ` -> [${d.linkedProjects.join(", ")}]` : "";
         console.log(`${d.externalId.padEnd(18)} | ${d.chatType.padEnd(10)} | ${d.title}${links}`);
       }
-      await telegramUserService.stop();
       return;
     }
 
@@ -190,14 +206,12 @@ async function main() {
       const chatId = rest[0];
       const limit = rest[1] ? Number(rest[1]) : 50;
       if (!chatId) {
-        console.error("Usage: npm run cli -- telegram sync <external_chat_id> [limit]");
-        process.exit(1);
+        return fail("Usage: npm run cli -- telegram sync <external_chat_id> [limit]");
       }
       const ok = await telegramUserService.start();
-      if (!ok) process.exit(1);
+      if (!ok) return fail();
       const res = await telegramUserService.syncChatHistory(chatId, limit);
       console.log(`Synced ${res.syncedCount} new message(s) from "${res.title}" (${res.conversationId}).`);
-      await telegramUserService.stop();
       return;
     }
 
@@ -205,10 +219,9 @@ async function main() {
       const slug = rest[0];
       const rootPath = rest[1];
       if (!slug || !rootPath) {
-        console.error(
+        return fail(
           "Usage: npm run cli -- project add <slug> <root_path> [--desc <text>] [--sandbox read-only|workspace-write|danger-full-access] [--worktree]"
         );
-        process.exit(1);
       }
       const proj = codexService.registerProject({
         slug,
@@ -238,15 +251,13 @@ async function main() {
       const externalChatId = cmd;
       const projectSlug = rest[0];
       if (!externalChatId || !projectSlug) {
-        console.error(
+        return fail(
           'Usage: npm run cli -- link <telegram_chat_id> <project_slug> [--instructions "..."]'
         );
-        process.exit(1);
       }
       const project = codexService.getProjectBySlug(projectSlug);
       if (!project) {
-        console.error(`Project not found: ${projectSlug}`);
-        process.exit(1);
+        return fail(`Project not found: ${projectSlug}`);
       }
       const source =
         externalChatId.includes("@g.us") || externalChatId.includes("@s.whatsapp.net")
@@ -392,10 +403,9 @@ async function main() {
       const username = getFlag(rest, "--user") ?? emailAddress;
       const password = getFlag(rest, "--pass");
       if (!slug || !emailAddress || !imapHost || !smtpHost || !username || !password) {
-        console.error(
+        return fail(
           "Usage: npm run cli -- email add --slug <slug> --email <addr> --imap-host <host> --smtp-host <host> --pass <app_password> [--user <user>] [--imap-port 993] [--smtp-port 465] [--name <display>]"
         );
-        process.exit(1);
       }
       const acct = emailService.addAccount({
         slug,
@@ -419,8 +429,7 @@ async function main() {
     if (group === "email" && cmd === "test") {
       const slug = rest[0];
       if (!slug) {
-        console.error("Usage: npm run cli -- email test <slug>");
-        process.exit(1);
+        return fail("Usage: npm run cli -- email test <slug>");
       }
       console.log(await emailService.testAccount(slug));
       return;
@@ -429,16 +438,10 @@ async function main() {
     if (group === "email" && cmd === "password") {
       const slug = rest[0];
       if (!slug || !emailService.getAccountBySlug(slug)) {
-        console.error("Usage: npm run cli -- email password <slug>");
-        process.exit(1);
+        return fail("Usage: npm run cli -- email password <slug>");
       }
-      // Typed into a hidden prompt, so it stays out of the shell history
-      process.stdout.write(`New password for ${slug} (not shown): `);
-      const hidden = new Writable({ write: (_chunk, _encoding, done) => done() });
-      const rl = readline.createInterface({ input: process.stdin, output: hidden, terminal: process.stdin.isTTY });
-      const password = await rl.question("");
-      rl.close();
-      console.log("\nChecking...");
+      const password = await ask(`New password for ${slug} (not shown): `, true);
+      console.log("Checking...");
       const { saved, imapOk, smtpOk, loginRefused } = await emailService.changePassword(slug, password);
       if (saved) console.log(`Saved. Reading mail: ${imapOk ? "ok" : "failed"}. Sending mail: ${smtpOk ? "ok" : "failed"}.`);
       else {
@@ -451,8 +454,7 @@ async function main() {
     if (group === "email" && cmd === "listen") {
       const [slug, state = "on"] = rest;
       if (slug && !["on", "off"].includes(state)) {
-        console.error("Usage: npm run cli -- email listen [<slug> [on|off]]");
-        process.exit(1);
+        return fail("Usage: npm run cli -- email listen [<slug> [on|off]]");
       }
       if (slug) emailService.setListening(slug, state === "on");
       console.table(emailService.listAccounts().map((a) => ({ slug: a.slug, email: a.emailAddress, listening: a.listening })));
@@ -505,10 +507,9 @@ async function main() {
       const name = rest[0];
       const redirectUri = rest[1];
       if (!name || !redirectUri) {
-        console.error(
+        return fail(
           "Usage: npm run cli -- oauth client-add <name> <redirect_uri> [--secret]"
         );
-        process.exit(1);
       }
       const oauth = new OAuthService(database, config, logger);
       const created = oauth.registerClient({
@@ -524,8 +525,7 @@ async function main() {
     if (group === "oauth" && cmd === "revoke") {
       const clientId = rest[0];
       if (!clientId) {
-        console.error("Usage: npm run cli -- oauth revoke <client_id>");
-        process.exit(1);
+        return fail("Usage: npm run cli -- oauth revoke <client_id>");
       }
       const oauth = new OAuthService(database, config, logger);
       const ok = oauth.revokeClient(clientId);
@@ -558,10 +558,9 @@ async function main() {
       const command = getFlag(rest, "--cmd");
       const url = getFlag(rest, "--url");
       if (!name || (!command && !url)) {
-        console.error(
+        return fail(
           'Usage:\n  npm run cli -- mcp add <name> --cmd <command> [--args "arg1 arg2"] [--allow "t1,t2"] [--approve "t3"]\n  npm run cli -- mcp add <name> --url <https://.../mcp> [--allow "t1,t2"]'
         );
-        process.exit(1);
       }
       const argsStr = getFlag(rest, "--args");
       const allowStr = getFlag(rest, "--allow");
@@ -590,12 +589,11 @@ async function main() {
     if (group === "mcp" && cmd === "remove") {
       const name = rest[0];
       if (!name) {
-        console.error("Usage: npm run cli -- mcp remove <name>");
-        process.exit(1);
+        return fail("Usage: npm run cli -- mcp remove <name>");
       }
       const hub = new McpHubService(config.resolvedMcpServersPath, logger);
       const file = hub.loadConfigFile();
-      if (!(name in file.mcpServers)) {
+      if (!Object.hasOwn(file.mcpServers, name)) {
         console.log(`Server "${name}" not found.`);
         return;
       }
@@ -725,8 +723,7 @@ async function main() {
       if (cmd === "test") {
         const draft = rest.find((a) => !a.startsWith("--"));
         if (!draft) {
-          console.error('Usage: npm run cli -- style test "<draft>" [--chat "<name>"] [--platform whatsapp|telegram|email] [--register casual_dm|work_group|...]');
-          process.exit(1);
+          return fail('Usage: npm run cli -- style test "<draft>" [--chat "<name>"] [--platform whatsapp|telegram|email] [--register casual_dm|work_group|...]');
         }
         const chatQuery = getFlag(rest, "--chat");
         const platform = (getFlag(rest, "--platform") as StylePlatform | undefined) ?? "whatsapp";
@@ -853,12 +850,17 @@ async function main() {
       ].join("\n")
     );
   } finally {
-    database.close();
+    const clean = await shutdownServices({
+      telegram: () => telegramUserService.stop(),
+      whatsapp: () => whatsappService.stop(),
+      database: () => database.close(),
+    }, logger);
+    if (!clean) process.exitCode = 1;
   }
 }
 
 main().catch((err) => {
   // These already say what is wrong and what to do
   console.error(err instanceof T3Error ? err.message : err);
-  process.exit(1);
+  process.exitCode = 1;
 });

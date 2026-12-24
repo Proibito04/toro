@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { loadConfig } from "./config/env.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
+import { shutdownServices } from "./utils/shutdown.js";
 import { CodexCliProvider } from "./providers/codex-cli-provider.js";
 import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
 import { ConversationService } from "./services/conversation.service.js";
@@ -126,18 +127,26 @@ async function main() {
   });
 
   const transport = new StdioServerTransport();
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    const clean = await shutdownServices({
+      senderContacts: () => senderContacts?.stop(),
+      server: () => mcpServer.close(),
+      hub: () => mcpHub.stop(),
+      database: () => database.close(),
+    }, logger);
+    process.exit(clean ? 0 : 1);
+  };
+  // A client normally closes its pipe without sending a signal. Upstream
+  // stdio servers can otherwise keep Toro and its database open indefinitely.
+  process.stdin.once("end", shutdown);
+  process.stdin.once("error", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
   await mcpServer.connect(transport);
   logger.info({ db: config.resolvedDbPath }, "Toro MCP stdio server ready");
-
-  const shutdown = async () => {
-    senderContacts?.stop();
-    await mcpServer.close().catch(() => undefined);
-    await mcpHub.stop().catch(() => undefined);
-    database.close();
-    process.exit(0);
-  };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
 }
 
 main().catch((err) => {

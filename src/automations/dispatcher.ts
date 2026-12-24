@@ -309,7 +309,18 @@ export class Dispatcher {
 
   /** Tries again to store the outcomes in `unrecorded`, before their lease ends and recovery queues the runs. */
   private recordUncertain(): void {
-    for (const { claim, outcome } of this.unrecorded.values()) this.settle(claim, outcome);
+    for (const [runId, { claim, outcome }] of [...this.unrecorded]) {
+      this.settle(claim, outcome);
+      if (!this.unrecorded.has(runId)) continue;
+      try {
+        const status = this.store.run(runId)?.status;
+        if (status && status !== "queued" && status !== "running" && !REPEATABLE[status]) {
+          this.unrecorded.delete(runId);
+        }
+      } catch {
+        // Keep the entry while the store is unavailable.
+      }
+    }
   }
 
   private settle(claim: Claim, outcome: Outcome | null, job?: JobHandle): void {

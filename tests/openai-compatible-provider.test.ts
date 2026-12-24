@@ -29,3 +29,29 @@ it("says that it timed out", async () => {
   silentServer();
   await expect(ask({ timeoutMs: 20 })).rejects.toMatchObject({ name: "TimeoutError" });
 });
+
+it("does not duplicate /chat/completions when baseUrl has a trailing slash", async () => {
+  const urls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    urls.push(url);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ ok: true }) } }] });
+  });
+  const trailing = new OpenAICompatibleProvider(
+    "http://style.test/v1/chat/completions/",
+    "m",
+    undefined,
+    createLogger("silent")
+  );
+  const out = await trailing.completeStructured<{ ok: boolean }>({
+    systemPrompt: "s", userPrompt: "u", jsonSchema: {}, schemaName: "t",
+  });
+  expect(out).toEqual({ ok: true });
+  expect(urls).toEqual(["http://style.test/v1/chat/completions"]);
+});
+
+it("wraps invalid braced non-JSON responses in a descriptive parse error", async () => {
+  vi.stubGlobal("fetch", async () =>
+    Response.json({ choices: [{ message: { content: "Sorry, {not valid json}" } }] })
+  );
+  await expect(ask({})).rejects.toThrow(/Failed parsing Style API JSON:/);
+});

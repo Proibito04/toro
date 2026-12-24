@@ -427,10 +427,13 @@ export class ApprovalService {
   }
 
   proposeT3Thread(input: CreatePendingActionInput & { actionType: "start_t3_thread" }, run: ActionHandler) {
-    const row = this.createPendingAction({ ...input, previewText: "T3 proposal unavailable. Please propose again." });
+    const row = this.database.sqlite.transaction(() => this.insertPendingAction({
+      ...input, previewText: "T3 proposal unavailable. Please propose again.",
+    }))();
     const { id } = row;
     const timer = setTimeout(() => this.t3Proposals.delete(id), Math.max(0, Date.parse(row.expiresAt) - Date.now())).unref();
     this.t3Proposals.set(id, { previewText: input.previewText, run, timer });
+    this.emitChange();
     return this.withPreview(row);
   }
 
@@ -440,6 +443,13 @@ export class ApprovalService {
   }
 
   createPendingAction(input: CreatePendingActionInput): PendingActionRow {
+    const row = this.database.sqlite.transaction(() => this.insertPendingAction(input))();
+    this.emitChange();
+    return row;
+  }
+
+  /** Caller owns the transaction and publishes the change once all related rows are ready. */
+  private insertPendingAction(input: CreatePendingActionInput): PendingActionRow {
     const file = input.whatsappAttachment && checkWhatsAppDocument(input.whatsappAttachment);
     if (file && (input.actionType !== "send_whatsapp_message" || typeof input.payload.jid !== "string" || !input.payload.jid)) {
       throw new Error("Only a WhatsApp message to a chat can carry a WhatsApp document");
@@ -464,22 +474,19 @@ export class ApprovalService {
     };
 
     const link = input.replyLink;
-    this.database.sqlite.transaction(() => {
-      this.database.db.insert(pendingActions).values(row).run();
-      if (file && meta) {
-        this.database.sqlite.prepare(`
-          INSERT INTO pending_whatsapp_attachments(action_id, filename, content_type, size_bytes, sha256, content, created_at)
-          VALUES(?, ?, ?, ?, ?, ?, ?)
-        `).run(row.id, meta.filename, meta.contentType, meta.sizeBytes, meta.sha256, file.content, ts);
-      }
-      if (link) {
-        this.database.sqlite.prepare(`
-          INSERT INTO codex_reply_links(action_id, proposal_id, session_id, message_id, phase)
-          VALUES(?, ?, ?, (SELECT id FROM messages WHERE id = ? AND conversation_id = ?), ?)
-        `).run(row.id, link.proposalId, link.sessionId, link.messageId, row.sourceConversationId, link.phase);
-      }
-    })();
-    this.emitChange();
+    this.database.db.insert(pendingActions).values(row).run();
+    if (file && meta) {
+      this.database.sqlite.prepare(`
+        INSERT INTO pending_whatsapp_attachments(action_id, filename, content_type, size_bytes, sha256, content, created_at)
+        VALUES(?, ?, ?, ?, ?, ?, ?)
+      `).run(row.id, meta.filename, meta.contentType, meta.sizeBytes, meta.sha256, file.content, ts);
+    }
+    if (link) {
+      this.database.sqlite.prepare(`
+        INSERT INTO codex_reply_links(action_id, proposal_id, session_id, message_id, phase)
+        VALUES(?, ?, ?, (SELECT id FROM messages WHERE id = ? AND conversation_id = ?), ?)
+      `).run(row.id, link.proposalId, link.sessionId, link.messageId, row.sourceConversationId, link.phase);
+    }
     return row;
   }
 
@@ -538,18 +545,20 @@ export class ApprovalService {
     actions: PendingActionRow[];
   } {
     const groupId = newId("grp");
-    const actions = items.map((item) => this.createPendingAction({ ...item, groupId }));
+    const actions = this.database.sqlite.transaction(() =>
+      items.map(item => this.insertPendingAction({ ...item, groupId }))
+    )();
+    if (actions.length) this.emitChange();
     return { groupId, actions };
   }
 
   assignGroupToActions(actionIds: string[]): string {
     const groupId = newId("grp");
-    const stmt = this.database.sqlite.prepare(
-      `UPDATE pending_actions SET group_id = ? WHERE id = ? AND ${NOT_AUTOMATION}`
-    );
-    for (const id of actionIds) {
-      stmt.run(groupId, id);
-    }
+    const result = this.database.sqlite.prepare(`
+      UPDATE pending_actions SET group_id = ?
+      WHERE id IN (SELECT value FROM json_each(?)) AND ${NOT_AUTOMATION}
+    `).run(groupId, JSON.stringify(actionIds));
+    if (result.changes) this.emitChange();
     return groupId;
   }
 
@@ -900,8 +909,11 @@ export class ApprovalService {
     return this.getAction(id);
   }
 
-  async approveGroup(groupId: string): Promise<ActionResolutionResult[]> {
+  async approveGroup(groupId: string, versions?: ReadonlyMap<string, string>): Promise<ActionResolutionResult[]> {
     const actions = this.listGroupActions(groupId).filter((a) => a.status === "pending");
+    if (versions && actions.some(row => versions.get(row.id) !== actionVersion(row))) {
+      throw new ReviewConflict();
+    }
     const results: ActionResolutionResult[] = [];
     for (const action of actions) {
       results.push(await this.approveAction(action.id, actionVersion(action)));

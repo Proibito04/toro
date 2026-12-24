@@ -1,3 +1,4 @@
+import { parseStructuredOutput } from "./ai-provider.js";
 import type { AppConfig } from "../config/env.js";
 import type { Logger } from "../utils/logger.js";
 import type { AiProvider, StructuredCompletionParams } from "./ai-provider.js";
@@ -25,9 +26,10 @@ export class OpenAICompatibleProvider implements AiProvider {
   }
 
   async completeStructured<T>(params: StructuredCompletionParams): Promise<T> {
-    const endpoint = this.baseUrl.endsWith("/chat/completions")
-      ? this.baseUrl
-      : `${this.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+    const normalizedBase = this.baseUrl.replace(/\/+$/, "");
+    const endpoint = normalizedBase.endsWith("/chat/completions")
+      ? normalizedBase
+      : `${normalizedBase}/chat/completions`;
 
     const timeout = AbortSignal.timeout(params.timeoutMs ?? 45_000);
 
@@ -75,13 +77,7 @@ export class OpenAICompatibleProvider implements AiProvider {
       const raw = json.choices?.[0]?.message?.content?.trim() ?? "";
       if (!raw) throw new Error("Style API returned empty content");
 
-      try {
-        return JSON.parse(raw) as T;
-      } catch {
-        const match = raw.match(/\{[\s\S]*\}/);
-        if (match) return JSON.parse(match[0]) as T;
-        throw new Error(`Failed parsing Style API JSON: ${raw.slice(0, 200)}`);
-      }
+      return parseStructuredOutput<T>(raw, `Failed parsing Style API JSON: ${raw.slice(0, 200)}`);
     } catch (err) {
       this.logger.warn({ err, endpoint }, "OpenAI-compatible style provider call failed");
       throw err;

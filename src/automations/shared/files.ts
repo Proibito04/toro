@@ -119,12 +119,17 @@ export function writeAtomicPrivateFile(directory: string, targetPath: string, by
   fs.rmSync(partial, { force: true });
   const fd = fs.openSync(partial, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
   try {
-    fs.writeFileSync(fd, bytes);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      fs.writeFileSync(fd, bytes);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(partial, targetPath);
+  } catch (error) {
+    fs.rmSync(partial, { force: true });
+    throw error;
   }
-  fs.renameSync(partial, targetPath);
   const dir = fs.openSync(directory, "r");
   try {
     fs.fsyncSync(dir);
@@ -219,7 +224,9 @@ export class StagedDownloads {
       .prepare("UPDATE automation_learning_downloads SET state = ?, updated_at = ? WHERE id = ?")
       .run(state, nowIso(), id);
     if (["rejected", "no_effect", "archived"].includes(state)) {
-      fs.rmSync(this.file(id), { force: true });
+      const target = this.file(id);
+      fs.rmSync(target, { force: true });
+      fs.rmSync(`${target}.part`, { force: true });
     }
   }
 
@@ -270,27 +277,26 @@ export class StagedDownloads {
         .get() !== undefined;
     const rows = this.sqlite
       .prepare(
-        `SELECT d.id, d.run_id AS runId FROM automation_learning_downloads d
+        `SELECT d.id, d.run_id AS runId,
+                EXISTS (
+                  SELECT 1 FROM automation_runs r
+                  WHERE r.id = d.run_id AND r.status IN ('succeeded', 'cancelled', 'rejected', 'expired')
+                ) AS finished,
+                ${
+                  hasArtifacts
+                    ? `EXISTS (
+                  SELECT 1 FROM automation_artifacts a
+                  WHERE a.run_id = d.run_id AND a.archived_at IS NOT NULL
+                )`
+                    : "0"
+                } AS archived
+         FROM automation_learning_downloads d
          WHERE d.state IN ('staged', 'verified')`,
       )
-      .all() as Array<{ id: string; runId: string }>;
+      .all() as Array<{ id: string; runId: string; finished: number; archived: number }>;
 
-    for (const { id, runId } of rows) {
-      const finished =
-        this.sqlite
-          .prepare(
-            `SELECT 1 FROM automation_runs
-             WHERE id = ? AND status IN ('succeeded', 'cancelled', 'rejected', 'expired')`,
-          )
-          .get(runId) !== undefined;
-      const archived =
-        hasArtifacts &&
-        this.sqlite
-          .prepare(
-            `SELECT 1 FROM automation_artifacts WHERE run_id = ? AND archived_at IS NOT NULL LIMIT 1`,
-          )
-          .get(runId) !== undefined;
-      if (finished || archived || this.isArchived?.(runId)) {
+    for (const { id, runId, finished, archived } of rows) {
+      if (finished === 1 || archived === 1 || this.isArchived?.(runId)) {
         this.settle(id, "archived");
       }
     }

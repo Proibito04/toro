@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import os from "node:os";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { loadConfig } from "../src/config/env.js";
@@ -175,6 +175,21 @@ describe("Local Fastify REST API", () => {
     expect(mcpRes.statusCode).toBe(200);
     expect(mcpRes.body).toContain("toro-second-brain");
 
+    // Both the REST fallback (without the AI context service) and the tool
+    // must find recent summaries behind unrelated, newer conversation rows.
+    conversationService.setConversationContext(chat.id, { context: "Important call" });
+    database.sqlite.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+      INSERT INTO conversations (id, source, external_id, title, created_at, updated_at)
+      SELECT 'other'||i, 'whatsapp', i, 'New chat', '2099', '2099' FROM n
+    `);
+    const contexts = await app.inject({ method: "GET", url: "/api/conversations/contexts?limit=1" });
+    expect(contexts.json()).toMatchObject([{ conversationId: chat.id, context: "Important call" }]);
+    const tool = await toolRegistry.invoke("list_chat_contexts", { limit: 1 }, {
+      source: "api", createdPendingActions: [], spawnedCodexTasks: [],
+    });
+    expect(tool).toMatchObject({ ok: true, data: [{ conversation_id: chat.id, context: "Important call" }] });
+
     await app.close();
   });
 
@@ -232,6 +247,30 @@ describe("Local Fastify REST API", () => {
     // /health and /openapi.json stay accessible
     expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
     expect((await app.inject({ method: "GET", url: "/openapi.json" })).statusCode).toBe(200);
+
+    // Health polls share one subprocess. Only an authenticated owner should
+    // see provider failures, which can include local paths or command output.
+    let finish!: (value: { ok: boolean; details: string }) => void;
+    const pending = new Promise<{ ok: boolean; details: string }>(resolve => { finish = resolve; });
+    const probe = vi.spyOn(aiProvider, "healthCheck").mockReturnValueOnce(pending);
+    const first = app.inject({ method: "GET", url: "/health" }).then(res => res.json());
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+    const second = app.inject({ method: "GET", url: "/health", headers: { "x-api-key": secret } }).then(res => res.json());
+    await new Promise(resolve => setImmediate(resolve));
+    finish({ ok: false, details: "Private provider diagnostics" });
+    expect((await first).aiProvider.details).not.toContain("Private");
+    expect((await second).aiProvider.details).toBe("Private provider diagnostics");
+    expect(probe).toHaveBeenCalledOnce();
+    probe.mockResolvedValueOnce({ ok: true, details: "https://private.example.test/endpoint" });
+    const healthy = await app.inject({ method: "GET", url: "/health" });
+    expect(healthy.headers["cache-control"]).toBe("no-store");
+    expect(healthy.json().aiProvider).toMatchObject({ ok: true, details: "Provider available" });
+    expect(probe).toHaveBeenCalledTimes(2);
+    probe.mockRejectedValueOnce(new Error("Private provider exception"));
+    const down = await app.inject({ method: "GET", url: "/health" });
+    expect(down.statusCode).toBe(200);
+    expect(down.json().aiProvider).toMatchObject({ ok: false, details: "Provider unavailable" });
+    probe.mockRestore();
 
     // Without key -> 401
     expect((await app.inject({ method: "GET", url: "/api/projects" })).statusCode).toBe(401);

@@ -4,7 +4,7 @@ import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { EmailService } from "../services/email.service.js";
-import { sourceLabel, TRACKED_SOURCES } from "../services/link.service.js";
+import { sourceLabel } from "../services/link.service.js";
 import type { MemoryService } from "../services/memory.service.js";
 import { noteDisplayTitle, type NoteService } from "../services/note.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
@@ -218,13 +218,7 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
     "chat-context",
     new ResourceTemplate("toro://conversations/{conversationId}/context", {
       list: async () => {
-        const convs = deps.conversationService
-          .listConversations({ limit: 100 })
-          .filter(
-            (c) =>
-              TRACKED_SOURCES.includes(c.source) &&
-              !deps.conversationService.isExcluded(c.source, c.externalId)
-          );
+        const convs = deps.conversationService.listTrackedConversations(100);
         return {
           resources: convs.map((c) => ({
             uri: `toro://conversations/${c.id}/context`,

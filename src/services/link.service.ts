@@ -3,6 +3,7 @@ import path from "node:path";
 import { and, desc, eq, gt } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
+  conversations,
   linkRequests,
   type ConversationRow,
   type LinkRequestRow,
@@ -15,6 +16,7 @@ import type { ConversationService, ConversationSource } from "./conversation.ser
 
 export type ChatPlatform = "telegram" | "whatsapp";
 export type ChatPlatformFilter = ChatPlatform | "any";
+type ChatIdentity = Pick<ConversationRow, "id" | "source" | "externalId" | "title" | "chatType" | "username">;
 
 export interface ChatCandidate {
   conversationId: string;
@@ -165,7 +167,7 @@ export function parseQuery(raw: string): { text: string; platform: ChatPlatform 
   let platform: ChatPlatform | null = null;
   const kept: string[] = [];
   for (const t of tokens) {
-    if (PLATFORM_WORDS[t]) {
+    if (Object.hasOwn(PLATFORM_WORDS, t)) {
       platform = PLATFORM_WORDS[t];
       continue;
     }
@@ -231,8 +233,7 @@ export function platformLabel(platform: ChatPlatform): string {
   return platform === "telegram" ? "Telegram" : "WhatsApp";
 }
 
-/** Conversations Toro keeps a running context of. */
-export const TRACKED_SOURCES: readonly string[] = ["telegram_user", "whatsapp", "email"];
+export { TRACKED_SOURCES } from "./conversation.service.js";
 
 /** Name of any conversation source, including the ones that cannot be linked to a project. */
 export function sourceLabel(source: string): string {
@@ -269,7 +270,7 @@ export class LinkService {
 
   // ===================== CANDIDATE SEARCH =====================
 
-  private toChatCandidate(conv: ConversationRow, score: number): ChatCandidate | null {
+  private toChatCandidate(conv: ChatIdentity, score: number, includeLinks = true): ChatCandidate | null {
     const platform = platformOfSource(conv.source);
     if (!platform) return null;
     return {
@@ -279,9 +280,9 @@ export class LinkService {
       title: conv.title,
       chatType: conv.chatType,
       username: conv.username,
-      linkedProjects: this.conversationService
-        .getLinkedProjectsForConversation(conv.id)
-        .map((l) => l.project.slug),
+      linkedProjects: includeLinks
+        ? this.conversationService.getLinkedProjectsForConversation(conv.id).map(l => l.project.slug)
+        : [],
       score,
     };
   }
@@ -292,27 +293,35 @@ export class LinkService {
       platform !== "any" ? platform : (parsed.platform ?? "any");
     const raw = query.trim();
     const rawNorm = normalizeForMatch(raw);
+    const rawLower = raw.toLowerCase();
     const digits = raw.replace(/\D/g, "");
 
     const scored: ChatCandidate[] = [];
     for (const source of sourcesFor(effectivePlatform)) {
-      const convs = this.conversationService.listConversations({ source, limit: 5000 });
+      // Ranking uses only identity fields. Leave potentially large summaries in SQLite.
+      const convs = this.database.db.select({
+        id: conversations.id, source: conversations.source, externalId: conversations.externalId,
+        title: conversations.title, chatType: conversations.chatType, username: conversations.username,
+      }).from(conversations).where(eq(conversations.source, source))
+        .orderBy(desc(conversations.updatedAt)).limit(5000).all();
       for (const conv of convs) {
         let score = bestScore(raw, parsed.text, [conv.title, conv.username ?? ""]);
         const extId = conv.externalId.toLowerCase();
-        if (extId === raw.toLowerCase() || extId === rawNorm) score = 100;
+        if (extId === rawLower || extId === rawNorm) score = 100;
         else if (digits.length >= 6 && extId.replace(/\D/g, "").includes(digits)) {
           score = Math.max(score, 70);
         }
         if (score <= 0) continue;
-        const cand = this.toChatCandidate(conv, score);
+        const cand = this.toChatCandidate(conv, score, false);
         if (cand) scored.push(cand);
       }
     }
 
-    return scored
+    const best = scored
       .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
       .slice(0, MAX_CHAT_CANDIDATES);
+    // Links do not affect ranking. Load only the slugs on the shortlist.
+    return this.conversationService.withLinkedProjects(best);
   }
 
   /** Registered projects plus unregistered subfolders of the configured projects dirs. */

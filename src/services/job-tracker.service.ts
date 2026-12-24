@@ -120,6 +120,7 @@ export interface RunSource {
 interface InternalJob {
   data: TrackedJob;
   cancelFn: (() => void) | null;
+  finish: (status: "completed" | "failed" | "cancelled", opts?: { summary?: string; error?: string }) => void;
 }
 
 const MAX_STEPS_PER_JOB = 12;
@@ -138,7 +139,7 @@ function shortJobId(): string {
 }
 
 export function formatDuration(ms: number): string {
-  const safe = Math.max(0, Math.floor(ms / 1000));
+  const safe = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : 0;
   if (safe < 60) return `${safe}s`;
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
@@ -153,6 +154,11 @@ export function formatDuration(ms: number): string {
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+/** The Jobs table only has room for a one-line summary. */
+export function jobsApprovalPreview(text: string): string {
+  return clip(text.replace(/\n+/g, " · "), 75);
 }
 
 function cloneJob(job: TrackedJob): TrackedJob {
@@ -206,43 +212,12 @@ export class JobTrackerService {
 
   startJob(input: StartJobInput): JobHandle {
     const now = Date.now();
-    const id = input.id?.trim() || shortJobId();
-    const internal: InternalJob = {
-      data: {
-        id,
-        kind: input.kind,
-        title: clip(input.title, 100),
-        status: input.status ?? "running",
-        phase: clip(input.phase, 140),
-        steps: [],
-        startedAt: now,
-        phaseStartedAt: now,
-        updatedAt: now,
-        meta: input.meta ? { ...input.meta } : undefined,
-        canCancel: Boolean(input.cancel),
-      },
-      cancelFn: input.cancel ?? null,
-    };
-
-    this.active.set(id, internal);
-    this.emitChange();
-
-    const isActive = () => this.active.get(id) === internal;
-    // Handles outlive their positions in the rolling history.
-    let firstStep = 0;
-    const appendStep = (step: JobStep) => {
-      const { steps } = internal.data;
-      const handle = firstStep + steps.length;
-      steps.push(step);
-      if (steps.length > MAX_STEPS_PER_JOB) {
-        steps.shift();
-        firstStep++;
-      }
-      internal.data.updatedAt = step.startedAt;
-      this.emitChange();
-      return handle;
-    };
-
+    let id = input.id?.trim();
+    if (!id) {
+      do {
+        id = shortJobId();
+      } while (this.active.has(id));
+    }
     const finish = (status: "completed" | "failed" | "cancelled", opts?: { summary?: string; error?: string }) => {
       if (!isActive()) return;
       const doneAt = Date.now();
@@ -269,6 +244,42 @@ export class JobTrackerService {
         this.recent.length = MAX_RECENT_JOBS;
       }
       this.emitChange();
+    };
+    const internal: InternalJob = {
+      data: {
+        id,
+        kind: input.kind,
+        title: clip(input.title, 100),
+        status: input.status ?? "running",
+        phase: clip(input.phase, 140),
+        steps: [],
+        startedAt: now,
+        phaseStartedAt: now,
+        updatedAt: now,
+        meta: input.meta ? { ...input.meta } : undefined,
+        canCancel: Boolean(input.cancel),
+      },
+      cancelFn: input.cancel ?? null,
+      finish,
+    };
+
+    const isActive = () => this.active.get(id) === internal;
+    this.active.set(id, internal);
+    this.emitChange();
+
+    // Handles outlive their positions in the rolling history.
+    let firstStep = 0;
+    const appendStep = (step: JobStep) => {
+      const { steps } = internal.data;
+      const handle = firstStep + steps.length;
+      steps.push(step);
+      if (steps.length > MAX_STEPS_PER_JOB) {
+        steps.shift();
+        firstStep++;
+      }
+      internal.data.updatedAt = step.startedAt;
+      this.emitChange();
+      return handle;
     };
 
     return {
@@ -313,8 +324,14 @@ export class JobTrackerService {
       },
       setCancel: (fn) => {
         if (!isActive()) return;
+        const nextCanCancel = Boolean(fn);
+        const changed = nextCanCancel !== internal.data.canCancel;
         internal.cancelFn = fn;
-        internal.data.canCancel = Boolean(fn);
+        internal.data.canCancel = nextCanCancel;
+        if (changed) {
+          internal.data.updatedAt = Date.now();
+          this.emitChange();
+        }
       },
       setMeta: (patch) => {
         if (!isActive()) return;
@@ -370,6 +387,7 @@ export class JobTrackerService {
     }
 
     const cancelFn = entry.cancelFn;
+    const prevPhase = entry.data.phase;
     entry.cancelFn = null;
     entry.data.canCancel = false;
     entry.data.phase = "Cancelling…";
@@ -378,6 +396,12 @@ export class JobTrackerService {
     try {
       cancelFn();
     } catch (err) {
+      if (this.active.get(id) === entry) {
+        entry.cancelFn = cancelFn;
+        entry.data.canCancel = true;
+        entry.data.phase = prevPhase;
+        entry.data.updatedAt = Date.now();
+      }
       return {
         ok: false,
         job: cloneJob(entry.data),
@@ -386,18 +410,8 @@ export class JobTrackerService {
     }
 
     // If the cancel callback did not synchronously finalize the job, finalize it now.
-    if (this.active.has(id)) {
-      const doneAt = Date.now();
-      entry.data.status = "cancelled";
-      entry.data.phase = "Cancelled";
-      entry.data.updatedAt = doneAt;
-      entry.data.finishedAt = doneAt;
-      this.active.delete(id);
-      this.recent.unshift(cloneJob(entry.data));
-      if (this.recent.length > MAX_RECENT_JOBS) {
-        this.recent.length = MAX_RECENT_JOBS;
-      }
-      this.emitChange();
+    if (this.active.get(id) === entry) {
+      entry.finish("cancelled");
     }
 
     return { ok: true, job: this.getJob(id) ?? cloneJob(entry.data) };
@@ -473,7 +487,7 @@ export function formatJobsReport(input: {
     blocks.push(`<h4>⏳ Pending approval · ${pendingApprovals}</h4>`);
     const rows = shownPending.map((act, idx) => {
       const label = formatActionTypeLabel(act.actionType);
-      const preview = clip(act.previewText.replace(/\n+/g, " · "), 75);
+      const preview = jobsApprovalPreview(act.previewText);
       return `<tr><td>${idx + 1}</td><td><b>${esc(label)}</b></td><td>${esc(preview)}</td></tr>`;
     });
     blocks.push(

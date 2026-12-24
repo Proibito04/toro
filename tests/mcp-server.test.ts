@@ -286,6 +286,18 @@ describe("Toro MCP Server (Tools & Resources)", () => {
     });
     expect(aiCalls).toBe(3);
 
+    // Untracked or excluded conversations must not crowd out the resource list.
+    const ignored = conversationService.getOrCreateConversation({ source: "whatsapp", externalId: "ignored", title: "Hidden" });
+    conversationService.excludeChat(ignored.id);
+    database.sqlite.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100)
+      INSERT INTO conversations (id, source, external_id, title, created_at, updated_at)
+      SELECT 'other'||i, 'api', i, 'New API chat', '2099', '2099' FROM n
+    `);
+    const { resources } = await client.listResources();
+    expect(resources.filter(r => r.uri.endsWith("/context")).map(r => r.uri))
+      .toEqual([`toro://conversations/${conv.id}/context`]);
+
     await client.close();
     await mcpServer.close();
   });

@@ -34,7 +34,10 @@ interface Deps {
 export function createT3Reporter(deps: Deps): (event: T3Report) => Promise<void> {
   return async (event) => {
     const { threadId, origin, status } = event;
-    const thread = await deps.t3.getThread(threadId, { limit: 10, maxChars: 8000 });
+    const thread = await deps.t3.getThread(
+      threadId,
+      event.type === "needs_input" ? { limit: 1, maxChars: 1 } : { limit: 10, maxChars: 8000 }
+    );
     // Work approved from a chat proposal has the proposal as origin
     const proposal = deps.approvalService.getAction(origin);
     const base = {
@@ -47,7 +50,12 @@ export function createT3Reporter(deps: Deps): (event: T3Report) => Promise<void>
     };
     if (event.type === "needs_input") {
       const requests = await deps.t3.listQuestions(threadId);
-      const text = requests.map((r) => `request_id \`${r.requestId}\`\n${r.questions.map(describeQuestion).join("\n")}`).join("\n\n");
+      const text = requests
+        .map((r) => {
+          const qs = Array.isArray(r.questions) ? r.questions.map(describeQuestion).join("\n") : "";
+          return qs ? `request_id \`${r.requestId}\`\n${qs}` : `request_id \`${r.requestId}\``;
+        })
+        .join("\n\n");
       await deps.notify({ ...base, text: text || "It is waiting for a permission: answer it in T3." });
       return;
     }
@@ -69,7 +77,7 @@ export function createT3Reporter(deps: Deps): (event: T3Report) => Promise<void>
 }
 
 function describeQuestion(question: Record<string, unknown>): string {
-  const text = question.question ?? question.prompt ?? question.header ?? question.id;
+  const text = question.question ?? question.prompt ?? question.header ?? question.id ?? "Question";
   const options = Array.isArray(question.options)
     ? question.options.map((o) => `- ${typeof o === "object" && o ? String((o as { label?: unknown }).label ?? JSON.stringify(o)) : String(o)}`)
     : [];

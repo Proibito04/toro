@@ -46,6 +46,7 @@ export function buildStyleTools(services: StyleToolServices): ToolDefinition[] {
           const conv = conversationService.getConversationById(args.conversation_id);
           if (conv?.source === "telegram_user") platform = "telegram";
           else if (conv?.source === "whatsapp") platform = "whatsapp";
+          else if (conv?.source === "email") platform = "email";
         }
         return messageHumanizer.humanize({
           text: args.text,

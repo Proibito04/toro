@@ -8,7 +8,7 @@ import type {
 } from "../tools/registry.js";
 import { formatLocalNow } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
-import type { ApprovalService } from "./approval.service.js";
+import { actionVersion, type ApprovalService } from "./approval.service.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService, ConversationSource } from "./conversation.service.js";
 import type { EmailService } from "./email.service.js";
@@ -145,6 +145,13 @@ export const BRAIN_STEP_JSON_SCHEMA: Record<string, unknown> = {
 
 const MAX_TOOL_ITERATIONS = 6;
 
+function modelReply(step: BrainStepOutput): string {
+  if (step?.action !== "respond" || typeof step.reply !== "string" || !step.reply.trim()) {
+    throw new Error("Invalid model response. No final reply was provided.");
+  }
+  return step.reply.trim();
+}
+
 export class BrainService {
   constructor(
     private readonly config: AppConfig,
@@ -182,6 +189,9 @@ export class BrainService {
     /** Live progress of Codex workers started in this turn. */
     onCodexProgress?: (label: string, update: string) => void;
   }): Promise<BrainTurnResult> {
+    if (input.signal?.aborted) {
+      throw new Error("Request cancelled.");
+    }
     const conv = this.conversationService.getOrCreateConversation({
       source: input.source,
       externalId: input.externalId,
@@ -250,9 +260,13 @@ export class BrainService {
         job?.setPhase(`Loading ${project?.slug ?? "project"} context…`, "running");
       }
 
+      // Take the versions before any asynchronous work. A handler can itself
+      // create a follow-up proposal that the owner has never seen.
+      const pending = this.approvalService.listPendingActions(input.requestId ? 10 : -1);
+      const approvalVersions = new Map(pending.map(row => [row.id, actionVersion(row)]));
       const baseUserPrompt = input.projectMode
         ? await this.buildProjectSituationalPrompt(input.projectMode, input.text, recentMessages, conv.id, attachments)
-        : `${await this.buildSituationalPrompt(input.text, recentMessages, conv.id)}${formatAttachmentsForPrompt(attachments, this.onT3)}`;
+        : `${await this.buildSituationalPrompt(input.text, recentMessages, pending.slice(0, 10), conv.id)}${formatAttachmentsForPrompt(attachments, this.onT3)}`;
 
       // In project mode the brain itself runs inside the project root (read-only sandbox),
       // so it can inspect files before answering or briefing a Codex worker.
@@ -265,6 +279,7 @@ export class BrainService {
 
       const ctx: ToolExecutionContext = {
         source: "brain",
+        approvalVersions,
         conversationId: conv.id,
         createdPendingActions: [],
         spawnedCodexTasks: [],
@@ -307,28 +322,38 @@ export class BrainService {
           timeoutMs: stepTimeoutMs,
           ...providerExtras,
         });
+        checkCancelled();
+
+        const toolCalls = Array.isArray(stepOut?.tool_calls) ? stepOut.tool_calls : [];
+        if (stepOut?.action !== "respond" && (stepOut?.action !== "call_tools" || !toolCalls.length)) {
+          throw new Error("Invalid model response. Expected a reply or tool calls.");
+        }
+        if (toolCalls.some(call => typeof call?.name !== "string" || !call.name.trim() ||
+          (call.arguments_json !== undefined && typeof call.arguments_json !== "string"))) {
+          throw new Error("Invalid model response. Malformed tool call.");
+        }
 
         this.logger.debug(
           {
             step,
-            action: stepOut.action,
-            thought: input.requestId ? undefined : stepOut.thought,
-            tools: stepOut.tool_calls.map((t) => t.name),
+            action: stepOut?.action,
+            thought: input.requestId ? undefined : stepOut?.thought,
+            tools: toolCalls.map((t) => t.name),
           },
           "Brain step decision"
         );
 
-        if (stepOut.action === "respond" || stepOut.tool_calls.length === 0) {
-          finalReply = stepOut.reply.trim() || "Done.";
+        if (stepOut.action === "respond") {
+          finalReply = modelReply(stepOut);
           break;
         }
 
         if (input.onToolStart) {
-          input.onToolStart(stepOut.tool_calls.map((t) => t.name));
+          input.onToolStart(toolCalls.map((t) => t.name));
         }
 
         const stepResults: string[] = [];
-        for (const call of stepOut.tool_calls) {
+        for (const call of toolCalls) {
           checkCancelled();
 
           let parsedArgs: unknown = {};
@@ -375,9 +400,10 @@ export class BrainService {
             );
           }
 
-          const serialized = outcome.ok
-            ? JSON.stringify(outcome.data)
-            : JSON.stringify({ error: outcome.error });
+          const serialized =
+            (outcome.ok
+              ? JSON.stringify(outcome.data)
+              : JSON.stringify({ error: outcome.error })) ?? "null";
           const clipped =
             serialized.length > 6000
               ? `${serialized.slice(0, 6000)}... [truncated ${serialized.length - 6000} chars]`
@@ -408,7 +434,8 @@ export class BrainService {
             timeoutMs: project ? 180_000 : 90_000,
             ...providerExtras,
           });
-          finalReply = forced.reply.trim() || "Completed the requested actions.";
+          checkCancelled();
+          finalReply = modelReply(forced);
         }
       }
 
@@ -562,6 +589,7 @@ export class BrainService {
   private async buildSituationalPrompt(
     currentMessage: string,
     recentMessages: Array<{ role: string; senderName: string | null; content: string; sentAt: string }>,
+    proposals: PendingActionRow[],
     conversationId?: string
   ): Promise<string> {
     const t3Threads = await this.toolRegistry.codingT3?.describeThreads();
@@ -576,10 +604,17 @@ export class BrainService {
       source: "whatsapp",
       limit: 15,
     });
-    const sessions = this.codexService.listSessions({ limit: 8 });
-    const pending = this.approvalService.listPendingActions(10).filter(row => row.requestedBy !== "automation");
+    const sessions = t3Threads === undefined ? this.codexService.listSessions({ limit: 8 }) : [];
+    const pending = proposals.filter(row => row.requestedBy !== "automation");
     const digest = this.memoryService.buildContextDigest(currentMessage);
     const openLinkRequests = this.linkService?.listOpenRequests(conversationId) ?? [];
+    const linkedSlugsByConv = new Map<string, string[]>();
+    for (const l of links) {
+      if (!l.link.conversationId) continue;
+      const list = linkedSlugsByConv.get(l.link.conversationId);
+      if (list) list.push(l.project.slug);
+      else linkedSlugsByConv.set(l.link.conversationId, [l.project.slug]);
+    }
 
     const sections: string[] = [
       `Current Local Time: ${formatLocalNow(this.config.TZ)}`,
@@ -601,9 +636,7 @@ export class BrainService {
       tgChats.length > 0
         ? tgChats
             .map((c) => {
-              const linkedSlugs = links
-                .filter((l) => l.link.conversationId === c.id)
-                .map((l) => l.project.slug);
+              const linkedSlugs = linkedSlugsByConv.get(c.id) ?? [];
               const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
               const ignored = this.conversationService.isExcluded(c.source, c.externalId) ? " IGNORED(blacklisted)" : "";
               return `- externalId="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}${ignored}`;
@@ -615,9 +648,7 @@ export class BrainService {
       waChats.length > 0
         ? waChats
             .map((c) => {
-              const linkedSlugs = links
-                .filter((l) => l.link.conversationId === c.id)
-                .map((l) => l.project.slug);
+              const linkedSlugs = linkedSlugsByConv.get(c.id) ?? [];
               const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
               const ignored = this.conversationService.isExcluded(c.source, c.externalId) ? " IGNORED(blacklisted)" : "";
               return `- jid="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}${ignored}`;

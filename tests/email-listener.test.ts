@@ -273,6 +273,23 @@ describe("email listener", () => {
     expect(t.outcomes()).toHaveLength(1);
   });
 
+  it("reads a new email that got the number of an old one after the mailbox was rebuilt", async () => {
+    const t = emailFixture();
+    await t.listen();
+    t.inbox({ messageId: "<old@mail.test>", subject: "Old plan" });
+    await t.check();
+    const sorts = () => t.calls.filter((call) => call.schemaName === "email_sort").length;
+    expect(sorts()).toBe(1);
+    t.boxes.INBOX = { uidValidity: "2", mails: [] };
+    await t.check();
+    t.inbox({ messageId: "<new@mail.test>", subject: "New plan", fromAddr: "Bo <bo@else.test>" });
+    await t.check();
+    expect(sorts()).toBe(2);
+    expect(t.emails.listEmails()).toMatchObject([{ subject: "New plan", messageId: "<new@mail.test>" }]);
+    expect(t.sender("bo@else.test")).not.toBeNull();
+    expect(t.emails.searchEmails("Old")).toEqual([]);
+  });
+
   it("deletes emails, senders and contexts after 90 days", async () => {
     const t = emailFixture();
     await t.listen();

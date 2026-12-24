@@ -30,6 +30,7 @@ import {
   hrZoneMinutes,
   simplifyTrack,
   trackPoints,
+  type TrackPoint,
 } from "../src/services/garmin/fit.js";
 import { GarminService, createGarminService } from "../src/services/garmin/garmin.service.js";
 import { activityRow, dailySummaryRow, massKg, plannedWorkouts, sleepRow } from "../src/services/garmin/transform.js";
@@ -368,6 +369,25 @@ describe("Garmin FIT processing", () => {
     const track = simplifyTrack(trackPoints(records), 20);
     expect(track).toHaveLength(20);
     expect(track[0].lat).toBeCloseTo(45, 4);
+  });
+
+  it("keeps the whole route of a run made of equal laps", () => {
+    const run = (laps: number, lap: number, at: (part: number) => { lat: number; lon: number }) =>
+      Array.from({ length: laps * lap + 1 }, (_, t): TrackPoint => ({ ...at((t % lap) / lap), t }));
+    const ring = run(20, 100, (part) => ({
+      lat: 45 + 0.0004 * Math.sin(2 * Math.PI * part), lon: 9 + 0.0009 * Math.cos(2 * Math.PI * part),
+    }));
+    const hill = run(8, 300, (part) => {
+      const up = 0.01 * (1 - Math.abs(2 * part - 1));
+      return { lat: 45 + up, lon: 9 + up + 0.00002 * Math.sin(40 * part) };
+    });
+    for (const [track, max, laps, lap] of [[ring, 300, 20, 100], [hill, 100, 8, 300]] as const) {
+      const kept = simplifyTrack(track, max);
+      expect(kept).toHaveLength(max);
+      expect([kept[0], kept.at(-1)]).toEqual([track[0], track.at(-1)]);
+      expect(kept.map((p) => p.t)).toEqual(kept.map((p) => p.t).sort((a, b) => a - b));
+      for (let n = 0; n < laps; n++) expect(kept.filter((p) => Math.floor(p.t / lap) === n).length).toBeGreaterThan(0);
+    }
   });
 
   it("encodes polylines like Google's reference implementation", () => {

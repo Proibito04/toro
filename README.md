@@ -123,6 +123,8 @@ the TypeScript scripts and one-shot Vitest runs use `flock` to take turns even
 when launched separately. Vitest runs one test file at a time. Watch mode
 does not hold the lock between edits.
 
+Vitest skips local dotenv files and disables automatic Codex and T3 session discovery. Use a disposable checkout, a temporary home directory and a clean shell environment for integration runs. Settings exported by your shell can still reach test processes. Run `node --import tsx scripts/bench-storage.mjs` there to measure synthetic SQLite and automation workloads in memory.
+
 Stop the development server before starting the compiled server on the same port. For the optional live sync tests, point `TORO_TEST_CALDAV_URL` at a **disposable** Radicale instance. The tests create and remove collections. See the [integration test instructions](docs/integrations.md#calendar-integration-tests).
 
 The [server entry point](src/index.ts) connects [Fastify routes](src/api/), the [Telegram bot](src/bot/) and the [tool registry](src/tools/registry.ts) to [shared services](src/services/) and [SQLite](src/db/). Both MCP transports use the [same server implementation](src/mcp/server.ts).

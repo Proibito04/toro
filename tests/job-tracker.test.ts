@@ -179,6 +179,49 @@ describe("JobTrackerService & /jobs formatting", () => {
     );
     expect(report).not.toContain("/cancel");
   });
+
+  it("allows a subscriber to cancel a job as soon as it is published", () => {
+    const tracker = new JobTrackerService();
+    tracker.onChange(() => {
+      for (const job of tracker.listActive()) if (job.canCancel) tracker.cancelJob(job.id);
+    });
+    const job = tracker.startJob({ kind: "brain", title: "Test", phase: "Starting", cancel: () => {} });
+    expect(tracker.getJob(job.id)?.status).toBe("cancelled");
+    expect(tracker.listActive()).toEqual([]);
+  });
+
+  it("finalizes running steps on cancelJob, emits change on setCancel, and restores state if cancel throws", () => {
+    const tracker = new JobTrackerService();
+    let changes = 0;
+    tracker.onChange(() => { changes++; });
+
+    const job = tracker.startJob({ kind: "brain", title: "Cancellable", phase: "Working…" });
+    expect(tracker.getJob(job.id)?.canCancel).toBe(false);
+    const beforeSetCancel = changes;
+    let shouldThrow = true;
+    job.setCancel(() => {
+      if (shouldThrow) throw new Error("transient cancel error");
+    });
+    expect(changes).toBe(beforeSetCancel + 1);
+    expect(tracker.getJob(job.id)?.canCancel).toBe(true);
+
+    job.startStep("Running step");
+    const failedCancel = tracker.cancelJob(job.id);
+    expect(failedCancel.ok).toBe(false);
+    expect(failedCancel.reason).toBe("transient cancel error");
+    // Job stays active, cancellable, and restored to its previous phase
+    const afterFailed = tracker.getJob(job.id)!;
+    expect(afterFailed.canCancel).toBe(true);
+    expect(afterFailed.phase).toBe("Working…");
+
+    shouldThrow = false;
+    const okCancel = tracker.cancelJob(job.id);
+    expect(okCancel.ok).toBe(true);
+    expect(okCancel.job?.status).toBe("cancelled");
+    expect(okCancel.job?.steps[0].status).toBe("failed");
+    expect(okCancel.job?.steps[0].finishedAt).toBeTypeOf("number");
+    expect(formatDuration(Number.NaN)).toBe("0s");
+  });
 });
 
 describe("Live turn status formatting", () => {

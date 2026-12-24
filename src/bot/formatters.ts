@@ -23,7 +23,7 @@ export function markdownToTelegramHtml(markdown: string): string {
     return `\u0000PH${idx}\u0000`;
   };
 
-  let text = markdown.replace(/\r\n/g, "\n");
+  let text = markdown.replace(/\u0000/g, "").replace(/\r\n/g, "\n");
 
   // 1. Protect fenced code blocks ```lang\n...\n```
   text = text.replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)```/g, (_m, lang: string, code: string) => {
@@ -32,10 +32,11 @@ export function markdownToTelegramHtml(markdown: string): string {
     return stash(`<pre><code${cls}>${cleanCode}</code></pre>`);
   });
 
-  // 2. Protect inline code `...`
-  text = text.replace(/`([^`\n]+)`/g, (_m, code: string) => {
+  // 2. Protect inline code `...`, then characters that a backslash keeps as they are
+  text = text.replace(/(?<!\\)`([^`\n]+)`/g, (_m, code: string) => {
     return stash(`<code>${escapeHtml(code)}</code>`);
   });
+  text = text.replace(/\\([!-/:-@[-`{-~])/g, (_m, char: string) => stash(escapeHtml(char)));
 
   // 2b. Degrade rich-only syntax (this converter is the fallback when a rich send is refused):
   // collapsible blocks lose their fold, tables become monospace, task items get boxes.
@@ -124,12 +125,10 @@ export function markdownToTelegramHtml(markdown: string): string {
   text = text.replace(/~~([^~\n]+?)~~/g, "<s>$1</s>");
   text = text.replace(/(^|[\s(>])\*([^*\s][^*\n]*?[^*\s]|[^*\s])\*(?=[\s.,!?:;)<]|$)/g, "$1<i>$2</i>");
 
-  // 7. Restore stashed HTML placeholders (reverse order in case of nesting)
-  for (let i = placeholders.length - 1; i >= 0; i--) {
-    text = text.replace(`\u0000PH${i}\u0000`, placeholders[i]);
-  }
-
-  return text;
+  // 7. Restore stashed HTML placeholders, which can be nested
+  const restore = (html: string): string =>
+    html.replace(/\u0000PH(\d+)\u0000/g, (_m, i: string) => restore(placeholders[Number(i)]));
+  return restore(text);
 }
 
 /**

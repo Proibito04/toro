@@ -1,3 +1,4 @@
+import { timingSafeEqualStr } from "../utils/secrets.js";
 import crypto from "node:crypto";
 import { and, count, desc, eq, gt } from "drizzle-orm";
 import type { AppConfig } from "../config/env.js";
@@ -88,13 +89,6 @@ function randomToken(prefix: string, bytes: number = 32): string {
   return `${prefix}_${crypto.randomBytes(bytes).toString("base64url")}`;
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
 function isAllowedRedirectUri(raw: string): boolean {
   try {
     const u = new URL(raw);
@@ -138,8 +132,7 @@ export class OAuthService {
 
   verifyOwnerPassword(provided: string): boolean {
     const expected = this.getOwnerPassword();
-    if (!expected) return false;
-    return timingSafeEqualStr(provided, expected);
+    return typeof provided === "string" && !!expected && timingSafeEqualStr(provided, expected);
   }
 
   // ---- Metadata (RFC 9728 & RFC 8414) ----
@@ -284,11 +277,7 @@ export class OAuthService {
   }
 
   revokeClient(clientId: string): boolean {
-    this.database.db
-      .update(oauthTokens)
-      .set({ revoked: 1 })
-      .where(eq(oauthTokens.clientId, clientId))
-      .run();
+    // Foreign keys cascade to codes and tokens within the same statement.
     const res = this.database.db
       .delete(oauthClients)
       .where(eq(oauthClients.clientId, clientId))

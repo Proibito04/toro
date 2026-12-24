@@ -50,7 +50,12 @@ const ownerRun = ({ eventKey: _eventKey, ...run }: Run) => run;
 export function registerAutomationRoutes(
   app: FastifyInstance,
   controls: Controls,
-  options: { requireOwner: onRequestAsyncHookHandler; logger: Logger; monitor?: import("../automations/workflow/monitor.js").WorkflowMonitor }
+  options: {
+    requireOwner: onRequestAsyncHookHandler;
+    logger: Logger;
+    monitor?: import("../automations/workflow/monitor.js").WorkflowMonitor;
+    supervision?: Pick<import("../automations/supervision/index.js").Supervision, "find">;
+  }
 ): void {
   const base = "/api/automations";
   const guarded = {
@@ -193,7 +198,9 @@ export function registerAutomationRoutes(
     const run = controls.inspectRun?.(runId).run ?? controls.history(config.id).find((item) => item.id === runId);
     if (run?.automationId !== config.id) throw new AutomationError(404, "Run not found in this automation.");
     // An external action may have gone out: only Edoardo can verify the target directly
-    if (run.status === "uncertain") conflict("The outcome is uncertain, so it cannot be retried. Verify the external target first.");
+    if (run.status === "uncertain" || options.supervision?.find(runId)?.state === "unverified") {
+      conflict("The outcome is uncertain, so it cannot be retried. Verify the external target first.");
+    }
     if (run.revision !== config.revision) conflict("This run used an older configuration. Start a new run instead.");
     if (run.preview) conflict("Start a fresh preview instead of retrying.");
     if (!config.enabled) conflict("This automation is not active. Review and resume it first.");

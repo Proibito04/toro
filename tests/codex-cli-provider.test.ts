@@ -72,4 +72,89 @@ exit 2
       systemPrompt: "s", userPrompt: "x".repeat(1_000_000), jsonSchema: {}, schemaName: "t",
     })).rejects.toThrow(/exit 2\): not signed in/);
   });
+
+  it("kills the entire child process group (including grandchildren) on abort", async () => {
+    const bin = path.join(dir, "codex");
+    const pidFile = path.join(dir, "grandchild.pid");
+    fs.writeFileSync(bin, `#!/bin/sh
+if [ "$1" = features ]; then
+  echo "apps stable true"
+  exit 0
+fi
+sleep 30 &
+echo $! > ${JSON.stringify(pidFile)}
+wait
+`, { mode: 0o755 });
+    const provider = new CodexCliProvider(loadConfig({ TORO_DB_PATH: ":memory:", CODEX_BIN: bin }), createLogger("silent"));
+    const ac = new AbortController();
+    const promise = provider.completeStructured({
+      systemPrompt: "s", userPrompt: "u", jsonSchema: {}, schemaName: "nested/schema", signal: ac.signal,
+    });
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const grandchildPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    expect(grandchildPid).toBeGreaterThan(0);
+
+    ac.abort();
+    await expect(promise).rejects.toThrow("Request cancelled.");
+
+    // Wait briefly for the kernel to reap the signalled grandchild process
+    const reapDeadline = Date.now() + 2000;
+    let alive = true;
+    while (Date.now() < reapDeadline) {
+      try {
+        process.kill(grandchildPid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    expect(alive).toBe(false);
+  });
+
+  it("fails fast on pre-aborted signals and aborts while listing features", async () => {
+    const invoked = path.join(dir, "invoked");
+    const bin = path.join(dir, "codex");
+    fs.writeFileSync(bin, `#!/bin/sh
+echo "$1" >> ${JSON.stringify(invoked)}
+if [ "$1" = features ]; then
+  sleep 1
+  echo "apps stable true"
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 });
+    const provider = new CodexCliProvider(loadConfig({ TORO_DB_PATH: ":memory:", CODEX_BIN: bin }), createLogger("silent"));
+
+    // Already aborted: never invokes codex at all
+    await expect(provider.completeStructured({
+      systemPrompt: "s", userPrompt: "u", jsonSchema: {}, schemaName: "t", signal: AbortSignal.abort(),
+    })).rejects.toThrow("Request cancelled.");
+    expect(fs.existsSync(invoked)).toBe(false);
+
+    // Aborted while `codex features list` is still running: rejects right away
+    const ac = new AbortController();
+    const start = Date.now();
+    const pending = provider.completeStructured({
+      systemPrompt: "s", userPrompt: "u", jsonSchema: {}, schemaName: "t", signal: ac.signal,
+    });
+    setTimeout(() => ac.abort(), 50);
+    await expect(pending).rejects.toThrow("Request cancelled.");
+    expect(Date.now() - start).toBeLessThan(700);
+  });
+
+  it("reports a descriptive parse error for invalid braced output and sanitizes schemaName", async () => {
+    const bin = path.join(dir, "codex");
+    fs.writeFileSync(bin, `#!${process.execPath}
+if (process.argv[2] === "features") { console.log("apps stable true"); process.exit(0); }
+console.log("Not json { broken } text");
+`, { mode: 0o755 });
+    const provider = new CodexCliProvider(loadConfig({ TORO_DB_PATH: ":memory:", CODEX_BIN: bin }), createLogger("silent"));
+    await expect(provider.completeStructured({
+      systemPrompt: "s", userPrompt: "u", jsonSchema: {}, schemaName: "../evil/schema",
+    })).rejects.toThrow(/Failed to parse Codex JSON output:/);
+  });
 });

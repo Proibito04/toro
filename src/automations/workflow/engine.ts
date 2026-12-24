@@ -867,21 +867,25 @@ export class WorkflowEngine {
    * and requeues the paused run so it resumes cleanly from the paused step.
    */
   submitOwnerInput(inputId: string, answer: unknown): WorkflowRunInputRecord {
-    const answered = this.recovery.answerInput(inputId, answer);
-    if (this.store) {
-      const run = this.store.run(answered.runId);
-      if (answered.kind === "error" && answer === "cancel") {
-        this.recovery.markStepFailed(answered.runId, answered.stepId, {
-          status: "cancelled",
-          errorCode: "owner_cancelled",
-          errorMessage: "Cancelled by owner after step error.",
-        });
-        this.store.cancel(answered.runId);
-      } else if (run.status === "review" || run.status === "failed") {
-        this.store.retry(answered.runId);
+    return this.recovery.atomic(() => {
+      const answered = this.recovery.answerInput(inputId, answer);
+      if (this.store) {
+        const run = this.store.run(answered.runId);
+        if (answered.kind === "error" && answer === "cancel") {
+          if (run.status === "review" || run.status === "failed") {
+            this.recovery.markStepFailed(answered.runId, answered.stepId, {
+              status: "cancelled",
+              errorCode: "owner_cancelled",
+              errorMessage: "Cancelled by owner after step error.",
+            });
+            this.store.cancel(answered.runId);
+          }
+        } else if (run.status === "review" || run.status === "failed") {
+          this.store.retry(answered.runId);
+        }
       }
-    }
-    return answered;
+      return answered;
+    });
   }
 
   /**
@@ -1167,20 +1171,22 @@ export class WorkflowEngine {
   ): Promise<Outcome> {
     if (policy.onAmbiguity === "ask_owner") {
       const question = norm.question ?? norm.message;
-      this.recovery.requestInput({
-        runId: ctx.run.id,
-        stepId: step.id,
-        kind: "ambiguity",
-        question,
-        options: norm.options,
+      this.recovery.atomic(() => {
+        this.recovery.requestInput({
+          runId: ctx.run.id,
+          stepId: step.id,
+          kind: "ambiguity",
+          question,
+          options: norm.options,
+        });
+        this.recovery.markStepWaiting(
+          ctx.run.id,
+          step.id,
+          "waiting_for_input",
+          { question, options: norm.options ?? null },
+          durationMs,
+        );
       });
-      this.recovery.markStepWaiting(
-        ctx.run.id,
-        step.id,
-        "waiting_for_input",
-        { question, options: norm.options ?? null },
-        durationMs,
-      );
       if (notifications.onIntervention) {
         await this.emitNotification({
           kind: "intervention",
@@ -1243,20 +1249,22 @@ export class WorkflowEngine {
 
     if (effective === "ask_owner") {
       const question = `Step "${step.title ?? step.id}" failed (${code}): ${err.message}. How should Toro proceed?`;
-      this.recovery.requestInput({
-        runId: ctx.run.id,
-        stepId: step.id,
-        kind: "error",
-        question,
-        options: ["retry", "skip", "cancel"],
+      this.recovery.atomic(() => {
+        this.recovery.requestInput({
+          runId: ctx.run.id,
+          stepId: step.id,
+          kind: "error",
+          question,
+          options: ["retry", "skip", "cancel"],
+        });
+        this.recovery.markStepWaiting(
+          ctx.run.id,
+          step.id,
+          "waiting_for_input",
+          { errorCode: code, errorMessage: err.message },
+          err.durationMs,
+        );
       });
-      this.recovery.markStepWaiting(
-        ctx.run.id,
-        step.id,
-        "waiting_for_input",
-        { errorCode: code, errorMessage: err.message },
-        err.durationMs,
-      );
       if (notifications.onIntervention || notifications.onFailure) {
         await this.emitNotification({
           kind: "intervention",

@@ -414,4 +414,61 @@ describe("Workflow email and private files", () => {
     expect(fs.readdirSync(outside)).toEqual(["report.pdf"]);
     expect(fs.readFileSync(original, "utf8")).toBe("keep");
   });
+
+  it("skips internal workspace scratch files during files.organize and refuses overwriting on non-overwrite rename", async () => {
+    const ctx = context();
+    const save = engine.catalog.require("files.save");
+    await save.execute({ folder: "inbox", filename: "keep.txt", content: "ok" }, ctx);
+    await save.execute({ folder: "archive", filename: "taken.txt", content: "original" }, ctx);
+    fs.writeFileSync(path.join(root, "inbox", ".toro-in-flight"), "tmp", { mode: 0o600 });
+    fs.writeFileSync(path.join(root, "inbox", "partial.pdf.part"), "tmp", { mode: 0o600 });
+
+    const org = await engine.catalog.require("files.organize").execute({
+      sourceFolder: "inbox", targetFolder: "done",
+    }, ctx);
+    expect(org.output).toEqual({ moved: [{ fromRef: "inbox/keep.txt", toRef: "done/keep.txt" }], count: 1 });
+    expect(fs.existsSync(path.join(root, "inbox", ".toro-in-flight"))).toBe(true);
+    expect(fs.existsSync(path.join(root, "inbox", "partial.pdf.part"))).toBe(true);
+
+    await expect(engine.catalog.require("files.rename").execute({
+      fileRef: "done/keep.txt", targetFolder: "archive", newName: "taken.txt", overwrite: false,
+    }, ctx)).rejects.toMatchObject({ code: "file_exists" });
+    expect(fs.readFileSync(path.join(root, "archive", "taken.txt"), "utf8")).toBe("original");
+    expect(fs.readFileSync(path.join(root, "done", "keep.txt"), "utf8")).toBe("ok");
+  });
+
+  it("rejects malformed or oversized inline base64 attachments and ignores digit-less contact phones", async () => {
+    const ctx = context();
+    const waSend = engine.catalog.require("whatsapp.send");
+    await expect(waSend.prepareApproval!({
+      jid: "393330001111@s.whatsapp.net",
+      text: "Check",
+      attachment: { filename: "bad.pdf", contentBase64: "%%%not-base64%%%" },
+    }, ctx)).rejects.toMatchObject({ code: "invalid_base64" });
+
+    const oversized = "A".repeat(4 * Math.ceil((10 * 1024 * 1024 + 3) / 3));
+    await expect(waSend.prepareApproval!({
+      jid: "393330001111@s.whatsapp.net",
+      text: "Check",
+      attachment: { filename: "huge.pdf", contentBase64: oversized },
+    }, ctx)).rejects.toMatchObject({ code: "file_too_large" });
+
+    const resolveContact = engine.catalog.require("whatsapp.resolve_contact");
+    const contactCtx = {
+      ...ctx,
+      services: {
+        ...ctx.services,
+        contacts: {
+          search: async () => [
+            { uid: "c1", fullName: "No Digits", phones: [{ value: "ext." }], emails: [] },
+            { uid: "c2", fullName: "Real Person", phones: [{ value: "+39 333 123 4567" }], emails: [] },
+          ],
+        },
+      },
+    } as typeof ctx;
+    const resolved = await resolveContact.execute({ query: "Person" }, contactCtx);
+    expect(resolved.output).toEqual({
+      jid: "393331234567@s.whatsapp.net", name: "Real Person", source: "contacts",
+    });
+  });
 });

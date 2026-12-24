@@ -254,6 +254,37 @@ describe("McpHubService connections", () => {
   }
   const tool = (name: string) => ({ name, inputSchema: { type: "object" } });
 
+  it("writes private settings atomically through a configured symlink", async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-config-"));
+    const file = path.join(dir, "private.json");
+    const link = path.join(dir, "mcp-servers.json");
+    fs.writeFileSync(file, '{"mcpServers":{}}', { mode: 0o644 });
+    fs.chmodSync(file, 0o644);
+    fs.symlinkSync(file, link);
+    const hub = new McpHubService(link, createLogger("silent"));
+    const previous = fs.statSync(file);
+    expect(await hub.removeServerConfig("constructor")).toBe(false);
+    expect(fs.statSync(file).ino).toBe(previous.ino);
+    await hub.addServerConfig("private", { enabled: false, headers: { authorization: "synthetic" } });
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(file).ino).not.toBe(previous.ino);
+    expect(fs.statSync(file).mode & 0o077).toBe(0);
+    expect(hub.loadConfigFile().mcpServers.private.headers.authorization).toBe("synthetic");
+    expect(fs.readdirSync(dir).sort()).toEqual(["mcp-servers.json", "private.json"]);
+    await hub.stop();
+  });
+
+  it("waits for pending reloads before completing shutdown", async () => {
+    const { hub, open } = hubOf({ a: { command: "x" } }, () => ({ tools: [tool("t")] }));
+    try {
+      await Promise.all([hub.reload(), hub.stop()]);
+      expect(open.size).toBe(0);
+      expect(hub.listAggregatedTools()).toEqual([]);
+    } finally {
+      await hub.stop();
+    }
+  });
+
   it("closes a server that connected but cannot list its tools", async () => {
     const { hub, open } = hubOf({ broken: { command: "x" } }, () => { throw new Error("no tools today"); });
     await hub.start();
@@ -287,6 +318,40 @@ describe("McpHubService connections", () => {
     expect(hub.getTool("mail__send")).toMatchObject({ serverName: "mail", requireApproval: true });
     expect(hub.getTool("mail__read")).toMatchObject({ serverName: "other" });
     expect(hub.listServers()[1]).toMatchObject({ status: "connected", toolCount: 1, error: expect.stringContaining("mail__send") });
+  });
+
+  it("starts a server that ended again when its tool is needed, with the same approval", async () => {
+    const { hub, open } = hubOf(
+      { a: { command: "x", requireApprovalTools: ["t"] }, b: { command: "x" } }, () => ({ tools: [tool("t")] })
+    );
+    await hub.start();
+    for (const connection of [...open]) await connection.close();
+    expect(hub.listServers()).toMatchObject([{ name: "a", status: "error" }, { name: "b", status: "error" }]);
+    // This synthetic server has no handler for calls: reaching it is what counts
+    await expect(hub.callToolDirect("a__t", {})).rejects.toThrow("Method not found");
+    expect(hub.listServers()).toMatchObject([{ name: "a", status: "connected" }, { name: "b", status: "error" }]);
+    expect(hub.getTool("a__t")).toMatchObject({ requireApproval: true });
+    expect(open.size).toBe(1);
+    await hub.stop();
+    expect(open.size).toBe(0);
+    await expect(hub.callToolDirect("a__t", {})).rejects.toThrow("not found");
+  });
+
+  it("stops at once while a server is still connecting, and leaves nothing open", async () => {
+    let asked!: () => void;
+    const waiting = new Promise<void>((resolve) => { asked = resolve; });
+    const { hub, open } = hubOf({ a: { command: "x" }, slow: { command: "x" } }, (name) => {
+      if (name === "a") return { tools: [tool("t")] };
+      asked();
+      return new Promise(() => undefined);
+    });
+    const started = hub.start();
+    await waiting;
+    await hub.stop();
+    await started;
+    expect(open.size).toBe(0);
+    expect(hub.listServers()).toEqual([]);
+    expect(hub.listAggregatedTools()).toEqual([]);
   });
 });
 

@@ -11,6 +11,9 @@ import { ApprovalService } from "../src/services/approval.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
 import { LinkService, parseQuery, scoreText } from "../src/services/link.service.js";
+import { TelegramUserService } from "../src/services/telegram-user.service.js";
+import { WhatsAppService } from "../src/services/whatsapp.service.js";
+import type { TriageService } from "../src/services/triage.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService } from "../src/services/brain.service.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
@@ -69,6 +72,55 @@ describe("LinkService (natural-language chat <-> project links)", () => {
     expect(scoreText("calcetto mercoledi", "Calcetto Mercoledì")).toBe(100);
     expect(scoreText("famiglia", "Famiglia ❤️")).toBe(100);
     expect(parseQuery("il gruppo famiglia su WhatsApp")).toEqual({ text: "famiglia", platform: "whatsapp" });
+    expect(parseQuery("Constructor")).toEqual({ text: "constructor", platform: null });
+  });
+
+  it("loads linked projects only for the eight best matches in one query", () => {
+    const project = codexSvc.registerProject({ slug: "toro", rootPath: path.join(projectsDir, "toro") });
+    for (let i = 0; i < 100; i++) {
+      const chat = convSvc.getOrCreateConversation({
+        source: "whatsapp", externalId: "team-" + i, title: "Team " + i,
+      });
+      if (i === 0) convSvc.linkConversationToProject({ projectId: project.id, conversationId: chat.id });
+    }
+    const prepare = vi.spyOn(database.sqlite, "prepare");
+    try {
+      const found = linkSvc.findChatCandidates("Team");
+      expect(found).toHaveLength(8);
+      expect(found[0]).toMatchObject({ title: "Team 0", linkedProjects: ["toro"] });
+      expect(found[1].linkedProjects).toEqual([]);
+      expect(prepare.mock.calls.filter(([sql]) => sql.includes("project_links"))).toHaveLength(1);
+      expect(prepare.mock.calls.some(([sql]) => sql.includes('"summary"'))).toBe(false);
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  it("loads project slugs once per cached or connected chat list", async () => {
+    const project = codexSvc.registerProject({ slug: "toro", rootPath: path.join(projectsDir, "toro") });
+    for (const source of ["telegram_user", "whatsapp"] as const) {
+      const { id } = convSvc.getOrCreateConversation({ source, externalId: "123", title: "Listed" });
+      convSvc.linkConversationToProject({ projectId: project.id, conversationId: id });
+    }
+    const triage = {} as TriageService;
+    const tg = new TelegramUserService(config, database, convSvc, triage, logger);
+    const wa = new WhatsAppService(config, convSvc, triage, logger);
+    const prepare = vi.spyOn(database.sqlite, "prepare");
+    try {
+      const cached = await tg.listDialogs();
+      const chats = wa.listChats();
+      Object.assign(tg, { connected: true, client: { getDialogs: async () => [
+        { id: 123, title: "Listed" }, { id: 124, title: "New" },
+      ] } });
+      const online = await tg.listDialogs();
+      for (const rows of [cached, chats, online]) {
+        expect(rows.find(row => row.externalId === "123")?.linkedProjects).toEqual(["toro"]);
+        expect(rows.find(row => row.externalId !== "123")?.linkedProjects).toEqual([]);
+      }
+      expect(prepare.mock.calls.filter(([sql]) => sql.includes("project_links"))).toHaveLength(3);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it("links directly when chat and project are unambiguous, registering the project folder", async () => {

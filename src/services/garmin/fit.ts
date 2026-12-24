@@ -508,8 +508,8 @@ export function trackPoints(records: FitRecords): TrackPoint[] {
 }
 
 /**
- * Douglas-Peucker significance of every point (the tolerance at which it would be kept), so a track
- * can be reduced to any number of points in one pass while keeping its shape.
+ * Douglas-Peucker down to a number of points: the stretch furthest from its straight line is split first,
+ * so the points go where the shape needs them, also when a run repeats the same lap.
  */
 export function simplifyTrack(points: TrackPoint[], maxPoints: number): TrackPoint[] {
   if (points.length <= maxPoints || maxPoints < 2) return points;
@@ -518,34 +518,39 @@ export function simplifyTrack(points: TrackPoint[], maxPoints: number): TrackPoi
   const ky = 110_540;
   const xs = points.map((p) => p.lon * kx);
   const ys = points.map((p) => p.lat * ky);
-  const significance = new Float64Array(points.length);
-  significance[0] = significance[points.length - 1] = Infinity;
-  const stack: Array<[number, number, number]> = [[0, points.length - 1, Infinity]];
-  while (stack.length) {
-    const [a, b, parent] = stack.pop()!;
-    if (b - a < 2) continue;
-    let best = -1;
-    let bestD = -1;
+  /** The point of a stretch furthest from the line between its ends (or its middle, on a straight one) */
+  const stretch = (a: number, b: number) => {
+    let split = (a + b) >> 1;
+    let distance = 0;
     const dx = xs[b] - xs[a];
     const dy = ys[b] - ys[a];
     const len = Math.hypot(dx, dy);
     for (let i = a + 1; i < b; i++) {
       const d = len === 0 ? Math.hypot(xs[i] - xs[a], ys[i] - ys[a]) : Math.abs(dy * xs[i] - dx * ys[i] + xs[b] * ys[a] - ys[b] * xs[a]) / len;
-      if (d > bestD) {
-        bestD = d;
-        best = i;
+      if (d > distance) {
+        distance = d;
+        split = i;
       }
     }
-    // A child is never more significant than its parent split
-    const sig = Math.min(bestD, parent);
-    significance[best] = sig;
-    stack.push([a, best, sig], [best, b, sig]);
+    // Whole metres: equal laps tie, and the longest stretch without a point goes first
+    return { a, b, split, distance: Math.round(distance) };
+  };
+  const kept = [0, points.length - 1];
+  const stretches = [stretch(0, points.length - 1)];
+  while (kept.length < maxPoints) {
+    let next = -1;
+    for (let i = 0; i < stretches.length; i++) {
+      const s = stretches[i];
+      if (s.b - s.a < 2) continue;
+      const best = stretches[next];
+      if (!best || s.distance > best.distance || (s.distance === best.distance && s.b - s.a > best.b - best.a)) next = i;
+    }
+    const { a, b, split } = stretches[next];
+    kept.push(split);
+    stretches[next] = stretch(a, split);
+    stretches.push(stretch(split, b));
   }
-  const threshold = [...significance].sort((x, y) => y - x)[maxPoints - 1];
-  const kept: TrackPoint[] = [];
-  for (let i = 0; i < points.length && kept.length < maxPoints; i++) if (significance[i] >= threshold) kept.push(points[i]);
-  if (kept[kept.length - 1] !== points[points.length - 1]) kept[kept.length - 1] = points[points.length - 1];
-  return kept;
+  return kept.sort((a, b) => a - b).map((i) => points[i]);
 }
 
 /** Google encoded polyline (precision 5): the most compact way to hand a route to a map. */

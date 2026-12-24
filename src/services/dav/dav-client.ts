@@ -147,6 +147,18 @@ export function indexResources<T extends { href: string }>(resources: T[]) {
   return (href: string) => index.get(hrefKey(href));
 }
 
+/** Parses an object when first asked, once: most items on the phone did not change since the last sync. */
+export function parsedOnce<T>(parse: () => T | null): () => T | null {
+  let value: T | null | undefined;
+  return () => {
+    if (value === undefined) {
+      value = null; // stays null when the parser throws
+      value = parse();
+    }
+    return value;
+  };
+}
+
 export class DavClient {
   private readonly fetchImpl: typeof fetch;
   private readonly authHeader: string;

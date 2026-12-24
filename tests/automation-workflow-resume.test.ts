@@ -10,6 +10,7 @@ import {
   WorkflowRecoveryStore,
   createDefaultActionCatalog,
   toAutomationDefinition,
+  validateWorkflowReferences,
   type WorkflowDefinition,
 } from "../src/automations/workflow/index.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
@@ -251,5 +252,59 @@ describe("previous-run comparisons of a resumed workflow", () => {
     expect((await attempt(runId)).status).toBe("succeeded");
     expect(recovery.getStep(runId, "alert")?.status).toBe("skipped");
     expect(sent).toEqual([]);
+  });
+
+  it("supersedes an older pending input for the same step so answering resumes cleanly", async () => {
+    const watch = workflow([fetch, ask, alert()]);
+    const runId = watch.admit();
+    expect((await attempt(runId)).status).toBe("review");
+
+    const first = recovery.getPendingInput(runId, "ask")!;
+    const second = recovery.requestInput({
+      runId, stepId: "ask", kind: "choice", question: "Continue with updated options?", options: ["yes", "no"],
+    });
+    expect(second.id).not.toBe(first.id);
+    expect(recovery.getInput(first.id)?.status).toBe("cancelled");
+
+    engine.submitOwnerInput(second.id, "yes");
+    expect(store.run(runId).status).toBe("queued");
+    expect((await attempt(runId)).status).toBe("succeeded");
+  });
+
+  it("rolls back submitOwnerInput atomically if the run cannot be retried", async () => {
+    const watch = workflow([fetch, ask, alert()]);
+    const runId = watch.admit();
+    expect((await attempt(runId)).status).toBe("review");
+    const pending = recovery.getPendingInput(runId, "ask")!;
+
+    // Pausing the automation causes store.retry() to throw AutomationConflictError.
+    store.setState(watch.id, 1, "pause");
+    expect(() => engine.submitOwnerInput(pending.id, "yes")).toThrow();
+    expect(recovery.getInput(pending.id)?.status).toBe("pending");
+    expect(store.run(runId).status).toBe("review");
+
+    // Once resumed, the owner can answer the intact pending input and finish the run.
+    store.setState(watch.id, 1, "resume");
+    engine.submitOwnerInput(pending.id, "yes");
+    expect(store.run(runId).status).toBe("queued");
+    expect((await attempt(runId)).status).toBe("succeeded");
+  });
+
+  it("validates bare identifiers in mixed string conditions alongside {{templates}} and escaped quotes", () => {
+    const issues = validateWorkflowReferences([
+      fetch,
+      {
+        id: "mixed",
+        action: "telegram.send",
+        recipient: "owner",
+        when: "{{items.length}} > 0 and missing_flag == 'don\\'t skip' and later_out == true",
+        text: "Hello",
+      },
+      { id: "later", action: "test.source", output: "later_out" },
+    ]);
+    expect(issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "undefined_reference", stepId: "mixed", reference: "missing_flag" }),
+      expect.objectContaining({ code: "forward_reference", stepId: "mixed", relatedStepId: "later", reference: "later_out" }),
+    ]));
   });
 });

@@ -187,6 +187,8 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       }),
     });
     expect(denied.statusCode).toBe(302);
+    expect(denied.headers["cache-control"]).toBe("no-store");
+    expect(denied.headers["referrer-policy"]).toBe("no-referrer");
     expect(denied.headers.location).toContain("error=access_denied");
     expect(denied.headers.location).toContain("state=xyz123");
 
@@ -208,6 +210,8 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       }),
     });
     expect(approved.statusCode).toBe(302);
+    expect(approved.headers["cache-control"]).toBe("no-store");
+    expect(approved.headers["referrer-policy"]).toBe("no-referrer");
     const redirected = new URL(String(approved.headers.location));
     expect(redirected.searchParams.get("state")).toBe("xyz123");
     const authCode = redirected.searchParams.get("code")!;
@@ -334,6 +338,16 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       const rotated = await oauthService.exchangeToken(refresh);
       expect(oauthService.validateAccessToken(rotated.access_token)).toMatchObject({ scope: "mcp:read", resource });
       expect(oauthService.listClients()[0].activeTokens).toBe(3);
+      database.sqlite.exec(`
+        CREATE TRIGGER reject_delete BEFORE DELETE ON oauth_clients
+        BEGIN SELECT RAISE(ABORT, 'delete failed'); END;
+      `);
+      expect(() => oauthService.revokeClient(client_id)).toThrow("delete failed");
+      expect(oauthService.listClients()[0].activeTokens).toBe(3);
+      database.sqlite.exec("DROP TRIGGER reject_delete");
+      expect(oauthService.revokeClient(client_id)).toBe(true);
+      expect(database.sqlite.prepare("SELECT 1 FROM oauth_tokens WHERE client_id = ?").get(client_id)).toBeUndefined();
+      expect(oauthService.revokeClient(client_id)).toBe(false);
     } finally {
       await app.close();
     }

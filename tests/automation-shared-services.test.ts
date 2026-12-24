@@ -182,6 +182,15 @@ describe("files: reading and writing documents", () => {
     expect(readFileSync(target)).toEqual(next);
   });
 
+  it("removes the private partial file when the destination cannot be replaced", () => {
+    const folder = join(dir, "archive");
+    const target = join(folder, "existing");
+    mkdirSync(target, { recursive: true, mode: 0o700 });
+    expect(() => writeAtomicPrivateFile(folder, target, bytes)).toThrow();
+    expect(readdirSync(folder)).toEqual(["existing"]);
+    expect(lstatSync(target).isDirectory()).toBe(true);
+  });
+
   it("returns a verified document only while it is exactly what was stored", () => {
     const folder = join(dir, "archive");
     const target = join(folder, "doc.pdf");

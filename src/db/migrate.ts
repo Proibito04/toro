@@ -983,6 +983,19 @@ function migrateColumns(sqlite: Database.Database): void {
   if (!reminderCols.has("contact_id")) {
     sqlite.exec("ALTER TABLE reminders ADD COLUMN contact_id TEXT");
   }
+  // Only a shortened month needs a separate day. Keep it out of the public ReminderRow.
+  if (!reminderCols.has("monthly_anchor_day")) {
+    sqlite.exec("ALTER TABLE reminders ADD COLUMN monthly_anchor_day INTEGER");
+  }
+  sqlite.exec(`
+    -- CalDAV echoes due times at whole-second precision, even on title-only edits.
+    CREATE TRIGGER IF NOT EXISTS reset_reminder_monthly_anchor AFTER UPDATE OF due_at, recurrence ON reminders
+    WHEN OLD.monthly_anchor_day IS NOT NULL
+      AND (unixepoch(NEW.due_at) IS NOT unixepoch(OLD.due_at) OR NEW.recurrence IS NOT OLD.recurrence)
+    BEGIN
+      UPDATE reminders SET monthly_anchor_day = NULL WHERE id = NEW.id;
+    END;
+  `);
 
   const emailCols = sqlite.prepare(`PRAGMA table_info(email_accounts)`).all() as Array<{
     name: string;

@@ -618,8 +618,8 @@ export async function importStyleFromDirectory(
 
 /** Exports collected style examples and edit corrections as JSONL (portable backup / future training). */
 export function exportStyleJsonl(store: StyleStoreService, outputPath: string): { examples: number; corrections: number } {
-  const examples = store.listExamples({ limit: 2000 });
-  const corrections = store.listCorrections(500);
+  const examples = store.listExamples({ limit: Infinity });
+  const corrections = store.listCorrections(Infinity);
   const lines: string[] = [];
 
   for (const ex of examples) {

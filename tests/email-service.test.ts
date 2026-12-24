@@ -197,4 +197,25 @@ describe("EmailService (multi-account IMAP/SMTP + permission-gated send)", () =>
     expect(Number.isNaN(Date.parse(bothInvalid.sentAt))).toBe(false);
     expect(bothInvalid.receivedAt).toBeUndefined();
   });
+
+  it("reads the text of an email without building the HTML nobody uses", async () => {
+    const adapter = new RealEmailTransportAdapter();
+    const parseMessage = (adapter as unknown as {
+      parseMessage(msg: unknown, clean: (s: string) => string): Promise<{ textBody: string }>;
+    }).parseMessage.bind(adapter);
+    const readMessage = vi.spyOn(adapter as unknown as {
+      readMessage(msg: unknown, clean: unknown, parsed: { html: string; textAsHtml?: string }): unknown;
+    }, "readMessage");
+    const source = Buffer.from([
+      "From: a@b.test", "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=X", "",
+      "--X", "Content-Type: text/plain", "", "Vedi https://shop.test/1", "--X",
+      "Content-Type: text/html", "", '<p>Ciao <b>Edo</b></p><img src="cid:one">', "--X",
+      "Content-Type: image/png", "Content-ID: <one>", "Content-Transfer-Encoding: base64", "", "AAAA", "--X--", "",
+    ].join("\r\n"));
+    const mail = await parseMessage({ uid: 1, source, envelope: { subject: "Hi", from: [], to: [] } }, (s) => s);
+    expect(mail.textBody).toMatch(/^Vedi https:\/\/shop\.test\/1\nCiao Edo/);
+    const [, , parsed] = readMessage.mock.calls[0];
+    expect(parsed.textAsHtml ?? "").not.toContain("shop.test");
+    expect(parsed.html).toContain('src="cid:one"'); // not the picture itself, copied as base64
+  });
 });

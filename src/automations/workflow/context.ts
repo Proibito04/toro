@@ -271,10 +271,12 @@ function collectConditionRefs(condition: WorkflowCondition | undefined, out: str
     const templates = extractTemplateExpressions(condition);
     if (templates.length > 0) {
       out.push(...templates);
-      return;
     }
-    // Strip single/double quoted string literals, then collect bare identifier paths
-    const stripped = condition.replace(/'[^']*'|"[^"]*"/g, " ");
+    // Strip {{...}} templates and quoted string literals (preserving escapes), then collect
+    // any remaining bare identifier paths so mixed conditions are validated completely.
+    const stripped = condition
+      .replace(TEMPLATE_GLOBAL, " ")
+      .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, " ");
     for (const match of stripped.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+|\[\d+\])*)\b/g)) {
       const candidate = match[1]!;
       if (!CONDITION_KEYWORDS.has(candidate.toLowerCase())) {

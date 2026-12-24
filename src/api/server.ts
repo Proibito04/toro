@@ -1,6 +1,7 @@
 import { resolveProjectId } from "./project-id.js";
 import { registerDashboard } from "./dashboard.js";
-import crypto from "node:crypto";
+import { extractRequestApiKey, hasOwnerKey } from "./api-key.js";
+import { timingSafeEqualStr } from "../utils/secrets.js";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -11,6 +12,7 @@ import type { ApprovalService } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
 import {
   buildChatContextView,
+  listStoredContexts,
   type ChatContextService,
   type ChatContextView,
   type UpdateChatContextInput,
@@ -21,7 +23,6 @@ import type { EmailService } from "../services/email.service.js";
 import type { ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { EmailListenerService } from "../services/email-listener.service.js";
 import type { EmailPasswordLinks } from "../services/email-password-links.js";
-import { TRACKED_SOURCES } from "../services/link.service.js";
 import { EMAIL_BODY_LIMIT, emailAttachmentsSchema } from "../services/email-attachments.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
 import { reminderSourceOfMessage, type ReminderRecurrence, type ReminderStatusFilter } from "../services/reminder.service.js";
@@ -86,42 +87,6 @@ export interface ApiServerDeps {
   workflowMonitor?: import("../automations/workflow/monitor.js").WorkflowMonitor;
 }
 
-function safeTokenEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-/** Query strings end up in logs and history, so owner-only routes accept the key in a header alone. */
-function headerApiKey(req: FastifyRequest): string | null {
-  const auth = req.headers.authorization;
-  if (typeof auth === "string" && auth.trim()) {
-    const trimmed = auth.trim();
-    if (trimmed.toLowerCase().startsWith("bearer ")) {
-      return trimmed.slice(7).trim();
-    }
-    return trimmed;
-  }
-
-  const xApiKey = req.headers["x-api-key"];
-  if (typeof xApiKey === "string" && xApiKey.trim()) {
-    return xApiKey.trim();
-  }
-  return null;
-}
-
-function extractRequestApiKey(req: FastifyRequest): string | null {
-  const fromHeader = headerApiKey(req);
-  if (fromHeader) return fromHeader;
-
-  const q = req.query as Record<string, unknown> | undefined;
-  if (q && typeof q.api_key === "string" && q.api_key.trim()) {
-    return q.api_key.trim();
-  }
-  return null;
-}
-
 export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   // T3 thread ids can pass Fastify's default of 100 characters
   const app = Fastify({ logger: false, routerOptions: { maxParamLength: 500 } });
@@ -165,7 +130,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     if (isPublic) return;
 
     const provided = extractRequestApiKey(req);
-    const validApiKey = Boolean(expectedKey && provided && safeTokenEqual(provided, expectedKey));
+    const validApiKey = Boolean(expectedKey && provided && timingSafeEqualStr(provided, expectedKey));
     const validOAuth = Boolean(
       oauthEnabled && provided && deps.oauthService!.validateAccessToken(provided)
     );
@@ -197,8 +162,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     if (!expected) {
       return reply.code(403).send({ error: "Set TORO_API_KEY in .env to manage automations." });
     }
-    const provided = headerApiKey(req);
-    if (!provided || !safeTokenEqual(provided, expected)) {
+    if (!hasOwnerKey(req, expected)) {
       return reply.code(401).send({ error: "Send the API key in the Authorization or X-API-Key header." });
     }
   };
@@ -229,12 +193,23 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   });
 
   // ---- Health ----
-  app.get("/health", async () => {
-    const aiHealth = await deps.aiProvider.healthCheck();
+  // The CLI provider launches a process per check. Share overlapping probes
+  // without caching stale status or sharing request-specific permissions.
+  let probe: ReturnType<AiProvider["healthCheck"]> | undefined;
+  app.get("/health", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    probe ??= deps.aiProvider.healthCheck()
+      .catch(() => ({ ok: false, details: "Health check failed" }))
+      .finally(() => { probe = undefined; });
+    const aiHealth = await probe;
+    const owner = hasOwnerKey(req, deps.config.TORO_API_KEY);
     return {
       ok: true,
       service: "toro",
-      aiProvider: { name: deps.aiProvider.name, ...aiHealth },
+      aiProvider: {
+        name: deps.aiProvider.name, ok: aiHealth.ok,
+        details: owner ? aiHealth.details : aiHealth.ok ? "Provider available" : "Provider unavailable",
+      },
       oauthEnabled: Boolean(deps.oauthService && deps.oauthService.isEnabled()),
       telegramUserConnected: deps.telegramUserService?.isConnected() ?? false,
       whatsappConnected: deps.whatsappService?.isConnected() ?? false,
@@ -242,7 +217,8 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       emailAccountsCount: deps.emailService.listAccounts().length,
       nativeToolsCount: deps.toolRegistry.listTools().length,
       externalMcpToolsCount: deps.toolRegistry.listExternalTools().length,
-      externalMcpServers: deps.mcpHub?.listServers() ?? [],
+      externalMcpServers: (deps.mcpHub?.listServers() ?? []).map(server =>
+        owner || !server.error ? server : { ...server, error: "Connection failed" }),
       activeJobsCount: deps.jobTracker?.listActive().length ?? 0,
     };
   });
@@ -600,27 +576,8 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     const sinceHours = req.query.sinceHours ? Number(req.query.sinceHours) : undefined;
     const limit = req.query.limit ? Number(req.query.limit) : 20;
     const includeEmpty = parseOptionalBool(req.query.includeEmpty, false);
-    if (deps.chatContextService) {
-      return deps.chatContextService.listContexts({ source, sinceHours, limit, includeEmpty });
-    }
-    const sinceIso =
-      sinceHours !== undefined ? new Date(Date.now() - sinceHours * 3600_000).toISOString() : null;
-    return deps.conversationService
-      .listConversations({ source, limit: 5000 })
-      .filter((c) => {
-        if (!source && !TRACKED_SOURCES.includes(c.source)) return false;
-        if (deps.conversationService.isExcluded(c.source, c.externalId)) return false;
-        if (!includeEmpty && !c.summary) return false;
-        if (sinceIso && (c.summaryUpdatedAt ?? "") < sinceIso) return false;
-        return true;
-      })
-      .sort((a, b) =>
-        (b.summaryUntil ?? b.summaryUpdatedAt ?? "").localeCompare(
-          a.summaryUntil ?? a.summaryUpdatedAt ?? ""
-        )
-      )
-      .slice(0, limit)
-      .map((c) => buildChatContextView(deps.conversationService, c));
+    const options = { source, sinceHours, limit, includeEmpty };
+    return deps.chatContextService?.listContexts(options) ?? listStoredContexts(deps.conversationService, options);
   });
 
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
@@ -927,15 +884,16 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   // ---- Automations ----
   if (deps.automations) {
     const options = { requireOwner, logger: deps.logger };
-    registerAutomationRoutes(app, deps.automations, { ...options, monitor: deps.workflowMonitor });
+    registerAutomationRoutes(app, deps.automations, {
+      ...options, monitor: deps.workflowMonitor, supervision: deps.supervision,
+    });
     if (deps.workflowStudio) registerWorkflowRoutes(app, deps.workflowStudio, options);
     if (deps.database) registerReconciliation(app, deps.database, requireOwner);
   }
 
   // ---- Pending Actions / Permissions ----
   app.get("/api/actions/pending", async (req) => {
-    const key = headerApiKey(req);
-    const owner = key && deps.config.TORO_API_KEY && safeTokenEqual(key, deps.config.TORO_API_KEY);
+    const owner = hasOwnerKey(req, deps.config.TORO_API_KEY);
     return deps.approvalService.listPendingActions().filter(row => owner || !isAutomationAction(row));
   });
 
