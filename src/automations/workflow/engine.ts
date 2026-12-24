@@ -2,7 +2,7 @@ import { ZodError } from "zod";
 import { BrowserError } from "../browser/errors.js";
 import { isOwnerPause } from "../dispatcher.js";
 import { validateBrowserWorkflow } from "./actions/browser.js";
-import type { Automation, Definition, Execution, Handler, Outcome, RunStore } from "../contracts.js";
+import type { Automation, Definition, Execution, Outcome, RunStore } from "../contracts.js";
 import type { WorkflowStepApprovals } from "./approvals.js";
 import { buildWorkflowCapabilities } from "./capabilities.js";
 import { evaluateCondition } from "./conditions.js";
@@ -10,11 +10,7 @@ import { resolveTemplates, validateWorkflowReferences } from "./context.js";
 import { evaluateApprovalRequirement, resolveNotifications, resolvePolicy } from "./policy.js";
 import type { WorkflowRecoveryStore } from "./recovery.js";
 import { ActionCatalog, createDefaultActionCatalog } from "./registry.js";
-import {
-  extractWorkflowPayload,
-  validateWorkflowSecurity,
-  workflowHandlerDefinition,
-} from "./schema.js";
+import { extractWorkflowPayload, validateWorkflowSecurity } from "./schema.js";
 import {
   extractStepActionArgs,
   toDiagnosticCode,
@@ -1315,15 +1311,4 @@ export class WorkflowEngine {
       // Notification transport errors must never break workflow execution.
     }
   }
-}
-
-/**
- * Wraps `WorkflowEngine` as a standard Toro `Handler` (`name: "workflow"`, `version: 1`)
- * supporting `manual`, `cron`, and `mail` triggers and extended browser leases.
- */
-export function createWorkflowHandler(engine: WorkflowEngine): Handler {
-  return {
-    ...workflowHandlerDefinition,
-    execute: (ctx) => engine.execute(ctx),
-  };
 }

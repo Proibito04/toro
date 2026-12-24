@@ -291,7 +291,7 @@ export async function workflowBot(options: Options = {}) {
       createBot: () => bot,
     } as unknown as TelegramBotDeps);
     await service.start();
-    return { store, approvals, bridge, recovery, coordinator, services, engine, monitor, studio, controls, bot, service };
+    return { store, approvals, recovery, coordinator, services, engine, monitor, studio, controls, bot, service };
   }
 
   async function shutdown() {
@@ -310,7 +310,6 @@ export async function workflowBot(options: Options = {}) {
 
     /** The part of the daemon that runs every second. */
     tick() {
-      t.bridge.reconcile();
       t.coordinator.reconcile();
       t.monitor.refresh();
     },

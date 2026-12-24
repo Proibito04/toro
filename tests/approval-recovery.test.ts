@@ -8,10 +8,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ExternalActionApprovals } from "../src/automations/shared/action-approvals.js";
+import { installedRegistry } from "../src/automations/handlers.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { ApprovalService, actionVersion, type CreatePendingActionInput } from "../src/services/approval.service.js";
+import { messageStep } from "./automation-approvals-fixture.js";
 
 const repoRoot = resolve(".");
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -453,21 +454,22 @@ describe("Approval startup recovery (C2b)", () => {
       }).id);
 
       const store = new AutomationStore(db);
-      const bridge = new ExternalActionApprovals(db, store, svc, () => true);
-      const automation = store.create({
-        name: "Synthetic", handler: "heartbeat", version: 1, mode: "live", trigger: { kind: "manual" }, parameters: {},
-      }, null);
-      store.setState(automation.id, 1, "resume");
+      const { request } = messageStep(db, store, svc);
       const proposeRun = (key: string) => {
+        const jid = "393339999999@s.whatsapp.net";
+        const automation = store.create(installedRegistry().validate({
+          name: "Synthetic", handler: "workflow", mode: "live", trigger: { kind: "manual" },
+          checklist: [{ id: "send", action: "whatsapp.send", recipient: jid, text: key, dedupKey: key }],
+        }), null);
+        store.setState(automation.id, 1, "resume");
         const run = store.admit(automation.id, 1, key);
         const claim = store.claim(store.due(1).find((d) => d.runId === run.id)!, 60_000)!;
-        store.finish(claim, bridge.propose({
+        const proposal = request({
           ...claim, signal: new AbortController().signal, guard: () => undefined, checkpoint: () => undefined,
-        }, {
-          namespace: "reminder", businessKey: key, actionType: "send_whatsapp_message",
-          payload: { jid: "393339999999@s.whatsapp.net", text: key }, previewText: key,
-        }));
-        return db.sqlite.prepare("SELECT action_id FROM automation_deliveries WHERE run_id = ?").pluck().get(run.id) as string;
+        }, { jid, text: key, dedupKey: key });
+        if (proposal.kind !== "waiting") throw new Error("Missing workflow approval");
+        store.finish(claim, proposal.outcome);
+        return proposal.actionId;
       };
 
       const overdueAutoId = proposeRun("overdue-proposal");
@@ -509,7 +511,7 @@ describe("Approval startup recovery (C2b)", () => {
       expect(deliveriesAtListen.get(overdueAutoId)).toBe("proposed");
       expect(deliveriesAtListen.get(approvedAutoId)).toBe("sending");
 
-      // After normal automations.start() tick: ordinary reconciliation ran as expected
+      // The workflow coordinator reconciles only after automations.start().
       const after = withFileDb(dbPath, (db, svc) => ({
         overdue: svc.getAction(overdueAutoId)!,
         approved: svc.getAction(approvedAutoId)!,

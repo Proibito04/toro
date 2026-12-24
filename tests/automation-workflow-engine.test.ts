@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { Execution, Outcome } from "../src/automations/contracts.js";
-import { HandlerRegistry } from "../src/automations/registry.js";
+import { installedRegistry } from "../src/automations/handlers.js";
 import { SiteRegistry } from "../src/automations/shared/sites.js";
 import { AutomationStore } from "../src/automations/store.js";
 import {
@@ -16,11 +16,9 @@ import {
   buildWorkflowCapabilities,
   canonicalDeliveryPayloadHash,
   createDefaultActionCatalog,
-  createWorkflowHandler,
   evaluateCondition,
   extractWorkflowPayload,
-  formatWorkflowAutomation,
-  normalizeWorkflowInput,
+  plainLanguageChecklistSchema,
   planFromPlainLanguage,
   toAutomationDefinition,
   validateWorkflowReferences,
@@ -277,7 +275,7 @@ describe("WorkflowEngine (M2)", () => {
         }),
       },
     });
-    const handler = createWorkflowHandler(engine);
+    const handler = installedRegistry({ workflow: ctx => engine.execute(ctx) }).get("workflow", 1);
     expect(handler).toMatchObject({ name: "workflow", version: 1, usesBrowser: true });
 
     // Workflow 1: Exact Section 3 Weekly Email Summary JSON
@@ -336,8 +334,9 @@ describe("WorkflowEngine (M2)", () => {
     // Round-trip via AutomationStore envelope
     const auto1 = store.create(toAutomationDefinition(weeklySummaryDef), null);
     store.setState(auto1.id, auto1.revision, "resume");
-    expect(formatWorkflowAutomation(store.get(auto1.id)).checklist).toHaveLength(4);
-    expect(extractWorkflowPayload(store.get(auto1.id)).parameters).toEqual({ mailbox: "work" });
+    const saved = extractWorkflowPayload(store.get(auto1.id));
+    expect(saved.checklist).toHaveLength(4);
+    expect(saved.parameters).toEqual({ mailbox: "work" });
 
     const run1 = store.admit(auto1.id, auto1.revision, "cron:w1");
     const exec1 = makeExecution(store, auto1.id, run1.id);
@@ -1158,7 +1157,7 @@ describe("WorkflowEngine (M2)", () => {
   });
 
   it("plans plain-language checklists deterministically into valid workflow steps", async () => {
-    const normalized = normalizeWorkflowInput({
+    const input = {
       name: "Weekly email summary",
       trigger: { kind: "cron", expression: "0 9 * * 1", timezone: "Europe/Rome" },
       parameters: { mailbox: "work" },
@@ -1168,14 +1167,14 @@ describe("WorkflowEngine (M2)", () => {
         "Write a concise weekly summary",
         "If there are any, send me the summary on Telegram",
       ],
-    });
-    expect(normalized.kind).toBe("plain_language");
-    if (normalized.kind !== "plain_language") return;
+    };
+    const checklist = plainLanguageChecklistSchema.parse(input.checklist);
+    expect(checklist).toEqual(input.checklist);
 
     const catalog = createDefaultActionCatalog();
     const caps = buildWorkflowCapabilities({ email: emailService, telegramConfigured: true });
-    const plan = await planFromPlainLanguage(normalized.checklist, catalog, caps, undefined, {
-      parameters: normalized.parameters,
+    const plan = await planFromPlainLanguage(checklist, catalog, caps, undefined, {
+      parameters: input.parameters,
     });
 
     expect(plan.unsupportedSteps).toEqual([]);
@@ -1200,7 +1199,7 @@ describe("WorkflowEngine (M2)", () => {
 
   it("validates cleanly through Toro's HandlerRegistry and executes preview mode with zero side effects", async () => {
     const { engine, sentTelegram, sentWhatsApp } = createHarness();
-    const registry = new HandlerRegistry([createWorkflowHandler(engine)]);
+    const registry = installedRegistry({ workflow: ctx => engine.execute(ctx) });
 
     const def: WorkflowDefinition = {
       name: "Preview safe workflow",

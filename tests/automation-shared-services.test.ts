@@ -5,19 +5,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Execution, Outcome } from "../src/automations/contracts.js";
+import Fastify from "fastify";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { Outcome } from "../src/automations/contracts.js";
+import { registerReconciliation } from "../src/automations/reconciliation.js";
 import {
-  ExternalActionApprovals, type ExternalActionProposal,
-} from "../src/automations/shared/action-approvals.js";
-import {
-  checkDeliveryDeduplication, claimArtifact, getArtifact, getArtifactsForRun, getDeliveryByActionId, getLatestDelivery, insertDelivery,
-  listOpenDeliveries, markArtifactArchived, migrateSharedDedup, transitionDeliveryState, type DeliveryState,
+  checkDeliveryDeduplication, getDeliveryByActionId, getLatestDelivery, insertDelivery,
+  migrateSharedDedup, transitionDeliveryState, type DeliveryState,
 } from "../src/automations/shared/dedup.js";
 import {
-  assertOutsideCheckout, checkDirectory, ensurePrivateDirectory, opaqueFilePath, readBounded, readDocument, readVerifiedDocument,
-  realLocation, sha256, StagedDownloads, writeAtomicPrivateFile,
+  checkDirectory, ensurePrivateDirectory, opaqueFilePath, readDocument, sha256, StagedDownloads, writeAtomicPrivateFile,
 } from "../src/automations/shared/files.js";
 import { isStableName, nearest, textFeatures } from "../src/automations/shared/names.js";
 import { selectCandidate, selectLatest } from "../src/automations/shared/selection.js";
@@ -26,7 +23,8 @@ import {
 } from "../src/automations/shared/sites.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
-import { actionVersion, ApprovalService } from "../src/services/approval.service.js";
+import { actionVersion } from "../src/services/approval.service.js";
+import { messageRuns } from "./automation-approvals-fixture.js";
 
 let dir: string;
 let database: ToroDatabase;
@@ -72,24 +70,6 @@ describe("files: private folders", () => {
     symlinkSync(join(dir, "a"), join(dir, "link"));
     expect(() => ensurePrivateDirectory(join(dir, "link"))).toThrow("Only the user running Toro");
   });
-
-  it("keeps automation storage out of the checkout, also through a link or a folder that does not exist yet", () => {
-    const checkout = join(dir, "checkout");
-    mkdirSync(join(checkout, "src"), { recursive: true });
-    mkdirSync(join(dir, "checkout-data"));
-    symlinkSync(join(checkout, "src"), join(dir, "link"));
-    for (const inside of [checkout, join(checkout, "data"), join(checkout, "..data"), join(checkout, "x", "y"), join(dir, "link"), join(dir, "link", "new")]) {
-      expect(() => assertOutsideCheckout(inside, checkout), inside).toThrow("outside Toro's checkout");
-    }
-    for (const outside of [dir, join(dir, "checkout-data"), join(dir, "new", "folder")]) {
-      expect(() => assertOutsideCheckout(outside, checkout), outside).not.toThrow();
-    }
-    expect(() => assertOutsideCheckout("relative/data", checkout)).toThrow("absolute path");
-    // Without a second argument it protects this repository
-    expect(() => assertOutsideCheckout(join(import.meta.dirname, "data"))).toThrow("outside Toro's checkout");
-    expect(() => assertOutsideCheckout(join(dir, "data"))).not.toThrow();
-    expect(realLocation(join(dir, "link", "new", "file"))).toBe(join(checkout, "src", "new", "file"));
-  });
 });
 
 describe("files: reading and writing documents", () => {
@@ -122,30 +102,6 @@ describe("files: reading and writing documents", () => {
     expect(() => readDocument(join(dir, "pipe"))).toThrow("Unsafe document");
     linkSync(path, join(dir, "hardlink"));
     expect(() => readDocument(path)).toThrow("Unsafe document");
-  });
-
-  it("stops reading a stream as soon as it is too large", async () => {
-    expect(await readBounded(Readable.from([Buffer.from("ab"), "cd"]), 4)).toEqual(Buffer.from("abcd"));
-    expect(await readBounded(Readable.from([]), 4)).toEqual(Buffer.alloc(0));
-    let produced = 0;
-    const endless = Readable.from((function* () {
-      for (;;) {
-        produced++;
-        yield Buffer.alloc(10);
-      }
-    })());
-    await expect(readBounded(endless, 25)).rejects.toThrow("larger than 25 bytes");
-    expect(produced).toBeLessThan(50);
-    expect(endless.destroyed).toBe(true);
-  });
-
-  it("gives up on a stream that goes silent, and keeps its own errors apart", async () => {
-    const silent = new Readable({ read() {} });
-    silent.push("start");
-    await expect(readBounded(silent, 100, 50)).rejects.toThrow("did not arrive in time");
-    expect(silent.destroyed).toBe(true);
-    const broken = new Readable({ read() { this.destroy(new Error("connection reset")); } });
-    await expect(readBounded(broken, 100, 5000)).rejects.toThrow("connection reset");
   });
 
   it("builds a path only from a valid reference", () => {
@@ -189,36 +145,6 @@ describe("files: reading and writing documents", () => {
     expect(() => writeAtomicPrivateFile(folder, target, bytes)).toThrow();
     expect(readdirSync(folder)).toEqual(["existing"]);
     expect(lstatSync(target).isDirectory()).toBe(true);
-  });
-
-  it("returns a verified document only while it is exactly what was stored", () => {
-    const folder = join(dir, "archive");
-    const target = join(folder, "doc.pdf");
-    const hash = writeAtomicPrivateFile(folder, target, bytes);
-    const read = (limit?: number) => readVerifiedDocument(folder, target, hash, limit);
-    expect(read()).toEqual(bytes);
-    expect(readVerifiedDocument(folder, join(folder, "gone.pdf"), hash)).toBeNull();
-    expect(readVerifiedDocument(join(dir, "nowhere"), target, hash)).toBeNull();
-
-    // Same length, one byte changed
-    const altered = Buffer.from(bytes);
-    altered[altered.length - 1] ^= 1;
-    writeFileSync(target, altered);
-    expect(read()).toBeNull();
-    writeFileSync(target, bytes);
-    expect(read()).toEqual(bytes);
-
-    // Unsafe is an error, not a missing document
-    expect(() => read(bytes.length - 1)).toThrow("Unsafe document");
-    chmodSync(target, 0o644);
-    expect(() => read()).toThrow("Unsafe document");
-    chmodSync(target, 0o600);
-    chmodSync(folder, 0o755);
-    expect(() => read()).toThrow("Only the user running Toro");
-    chmodSync(folder, 0o700);
-    rmSync(target);
-    symlinkSync(save("copy"), target); // the right bytes, through a link
-    expect(() => read()).toThrow(code("ELOOP"));
   });
 });
 
@@ -320,7 +246,8 @@ describe("files: staged downloads", () => {
       name: "Check", handler: "heartbeat", version: 1, parameters: {}, trigger: { kind: "manual" }, mode: "live",
     }, null);
     store.setState(automation, 1, "resume");
-    const downloads = staged({ isArchived: (runId) => runId === elsewhere });
+    const archived = new Set<string>();
+    const downloads = staged({ isArchived: (runId) => archived.has(runId) });
     const add = (status: Outcome["status"] | "queued", end: "staged" | "verified" | "requested" = "staged") => {
       const run = store.admit(automation, 1, `${status}:${end}:${Math.random()}`);
       const id = downloads.arm(run.id);
@@ -336,14 +263,14 @@ describe("files: staged downloads", () => {
     const active = [add("queued"), add("review"), add("failed"), add("uncertain"), add("waiting_for_login")].map(({ id }) => id);
     const requested = add("succeeded", "requested").id;
     const { id: archivedId, runId } = add("queued");
-    const claim = claimArtifact(database.sqlite, { namespace: "docs", businessKey: "a", contentHash: "h", runId });
     const { id: elsewhereId, runId: elsewhere } = add("queued");
+    archived.add(elsewhere);
 
     downloads.sweep();
     expect(finished.map(state)).toEqual(Array(4).fill("archived"));
     expect(active.map(state)).toEqual(Array(5).fill("staged"));
     expect([state(requested), state(archivedId), state(elsewhereId)]).toEqual(["requested", "staged", "archived"]);
-    markArtifactArchived(database.sqlite, (claim as { id: string }).id);
+    archived.add(runId);
     downloads.sweep();
     expect(state(archivedId)).toBe("archived");
     expect(readdirSync(join(dir, "staged")).sort()).toEqual([...active, requested].map((id) => `${id}.pdf`).sort());
@@ -433,62 +360,6 @@ describe("selection", () => {
   });
 });
 
-describe("artifact deduplication", () => {
-  const input = { namespace: "docs", businessKey: "2026/1", contentHash: "hash-1", runId: "run_1" };
-  const claim = (over: Partial<typeof input> & { metadata?: Record<string, unknown> } = {}) =>
-    claimArtifact(database.sqlite, { ...input, ...over });
-  const claimed = (over: Partial<typeof input> = {}) => (claim(over) as { id: string }).id;
-
-  it("claims a document once and recognises the same one again", () => {
-    const first = claim({ metadata: { period: "2026-11" } });
-    expect(first).toMatchObject({
-      kind: "claimed", row: { ...input, metadataJson: '{"period":"2026-11"}', archivedAt: null },
-    });
-    const { id } = first as { id: string };
-    expect(claim({ runId: "run_2" })).toMatchObject({ kind: "duplicate", id, row: { runId: "run_1" } });
-    expect(getArtifact(database.sqlite, id)).toMatchObject(input);
-    expect(getArtifact(database.sqlite, "art_missing")).toBeNull();
-  });
-
-  it("reports a conflict instead of replacing either side", () => {
-    const id = claimed();
-    expect(claim({ contentHash: "hash-2" })).toEqual({ kind: "conflict", reason: "content_hash_mismatch", existingIds: [id] });
-    expect(claim({ businessKey: "2026/2" })).toEqual({ kind: "conflict", reason: "business_key_mismatch", existingIds: [id] });
-    const other = claimed({ businessKey: "2026/2", contentHash: "hash-2" });
-    const both = claim({ contentHash: "hash-2" });
-    expect(both).toMatchObject({ kind: "conflict", reason: "key_hash_mismatch" });
-    expect((both as { existingIds: string[] }).existingIds.sort()).toEqual([id, other].sort());
-    expect(getArtifact(database.sqlite, id)).toMatchObject(input);
-    expect(database.sqlite.prepare("SELECT count(*) FROM automation_artifacts").pluck().get()).toBe(2);
-  });
-
-  it("keeps namespaces apart", () => {
-    claim();
-    expect(claim({ namespace: "receipts" }).kind).toBe("claimed");
-  });
-
-  it("archives once and lists the artifacts of a run", () => {
-    const id = claimed();
-    const second = claimed({ businessKey: "2026/2", contentHash: "hash-2" });
-    claimed({ businessKey: "2026/3", contentHash: "hash-3", runId: "run_2" });
-    expect(markArtifactArchived(database.sqlite, id)).toBe(true);
-    const { archivedAt } = getArtifact(database.sqlite, id)!;
-    expect(archivedAt).not.toBeNull();
-    expect(markArtifactArchived(database.sqlite, id)).toBe(false);
-    expect(getArtifact(database.sqlite, id)!.archivedAt).toBe(archivedAt);
-    expect(getArtifactsForRun(database.sqlite, "run_1").map((row) => row.id).sort()).toEqual([id, second].sort());
-  });
-
-  it("agrees with another process on the same file, and can be migrated again", () => {
-    const other = createDatabase(join(dir, "toro.db"));
-    const id = claimed();
-    expect(claimArtifact(other.sqlite, { ...input, runId: "run_2" })).toMatchObject({ kind: "duplicate", id });
-    migrateSharedDedup(other.sqlite);
-    other.close();
-    expect(getArtifact(database.sqlite, id)).toMatchObject(input);
-  });
-});
-
 describe("delivery deduplication", () => {
   const deliver = (state: DeliveryState, over: { businessKey?: string; payloadHash?: string; actionId?: string } = {}) => {
     const row = insertDelivery(database.sqlite, {
@@ -521,6 +392,20 @@ describe("delivery deduplication", () => {
     expect(check("p1", "2026/1", "other")).toEqual({ kind: "clear" });
   });
 
+  it("recognises the same delivery across connections and repeated migrations", () => {
+    const id = deliver("executed");
+    const other = createDatabase(join(dir, "toro.db"));
+    try {
+      expect(checkDeliveryDeduplication(other.sqlite, "share", "2026/1", "p1")).toMatchObject({
+        kind: "duplicate", delivery: { id, state: "executed" },
+      });
+      migrateSharedDedup(other.sqlite);
+    } finally {
+      other.close();
+    }
+    expect(check()).toMatchObject({ kind: "duplicate", delivery: { id, state: "executed" } });
+  });
+
   it("goes by the latest delivery", () => {
     deliver("rejected");
     deliver("failed", { payloadHash: "p2" });
@@ -544,15 +429,16 @@ describe("delivery deduplication", () => {
     expect(() => deliver("proposed", { businessKey: "y", actionId: "act_1" })).toThrow(/UNIQUE/);
   });
 
-  it("dates a delivery when it settles, and lists only the open ones", () => {
+  it("dates a delivery only when it settles", () => {
     const first = deliver("proposed", { businessKey: "a", actionId: "act_a" });
     const second = deliver("sending", { businessKey: "b", actionId: "act_b" });
-    deliver("executed", { businessKey: "c" });
-    expect(listOpenDeliveries(database.sqlite).map(({ id }) => id)).toEqual([first, second]);
-    expect(getDeliveryByActionId(database.sqlite, "act_a")).toMatchObject({ id: first, settledAt: null });
+    const third = deliver("executed", { businessKey: "c", actionId: "act_c" });
+    expect(getDeliveryByActionId(database.sqlite, "act_a")).toMatchObject({ id: first, state: "proposed", settledAt: null });
+    expect(getDeliveryByActionId(database.sqlite, "act_b")).toMatchObject({ id: second, state: "sending", settledAt: null });
+    expect(getDeliveryByActionId(database.sqlite, "act_c")).toMatchObject({ id: third, state: "executed", settledAt: expect.any(String) });
     transitionDeliveryState(database.sqlite, first, "uncertain");
     expect(getDeliveryByActionId(database.sqlite, "act_a")).toMatchObject({ state: "uncertain", settledAt: expect.any(String) });
-    expect(listOpenDeliveries(database.sqlite).map(({ id }) => id)).toEqual([second]);
+    expect(getDeliveryByActionId(database.sqlite, "act_b")).toMatchObject({ id: second, state: "sending", settledAt: null });
     expect(getDeliveryByActionId(database.sqlite, "act_missing")).toBeNull();
     expect(transitionDeliveryState(database.sqlite, "dlv_missing", "failed")).toBe(false);
     expect(() => transitionDeliveryState(database.sqlite, second, "executed", null)).toThrow(/CHECK/);
@@ -676,113 +562,101 @@ describe("sites", () => {
 });
 
 describe("external actions on the real run store", () => {
-  const MESSAGE: ExternalActionProposal = {
-    namespace: "message", businessKey: "2026/1", actionType: "send_whatsapp_message",
-    payload: { jid: "390000000001@s.whatsapp.net", text: "Hello" }, previewText: "Hello",
-  };
+  const payload = { jid: "390000000001@s.whatsapp.net", text: "Hello" };
 
   function boot() {
-    const store = new AutomationStore(database);
-    const service = new ApprovalService(database);
-    const send = vi.fn(async (_payload: Record<string, unknown>): Promise<unknown> => ({ sent: true }));
-    service.registerHandler("send_whatsapp_message", send);
-    const bridge = new ExternalActionApprovals(database, store, service, () => true);
-    const [saved] = store.list();
-    const config = saved ?? store.setState(store.create({
-      name: "Send", handler: "heartbeat", version: 1, parameters: {}, trigger: { kind: "manual" }, mode: "live",
-    }, null).id, 1, "resume");
-    /** What the worker does with a new run. */
-    const work = (event: string, over: Partial<ExternalActionProposal> = {}) => {
-      const { id, revision } = store.get(config.id);
-      const run = store.admit(id, revision, event);
-      const claim = store.claim(store.due(10).find(({ runId }) => runId === run.id)!, 60_000)!;
-      const ctx: Execution = {
-        ...claim, signal: new AbortController().signal, checkpoint: (step) => store.checkpoint(claim, step),
-        guard: () => { if (!store.owns(claim)) throw new Error("Lost claim"); },
-      };
-      store.finish(claim, bridge.propose(ctx, { ...MESSAGE, ...over }));
-      const { status, result } = store.run(run.id);
-      return { id: run.id, status, result };
-    };
-    const [latest, version] = [
-      () => service.listPendingActions()[0]!.id, (id: string) => actionVersion(service.getAction(id)!),
-    ];
-    return { store, service, send, bridge, config, work, latest, version };
+    const workflow = messageRuns(database, payload.text, "2026/1");
+    const app = Fastify();
+    registerReconciliation(app, database, async () => {});
+    onTestFinished(async () => {
+      workflow.coordinator.dispose();
+      await app.close();
+    });
+    const decide = (runId: string, decision: string) => app.inject({
+      method: "POST", url: "/api/automations/runs/" + runId + "/reconcile", payload: { verified: true, decision },
+    });
+    const latest = () => workflow.service.listPendingActions()[0]!.id;
+    const version = (id: string) => actionVersion(workflow.service.getAction(id)!);
+    return { ...workflow, decide, latest, version };
   }
 
   it("proposes once, sends the reviewed version once and finishes the run", async () => {
     const t = boot();
-    const run = t.work("first");
+    const run = await t.work("first");
     expect(run).toMatchObject({ status: "waiting_for_approval", result: "waiting_for_owner" });
     const id = t.latest();
-    expect(t.service.getAction(id)).toMatchObject({ requestedBy: "automation", payloadJson: JSON.stringify(MESSAGE.payload) });
+    expect(t.service.getAction(id)).toMatchObject({ requestedBy: "automation", payloadJson: JSON.stringify(payload) });
     expect(getDeliveryByActionId(database.sqlite, id)).toMatchObject({
-      namespace: "message", businessKey: "2026/1", runId: run.id, automationId: t.config.id, revision: 1, actionVersion: t.version(id), state: "proposed",
+      namespace: "workflow", businessKey: t.config.id + ":key:2026/1:send", runId: run.id, automationId: t.config.id, revision: 1, actionVersion: t.version(id), state: "proposed",
     });
-    expect(t.work("copy")).toMatchObject({ status: "succeeded", result: "duplicate_delivery" });
+    const copy = await t.work("copy");
+    expect(copy).toMatchObject({ status: "succeeded", result: "workflow_succeeded" });
+    expect(JSON.parse(t.recovery.getStep(copy.id, "send")!.previewJson!)).toMatchObject({
+      deduplicated: true, deliveryId: getDeliveryByActionId(database.sqlite, id)!.id,
+    });
     expect(t.send).not.toHaveBeenCalled();
 
-    for (const wrong of ["", "short", "x".repeat(43)]) expect((await t.bridge.approve(id, wrong)).executed).toBe(false);
-    expect(t.bridge.state(id)).toBe("proposed");
+    for (const wrong of ["", "short", "x".repeat(43)]) expect((await t.service.approveExternalAction(id, wrong)).executed).toBe(false);
+    expect(t.coordinator.state(id)).toBe("proposed");
     const version = t.version(id);
-    const [first, second] = await Promise.all([t.bridge.approve(id, version), t.bridge.approve(id, version)]);
+    const [first, second] = await Promise.all([t.service.approveExternalAction(id, version), t.service.approveExternalAction(id, version)]);
     expect([first.executed, second.executed]).toEqual([true, false]);
-    expect(t.send).toHaveBeenCalledExactlyOnceWith(MESSAGE.payload, expect.objectContaining({ id }));
-    expect(t.store.run(run.id)).toMatchObject({ status: "succeeded", result: "action_executed" });
-    expect(t.bridge.state(id)).toBe("executed");
-    expect(t.bridge.state("act_missing")).toBeNull();
+    expect(t.send).toHaveBeenCalledExactlyOnceWith(payload, expect.objectContaining({ id }));
+    expect(t.store.run(run.id)).toMatchObject({ status: "succeeded", result: "workflow_succeeded" });
+    expect(t.coordinator.state(id)).toBe("executed");
+    expect(t.coordinator.state("act_missing")).toBeNull();
   });
 
   it("does not send what changed after the owner saw it", async () => {
     const t = boot();
-    t.work("first");
+    await t.work("first");
     const id = t.latest();
     const seen = t.version(id);
     database.sqlite.prepare("UPDATE pending_actions SET payload_json = ? WHERE id = ?").run('{"jid":"other","text":"Hello"}', id);
-    expect(await t.bridge.approve(id, seen)).toMatchObject({ executed: false, error: expect.stringContaining("changed") });
-    expect(await t.bridge.approve(id, t.version(id))).toMatchObject({ executed: false, error: "The proposed action changed. It needs a new review." });
+    expect(await t.service.approveExternalAction(id, seen)).toMatchObject({ executed: false, error: expect.stringContaining("changed") });
+    expect(await t.service.approveExternalAction(id, t.version(id))).toMatchObject({ executed: false, error: "The proposed action changed. It needs a new review." });
     expect(t.send).not.toHaveBeenCalled();
   });
 
   it("becomes uncertain when the transport fails, and only the owner's answer frees the key", async () => {
     const t = boot();
-    const run = t.work("first");
+    const run = await t.work("first");
     const id = t.latest();
     t.send.mockRejectedValueOnce(new Error("socket closed at 390000000001"));
-    const failed = await t.bridge.approve(id, t.version(id));
+    const failed = await t.service.approveExternalAction(id, t.version(id));
     expect(failed).toMatchObject({ executed: false, uncertain: true, error: expect.stringMatching(/^Delivery uncertain/) });
     expect(JSON.stringify(failed.action)).not.toContain("socket closed");
     expect(t.store.run(run.id)).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
-    expect(t.bridge.state(id)).toBe("uncertain");
-    expect((await t.bridge.approve(id, t.version(id))).executed).toBe(false);
+    expect(t.coordinator.state(id)).toBe("uncertain");
+    expect((await t.service.approveExternalAction(id, t.version(id))).executed).toBe(false);
     expect(() => t.store.retry(run.id)).toThrow("cannot be retried");
     expect(t.store.cancel(run.id).status).toBe("uncertain");
     // Neither the same nor another message for that key, not even after a restart
     const restarted = boot();
-    restarted.bridge.reconcile();
-    expect(restarted.work("same")).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
-    expect(restarted.work("other text", { payload: { text: "Other" } })).toMatchObject({ result: "earlier_delivery_uncertain" });
+    restarted.coordinator.reconcile();
+    expect(await restarted.work("same")).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
+    expect(await restarted.work("other text", "Other")).toMatchObject({ result: "earlier_delivery_uncertain" });
     expect([t.send.mock.calls.length, restarted.send.mock.calls.length]).toEqual([1, 0]);
 
-    const settled = restarted.bridge.reconcileUncertain(run.id, "not_sent");
+    const settled = (await restarted.decide(run.id, "not_sent")).json();
     expect(settled).toMatchObject({ runId: run.id, status: "cancelled", result: "owner_confirmed_not_sent", decision: "not_sent" });
-    expect(restarted.work("again")).toMatchObject({ status: "waiting_for_approval" });
+    expect(await restarted.work("again")).toMatchObject({ status: "waiting_for_approval" });
     expect(restarted.send).not.toHaveBeenCalled();
   });
 
   it("takes an open proposal back when the automation is edited", async () => {
     const t = boot();
-    const run = t.work("first");
+    const run = await t.work("first");
     const old = t.latest();
     const version = t.version(old);
     t.store.update(t.config.id, 1, { ...t.config, name: "Edited" }, null);
     t.store.setState(t.config.id, 2, "resume");
-    expect((await t.bridge.approve(old, version)).executed).toBe(false);
-    t.bridge.reconcile();
-    expect(t.bridge.state(old)).toBe("withdrawn");
+    expect((await t.service.approveExternalAction(old, version)).executed).toBe(false);
+    t.coordinator.reconcile();
+    expect(t.coordinator.state(old)).toBe("withdrawn");
     expect(t.service.getAction(old)).toMatchObject({ status: "rejected", resultJson: '{"dismissed":"automation_changed"}' });
     expect(t.store.run(run.id)).toMatchObject({ status: "cancelled", result: "edited" });
-    expect(t.work("second")).toMatchObject({ status: "waiting_for_approval" });
+    expect(await t.work("second")).toMatchObject({ status: "waiting_for_approval" });
     expect(t.latest()).not.toBe(old);
     expect(t.send).not.toHaveBeenCalled();
   });
@@ -792,37 +666,47 @@ describe("external actions on the real run store", () => {
     ["not_sent", "withdrawn", "cancelled", "owner_confirmed_not_sent"],
   ] as const)("records the owner's answer %s once and for good", async (decision, state, status, result) => {
     const t = boot();
-    const run = t.work("first");
-    expect(() => t.bridge.reconcileUncertain(run.id, decision)).toThrow(expect.objectContaining({ statusCode: 409 }));
-    expect(() => t.bridge.reconcileUncertain("run_missing", decision)).toThrow(expect.objectContaining({ statusCode: 404 }));
+    const run = await t.work("first");
+    expect((await t.decide(run.id, decision)).statusCode).toBe(409);
+    expect((await t.decide("run_missing", decision)).statusCode).toBe(404);
     const id = t.latest();
     t.send.mockRejectedValueOnce(new Error("offline"));
-    await t.bridge.approve(id, t.version(id));
+    await t.service.approveExternalAction(id, t.version(id));
 
-    const answer = t.bridge.reconcileUncertain(run.id, decision);
+    const deliveryId = getDeliveryByActionId(database.sqlite, id)!.id;
+    const response = await t.decide(run.id, decision);
+    expect(response.statusCode).toBe(200);
+    const answer = response.json();
+    expect(answer).toMatchObject({ runId: run.id, decision, status, result });
     const audit = () => database.sqlite.prepare("SELECT * FROM automation_delivery_reconciliations").all();
     expect(audit()).toEqual([{
-      delivery_id: answer.deliveryId, run_id: run.id, observed_state: "uncertain", decision, decided_at: answer.decidedAt,
+      delivery_id: deliveryId, run_id: run.id, observed_state: "uncertain", decision, decided_at: answer.decidedAt,
     }]);
-    expect(t.bridge.state(id)).toBe(state);
+    expect(t.coordinator.state(id)).toBe(state);
     expect(t.store.run(run.id)).toMatchObject({ status, result, updatedAt: answer.decidedAt });
     for (const again of ["sent", "not_sent"] as const) {
-      expect(() => t.bridge.reconcileUncertain(run.id, again)).toThrow(expect.objectContaining({ statusCode: 409 }));
+      expect((await t.decide(run.id, again)).statusCode).toBe(409);
     }
     expect(() => database.sqlite.exec("UPDATE automation_delivery_reconciliations SET decision = 'sent'")).toThrow("immutable");
     expect(() => database.sqlite.exec("DELETE FROM automation_delivery_reconciliations")).toThrow("immutable");
     expect(audit()).toHaveLength(1);
-    expect(t.work("copy")).toMatchObject(decision === "sent"
-      ? { status: "succeeded", result: "duplicate_delivery" } : { status: "waiting_for_approval" });
+    const copy = await t.work("copy");
+    expect(copy).toMatchObject(decision === "sent"
+      ? { status: "succeeded", result: "workflow_succeeded" } : { status: "waiting_for_approval" });
+    if (decision === "sent") {
+      expect(JSON.parse(t.recovery.getStep(copy.id, "send")!.previewJson!)).toMatchObject({ deduplicated: true, deliveryId });
+    }
     expect(t.send).toHaveBeenCalledOnce();
     expect(database.sqlite.pragma("foreign_key_check")).toEqual([]);
   });
 
-  it("refuses to settle an uncertain run that sent nothing", () => {
+  it("refuses to settle an uncertain run that sent nothing", async () => {
     const t = boot();
     const run = t.store.admit(t.config.id, 1, "timed out");
     t.store.finish(t.store.claim(t.store.due(1)[0]!, 60_000)!, { status: "uncertain", result: "timeout_unsettled" });
-    expect(() => t.bridge.reconcileUncertain(run.id, "sent")).toThrow("no uncertain delivery");
+    const response = await t.decide(run.id, "sent");
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toContain("no uncertain delivery");
     expect(t.store.run(run.id)).toMatchObject({ status: "uncertain", result: "timeout_unsettled" });
   });
 });

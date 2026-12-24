@@ -8,6 +8,7 @@ import { createAutomationRuntime } from "../src/automations/runtime.js";
 import { automationClient } from "../src/automations/client.js";
 import { NavigationBudget } from "../src/automations/navigation/budget.js";
 import { AutomationStore } from "../src/automations/store.js";
+import { WorkflowRecoveryStore } from "../src/automations/workflow/recovery.js";
 import { toAutomationDefinition, workflowDefinitionSchema } from "../src/automations/workflow/schema.js";
 import { loadConfig } from "../src/config/env.js";
 import { createDatabase } from "../src/db/client.js";
@@ -177,27 +178,29 @@ it("shares one secret-key session across dashboard, portal and supervision and r
 });
 
 it.each(["cancel", "retire"] as const)(
-  "preserves an in-flight legacy effect on %s and blocks retries",
+  "preserves an in-flight workflow effect on %s and blocks retries",
   async (reason) => {
     const { runtime, database } = await setup({});
     const store = new AutomationStore(database);
-    const { id, revision } = store.create({
-      name: "Legacy request", handler: "browser_task", version: 1, mode: "live",
-      trigger: { kind: "manual" }, parameters: {},
-    }, null);
+    const recovery = new WorkflowRecoveryStore(database.sqlite);
+    const definition = workflowDefinitionSchema.parse({
+      name: "Owner message", mode: "live", trigger: { kind: "manual" },
+      checklist: [{ id: "send", action: "telegram.send", text: "Report ready" }],
+    });
+    const { id, revision } = store.create(toAutomationDefinition(definition), null);
     store.setState(id, revision, "resume");
-    const { id: runId } = store.admit(id, revision, "manual:legacy-effect");
-    // Only upgraded databases have this table. Seed the columns used by the cancellation guards.
-    const db = database.sqlite;
-    db.exec("CREATE TABLE automation_task_effects (run_id TEXT, state TEXT, settled_at TEXT)");
-    db.prepare("INSERT INTO automation_task_effects (run_id, state) VALUES (?, 'claimed')").run(runId);
-    const controls = runtime.controls;
-    if (reason === "cancel") controls.cancel(runId);
-    else controls.change(id, revision, "retire");
-    expect(controls.inspectRun(runId).run).toMatchObject({ status: "uncertain", result: "outcome_unverified" });
-    expect(db.prepare("SELECT state FROM automation_task_effects WHERE run_id=?").pluck().get(runId)).toBe("uncertain");
-    expect(db.prepare("SELECT count(*) FROM automation_dispatches WHERE run_id=?").pluck().get(runId)).toBe(0);
-    expect(() => controls.retry(runId)).toThrow();
+    const { id: runId } = runtime.controls.submit(id, revision, false);
+    const claim = store.claim(store.due(1)[0], 60_000)!;
+    recovery.initSteps(runId, definition.checklist);
+    recovery.markStepRunning(runId, "send", {}, true);
+
+    if (reason === "cancel") runtime.controls.cancel(runId);
+    else runtime.controls.change(id, revision, "retire");
+    expect(store.owns(claim)).toBe(false);
+    expect(runtime.controls.inspectRun(runId).run).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
+    expect(recovery.getStep(runId, "send")?.status).toBe("uncertain");
+    expect(database.sqlite.prepare("SELECT count(*) FROM automation_dispatches WHERE run_id=?").pluck().get(runId)).toBe(0);
+    expect(() => runtime.controls.retry(runId)).toThrow("cannot be safely retried");
   },
 );
 

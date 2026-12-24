@@ -386,7 +386,6 @@ export interface WorkflowRuntimeState {
 
 export interface WorkflowRecoveryReader {
   getSnapshot(automationId: string, stepId: string): WorkflowSnapshotRecord | null;
-  listSnapshots(automationId: string): WorkflowSnapshotRecord[];
   requestInput(input: {
     runId: string;
     stepId: string;

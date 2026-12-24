@@ -3,17 +3,28 @@ import { createDatabase } from "../../src/db/client.js";
 import { AutomationStore } from "../../src/automations/store.js";
 import { LitequeQueue } from "../../src/automations/queue.js";
 import { AutomationControls } from "../../src/automations/controls.js";
-import { HandlerRegistry, heartbeat } from "../../src/automations/registry.js";
+import { installedRegistry } from "../../src/automations/handlers.js";
 import type { Claim } from "../../src/automations/contracts.js";
-import { ExternalActionApprovals } from "../../src/automations/shared/action-approvals.js";
+import { WorkflowEngine, WorkflowRecoveryStore, WorkflowStepApprovals } from "../../src/automations/workflow/index.js";
 import { actionVersion, ApprovalService } from "../../src/services/approval.service.js";
 
-const [root, point, proposal] = process.argv.slice(2);
+const [root, point] = process.argv.slice(2);
+const proposal = point === "transport_accepted";
 const db = createDatabase(join(root, "toro.db"));
 const store = new AutomationStore(db);
 const queue = new LitequeQueue(join(root, "automation-queue.db"));
-const controls = new AutomationControls(store, new HandlerRegistry([heartbeat]));
-const draft = controls.create({ name: "Crash", handler: "heartbeat", mode: "live", trigger: { kind: "manual" } });
+const registry = installedRegistry();
+const controls = new AutomationControls(store, registry);
+const base = { name: "Crash", mode: "live", trigger: { kind: "manual" } };
+const draft = proposal
+  ? store.create(registry.validate({
+      ...base, handler: "workflow",
+      checklist: [{
+        id: "send", action: "whatsapp.send", recipient: "390000000001@s.whatsapp.net",
+        dedupKey: "2026/0042", text: "The meeting moved to 10:00.",
+      }],
+    }), null)
+  : controls.create({ ...base, handler: "heartbeat" });
 const config = controls.change(draft.id, draft.revision, "resume");
 db.sqlite.exec("CREATE TABLE effects(run_id TEXT PRIMARY KEY)");
 const run = store.admit(config.id, config.revision, "event-1");
@@ -28,11 +39,13 @@ async function barrier(stage: string) {
 /** The worker proposes, the owner approves at once, and the transport has already sent when the process dies. */
 async function proposeAndSend(claim: Claim) {
   const service = new ApprovalService(db);
-  const approvals = new ExternalActionApprovals(db, store, service, () => true);
-  store.finish(claim, approvals.propose({
+  const recovery = new WorkflowRecoveryStore(db.sqlite);
+  const approvals = new WorkflowStepApprovals(db, store, service, recovery);
+  const engine = new WorkflowEngine({ store, recovery, approvals, services: {} });
+  store.finish(claim, await engine.execute({
     ...claim, signal: new AbortController().signal, checkpoint: step => store.checkpoint(claim, step),
     guard() { if (!store.owns(claim)) throw new Error("Lost claim"); },
-  }, JSON.parse(proposal)));
+  }));
   service.registerHandler("send_whatsapp_message", async () => {
     db.sqlite.prepare("INSERT INTO effects VALUES (?)").run(run.id);
     await barrier("transport_accepted");

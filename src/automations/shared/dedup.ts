@@ -1,29 +1,8 @@
 import type Database from "better-sqlite3";
 import { newId, nowIso } from "../../utils/ids.js";
 
-/**
- * Additive, repeatable SQLite schema for generic artifact and external-delivery deduplication.
- * Enforces unique business keys, content-hash conflict detection, and blocks re-send while an
- * external delivery is pending, sending, executed, or uncertain.
- */
+/** Blocks duplicate deliveries while the original is proposed, sending, executed or uncertain. */
 export const sharedDedupSql = `
-CREATE TABLE IF NOT EXISTS automation_artifacts (
-  id TEXT PRIMARY KEY,
-  namespace TEXT NOT NULL,
-  business_key TEXT NOT NULL,
-  content_hash TEXT NOT NULL,
-  run_id TEXT NOT NULL,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL,
-  archived_at TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS automation_artifacts_business_idx
-  ON automation_artifacts (namespace, business_key);
-CREATE UNIQUE INDEX IF NOT EXISTS automation_artifacts_hash_idx
-  ON automation_artifacts (namespace, content_hash);
-CREATE INDEX IF NOT EXISTS automation_artifacts_run_idx
-  ON automation_artifacts (run_id);
-
 CREATE TABLE IF NOT EXISTS automation_deliveries (
   id TEXT PRIMARY KEY,
   namespace TEXT NOT NULL,
@@ -72,22 +51,6 @@ export function migrateSharedDedup(sqlite: Database.Database): void {
   sqlite.exec(sharedDedupSql);
 }
 
-export interface ArtifactRow {
-  id: string;
-  namespace: string;
-  businessKey: string;
-  contentHash: string;
-  runId: string;
-  metadataJson: string;
-  createdAt: string;
-  archivedAt: string | null;
-}
-
-export type ArtifactClaimResult =
-  | { kind: "claimed"; id: string; row: ArtifactRow }
-  | { kind: "duplicate"; id: string; row: ArtifactRow }
-  | { kind: "conflict"; reason: "content_hash_mismatch" | "business_key_mismatch" | "key_hash_mismatch"; existingIds: string[] };
-
 export type DeliveryState =
   | "proposed"
   | "sending"
@@ -121,98 +84,12 @@ export type DeliveryCheckResult =
   | { kind: "conflict"; reason: "payload_hash_mismatch"; delivery: DeliveryRow }
   | { kind: "previously_rejected"; delivery: DeliveryRow };
 
-const ARTIFACT_SELECT = `
-  SELECT id, namespace, business_key AS businessKey, content_hash AS contentHash,
-    run_id AS runId, metadata_json AS metadataJson, created_at AS createdAt, archived_at AS archivedAt
-  FROM automation_artifacts
-`;
-
 const DELIVERY_SELECT = `
   SELECT id, namespace, business_key AS businessKey, payload_hash AS payloadHash,
     run_id AS runId, automation_id AS automationId, revision, action_id AS actionId,
     action_version AS actionVersion, state, created_at AS createdAt, settled_at AS settledAt
   FROM automation_deliveries
 `;
-
-/**
- * Claims an artifact identity atomically.
- * - New `(namespace, businessKey, contentHash)` => inserts and returns `{ kind: "claimed" }`.
- * - Same `businessKey` + same `contentHash` => returns `{ kind: "duplicate" }`.
- * - Same `businessKey` + different `contentHash` (or vice versa) => returns `{ kind: "conflict" }`.
- */
-export function claimArtifact(
-  sqlite: Database.Database,
-  input: {
-    namespace: string;
-    businessKey: string;
-    contentHash: string;
-    runId: string;
-    metadata?: Record<string, unknown>;
-  },
-): ArtifactClaimResult {
-  return sqlite
-    .transaction(() => {
-      const matches = sqlite
-        .prepare(`${ARTIFACT_SELECT} WHERE namespace = ? AND (business_key = ? OR content_hash = ?)`)
-        .all(input.namespace, input.businessKey, input.contentHash) as ArtifactRow[];
-
-      if (matches.length === 0) {
-        const id = newId("art");
-        const ts = nowIso();
-        const metadataJson = JSON.stringify(input.metadata ?? {});
-        sqlite
-          .prepare(
-            `INSERT INTO automation_artifacts
-              (id, namespace, business_key, content_hash, run_id, metadata_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(id, input.namespace, input.businessKey, input.contentHash, input.runId, metadataJson, ts);
-        const row = sqlite.prepare(`${ARTIFACT_SELECT} WHERE id = ?`).get(id) as ArtifactRow;
-        return { kind: "claimed", id, row } satisfies ArtifactClaimResult;
-      }
-
-      if (matches.length > 1) {
-        return {
-          kind: "conflict",
-          reason: "key_hash_mismatch",
-          existingIds: matches.map((m) => m.id),
-        } satisfies ArtifactClaimResult;
-      }
-
-      const existing = matches[0];
-      if (existing.businessKey === input.businessKey && existing.contentHash === input.contentHash) {
-        return { kind: "duplicate", id: existing.id, row: existing } satisfies ArtifactClaimResult;
-      }
-      if (existing.businessKey === input.businessKey) {
-        return {
-          kind: "conflict",
-          reason: "content_hash_mismatch",
-          existingIds: [existing.id],
-        } satisfies ArtifactClaimResult;
-      }
-      return {
-        kind: "conflict",
-        reason: "business_key_mismatch",
-        existingIds: [existing.id],
-      } satisfies ArtifactClaimResult;
-    })
-    .immediate();
-}
-
-export function markArtifactArchived(sqlite: Database.Database, artifactId: string): boolean {
-  const res = sqlite
-    .prepare("UPDATE automation_artifacts SET archived_at = ? WHERE id = ? AND archived_at IS NULL")
-    .run(nowIso(), artifactId);
-  return res.changes === 1;
-}
-
-export function getArtifact(sqlite: Database.Database, artifactId: string): ArtifactRow | null {
-  return (sqlite.prepare(`${ARTIFACT_SELECT} WHERE id = ?`).get(artifactId) as ArtifactRow | undefined) ?? null;
-}
-
-export function getArtifactsForRun(sqlite: Database.Database, runId: string): ArtifactRow[] {
-  return sqlite.prepare(`${ARTIFACT_SELECT} WHERE run_id = ? ORDER BY created_at ASC`).all(runId) as ArtifactRow[];
-}
 
 /**
  * Inspects the most recent delivery record for `(namespace, businessKey)` and determines whether
@@ -267,12 +144,6 @@ export function getLatestDelivery(
       .prepare(`${DELIVERY_SELECT} WHERE namespace = ? AND business_key = ? ORDER BY rowid DESC LIMIT 1`)
       .get(namespace, businessKey) as DeliveryRow | undefined) ?? null
   );
-}
-
-export function listOpenDeliveries(sqlite: Database.Database): DeliveryRow[] {
-  return sqlite
-    .prepare(`${DELIVERY_SELECT} WHERE state IN ('proposed', 'sending') ORDER BY rowid ASC`)
-    .all() as DeliveryRow[];
 }
 
 export function insertDelivery(

@@ -8,10 +8,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, vi } from "vitest";
-import { ExternalActionApprovals } from "../src/automations/shared/action-approvals.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { createDatabase } from "../src/db/client.js";
 import { ApprovalService } from "../src/services/approval.service.js";
+import { messageStep } from "./automation-approvals-fixture.js";
 
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
@@ -96,21 +96,20 @@ test("the daemon alone runs the queue, honors manual request IDs and preserves h
   } finally { rmSync(root, { force: true, recursive: true }); }
 }, 90_000);
 
-/** Leaves what a stopped daemon does when its worker had proposed something. No installed handler does that yet. */
+/** Persist a workflow step awaiting a decision while the daemon is offline. */
 function proposeOffline(root: string, automationId: string, revision: number) {
   const database = createDatabase(join(root, "toro.db"));
   try {
     const store = new AutomationStore(database);
-    const bridge = new ExternalActionApprovals(database, store, new ApprovalService(database), () => true);
+    const { request } = messageStep(database, store, new ApprovalService(database));
     const run = store.admit(automationId, revision, "manual:proposal");
     const claim = store.claim(store.due(1)[0], 60_000)!;
-    store.finish(claim, bridge.propose({
+    const proposal = request({
       ...claim, signal: new AbortController().signal, guard: () => undefined, checkpoint: () => undefined,
-    }, {
-      namespace: "reminder", businessKey: "2026/0042", actionType: "send_whatsapp_message",
-      payload: { jid: "390000000001@s.whatsapp.net", text: "The meeting moved to 10:00." }, previewText: "The meeting moved to 10:00.",
-    }));
-    return { runId: run.id, actionId: database.sqlite.prepare("SELECT action_id FROM automation_deliveries").pluck().get() as string };
+    }, { jid: "390000000001@s.whatsapp.net" });
+    if (proposal.kind !== "waiting") throw new Error("Missing workflow approval");
+    store.finish(claim, proposal.outcome);
+    return { runId: run.id, actionId: proposal.actionId };
   } finally { database.close(); }
 }
 
