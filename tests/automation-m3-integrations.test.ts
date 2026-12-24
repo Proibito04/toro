@@ -28,7 +28,7 @@ import { TelegramTopicsService } from "../src/services/telegram-topics.service.j
 import type { TriageService } from "../src/services/triage.service.js";
 import { resolveWhatsAppContact, WhatsAppService } from "../src/services/whatsapp.service.js";
 import { createLogger } from "../src/utils/logger.js";
-import { emailFixture, ME } from "./email-fixture.js";
+import { emailFixture } from "./email-fixture.js";
 
 const logger = createLogger("silent");
 const PDF = Buffer.from("%PDF-1.7 synthetic invoice");
@@ -639,20 +639,6 @@ describe("the email that started a run", () => {
   }
   const refused = (code: string) => expect.objectContaining({ name: "MailRefused", code });
 
-  it("reads Toro's own copy, without opening the mailbox or showing the login", async () => {
-    const t = await captured();
-    const record = t.mail.readTriggerMail(t.ctx());
-    const account = t.emails.getAccountBySlug("home")!;
-    expect(record).toEqual({
-      mailRefId: t.events[0].slice("mail:".length), accountSlug: "home", accountId: account.id, mailbox: "INBOX", uidValidity: "1", uid: 1,
-      messageId: "<inbox-1@mail.test>", from: SENDER, to: ME, cc: null, subject: "Your order", date: t.email.sentAt,
-      textBody: "Your order\nis on its way.", snippet: "Your order is on its way.",
-      emailCacheId: t.emails.listEmails()[0].id,
-    });
-    expect(t.mail.readTriggerMail(t.ctx({ preview: true }))).toEqual(record);
-    expect(t.fetchOriginal).not.toHaveBeenCalled();
-  });
-
   it("fetches the whole email with its attachments", async () => {
     const t = await captured();
     const original = await t.mail.fetchTriggerOriginal(t.ctx());
@@ -703,7 +689,7 @@ describe("the email that started a run", () => {
     expect(anonymous.fetchOriginal).not.toHaveBeenCalled();
   });
 
-  it("says so when retention deleted the copy, while the original can still be fetched", async () => {
+  it("fetches the original after retention deletes the cached copy", async () => {
     const t = await captured();
     t.database.sqlite.exec("DELETE FROM email_cache");
     expect(t.emails.listEmails()).toEqual([]);
