@@ -280,7 +280,9 @@ export class ChatContextService {
       force: options?.force,
       instructions: options?.instructions,
     });
-    if (due) await this.updateBatch([due]);
+    if (due && (await this.updateBatch([due])) === null) {
+      throw Object.assign(new Error("Chat context refresh failed."), { statusCode: 502 });
+    }
     return this.getContext(conversationId);
   }
 
@@ -345,7 +347,7 @@ export class ChatContextService {
       const batches = this.toBatches(due).slice(0, MAX_CALLS_PER_SWEEP);
       let updated = 0;
       for (const batch of batches) {
-        updated += await this.updateBatch(batch);
+        updated += (await this.updateBatch(batch)) ?? 0;
       }
       return updated;
     } catch (err) {
@@ -500,8 +502,8 @@ export class ChatContextService {
     ].join("\n");
   }
 
-  /** One AI call for a few chats. Returns how many chats got a new context. */
-  private async updateBatch(batch: DueChat[]): Promise<number> {
+  /** Count saved contexts. Null means the AI returned no usable result. Zero can mean a concurrent edit won. */
+  private async updateBatch(batch: DueChat[]): Promise<number | null> {
     // A previous batch may have taken minutes. Never submit a cleared chat.
     batch = batch.filter(chat => this.database.db.select({ id: conversations.id }).from(conversations)
       .where(this.currentContext(chat)).get());
@@ -543,7 +545,7 @@ export class ChatContextService {
       // Back off: these chats wait CONTEXT_MIN_INTERVAL_MS before the next try.
       for (const chat of batch) this.touch(chat);
       this.logger.error({ err }, `[context] AI update failed for ${batch.length} chat(s); retrying later`);
-      return 0;
+      return null;
     }
 
     let updated = 0;
@@ -569,7 +571,7 @@ export class ChatContextService {
     for (const [code, chat] of codes) {
       if (!seen.has(code)) this.touch(chat); // skipped by the AI: retry later
     }
-    return updated;
+    return seen.size ? updated : null;
   }
 
   private async handleFindings(chat: DueChat, r: RawChatResult): Promise<void> {
