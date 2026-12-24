@@ -439,14 +439,15 @@ it("opens the full proposal before deciding from an abbreviated Jobs preview", a
 
 describe("older Telegram cards", () => {
   it("st:refresh answers immediately and edits its card when the service check finishes", async () => {
-    const pending = Promise.withResolvers<[]>();
-    const check = vi.fn(() => pending.promise);
+    let finish!: (checks: []) => void;
+    const pending = new Promise<[]>(resolve => { finish = resolve; });
+    const check = vi.fn(() => pending);
     const t = await setup({ serviceStatus: { check } as never });
     await t.tap("st:refresh");
     expect(t.answers()).toEqual(["Checking…"]);
     expect(check).toHaveBeenCalledOnce();
     expect(t.shown()).toEqual([]);
-    pending.resolve([]);
+    finish([]);
     await vi.waitFor(() => expect(t.screen()).toContain("Everything works"));
     expect(t.shown()[0]).toMatchObject({ method: "editMessageText", payload: { message_id: 500 } });
   });

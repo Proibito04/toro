@@ -1436,6 +1436,55 @@ describe("TelegramBotService subtopics integration", () => {
     expect(calls[1][0].attachments).toEqual(failure === "brain" ? attachments : []);
   });
 
+  it("runs topics independently and restores a cancelled queued upload only to its own topic", async () => {
+    const s = await botRefusing(/never/);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    s.brainService.handleMessage.mockImplementationOnce(async input => {
+      input.onStatus?.({ type: "tool_start", step: 1, name: "read_messages", args: { query: "Test chat" } });
+      input.onStatus?.({ type: "tool_end", step: 1, name: "read_messages", ok: true, durationMs: 1 });
+      await gate;
+      return { conversationId: "c", reply: "Finished", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
+        spawnedCodexTasks: [], linkRequests: [] };
+    });
+    const texts = () => s.brainService.handleMessage.mock.calls.map(([input]) => input.text);
+    try {
+      await s.write("Hold", 7);
+      const edits = s.calls.filter(c => c.method === "editMessageText" && callText(c).includes("Test chat"));
+      expect(edits.map(callText)).toEqual([expect.stringContaining("Reading messages"), expect.stringContaining("Read messages")]);
+      expect(edits[0].payload.message_id).toBe(edits[1].payload.message_id);
+      s.bot.api.config.use(async (prev, method, payload, signal) =>
+        method === "getFile" ? { ok: true, result: { file_path: "documents/test.txt" } } as never
+          : prev(method, payload, signal));
+      vi.stubGlobal("fetch", async () => new Response("test file"));
+      await s.bot.handleUpdate({ update_id: 50, message: {
+        message_id: 50, date: 1, caption: "Queued file", is_topic_message: true, message_thread_id: 7,
+        chat: { id: 42, type: "private", first_name: "Test" }, from: { id: 42, is_bot: false, first_name: "Test" },
+        document: { file_id: "file", file_unique_id: "file", file_name: "test.txt" },
+      } });
+      await s.write("/jobs", 7);
+      const jobs = s.calls.filter(isSendCall).at(-1)!;
+      const keys = jobs.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+      const cancel = keys.inline_keyboard.flat().find(b => b.text.includes("Queued file"))!;
+      expect(cancel.callback_data).toMatch(/^jobs:cancel:job_/);
+      await s.write(`/cancel ${cancel.callback_data.split(":")[2]}`, 7);
+      await s.write("Next", 7);
+      await s.write("Independent", 8);
+      expect(texts()).toEqual(["Hold", "Independent"]);
+      expect(s.brainCalls[0].attachments).toEqual([]);
+      expect(s.calls.find(c => callText(c) === "Handled: Independent")?.payload.message_thread_id).toBe(8);
+    } finally {
+      vi.unstubAllGlobals();
+      release();
+      await flushAsync();
+      await s.botService.stop();
+    }
+    expect(texts()).toEqual(["Hold", "Independent", "Next"]);
+    expect(s.brainCalls[1].attachments?.map(a => a.fileName)).toEqual([expect.stringMatching(/-test\.txt$/)]);
+    expect(s.calls.find(c => callText(c) === "Handled: Next")?.payload.message_thread_id).toBe(7);
+    expect(s.errors).toEqual([]);
+  });
+
   it("goes on with the next message after one that could not even start", async () => {
     const s = await botRefusing(/never/);
     const inner = s.botService as unknown as { brainTurnTarget: () => unknown };

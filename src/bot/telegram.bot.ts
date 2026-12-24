@@ -9,7 +9,7 @@ import type { PendingActionRow, ReminderRow } from "../db/schema.js";
 import {
   actionVersion, CODING_ACTIONS, isCodingAction, plainFileName, type ActionCard, type ApprovalService,
 } from "../services/approval.service.js";
-import type { BrainService } from "../services/brain.service.js";
+import type { BrainService, BrainTurnResult } from "../services/brain.service.js";
 import type { CodexExecutionResult, CodexService } from "../services/codex.service.js";
 import type { T3Update } from "../services/t3/reports.js";
 import type { ConversationService } from "../services/conversation.service.js";
@@ -58,7 +58,6 @@ import {
   formatActionTypeLabel,
   formatJobsReport,
   jobsApprovalPreview,
-  type JobHandle,
   type PendingTriageWindowSummary,
 } from "../services/job-tracker.service.js";
 import type { McpHubService } from "../mcp/hub.service.js";
@@ -67,15 +66,10 @@ import { ChatgptRequestError, type ChatgptRequestService } from "../services/cha
 import type { Logger } from "../utils/logger.js";
 import { chunkTelegramMessage, markdownToTelegramHtml } from "./formatters.js";
 import {
-  PLAIN_MAX_LEN,
-  RICH_MAX_LEN,
   escapeRichHtml,
   gitSummaryMarkdown,
-  isMessageNotModifiedError,
   literalMarkdown,
-  prepareRichMarkdown,
   richBlocksToPlainText,
-  richHtmlToPlainText,
 } from "./rich.js";
 import type { CommandContext, Context, Filter } from "grammy";
 import type { AttachmentService, StoredAttachment } from "../services/attachment.service.js";
@@ -88,7 +82,6 @@ import {
   isTopicsUnsupportedError,
   projectTopicKey,
   type EnsureTopicResult,
-  type FixedTopicKind,
 } from "../services/telegram-topics.service.js";
 import { formatCategories } from "./reminder-board.view.js";
 import { ReminderListCatalog } from "../services/reminder-lists.js";
@@ -114,23 +107,13 @@ import {
   type IncomingTelegramFile,
 } from "./project-mode.helpers.js";
 import {
-  buildAlertsTopicKeyboard,
-  buildGeneralTopicKeyboard,
-  buildJobsTopicKeyboard,
   buildKeyboardForTopic,
   buildProjectTopicKeyboard,
-  buildRemindersTopicKeyboard,
   parseTopicShortcut,
 } from "./topic-keyboards.js";
-import {
-  extractToolTarget,
-  formatTurnStatus,
-  type TurnProgressState,
-} from "./tool-status.js";
+import { MAX_BOT_DOCUMENT_BYTES, TelegramMessages, type OwnerDocument, type SendOptions } from "./telegram-messages.js";
+import { TelegramBrainTurns, type TurnDelivery } from "./brain-turns.js";
 
-/** Bot API limits for files a bot sends, and for their captions. */
-const MAX_BOT_DOCUMENT_BYTES = 50 * 1024 * 1024;
-const MAX_CAPTION_LENGTH = 1024;
 const POLL_RETRY_MS = 30_000;
 
 /** `/codex` and `/reply`: a prompt often starts on its own line. */
@@ -209,12 +192,6 @@ function clipText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
 }
 
-interface SendOptions {
-  throwOnStaleThread?: boolean;
-  /** Collects the id of every message sent (one per chunk) */
-  sentIds?: number[];
-}
-
 interface CallbackTap {
   ctx: Filter<Context, "callback_query:data">;
   chatId: number;
@@ -259,24 +236,12 @@ type TelegramCommand = {
   handler: (this: TelegramBotService, ctx: BotCommandContext, bot: Bot) => Promise<void>;
 } & ({ menuOrder: number; description: string } | { menuOrder: null });
 
-interface QueuedBrainTurn {
-  ctx: Context;
-  chatId: number;
-  threadId?: number;
-  text: string;
-  newAttachments: StoredAttachment[];
-  abortController: AbortController;
-  job: JobHandle;
-  statusMessage: Promise<number | null> | null;
-  cancelledBeforeStart: boolean;
-}
-
 export class TelegramBotService {
   private readonly pendingAttachments = new PendingAttachmentBuffer();
   private readonly mediaGroups = new MediaGroupCollector<IncomingTelegramFile>();
   private readonly jobTracker: JobTrackerService;
-  private readonly chatTurnQueues = new Map<string, QueuedBrainTurn[]>();
-  private readonly activeChatTurns = new Set<string>();
+  private readonly messages: TelegramMessages;
+  private readonly brainTurns: TelegramBrainTurns;
   /** The next text Edoardo sends is a new Codex prompt, a reply text or a follow-up (by chat/topic) */
   private readonly pendingInputs = new Map<
     string,
@@ -307,6 +272,26 @@ export class TelegramBotService {
   constructor(private readonly deps: TelegramBotDeps) {
     const { automations, workflowStudio, workflowMonitor } = deps;
     this.jobTracker = deps.jobTracker ?? new JobTrackerService();
+    this.messages = new TelegramMessages(deps, {
+      bot: () => this.bot,
+      topicsEnabled: () => this.topicsEnabled,
+      disableTopics: () => { this.topicsEnabled = false; },
+      getOwnerChatId: () => this.getOwnerChatId(),
+      workflowOwner: () => this.workflowOwner(),
+      postProjectTopicBanner: (chatId, project, topic) => this.postProjectTopicBanner(chatId, project, topic),
+    });
+    this.brainTurns = new TelegramBrainTurns({
+      brainService: deps.brainService,
+      logger: deps.logger,
+      jobTracker: this.jobTracker,
+      pendingAttachments: this.pendingAttachments,
+      resolveContextScope: (chatId, threadId) => this.resolveContextScope(chatId, threadId),
+      brainTurnTarget: (chatId, project, topic) => this.brainTurnTarget(chatId, project, topic),
+      syncPinnedProjectBanner: (chatId, project, threadId) => this.syncPinnedProjectBanner(chatId, project, threadId),
+      sendStatus: (chatId, html, threadId) => this.messages.sendRichHtml(chatId, html, undefined, threadId),
+      editStatus: (chatId, id, html) => this.messages.editRichHtml(chatId, id, html),
+      deliver: (result, to) => this.sendBrainResult(result, to),
+    });
     this.workflows = automations && workflowStudio && workflowMonitor
       ? this.createWorkflows(automations, workflowStudio, workflowMonitor) : null;
     this.automationBoard = automations ? this.createAutomationBoard(automations) : null;
@@ -419,105 +404,6 @@ export class TelegramBotService {
     return buildKeyboardForTopic(topic, { branch });
   }
 
-  private async postGeneralTopicIntro(chatId: number | string, threadId: number): Promise<void> {
-    await this.sendMarkdown(
-      chatId,
-      [
-        "**Chat Generale**",
-        "Usa questo topic come chat principale con Toro (qui non compaiono i messaggi dei progetti né dei reminders).",
-        "Quando vuoi lavorare su un progetto scrivi es. *\"apri il progetto toro\"* o usa i pulsanti qui sotto.",
-      ].join("\n"),
-      buildGeneralTopicKeyboard(),
-      threadId
-    );
-  }
-
-  private async postRemindersTopicIntro(chatId: number | string, threadId: number): Promise<void> {
-    await this.sendMarkdown(
-      chatId,
-      [
-        "**⏰ Reminders** — your TODOs, the same as on your phone.",
-        "Write a TODO here and it is added right away: *chiamare Rossi domani 15* · *latte #spesa* · *palestra ogni lunedì 19*. Several lines add several TODOs.",
-        "The pinned list updates by itself. A question ending with **?** goes to Toro.",
-      ].join("\n"),
-      buildRemindersTopicKeyboard(),
-      threadId
-    );
-  }
-
-  private async postAlertsTopicIntro(chatId: number | string, threadId: number): Promise<void> {
-    await this.sendMarkdown(
-      chatId,
-      [
-        "**🔔 Alerts** — live waiting-on-you board pinned here.",
-        "Instant pings only for **VIPs** and **@mentions**; everything else updates the board quietly (with calm daytime check-ins). Tap any number to open, draft/send a reply, snooze, move to **⏰ Reminders**, or mute a chat.",
-      ].join("\n"),
-      buildAlertsTopicKeyboard(),
-      threadId
-    );
-  }
-
-  private async postFixedTopicIntro(chatId: number | string, kind: FixedTopicKind, threadId: number): Promise<void> {
-    if (kind === "general") await this.postGeneralTopicIntro(chatId, threadId);
-    else if (kind === "reminders") await this.postRemindersTopicIntro(chatId, threadId);
-    else if (kind === "alerts") await this.postAlertsTopicIntro(chatId, threadId);
-    else await this.postJobsTopicIntro(chatId, threadId);
-  }
-
-  /** Opens (or reopens after a deletion in Telegram) a fixed topic, posting its intro when new. */
-  private async ensureFixedTopicFor(
-    chatId: number | string,
-    kind: FixedTopicKind,
-    recreate: boolean
-  ): Promise<EnsureTopicResult> {
-    const topics = this.deps.topicsService!;
-    const res = recreate
-      ? await topics.recreateFixedTopic(this.bot!.api, chatId, kind)
-      : await topics.ensureFixedTopic(this.bot!.api, chatId, kind);
-    if (res.created) await this.postFixedTopicIntro(chatId, kind, res.topic.threadId);
-    return res;
-  }
-
-  /** The thread of a fixed topic, or nothing where topics cannot be used. */
-  private async fixedTopicThread(chatId: number | string, kind: FixedTopicKind, recreate: boolean): Promise<number | undefined> {
-    if (!this.topicsEnabled || !this.deps.topicsService) return undefined;
-    try {
-      return (await this.ensureFixedTopicFor(chatId, kind, recreate)).topic.threadId;
-    } catch (err) {
-      if (isTopicsUnsupportedError(err)) this.topicsEnabled = false;
-      this.deps.logger.warn({ err, target: kind }, "Cannot open the subtopic; falling back to General chat");
-      return undefined;
-    }
-  }
-
-  /** Rich HTML into a fixed topic (falls back to the main chat without topics). */
-  private async sendHtmlToFixedTopic(
-    chatId: number | string,
-    kind: FixedTopicKind,
-    html: string,
-    keyboard?: InlineKeyboard
-  ): Promise<{ messageId: number | null; threadId?: number }> {
-    if (!this.bot || !this.topicsEnabled || !this.deps.topicsService) {
-      return { messageId: await this.sendRichHtml(chatId, html, keyboard) };
-    }
-    try {
-      const { topic } = await this.ensureFixedTopicFor(chatId, kind, false);
-      try {
-        return { messageId: await this.sendRichHtml(chatId, html, keyboard, topic.threadId), threadId: topic.threadId };
-      } catch (err) {
-        if (!isStaleThreadError(err)) throw err;
-        const fresh = await this.ensureFixedTopicFor(chatId, kind, true);
-        return {
-          messageId: await this.sendRichHtml(chatId, html, keyboard, fresh.topic.threadId),
-          threadId: fresh.topic.threadId,
-        };
-      }
-    } catch (err) {
-      this.deps.logger.warn({ err, target: kind }, "Failed routing message to subtopic; falling back to General chat");
-      return { messageId: await this.sendRichHtml(chatId, html, keyboard) };
-    }
-  }
-
   private createReminderBoard(): ReminderBoardController {
     const reminderService = this.deps.memoryService.reminders;
     const reminderLists =
@@ -536,10 +422,10 @@ export class TelegramBotService {
         sendToReminders: async (html, keyboard) => {
           const chatId = this.getOwnerChatId();
           if (!chatId) return { messageId: null };
-          return this.sendHtmlToFixedTopic(chatId, "reminders", html, keyboard);
+          return this.messages.sendHtmlToFixedTopic(chatId, "reminders", html, keyboard);
         },
-        sendHtml: (chatId, html, keyboard, threadId) => this.sendRichHtml(chatId, html, keyboard, threadId),
-        editHtml: (chatId, messageId, html, keyboard) => this.editRichHtml(chatId, messageId, html, keyboard),
+        sendHtml: (chatId, html, keyboard, threadId) => this.messages.sendRichHtml(chatId, html, keyboard, threadId),
+        editHtml: (chatId, messageId, html, keyboard) => this.messages.editRichHtml(chatId, messageId, html, keyboard),
         deleteMessage: async (chatId, messageId) => {
           await this.bot?.api.deleteMessage(chatId, messageId).catch(() => undefined);
         },
@@ -588,10 +474,10 @@ export class TelegramBotService {
         sendToAlerts: async (html, keyboard) => {
           const chatId = this.getOwnerChatId();
           if (!chatId) return { messageId: null };
-          return this.sendHtmlToFixedTopic(chatId, "alerts", html, keyboard);
+          return this.messages.sendHtmlToFixedTopic(chatId, "alerts", html, keyboard);
         },
-        sendHtml: (chatId, html, keyboard, threadId) => this.sendRichHtml(chatId, html, keyboard, threadId),
-        editHtml: (chatId, messageId, html, keyboard) => this.editRichHtml(chatId, messageId, html, keyboard),
+        sendHtml: (chatId, html, keyboard, threadId) => this.messages.sendRichHtml(chatId, html, keyboard, threadId),
+        editHtml: (chatId, messageId, html, keyboard) => this.messages.editRichHtml(chatId, messageId, html, keyboard),
         deleteMessage: async (chatId, messageId) => {
           await this.bot?.api.deleteMessage(chatId, messageId).catch(() => undefined);
         },
@@ -627,8 +513,8 @@ export class TelegramBotService {
       timeZone: this.deps.config.TZ,
       workflows: this.workflows ?? undefined,
       port: {
-        sendHtml: (chatId, html, keyboard, threadId) => this.sendRichHtml(chatId, html, keyboard, threadId),
-        editHtml: (chatId, messageId, html, keyboard) => this.editRichHtml(chatId, messageId, html, keyboard),
+        sendHtml: (chatId, html, keyboard, threadId) => this.messages.sendRichHtml(chatId, html, keyboard, threadId),
+        editHtml: (chatId, messageId, html, keyboard) => this.messages.editRichHtml(chatId, messageId, html, keyboard),
         askText: async (chatId, threadId, prompt, placeholder) => {
           // Otherwise the JSON could go out as the reply or prompt that was asked for before
           this.dropQuestions(chatId, threadId);
@@ -690,11 +576,11 @@ export class TelegramBotService {
     return {
       claimText,
       send: async ({ chatId, threadId }, view) => {
-        const sent = await this.withWebLink(view, (html, keyboard) => this.sendRichHtml(chatId, html, keyboard, threadId));
+        const sent = await this.withWebLink(view, (html, keyboard) => this.messages.sendRichHtml(chatId, html, keyboard, threadId));
         return sent === false ? null : sent;
       },
       edit: ({ chatId }, messageId, view) =>
-        this.withWebLink(view, (html, keyboard) => this.editRichHtml(chatId, messageId, html, keyboard)),
+        this.withWebLink(view, (html, keyboard) => this.messages.editRichHtml(chatId, messageId, html, keyboard)),
       removeButtons: async ({ chatId }, messageId) => {
         await api().editMessageReplyMarkup(chatId, messageId, { reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
       },
@@ -720,10 +606,10 @@ export class TelegramBotService {
         const chatId = this.workflowOwner();
         if (!chatId) throw new Error("TELEGRAM_OWNER_CHAT_ID must be a private chat.");
         try {
-          return await deliver({ chatId, threadId: await this.fixedTopicThread(chatId, "general", false) });
+          return await deliver({ chatId, threadId: await this.messages.fixedTopicThread(chatId, "general", false) });
         } catch (err) {
           if (!isStaleThreadError(err)) throw err;
-          return deliver({ chatId, threadId: await this.fixedTopicThread(chatId, "general", true) });
+          return deliver({ chatId, threadId: await this.messages.fixedTopicThread(chatId, "general", true) });
         }
       },
       trackCard: ({ chatId }, messageId, actionId) => this.trackCard(chatId, [messageId], [actionId], "delete"),
@@ -794,15 +680,6 @@ export class TelegramBotService {
     if (/\?\s*$/.test(text) || /^toro\b/i.test(text)) return false;
     await this.reminderBoard.quickAdd(chatId, threadId, text);
     return true;
-  }
-
-  private async postJobsTopicIntro(chatId: number | string, threadId: number): Promise<void> {
-    await this.sendMarkdown(
-      chatId,
-      "**⚙️ Jobs** — dashboard live qui sotto (usa i pulsanti in basso per aprire Jobs o vedere i pending).",
-      buildJobsTopicKeyboard(),
-      threadId
-    );
   }
 
   private async postProjectTopicBanner(
@@ -907,12 +784,12 @@ export class TelegramBotService {
       const { html, keyboard } = this.buildJobsView(targetChatId);
 
       if (topic.pinnedMessageId) {
-        const edited = await this.editRichHtml(targetChatId, topic.pinnedMessageId, html, keyboard);
+        const edited = await this.messages.editRichHtml(targetChatId, topic.pinnedMessageId, html, keyboard);
         if (edited) return;
       }
 
       const postFresh = async (threadId: number, topicKey: string) => {
-        const sentId = await this.sendRichHtml(targetChatId, html, keyboard, threadId);
+        const sentId = await this.messages.sendRichHtml(targetChatId, html, keyboard, threadId);
         if (sentId !== null) {
           await this.pinProjectBanner(targetChatId, sentId, topic.pinnedMessageId ?? undefined);
           this.deps.topicsService?.setPinnedMessageId(targetChatId, topicKey, sentId);
@@ -958,16 +835,16 @@ export class TelegramBotService {
         followed
       );
       if (synced.general.created) {
-        await this.postGeneralTopicIntro(targetChatId, synced.general.topic.threadId);
+        await this.messages.postGeneralTopicIntro(targetChatId, synced.general.topic.threadId);
       }
       if (synced.reminders.created) {
-        await this.postRemindersTopicIntro(targetChatId, synced.reminders.topic.threadId);
+        await this.messages.postRemindersTopicIntro(targetChatId, synced.reminders.topic.threadId);
       }
       if (synced.alerts.created) {
-        await this.postAlertsTopicIntro(targetChatId, synced.alerts.topic.threadId);
+        await this.messages.postAlertsTopicIntro(targetChatId, synced.alerts.topic.threadId);
       }
       if (synced.jobs.created) {
-        await this.postJobsTopicIntro(targetChatId, synced.jobs.topic.threadId);
+        await this.messages.postJobsTopicIntro(targetChatId, synced.jobs.topic.threadId);
       }
       await this.syncJobsTopicDashboard(targetChatId);
       this.reminderBoard?.scheduleSync(0);
@@ -1168,351 +1045,33 @@ export class TelegramBotService {
     }
   }
 
-  private get richEnabled(): boolean {
-    return this.deps.config.TELEGRAM_RICH_MESSAGES !== false;
-  }
-
-  /**
-   * Sends Markdown (LLM replies and Markdown-built prompts) as Telegram rich messages.
-   * A refused rich send falls back to the legacy HTML path for that chunk.
-   */
-  async sendMarkdown(
+  sendMarkdown(
     chatId: number | string,
     markdownText: string,
     replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true },
     threadId?: number,
     options?: SendOptions
   ): Promise<number | null> {
-    if (!this.bot) return null;
-    if (!this.richEnabled) {
-      return this.sendLegacyMarkdown(chatId, markdownText, replyMarkup, threadId, options);
-    }
-    const chunks = chunkTelegramMessage(markdownText, RICH_MAX_LEN);
-    const threadOpt = threadId !== undefined ? { message_thread_id: threadId } : {};
-    let firstMessageId: number | null = null;
-    for (let i = 0; i < chunks.length; i++) {
-      const markup = i === chunks.length - 1 ? replyMarkup : undefined;
-      let messageId: number | null;
-      try {
-        const sent = await this.bot.api.sendRichMessage(
-          chatId,
-          { markdown: prepareRichMarkdown(chunks[i]) },
-          { ...threadOpt, reply_markup: markup }
-        );
-        messageId = sent.message_id;
-        options?.sentIds?.push(messageId);
-      } catch (err) {
-        if (options?.throwOnStaleThread && (isStaleThreadError(err) || isTopicsUnsupportedError(err))) {
-          throw err;
-        }
-        this.deps.logger.warn({ err }, "Telegram rich message refused; falling back to legacy HTML");
-        messageId = await this.sendLegacyMarkdown(chatId, chunks[i], markup, threadId, options);
-      }
-      if (firstMessageId === null) firstMessageId = messageId;
-    }
-    return firstMessageId;
+    return this.messages.sendMarkdown(chatId, markdownText, replyMarkup, threadId, options);
   }
 
-  /** Rich HTML built by code templates (jobs report, turn status). Falls back to plain text. */
-  private async sendRichHtml(
-    chatId: number | string,
-    html: string,
-    replyMarkup?: InlineKeyboard,
-    threadId?: number
-  ): Promise<number | null> {
-    if (!this.bot) return null;
-    const threadOpt = threadId !== undefined ? { message_thread_id: threadId } : {};
-    if (this.richEnabled) {
-      try {
-        const sent = await this.bot.api.sendRichMessage(
-          chatId,
-          { html },
-          { ...threadOpt, reply_markup: replyMarkup }
-        );
-        return sent.message_id;
-      } catch (err) {
-        this.deps.logger.warn({ err }, "Telegram rich HTML refused; falling back to plain text");
-      }
-    }
-    const sent = await this.bot.api.sendMessage(chatId, richHtmlToPlainText(html), {
-      ...threadOpt,
-      reply_markup: replyMarkup,
-    });
-    return sent.message_id;
+  sendOwnerMessage(text: string, keyboard?: InlineKeyboard, threadId?: number): Promise<void> {
+    return this.messages.sendOwnerMessage(text, keyboard, threadId);
   }
 
-  /** Edits a message with rich HTML; returns false only when every attempt failed. */
-  private async editRichHtml(
-    chatId: number | string,
-    messageId: number,
-    html: string,
-    keyboard?: InlineKeyboard
-  ): Promise<boolean> {
-    if (!this.bot) return false;
-    if (this.richEnabled) {
-      try {
-        await this.bot.api.editMessageText(chatId, messageId, { html }, { reply_markup: keyboard });
-        return true;
-      } catch (err) {
-        if (isMessageNotModifiedError(err)) return true;
-      }
-    }
-    try {
-      await this.bot.api.editMessageText(chatId, messageId, richHtmlToPlainText(html), {
-        reply_markup: keyboard,
-      });
-      return true;
-    } catch (err) {
-      return isMessageNotModifiedError(err);
-    }
+  sendOwnerDocument(input: OwnerDocument): Promise<{ messageId: number | null; sent: boolean }> {
+    return this.messages.sendOwnerDocument(input);
   }
 
-  /** Edits a message with Markdown as a rich message; returns false when the rich edit failed. */
-  private async editRichMarkdown(
-    chatId: number | string,
-    messageId: number,
-    markdownText: string,
-    keyboard?: InlineKeyboard
-  ): Promise<boolean> {
-    if (!this.bot || !this.richEnabled) return false;
-    try {
-      await this.bot.api.editMessageText(
-        chatId,
-        messageId,
-        { markdown: prepareRichMarkdown(markdownText.slice(0, RICH_MAX_LEN)) },
-        { reply_markup: keyboard }
-      );
-      return true;
-    } catch (err) {
-      return isMessageNotModifiedError(err);
-    }
-  }
-
-  /** Pre-rich-messages path: Telegram HTML in 3,600-character chunks, plain text if HTML is refused. */
-  private async sendLegacyMarkdown(
-    chatId: number | string,
-    markdownText: string,
-    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true },
-    threadId?: number,
-    options?: SendOptions
-  ): Promise<number | null> {
-    if (!this.bot) return null;
-    const chunks = chunkTelegramMessage(markdownText);
-    const threadOpt = threadId !== undefined ? { message_thread_id: threadId } : {};
-    let firstMessageId: number | null = null;
-    for (let i = 0; i < chunks.length; i++) {
-      const isLast = i === chunks.length - 1;
-      const html = markdownToTelegramHtml(chunks[i]);
-      try {
-        const sent = await this.bot.api.sendMessage(chatId, html, {
-          parse_mode: "HTML",
-          ...threadOpt,
-          reply_markup: isLast ? replyMarkup : undefined,
-        });
-        options?.sentIds?.push(sent.message_id);
-        if (firstMessageId === null) firstMessageId = sent.message_id;
-      } catch (err) {
-        if (options?.throwOnStaleThread && (isStaleThreadError(err) || isTopicsUnsupportedError(err))) {
-          throw err;
-        }
-        this.deps.logger.warn(
-          { err },
-          "Telegram HTML parse failed; falling back to plain text for chunk"
-        );
-        const sent = await this.bot.api.sendMessage(chatId, chunks[i], {
-          ...threadOpt,
-          reply_markup: isLast ? replyMarkup : undefined,
-        });
-        options?.sentIds?.push(sent.message_id);
-        if (firstMessageId === null) firstMessageId = sent.message_id;
-      }
-    }
-    return firstMessageId;
-  }
-
-  /**
-   * Sends a message into a managed subtopic (fixed Generale, fixed Reminders, or a specific Project).
-   * Automatically creates the topic if missing, recreates it if deleted in Telegram,
-   * and falls back cleanly to root chat if Threaded Mode is not enabled.
-   */
-  private async sendToTopic(
-    chatId: number | string,
-    target: { kind: "general" } | { kind: "reminders" } | { kind: "alerts" } | { kind: "project"; project: ProjectRow },
-    markdownText: string,
-    replyMarkup?: InlineKeyboard | Keyboard | { remove_keyboard: true },
-    sentIds?: number[]
-  ): Promise<{ messageId: number | null; threadId?: number }> {
-    if (!this.bot) return { messageId: null };
-    if (!this.topicsEnabled || !this.deps.topicsService) {
-      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup, undefined, { sentIds });
-      return { messageId };
-    }
-
-    const ensure = async (recreate: boolean): Promise<EnsureTopicResult> => {
-      if (target.kind !== "project") return this.ensureFixedTopicFor(chatId, target.kind, recreate);
-      const res = recreate
-        ? await this.deps.topicsService!.recreateProjectTopic(this.bot!.api, chatId, target.project)
-        : await this.deps.topicsService!.ensureProjectTopic(this.bot!.api, chatId, target.project);
-      if (res.created) {
-        await this.postProjectTopicBanner(chatId, target.project, res.topic);
-      }
-      return res;
-    };
-
-    const targetLabel = target.kind === "project" ? target.project.slug : target.kind;
-
-    try {
-      const { topic } = await ensure(false);
-      try {
-        const messageId = await this.sendMarkdown(
-          chatId,
-          markdownText,
-          replyMarkup,
-          topic.threadId,
-          { throwOnStaleThread: true, sentIds }
-        );
-        return { messageId, threadId: topic.threadId };
-      } catch (err) {
-        if (isStaleThreadError(err)) {
-          this.deps.logger.warn(
-            { err, target: targetLabel },
-            "Saved Telegram topic no longer exists; recreating it"
-          );
-          const fresh = await ensure(true);
-          const messageId = await this.sendMarkdown(
-            chatId,
-            markdownText,
-            replyMarkup,
-            fresh.topic.threadId,
-            { sentIds }
-          );
-          return { messageId, threadId: fresh.topic.threadId };
-        }
-        throw err;
-      }
-    } catch (err) {
-      if (isTopicsUnsupportedError(err)) {
-        this.topicsEnabled = false;
-        this.deps.logger.warn(
-          { err },
-          "Private-chat topics unavailable; falling back to General chat"
-        );
-      } else {
-        this.deps.logger.warn(
-          { err, target: targetLabel },
-          "Failed routing message to subtopic; falling back to General chat"
-        );
-      }
-      const messageId = await this.sendMarkdown(chatId, markdownText, replyMarkup, undefined, { sentIds });
-      return { messageId };
-    }
-  }
-
-  async sendOwnerMessage(text: string, keyboard?: InlineKeyboard, threadId?: number): Promise<void> {
-    if (!this.bot) return;
-    const ownerChatId = this.getOwnerChatId();
-    if (!ownerChatId) {
-      this.deps.logger.warn(
-        "Cannot push Telegram notification yet: send /start to your bot once so Toro knows your chat ID."
-      );
-      return;
-    }
-
-    if (threadId === undefined && this.topicsEnabled && this.deps.topicsService) {
-      await this.sendToTopic(ownerChatId, { kind: "general" }, text, keyboard);
-      return;
-    }
-    await this.sendMarkdown(ownerChatId, text, keyboard, threadId);
-  }
-
-  /**
-   * Sends the owner a file in a fixed topic (Generale unless told otherwise), or in the main chat without
-   * topics. `sent` is false when there is no bot or no owner chat yet.
-   */
-  async sendOwnerDocument(input: {
-    data: Buffer;
-    fileName: string;
-    caption?: string;
-    topicKind?: FixedTopicKind;
-  }): Promise<{ messageId: number | null; sent: boolean }> {
-    const { data, topicKind = "general" } = input;
-    // InputFile would also read a path or a URL
-    if (!Buffer.isBuffer(data) || data.length === 0) throw new Error("Expected the bytes of a non-empty document");
-    if (data.length > MAX_BOT_DOCUMENT_BYTES) {
-      throw new Error(`Telegram bots can send files up to ${MAX_BOT_DOCUMENT_BYTES / (1024 * 1024)} MiB`);
-    }
-    const fileName = plainFileName(input.fileName);
-    const text = input.caption?.trim() ?? "";
-    const caption = text.length > MAX_CAPTION_LENGTH ? `${text.slice(0, MAX_CAPTION_LENGTH - 1)}…` : text;
-
-    const { bot } = this;
-    if (!bot) return { messageId: null, sent: false };
-    const ownerChatId = this.getOwnerChatId();
-    if (!ownerChatId) {
-      this.deps.logger.warn(
-        "Cannot send a Telegram document yet: send /start to your bot once so Toro knows your chat ID."
-      );
-      return { messageId: null, sent: false };
-    }
-
-    const send = async (threadId?: number) => {
-      const message = await bot.api.sendDocument(ownerChatId, new InputFile(data, fileName), {
-        ...(caption ? { caption } : {}),
-        ...(threadId ? { message_thread_id: threadId } : {}),
-      });
-      return { messageId: message.message_id, sent: true };
-    };
-
-    try {
-      return await send(await this.fixedTopicThread(ownerChatId, topicKind, false));
-    } catch (err) {
-      // Telegram refused the topic, so nothing arrived. After any other error the file may be there: no second copy.
-      if (isStaleThreadError(err)) return send(await this.fixedTopicThread(ownerChatId, topicKind, true));
-      if (!isTopicsUnsupportedError(err)) throw err;
-      this.topicsEnabled = false;
-      return send();
-    }
-  }
-
-  /**
-   * Delivers a workflow's message to the owner named in the configuration, as plain text and only once.
-   * It throws when Telegram may not have it: the workflow, not this method, decides what happens next.
-   */
-  async sendWorkflowText(text: string): Promise<{ messageId: number; sent: true }> {
-    const owner = this.workflowOwner();
-    if (!this.bot || !owner) throw new Error("Telegram needs a running bot, and a private chat in TELEGRAM_OWNER_CHAT_ID.");
-    if (!text.trim() || text.length > PLAIN_MAX_LEN) {
-      throw new Error(`A Telegram message has between 1 and ${PLAIN_MAX_LEN} characters.`);
-    }
-    const { message_id: messageId } = await this.bot.api.sendMessage(owner, text, {
-      // Telegram would open the links in someone else's text to preview them
-      link_preview_options: { is_disabled: true },
-    });
-    return { messageId, sent: true };
-  }
-
-  private async sendOwnerTopicMessage(
-    target: { kind: "general" } | { kind: "reminders" } | { kind: "alerts" } | { kind: "project"; project: ProjectRow },
-    text: string,
-    keyboard?: InlineKeyboard,
-    sentIds?: number[]
-  ): Promise<{ messageId: number | null; threadId?: number }> {
-    if (!this.bot) return { messageId: null };
-    const ownerChatId = this.getOwnerChatId();
-    if (!ownerChatId) {
-      this.deps.logger.warn(
-        "Cannot push Telegram notification yet: send /start to your bot once so Toro knows your chat ID."
-      );
-      return { messageId: null };
-    }
-    return this.sendToTopic(ownerChatId, target, text, keyboard, sentIds);
+  sendWorkflowText(text: string): Promise<{ messageId: number; sent: true }> {
+    return this.messages.sendWorkflowText(text);
   }
 
   async sendTriageNotification(notification: TriageNotification): Promise<void> {
     if (notification.verdict === "error") {
       const chat = literalMarkdown(notification.conversation.title);
       const project = literalMarkdown(notification.project.slug);
-      await this.sendOwnerTopicMessage(
+      await this.messages.sendOwnerTopicMessage(
         { kind: "project", project: notification.project },
         `**Smart triage failed after 3 attempts** in "${chat}" [${project}]\n\nPlease check the chat manually.`
       );
@@ -1569,7 +1128,7 @@ export class TelegramBotService {
     const hasButtons = notification.actions.length > 0 || notification.attentionItemId !== null;
 
     const sentIds: number[] = [];
-    await this.sendOwnerTopicMessage(
+    await this.messages.sendOwnerTopicMessage(
       { kind: "project", project: notification.project },
       lines.join("\n"),
       hasButtons ? kb : undefined,
@@ -1674,7 +1233,7 @@ export class TelegramBotService {
       const groupId = actions[0]?.groupId;
       if (!groupId) continue; // settled meanwhile: the next round takes the card down
       const { text, keyboard } = this.buildGroupedPrompt(groupId, actions);
-      if (await this.editRichMarkdown(chatId, messageId, text, keyboard)) continue;
+      if (await this.messages.editRichMarkdown(chatId, messageId, text, keyboard)) continue;
       await bot.api
         .editMessageText(chatId, messageId, markdownToTelegramHtml(text), { parse_mode: "HTML", reply_markup: keyboard })
         .catch(() => undefined);
@@ -1695,9 +1254,9 @@ export class TelegramBotService {
     if (c.kind === "failed" || !c.result) {
       const failText = `**Codex failed** on ${c.projectSlug}${c.title ? `: ${c.title}` : ""}\n\n${c.error ?? "unknown error"}`;
       if (project) {
-        await this.sendToTopic(ownerChatId, { kind: "project", project }, failText, c.sessionId ? kb : undefined);
+        await this.messages.sendToTopic(ownerChatId, { kind: "project", project }, failText, c.sessionId ? kb : undefined);
       } else {
-        await this.sendToTopic(ownerChatId, { kind: "general" }, failText, c.sessionId ? kb : undefined);
+        await this.messages.sendToTopic(ownerChatId, { kind: "general" }, failText, c.sessionId ? kb : undefined);
       }
       return;
     }
@@ -1707,8 +1266,8 @@ export class TelegramBotService {
     const body = r.responseText.length > 3000 ? `${r.responseText.slice(0, 3000)}…` : r.responseText;
     const doneText = `**Codex finished** on ${c.projectSlug}: ${r.session.title} (exit ${r.exitCode}${took})\n\n${body}${diff}`;
     const sent = project
-      ? await this.sendToTopic(ownerChatId, { kind: "project", project }, doneText, kb)
-      : await this.sendToTopic(ownerChatId, { kind: "general" }, doneText, kb);
+      ? await this.messages.sendToTopic(ownerChatId, { kind: "project", project }, doneText, kb)
+      : await this.messages.sendToTopic(ownerChatId, { kind: "general" }, doneText, kb);
     const targetThreadId = sent.threadId;
 
     if (c.replyAction && c.origin) {
@@ -1730,7 +1289,7 @@ export class TelegramBotService {
     const what = u.kind === "needs_input" ? "needs your answer" : u.status === "completed" ? "finished" : u.status;
     const body = u.text.length > 3000 ? `${u.text.slice(0, 3000)}…` : u.text;
     const icon = u.kind === "needs_input" ? "❓" : u.status === "completed" ? "✅" : "⚠️";
-    const sent = await this.sendToTopic(
+    const sent = await this.messages.sendToTopic(
       ownerChatId,
       project ? { kind: "project", project } : { kind: "general" },
       [
@@ -2006,7 +1565,7 @@ export class TelegramBotService {
     const markup = nextKeyboard ?? new InlineKeyboard([]);
 
     if (messageId) {
-      await this.editMarkdown(chatId, messageId, updatedMarkdown, markup, threadId);
+      await this.messages.editMarkdown(chatId, messageId, updatedMarkdown, markup, threadId);
     } else {
       await this.sendMarkdown(chatId, statusFooter, nextKeyboard, threadId);
     }
@@ -2028,7 +1587,7 @@ export class TelegramBotService {
     const rows = [...(keyboard?.inline_keyboard ?? []), ...rest.inline_keyboard].filter((row) => row.length > 0);
     const { id: chatId } = message.chat;
     const sentIds: number[] = [];
-    await this.editMarkdown(
+    await this.messages.editMarkdown(
       chatId, message.message_id, `${footer}\n\n${text}`, new InlineKeyboard(rows), this.extractThreadId(ctx), { sentIds }
     );
     this.trackCard(chatId, sentIds.length ? sentIds : [message.message_id], open.map((row) => row.id), "delete");
@@ -2111,7 +1670,7 @@ export class TelegramBotService {
     const kb = new InlineKeyboard()
       .text("🔕 Stop alerts", `att_done:${n.itemId}`)
       .text("Ignore this chat", `ign:${n.conversation.id}`);
-    await this.sendOwnerTopicMessage({ kind: "alerts" }, lines.join("\n"), kb);
+    await this.messages.sendOwnerTopicMessage({ kind: "alerts" }, lines.join("\n"), kb);
   }
 
   /** Calm daytime or morning check-in digest of waiting chats (replaces previous digest ping). */
@@ -2167,7 +1726,7 @@ export class TelegramBotService {
     }
     if (n.attentionItemId) kb.text("🔕 Stop alerts", `att_done:${n.attentionItemId}`);
     kb.text("Ignore this chat", `ign:${n.conversation.id}`);
-    await this.sendOwnerTopicMessage({ kind: "alerts" }, lines.join("\n"), kb);
+    await this.messages.sendOwnerTopicMessage({ kind: "alerts" }, lines.join("\n"), kb);
   }
 
   /** Fetch/refresh and display the running context of a single chat. */
@@ -2257,7 +1816,7 @@ export class TelegramBotService {
       .text("Snooze 1h", `rem_snz:${reminder.id}:60`)
       .text("Tomorrow", `rem_snz:${reminder.id}:1440`);
 
-    await this.sendOwnerTopicMessage({ kind: "reminders" }, text, kb);
+    await this.messages.sendOwnerTopicMessage({ kind: "reminders" }, text, kb);
   }
 
   private formatActionButtonLabel(action: PendingActionRow, index: number): string {
@@ -2416,37 +1975,6 @@ export class TelegramBotService {
     await this.sendMarkdown(chatId, text, keyboard, threadId);
   }
 
-  private async editMarkdown(
-    chatId: number | string,
-    messageId: number,
-    markdownText: string,
-    keyboard?: InlineKeyboard,
-    threadId?: number,
-    /** For the message sent when this one can no longer be edited */
-    options?: SendOptions
-  ): Promise<void> {
-    if (!this.bot) return;
-    const replace = async () => {
-      await this.sendMarkdown(chatId, markdownText, keyboard, threadId, options);
-      await this.bot?.api.editMessageReplyMarkup(chatId, messageId, { reply_markup: { inline_keyboard: [] } })
-        .catch(() => undefined);
-    };
-    // An approval button must follow the entire draft, even when it needs several messages.
-    if (markdownText.length > (this.richEnabled ? RICH_MAX_LEN : PLAIN_MAX_LEN)) return replace();
-    if (await this.editRichMarkdown(chatId, messageId, markdownText, keyboard)) return;
-    try {
-      await this.bot.api.editMessageText(chatId, messageId, markdownToTelegramHtml(markdownText), {
-        parse_mode: "HTML",
-        reply_markup: keyboard,
-      });
-    } catch (err) {
-      if (isMessageNotModifiedError(err)) return;
-      await this.bot.api
-        .editMessageText(chatId, messageId, markdownText, { reply_markup: keyboard })
-        .catch(replace);
-    }
-  }
-
   private botConversationId(chatId: number | string): string {
     return this.deps.conversationService.getOrCreateConversation({
       source: "telegram_bot",
@@ -2514,7 +2042,7 @@ export class TelegramBotService {
       await ctx.answerCallbackQuery({ text: cancelled ? "Cancelled" : "Already handled" });
       const text = cancelled ? "Link request cancelled." : "This link request was already handled.";
       if (cancelled) this.recordInBotHistory(chatId, text);
-      if (messageId) await this.editMarkdown(chatId, messageId, text, undefined, threadId);
+      if (messageId) await this.messages.editMarkdown(chatId, messageId, text, undefined, threadId);
       return;
     }
 
@@ -2534,19 +2062,19 @@ export class TelegramBotService {
           ...(topicUrl ? [`- Project subtopic: ${topicUrl}`] : []),
         ].join("\n");
         this.recordInBotHistory(chatId, text);
-        if (messageId) await this.editMarkdown(chatId, messageId, text, undefined, threadId);
+        if (messageId) await this.messages.editMarkdown(chatId, messageId, text, undefined, threadId);
         else await this.sendMarkdown(chatId, text, undefined, threadId);
       } else {
         await ctx.answerCallbackQuery({ text: "Got it" });
         const { text, keyboard } = this.buildLinkChoicePrompt(outcome.request);
-        if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+        if (messageId) await this.messages.editMarkdown(chatId, messageId, text, keyboard, threadId);
         else await this.sendMarkdown(chatId, text, keyboard, threadId);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
       if (messageId) {
-        await this.editMarkdown(chatId, messageId, `Link request not applied: ${msg}`, undefined, threadId);
+        await this.messages.editMarkdown(chatId, messageId, `Link request not applied: ${msg}`, undefined, threadId);
       }
     }
   }
@@ -2803,7 +2331,7 @@ export class TelegramBotService {
   private async commandJobs(ctx: BotCommandContext): Promise<void> {
     const threadId = this.extractThreadId(ctx);
     const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
-    await this.sendRichHtml(ctx.chat.id, html, keyboard, threadId);
+    await this.messages.sendRichHtml(ctx.chat.id, html, keyboard, threadId);
   }
 
   private async commandAutomations(ctx: BotCommandContext): Promise<void> {
@@ -2850,7 +2378,7 @@ export class TelegramBotService {
         return;
       }
       const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
-      await this.sendRichHtml(
+      await this.messages.sendRichHtml(
         ctx.chat.id,
         `<p>Multiple jobs are running. Pick one to cancel or run <code>/cancel &lt;job_id&gt;</code>:</p>${html}`,
         keyboard,
@@ -3501,7 +3029,7 @@ export class TelegramBotService {
       ["cx_jobs", async ({ ctx, chatId, threadId }) => {
         await ctx.answerCallbackQuery();
         const { html, keyboard } = this.buildJobsView(chatId, threadId);
-        await this.sendRichHtml(chatId, html, keyboard, threadId);
+        await this.messages.sendRichHtml(chatId, html, keyboard, threadId);
       }],
       ["rp_send", withId(this.sendReplyCallback)],
       ["rp_edit", withId(this.editReplyCallback)],
@@ -3534,7 +3062,7 @@ export class TelegramBotService {
     await this.syncOwnerTopics(chatId);
     const { text, keyboard } = this.buildTopicsView(chatId);
     const messageId = ctx.callbackQuery.message?.message_id;
-    if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+    if (messageId) await this.messages.editMarkdown(chatId, messageId, text, keyboard, threadId);
     else await this.sendMarkdown(chatId, text, keyboard, threadId);
   }
 
@@ -3553,7 +3081,7 @@ export class TelegramBotService {
       .catch(() => undefined);
     const { text, keyboard } = this.buildTopicsView(chatId);
     const messageId = ctx.callbackQuery.message?.message_id;
-    if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+    if (messageId) await this.messages.editMarkdown(chatId, messageId, text, keyboard, threadId);
     else await this.sendMarkdown(chatId, text, keyboard, threadId);
   }
 
@@ -3813,7 +3341,7 @@ export class TelegramBotService {
     if (cardMessageId !== undefined && current?.status === "pending") {
       const { text, keyboard } = this.buildActionPrompt(current);
       const sentIds: number[] = [];
-      await this.editMarkdown(chatId, cardMessageId, text, keyboard, threadId, { sentIds });
+      await this.messages.editMarkdown(chatId, cardMessageId, text, keyboard, threadId, { sentIds });
       if (sentIds.length) this.deps.approvalService.untrackCard(String(chatId), cardMessageId);
       this.trackCard(chatId, sentIds, [current.id], "delete");
     }
@@ -3982,7 +3510,7 @@ export class TelegramBotService {
     markdownText: string
   ): Promise<boolean> {
     if (!this.bot) return false;
-    if (await this.editRichMarkdown(chatId, messageId, markdownText)) return true;
+    if (await this.messages.editRichMarkdown(chatId, messageId, markdownText)) return true;
     try {
       await this.bot.api.editMessageText(chatId, messageId, markdownToTelegramHtml(markdownText), {
         parse_mode: "HTML",
@@ -4601,10 +4129,10 @@ export class TelegramBotService {
         return;
       }
       const target = messageId
-        ?? (await this.sendRichHtml(chatId, "<p>🩺 Checking every service…</p>", undefined, threadId));
+        ?? (await this.messages.sendRichHtml(chatId, "<p>🩺 Checking every service…</p>", undefined, threadId));
       const { html, keyboard } = buildServiceStatusView(await status.check(), { timeZone: this.deps.config.TZ });
-      if (target !== null && (await this.editRichHtml(chatId, target, html, keyboard))) return;
-      await this.sendRichHtml(chatId, html, keyboard, threadId);
+      if (target !== null && (await this.messages.editRichHtml(chatId, target, html, keyboard))) return;
+      await this.messages.sendRichHtml(chatId, html, keyboard, threadId);
     };
     void show().catch((err) => this.deps.logger.error({ err }, "Could not show the service status"));
   }
@@ -4703,8 +4231,8 @@ export class TelegramBotService {
 
     if (!chatId) return;
     const { html, keyboard } = this.buildJobsView(chatId, threadId);
-    if (!messageId || !(await this.editRichHtml(chatId, messageId, html, keyboard))) {
-      await this.sendRichHtml(chatId, html, keyboard, threadId);
+    if (!messageId || !(await this.messages.editRichHtml(chatId, messageId, html, keyboard))) {
+      await this.messages.sendRichHtml(chatId, html, keyboard, threadId);
     }
   }
 
@@ -4955,7 +4483,7 @@ export class TelegramBotService {
 
     if (shortcut === "jobs") {
       const { html, keyboard } = this.buildJobsView(chatId, threadId);
-      await this.sendRichHtml(chatId, html, keyboard, threadId);
+      await this.messages.sendRichHtml(chatId, html, keyboard, threadId);
       return true;
     }
     if (shortcut === "pending") {
@@ -5037,300 +4565,47 @@ export class TelegramBotService {
     const chatId = ctx.chat!.id;
     const threadId = this.extractThreadId(ctx);
     const scopeKey = this.threadScopeKey(chatId, threadId);
-    const { project } = this.resolveContextScope(chatId, threadId);
-    const isBusy =
-      this.activeChatTurns.has(scopeKey) || (this.chatTurnQueues.get(scopeKey)?.length ?? 0) > 0;
-    const abortController = new AbortController();
+    this.brainTurns.enqueue({ ctx, chatId, threadId, text, newAttachments }, scopeKey);
+  }
 
-    const item: QueuedBrainTurn = {
-      ctx,
-      chatId,
-      threadId,
-      text,
-      newAttachments,
-      abortController,
-      job: undefined as never,
-      statusMessage: null,
-      cancelledBeforeStart: false,
-    };
-
-    item.job = this.jobTracker.startJob({
-      kind: "brain",
-      title: project ? `[${project.slug}] ${text}` : `Chat: ${text}`,
-      status: isBusy ? "queued" : "running",
-      phase: isBusy
-        ? "Queued behind current request…"
-        : project
-          ? `Loading ${project.slug} context…`
-          : "Thinking…",
-      meta: {
-        chatId: scopeKey,
-        projectSlug: project?.slug,
-      },
-      cancel: () => {
-        abortController.abort();
-        const queue = this.chatTurnQueues.get(scopeKey);
-        if (queue) {
-          const idx = queue.indexOf(item);
-          if (idx !== -1) {
-            queue.splice(idx, 1);
-            item.cancelledBeforeStart = true;
-            if (item.newAttachments.length > 0) {
-              this.pendingAttachments.restore(scopeKey, item.newAttachments);
-            }
-            const pendingMsg = item.statusMessage;
-            item.statusMessage = null;
-            if (pendingMsg) {
-              void pendingMsg.then((id) =>
-                id !== null ? ctx.api.deleteMessage(chatId, id).catch(() => undefined) : undefined
-              );
-            }
-          }
-        }
-      },
-    });
-
-    if (isBusy) {
-      item.statusMessage = this.sendRichHtml(
+  private async sendBrainResult(result: BrainTurnResult, to: TurnDelivery): Promise<void> {
+    const { chatId, threadId, project, inProjectTopic, progress } = to;
+    try {
+      await this.sendMarkdown(
         chatId,
-        "<p>⏳ Queued behind your current request… <i>(use /jobs to see progress)</i></p>",
-        undefined,
+        project && !inProjectTopic ? `📂 **${project.slug}**\n${result.reply}` : result.reply,
+        this.topicKeyboardFor(chatId, threadId),
         threadId
-      ).catch(() => null);
-    } else {
-      const now = Date.now();
-      const initialHtml = formatTurnStatus(
-        {
-          phaseIcon: project ? "📂" : "🤔",
-          phase: project ? `Loading ${project.slug} context…` : "Thinking…",
-          phaseStartedAt: now,
-          turnStartedAt: now,
-          steps: [],
-          projectSlug: project?.slug,
-        },
-        now
       );
-      item.statusMessage = this.sendRichHtml(chatId, initialHtml, undefined, threadId).catch(
-        () => null
-      );
-    }
+      if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
 
-    const queue = this.chatTurnQueues.get(scopeKey) ?? [];
-    queue.push(item);
-    this.chatTurnQueues.set(scopeKey, queue);
-    void this.drainChatQueue(scopeKey);
-  }
-
-  private async drainChatQueue(chatKey: string): Promise<void> {
-    if (this.activeChatTurns.has(chatKey)) return;
-    this.activeChatTurns.add(chatKey);
-    try {
-      while (true) {
-        const queue = this.chatTurnQueues.get(chatKey);
-        const next = queue?.shift();
-        if (!next) {
-          this.chatTurnQueues.delete(chatKey);
-          break;
-        }
-        if (next.cancelledBeforeStart || next.abortController.signal.aborted) {
-          if (!next.job.isFinished()) next.job.cancel("Cancelled");
-          continue;
-        }
-        try {
-          await this.runBrainTurn(next);
-        } catch (err) {
-          // It handles its own errors. This one came before that, and must not hold up what is waiting behind it.
-          this.deps.logger.error({ err }, "A Telegram request could not start");
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!next.job.isFinished()) next.job.fail(msg);
-          await next.ctx.reply(`Error: ${msg}`).catch(() => undefined);
-        }
+      // TODO proposals get their own cards; the rest keeps the grouped prompt
+      const todoProposals = this.reminderBoard
+        ? result.pendingActions.filter((a) => a.actionType === "create_reminder")
+        : [];
+      const otherActions = result.pendingActions.filter((a) => !todoProposals.includes(a));
+      for (const pending of todoProposals) {
+        await this.sendPendingActionPrompt(chatId, pending, threadId);
       }
-    } finally {
-      this.activeChatTurns.delete(chatKey);
-    }
-  }
-
-  /** One brain turn: a text message, or files sent with a caption. Project subtopics & project mode scope it. */
-  private async runBrainTurn(item: QueuedBrainTurn): Promise<void> {
-    const { ctx, chatId, threadId, text, newAttachments, abortController, job } = item;
-    const scopeKey = this.threadScopeKey(chatId, threadId);
-    const threadOpt = threadId !== undefined ? { message_thread_id: threadId } : {};
-    const { project, topic } = this.resolveContextScope(chatId, threadId);
-    const inProjectTopic = Boolean(project && topic?.kind === "project");
-    const turn = this.brainTurnTarget(chatId, project, topic);
-    // Files sent earlier without a caption ride along with this message.
-    const attachments = [...this.pendingAttachments.take(scopeKey), ...newAttachments];
-    if (project && attachments.length > 0) void this.syncPinnedProjectBanner(chatId, project, threadId);
-    const progress = project
-      ? createWorkerProgressReporter(ctx.api, chatId, { messageThreadId: threadId })
-      : null;
-
-    const typingInterval = setInterval(() => {
-      void ctx.api.sendChatAction(chatId, "typing", threadOpt).catch(() => undefined);
-    }, 4500);
-    void ctx.api.sendChatAction(chatId, "typing", threadOpt).catch(() => undefined);
-
-    const turnStartedAt = Date.now();
-    const statusState: TurnProgressState = {
-      phaseIcon: project ? "📂" : "🤔",
-      phase: project ? `Loading ${project.slug} context…` : "Thinking…",
-      phaseStartedAt: turnStartedAt,
-      turnStartedAt,
-      steps: [],
-      projectSlug: project?.slug,
-    };
-
-    // Status message showing live turn progress; updates are serialized so they apply in order.
-    let statusMessage: Promise<number | null> | null = item.statusMessage;
-    item.statusMessage = null;
-    let lastRenderedHtml = "";
-    let statusCleared = false;
-
-    const pushStatus = () => {
-      if (statusCleared) return;
-      const html = formatTurnStatus(statusState);
-      if (html === lastRenderedHtml) return;
-      lastRenderedHtml = html;
-      statusMessage = statusMessage
-        ? statusMessage.then(async (id) => {
-            if (statusCleared) return id;
-            if (id !== null) await this.editRichHtml(chatId, id, html).catch(() => false);
-            return id;
-          })
-        : this.sendRichHtml(chatId, html, undefined, threadId).catch(() => null);
-    };
-
-    const clearStatus = async () => {
-      statusCleared = true;
-      const pending = statusMessage;
-      statusMessage = null;
-      const id = pending ? await pending : null;
-      if (id !== null) await ctx.api.deleteMessage(chatId, id).catch(() => undefined);
-    };
-
-    // Push immediately in case the turn just transitioned from "queued" to "running".
-    job.setPhase(statusState.phase, "running");
-    pushStatus();
-
-    const heartbeatInterval = setInterval(() => {
-      pushStatus();
-    }, 8000);
-
-    let brainCompleted = false;
-    try {
-      const senderName =
-        [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(" ").trim() ||
-        ctx.from?.username ||
-        "Edoardo";
-
-      const result = await this.deps.brainService.handleMessage({
-        source: "telegram_bot",
-        externalId: turn.externalId,
-        title: turn.title,
-        text,
-        senderName,
-        attachments,
-        projectMode: turn.projectMode,
-        signal: abortController.signal,
-        jobHandle: job,
-        onCodexProgress: progress?.update,
-        onStatus: (event) => {
-          const now = Date.now();
-          if (event.type === "context_start") {
-            statusState.phaseIcon = "📂";
-            statusState.phase = `Loading ${event.projectSlug ?? "project"} context…`;
-            statusState.phaseStartedAt = now;
-          } else if (event.type === "thinking") {
-            statusState.phaseIcon = "🤔";
-            statusState.phase = event.afterTools
-              ? `Analyzing results (step ${event.step})…`
-              : "Thinking…";
-            statusState.phaseStartedAt = now;
-          } else if (event.type === "tool_start") {
-            statusState.steps.push({
-              toolName: event.name,
-              target: extractToolTarget(event.args),
-              status: "running",
-              startedAt: now,
-            });
-          } else if (event.type === "tool_end") {
-            for (let i = statusState.steps.length - 1; i >= 0; i--) {
-              const s = statusState.steps[i];
-              if (s.toolName === event.name && s.status === "running") {
-                s.status = event.ok ? "done" : "failed";
-                s.finishedAt = now;
-                s.error = event.error;
-                break;
-              }
-            }
-          } else if (event.type === "finalizing") {
-            statusState.phaseIcon = "✍️";
-            statusState.phase = "Writing final reply…";
-            statusState.phaseStartedAt = now;
-          }
-          pushStatus();
-        },
-      });
-      brainCompleted = true;
-
-      clearInterval(heartbeatInterval);
-      await clearStatus();
-      if (!job.isFinished()) job.complete();
-
-      try {
-        await this.sendMarkdown(
-          chatId,
-          project && !inProjectTopic ? `📂 **${project.slug}**\n${result.reply}` : result.reply,
-          this.topicKeyboardFor(chatId, threadId),
-          threadId
-        );
-        if (project) void this.syncPinnedProjectBanner(chatId, project, threadId);
-
-        // TODO proposals get their own cards; the rest keeps the grouped prompt
-        const todoProposals = this.reminderBoard
-          ? result.pendingActions.filter((a) => a.actionType === "create_reminder")
-          : [];
-        const otherActions = result.pendingActions.filter((a) => !todoProposals.includes(a));
-        for (const pending of todoProposals) {
+      if (otherActions.length > 1 && result.pendingGroupId) {
+        await this.sendGroupedPendingActionsPrompt(chatId, result.pendingGroupId, otherActions, threadId);
+      } else {
+        for (const pending of otherActions) {
           await this.sendPendingActionPrompt(chatId, pending, threadId);
         }
-        if (otherActions.length > 1 && result.pendingGroupId) {
-          await this.sendGroupedPendingActionsPrompt(chatId, result.pendingGroupId, otherActions, threadId);
-        } else {
-          for (const pending of otherActions) {
-            await this.sendPendingActionPrompt(chatId, pending, threadId);
-          }
-        }
-
-        for (const view of result.linkRequests) {
-          await this.sendLinkChoicePrompt(chatId, view, threadId);
-        }
-      } finally {
-        // The work goes on whether or not the reply arrived, and its result must be told
-        for (const task of result.spawnedCodexTasks) {
-          void this.reportCodexRun(task.promise, {
-            chatId, threadId, failure: `Codex failed (${task.label})`,
-            worker: { label: task.label, progress, project, conversationId: result.conversationId },
-          });
-        }
       }
-    } catch (err) {
-      clearInterval(heartbeatInterval);
-      await clearStatus();
-      const msg = err instanceof Error ? err.message : String(err);
-      if (abortController.signal.aborted) {
-        if (!job.isFinished()) job.cancel("Cancelled by user");
-        await ctx.reply("⏹ Request cancelled.").catch(() => undefined);
-      } else {
-        if (!job.isFinished()) job.fail(msg);
-        if (!brainCompleted) this.pendingAttachments.restore(scopeKey, attachments);
-        this.deps.logger.error({ err }, "Failed handling Telegram text message");
-        await ctx.reply(`Error: ${msg}`).catch(() => undefined);
+
+      for (const view of result.linkRequests) {
+        await this.sendLinkChoicePrompt(chatId, view, threadId);
       }
     } finally {
-      clearInterval(heartbeatInterval);
-      clearInterval(typingInterval);
+      // The work goes on whether or not the reply arrived, and its result must be told
+      for (const task of result.spawnedCodexTasks) {
+        void this.reportCodexRun(task.promise, {
+          chatId, threadId, failure: `Codex failed (${task.label})`,
+          worker: { label: task.label, progress, project, conversationId: result.conversationId },
+        });
+      }
     }
   }
 }
