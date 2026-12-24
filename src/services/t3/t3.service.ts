@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { AppConfig } from "../../config/env.js";
 import type { ProjectRow } from "../../db/schema.js";
+import { errorMessage } from "../../utils/text.js";
 import type { ProjectService } from "../project.service.js";
 import { T3Auth, type T3AuthOptions } from "./auth.js";
 import { T3Client } from "./client.js";
@@ -252,7 +253,7 @@ export class T3Service {
         `- thread_id="${t.threadId}" project="${t.projectSlug ?? t.projectName ?? "none"}" status="${t.status}"${t.waitingForInput ? " WAITING FOR AN ANSWER" : ""} updated="${t.updatedAt}" title="${t.title}"`
       ).join("\n") || "- (none yet)";
     } catch (err) {
-      return `- (T3 is not reachable: ${err instanceof Error ? err.message : String(err)})`;
+      return `- (T3 is not reachable: ${errorMessage(err)})`;
     }
   }
 

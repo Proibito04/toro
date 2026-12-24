@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Readable } from "node:stream";
 import { downloadMediaMessage, type WAMessage } from "@whiskeysockets/baileys";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import type { AttachmentService } from "./attachment.service.js";
 import type { ConversationService } from "./conversation.service.js";
 import {
@@ -249,8 +250,8 @@ export class WhatsAppMediaService {
           : "WhatsApp no longer hosts this file. The Toro daemon, while connected to WhatsApp, can ask Edoardo's phone to upload it again: retry through the daemon's MCP or API."
       );
     }
-    if (err instanceof Error && err.message.includes("larger than")) return err;
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = errorMessage(err);
+    if (err instanceof Error && detail.includes("larger than")) return err;
     return new Error(`Could not download the WhatsApp file: ${detail}`);
   }
 }

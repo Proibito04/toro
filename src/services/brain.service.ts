@@ -8,6 +8,7 @@ import type {
 } from "../tools/registry.js";
 import { formatLocalNow } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { actionVersion, type ApprovalService } from "./approval.service.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService, ConversationSource } from "./conversation.service.js";
@@ -249,7 +250,7 @@ export class BrainService {
       return result;
     } catch (err) {
       if (ownedJob && job && !job.isFinished()) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         if (signal?.aborted) job.cancel("Cancelled");
         else job.fail(msg);
       }
@@ -461,7 +462,7 @@ export class BrainService {
       try {
         parsedArgs = JSON.parse(call.arguments_json);
       } catch (err) {
-        parseError = `Malformed JSON in arguments_json: ${err instanceof Error ? err.message : String(err)}`;
+        parseError = `Malformed JSON in arguments_json: ${errorMessage(err)}`;
       }
     }
 

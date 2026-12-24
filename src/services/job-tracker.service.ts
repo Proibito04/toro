@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { escapeRichHtml } from "../bot/rich.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 
 export type JobKind = "brain" | "codex" | "triage" | "email" | "automation";
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -369,7 +369,7 @@ export class JobTrackerService {
         try {
           this.source.cancel(id);
         } catch (err) {
-          return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+          return { ok: false, reason: errorMessage(err) };
         }
         return { ok: true, job: this.getJob(id) ?? undefined };
       }
@@ -402,7 +402,7 @@ export class JobTrackerService {
       return {
         ok: false,
         job: cloneJob(entry.data),
-        reason: err instanceof Error ? err.message : String(err),
+        reason: errorMessage(err),
       };
     }
 

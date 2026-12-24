@@ -9,7 +9,7 @@ import type { ToroDatabase } from "../db/client.js";
 import type { CodexSessionRow, ProjectRow } from "../db/schema.js";
 import { nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttachmentService } from "./attachment.service.js";
 import type { CodexService } from "./codex.service.js";
@@ -532,7 +532,7 @@ export class ProjectModeService {
       if (entries.length > 60) names.push(`… (+${entries.length - 60} more)`);
       return names.join("  ") || "(empty)";
     } catch (err) {
-      return `(cannot read: ${err instanceof Error ? err.message : String(err)})`;
+      return `(cannot read: ${errorMessage(err)})`;
     }
   }
 

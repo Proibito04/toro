@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import type { ApprovalService } from "../services/approval.service.js";
 
 const serverConfigEntrySchema = z.object({
@@ -333,7 +334,7 @@ export class McpHubService {
       this.logger.error({ err, server: name }, "Failed connecting external MCP server");
       this.statuses.set(name, {
         name, transport, enabled: true, status: "error", toolCount: 0, tools: [],
-        error: err instanceof Error ? err.message : String(err),
+        error: errorMessage(err),
       });
       return;
     }

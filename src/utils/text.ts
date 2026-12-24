@@ -17,3 +17,8 @@ export function clip(text: string, max: number, options: ClipOptions = {}): stri
   }
   return text;
 }
+
+/** An Error can have an empty message. Only other thrown values use the fallback. */
+export function errorMessage(err: unknown, fallback?: string): string {
+  return err instanceof Error ? err.message : fallback ?? String(err);
+}

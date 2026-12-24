@@ -64,7 +64,7 @@ import type { McpHubService } from "../mcp/hub.service.js";
 import { pickChat } from "../tools/chat-match.js";
 import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { Logger } from "../utils/logger.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { chunkTelegramMessage, markdownToTelegramHtml } from "./formatters.js";
 import {
   escapeRichHtml,
@@ -2052,7 +2052,7 @@ export class TelegramBotService {
         else await this.sendMarkdown(chatId, text, keyboard, threadId);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
       if (messageId) {
         await this.messages.editMarkdown(chatId, messageId, `Link request not applied: ${msg}`, undefined, threadId);
@@ -2661,7 +2661,7 @@ export class TelegramBotService {
       });
       await this.replyWithLinkOutcome(ctx.chat.id, outcome, threadId);
     } catch (err) {
-      await ctx.reply(`Link error: ${err instanceof Error ? err.message : String(err)}`);
+      await ctx.reply(`Link error: ${errorMessage(err)}`);
     }
   }
 
@@ -2797,7 +2797,7 @@ export class TelegramBotService {
           await ctx.reply(chunk);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         job.fail(msg);
         await ctx.reply(`Email sync error: ${msg}`);
       }
@@ -2986,7 +2986,7 @@ export class TelegramBotService {
       } catch (err) {
         this.deps.logger.error({ err, data }, "Callback query handler failed");
         await ctx.answerCallbackQuery({ text: "Error handling action" }).catch(() => undefined);
-        await ctx.reply(`Action error: ${err instanceof Error ? err.message : String(err)}`);
+        await ctx.reply(`Action error: ${errorMessage(err)}`);
       }
     });
   }
@@ -3498,13 +3498,13 @@ export class TelegramBotService {
       });
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       if (msg.toLowerCase().includes("message is not modified")) return true;
       try {
         await this.bot.api.editMessageText(chatId, messageId, markdownText);
         return true;
       } catch (err2) {
-        const msg2 = err2 instanceof Error ? err2.message : String(err2);
+        const msg2 = errorMessage(err2);
         if (msg2.toLowerCase().includes("message is not modified")) return true;
         return false;
       }
@@ -3647,7 +3647,7 @@ export class TelegramBotService {
     } catch (err) {
       await this.sendMarkdown(
         chatId,
-        `Could not open project "${query}": ${err instanceof Error ? err.message : String(err)}`,
+        `Could not open project "${query}": ${errorMessage(err)}`,
         undefined,
         threadId
       );
@@ -3835,7 +3835,7 @@ export class TelegramBotService {
       } else {
         const { err } = outcome;
         await this.bot?.api.sendMessage(
-          chatId, `${failure}: ${err instanceof Error ? err.message : String(err)}`,
+          chatId, `${failure}: ${errorMessage(err)}`,
           threadId !== undefined ? { message_thread_id: threadId } : {}
         );
       }
@@ -4012,7 +4012,7 @@ export class TelegramBotService {
         saved.push(attachmentService.save({ scope, fileName: f.fileName, data, mimeType: f.mimeType }));
       } catch (err) {
         this.deps.logger.warn({ err, fileName: f.fileName }, "Failed to download Telegram attachment");
-        failures.push(`${f.fileName}: ${err instanceof Error ? err.message : String(err)}`);
+        failures.push(`${f.fileName}: ${errorMessage(err)}`);
       }
     }
 

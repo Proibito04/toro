@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { simpleParser } from "mailparser";
+import { errorMessage } from "../../utils/text.js";
 import type { ConversationService } from "../conversation.service.js";
 import { scoreText } from "../link.service.js";
 import { stripEmailQuotesAndSignature } from "./metrics.js";
@@ -609,7 +610,7 @@ export async function importStyleFromDirectory(
       report.byFile.push({ file: rel, ...inferred, ...source, inserted, skipped });
     } catch (err) {
       // The other files are still worth importing
-      report.filesSkipped.push(`${rel} (could not be read: ${err instanceof Error ? err.message : String(err)})`);
+      report.filesSkipped.push(`${rel} (could not be read: ${errorMessage(err)})`);
     }
   }
 

@@ -11,7 +11,7 @@ import type {
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow, safeJsonParse } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { formatClock, formatDuration } from "../utils/time.js";
 import type { AttentionService } from "./attention.service.js";
 import type { ImportanceRulesStore } from "./importance-rules.js";
@@ -368,7 +368,7 @@ export class TriageService {
       if (run) for (const publish of afterCommit) publish();
       job?.complete(run?.verdict ?? "Monitoring stopped or lease lost");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       job?.fail(msg);
       if (!this.renewals.has(renewal)) return null;
       if (!this.stillMonitored(entry)) return this.queue.finish(claim, () => null);

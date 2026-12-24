@@ -47,6 +47,7 @@ import { registerToolRoutes } from "./tools.routes.js";
 import { registerDecisionRoutes } from "./decisions.routes.js";
 import { registerMobileRoutes } from "./mobile.routes.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 
 export interface ApiServerDeps {
   config: AppConfig;
@@ -177,7 +178,7 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
 
   app.setErrorHandler((err: unknown, _req, reply) => {
     deps.logger.error({ err }, "HTTP API error");
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     const statusCode =
       typeof err === "object" &&
       err !== null &&

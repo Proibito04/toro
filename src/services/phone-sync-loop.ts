@@ -1,4 +1,5 @@
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import type { DavStorageWatcher } from "./dav/storage-watcher.js";
 
 export interface PhoneSyncOptions {
@@ -90,7 +91,7 @@ export abstract class PhoneSyncLoop<Report extends { errors: string[] }> {
         return report;
       })
       .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         // Log a failing server once, not every check
         if (message !== this.lastError) this.logger.warn({ err: message }, this.messages.failed);
         this.lastError = message;

@@ -5,6 +5,7 @@ import {
   type OAuthService,
   type RegisterClientInput,
 } from "../services/oauth.service.js";
+import { errorMessage } from "../utils/text.js";
 
 export function escapeHtml(str: string): string {
   return str
@@ -164,7 +165,7 @@ function sendOAuthError(reply: FastifyReply, err: unknown) {
         error_description: err.errorDescription,
       });
   }
-  const message = err instanceof Error ? err.message : String(err);
+  const message = errorMessage(err);
   return reply.code(400).header("Cache-Control", "no-store").send({
     error: "invalid_request",
     error_description: message,

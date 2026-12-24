@@ -29,6 +29,7 @@ import type { NotebookCatalog } from "../services/notebooks.js";
 import type { GarminService } from "../services/garmin/garmin.service.js";
 import type { T3Service } from "../services/t3/t3.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import { errorMessage } from "../utils/text.js";
 import type { ToolDefinition, ToolExecutionContext } from "./define.js";
 import { buildApprovalTools } from "./approvals.tools.js";
 import { buildAutomationTools } from "./automations.js";
@@ -231,7 +232,7 @@ export class ToolRegistry {
       } catch (err) {
         return {
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         };
       }
     }
@@ -270,7 +271,7 @@ export class ToolRegistry {
       } catch (err) {
         return {
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         };
       }
     }

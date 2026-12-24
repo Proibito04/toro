@@ -5,6 +5,7 @@ import type { ConversationRow, EmailCacheRow, EmailIntakeRow, MessageRow, Pendin
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow, safeJsonParse } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { proposeAlertReply } from "./alert-reply.js";
 import type { ApprovalService } from "./approval.service.js";
 import { MAX_SENDER_CONTEXT_CHARS, SENDER_CONTEXT_RULE, type AttentionService } from "./attention.service.js";
@@ -220,7 +221,7 @@ export class EmailListenerService {
         this.recordOwnReply(row, mail.headers ?? {}, this.notInFuture(mail.receivedAt ?? row.sentAt));
       }
     } catch (err) {
-      this.logger.warn({ slug, error: err instanceof Error ? err.message : String(err) }, "[email] could not check the Sent folder");
+      this.logger.warn({ slug, error: errorMessage(err) }, "[email] could not check the Sent folder");
     }
   }
 
@@ -251,7 +252,7 @@ export class EmailListenerService {
       });
       this.mailArrived(slug); // what came in while disconnected
     } catch (err) {
-      account.lastError = err instanceof Error ? err.message : String(err);
+      account.lastError = errorMessage(err);
       this.backOff(account);
       this.logger.warn({ slug, error: account.lastError }, "[email] cannot watch the inbox, retrying later");
     } finally {
@@ -302,7 +303,7 @@ export class EmailListenerService {
       }
       if (account.watch) account.lastError = null;
     } catch (err) {
-      account.lastError = err instanceof Error ? err.message : String(err);
+      account.lastError = errorMessage(err);
       this.logger.warn({ slug, error: account.lastError }, "[email] check failed, retrying later");
     }
     await this.processQueue();
@@ -395,7 +396,7 @@ export class EmailListenerService {
   }
 
   private retryLater(from: string, items: QueuedEmail[], err: unknown): void {
-    const error = err instanceof Error ? err.message : String(err);
+    const error = errorMessage(err);
     const old = items.filter((i) => this.now() - Date.parse(i.intake.receivedAt) > NEWS_MS);
     const retry = items.filter((i) => !old.includes(i));
     this.emailService.updateIntake(old.map((i) => i.mail.id), { status: "failed", outcome: "", nextTryAt: null });
@@ -513,7 +514,7 @@ export class EmailListenerService {
       this.finish(items, "drafted");
     } catch (err) {
       // The alert is already there, with its own Draft button
-      this.logger.warn({ error: err instanceof Error ? err.message : String(err) }, "[email] could not prepare a reply");
+      this.logger.warn({ error: errorMessage(err) }, "[email] could not prepare a reply");
     }
   }
 

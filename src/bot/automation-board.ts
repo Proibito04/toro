@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { InlineKeyboard, type Context } from "grammy";
 import type { Automation, Controls, Run } from "../automations/contracts.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 import {
   canCancel,
   canRetry,
@@ -74,7 +74,7 @@ function isWorkflow(json: string): boolean {
 class StaleControl extends Error {}
 
 export function reasonOf(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err);
+  const text = errorMessage(err);
   return clip(text, 300);
 }
 

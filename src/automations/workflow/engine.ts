@@ -1,5 +1,5 @@
 import { ZodError } from "zod";
-import { clip } from "../../utils/text.js";
+import { clip, errorMessage } from "../../utils/text.js";
 import { BrowserError } from "../browser/errors.js";
 import { isOwnerPause } from "../dispatcher.js";
 import { validateBrowserWorkflow } from "./actions/browser.js";
@@ -307,7 +307,7 @@ export class WorkflowEngine {
         issues.push({
           code: "schema_invalid",
           severity: "error",
-          message: err instanceof Error ? err.message : String(err),
+          message: errorMessage(err),
         });
       }
       return {
@@ -1159,6 +1159,7 @@ export class WorkflowEngine {
             continue;
           }
         } catch (err) {
+          const message = errorMessage(err);
           stepResults.push({
             stepId: step.id,
             action: step.action,
@@ -1167,9 +1168,9 @@ export class WorkflowEngine {
             aiUsed: Boolean(actionDef.aiAssisted),
             dependsOnLiveData: false,
             wouldRequireApproval: false,
-            preview: { error: err instanceof Error ? err.message : String(err) },
+            preview: { error: message },
             output: null,
-            issues: [err instanceof Error ? err.message : String(err)],
+            issues: [message],
           });
           continue;
         }
@@ -1275,6 +1276,7 @@ export class WorkflowEngine {
           issues: sim.issues ?? [],
         });
       } catch (err) {
+        const message = errorMessage(err);
         stepResults.push({
           stepId: step.id,
           action: step.action,
@@ -1284,9 +1286,9 @@ export class WorkflowEngine {
           dependsOnLiveData: true,
           wouldRequireApproval: approvalReq.required,
           approvalReason: approvalReq.reasons.join(", ") || undefined,
-          preview: { error: err instanceof Error ? err.message : String(err) },
+          preview: { error: message },
           output: null,
-          issues: [err instanceof Error ? err.message : String(err)],
+          issues: [message],
         });
       }
     }

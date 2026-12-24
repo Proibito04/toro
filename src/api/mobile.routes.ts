@@ -12,6 +12,7 @@ import { platformLabel, platformOfSource, type LinkService } from "../services/l
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import type { TriageService } from "../services/triage.service.js";
 import { describeMonitoredChats, TriageQueueStore } from "../services/triage-queue.js";
+import { errorMessage } from "../utils/text.js";
 import { registerAlertRoutes } from "./mobile-alerts.routes.js";
 import { registerChatRoutes } from "./mobile-chat.routes.js";
 import { registerEmailRoutes } from "./mobile-emails.routes.js";
@@ -197,7 +198,7 @@ export function registerMobileRoutes(app: FastifyInstance, deps: ApiServerDeps) 
       job?.complete();
       return { ok: true, synced: result };
     } catch (error) {
-      job?.fail(error instanceof Error ? error.message : String(error));
+      job?.fail(errorMessage(error));
       throw error;
     }
   });

@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../../config/env.js";
 import type { Logger } from "../../utils/logger.js";
+import { errorMessage } from "../../utils/text.js";
 import { GarminApiError, GarminClient, newFetchStats, type FetchStats, type QueryValue } from "./client.js";
 import { addDays, daysBetween, gmtIso, isValidTimeZone, isoInZone, localDate, localWall, parseGmt, splitRange } from "./dates.js";
 import { decodeFit, extractActivityFile, fitSizeBytes, productName, type FitActivity, type FitDevice } from "./fit.js";
@@ -495,7 +496,7 @@ export class GarminService {
           if (key !== "|") sensors.set(key, { ...sensors.get(key), ...s });
         }
       } catch (err) {
-        q.notes.push(`Could not read the file of activity ${id}: ${err instanceof Error ? err.message : String(err)}`);
+        q.notes.push(`Could not read the file of activity ${id}: ${errorMessage(err)}`);
       }
     }
     const lastSync = parseGmt(v1?.lastSyncTimestampGMT);

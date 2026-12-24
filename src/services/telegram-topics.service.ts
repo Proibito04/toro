@@ -3,7 +3,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { telegramTopics, type ProjectRow, type TelegramTopicRow } from "../db/schema.js";
 import { newId, nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 
 export type TelegramTopicKind = "general" | "reminders" | "alerts" | "jobs" | "project";
 /** The topics every owner chat has (projects come and go) */
@@ -108,7 +108,7 @@ export function buildTelegramTopicLink(
 
 /** True when Telegram reports that a previously saved topic no longer exists. */
 export function isStaleThreadError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = errorMessage(err).toLowerCase();
   return (
     msg.includes("message thread not found") ||
     msg.includes("topic_id_invalid") ||
@@ -119,7 +119,7 @@ export function isStaleThreadError(err: unknown): boolean {
 
 /** True when the bot or chat does not have private-chat forum topics enabled. */
 export function isTopicsUnsupportedError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = errorMessage(err).toLowerCase();
   return (
     msg.includes("chat is not a forum") ||
     msg.includes("not a forum") ||

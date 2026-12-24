@@ -9,6 +9,7 @@
  */
 
 import type { RichBlock, RichText } from "grammy/types";
+import { errorMessage } from "../utils/text.js";
 
 /** Rich messages allow 32,768 characters; keep headroom for escapes. */
 export const RICH_MAX_LEN = 30_000;
@@ -130,7 +131,7 @@ export function richBlocksToPlainText(blocks: RichBlock[]): string {
 }
 
 export function isMessageNotModifiedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = errorMessage(err);
   return msg.toLowerCase().includes("message is not modified");
 }
 

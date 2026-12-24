@@ -3,7 +3,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { notes, type NoteRow } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { categoryKey, normalizeCategories, selectCategories } from "./categories.js";
 import { normalizeJournalDate } from "./dav/icalendar.js";
 
@@ -126,7 +126,7 @@ function normalizeDate(value: string | null | undefined): string | null {
   try {
     return normalizeJournalDate(value);
   } catch (err) {
-    throw new NoteInputError(err instanceof Error ? err.message : String(err));
+    throw new NoteInputError(errorMessage(err));
   }
 }
 

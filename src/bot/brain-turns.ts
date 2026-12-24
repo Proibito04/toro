@@ -4,6 +4,7 @@ import type { StoredAttachment } from "../services/attachment.service.js";
 import type { BrainService, BrainStatusEvent, BrainTurnResult } from "../services/brain.service.js";
 import type { JobHandle, JobTrackerService } from "../services/job-tracker.service.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { createWorkerProgressReporter, type PendingAttachmentBuffer } from "./project-mode.helpers.js";
 import { extractToolTarget, formatTurnStatus, type TurnProgressState } from "./tool-status.js";
 
@@ -153,7 +154,7 @@ export class TelegramBrainTurns {
         } catch (err) {
           // It handles its own errors. This one came before that, and must not hold up what is waiting behind it.
           this.deps.logger.error({ err }, "A Telegram request could not start");
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = errorMessage(err);
           if (!next.job.isFinished()) next.job.fail(msg);
           await next.ctx.reply(`Error: ${msg}`).catch(() => undefined);
         }
@@ -300,7 +301,7 @@ export class TelegramBrainTurns {
     } catch (err) {
       clearInterval(heartbeatInterval);
       await clearStatus();
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       if (abortController.signal.aborted) {
         if (!job.isFinished()) job.cancel("Cancelled by user");
         await ctx.reply("⏹ Request cancelled.").catch(() => undefined);

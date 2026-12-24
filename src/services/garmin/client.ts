@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../utils/logger.js";
+import { errorMessage } from "../../utils/text.js";
 
 /**
  * Garmin Connect Personal API client (official API, https://developer.garmin.com/gc-developer-program/personal/).
@@ -492,7 +493,7 @@ export class GarminClient {
       await fs.rename(tmp, file);
     } catch (err) {
       await fs.rm(tmp, { force: true }).catch(() => undefined);
-      this.opts.logger?.warn({ err: err instanceof Error ? err.message : String(err) }, "Could not cache the Garmin token on disk");
+      this.opts.logger?.warn({ err: errorMessage(err) }, "Could not cache the Garmin token on disk");
     }
   }
 

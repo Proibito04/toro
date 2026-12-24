@@ -18,7 +18,7 @@ import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { Logger } from "../utils/logger.js";
-import { clip } from "../utils/text.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { attachmentDirectory } from "./attachment.service.js";
 import { prepareEmailAttachments, type EmailAttachment, type EmailAttachmentInput } from "./email-attachments.js";
 import { EMAIL_SECRET_FILE, emailLoginTarget, emailPassword, writeEmailSecret } from "./email-secret.js";
@@ -618,7 +618,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     } catch (err) {
       loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
-        ? "IMAP connection failed" : `IMAP error: ${err instanceof Error ? err.message : String(err)}`);
+        ? "IMAP connection failed" : `IMAP error: ${errorMessage(err)}`);
     } finally {
       await imap.logout().catch(() => undefined);
     }
@@ -630,7 +630,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     } catch (err) {
       loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
-        ? "SMTP connection failed" : `SMTP error: ${err instanceof Error ? err.message : String(err)}`);
+        ? "SMTP connection failed" : `SMTP error: ${errorMessage(err)}`);
     } finally {
       smtp.close();
     }
@@ -1164,7 +1164,7 @@ export class EmailService {
           accountSlug: acct.slug,
           syncedCount: 0,
           mailbox: "INBOX",
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         });
       }
     }
@@ -1223,7 +1223,7 @@ export class EmailService {
         const mailbox = (await this.findSentMailbox(acct.slug)) ?? "Sent";
         results.push(await this.syncAccount(acct.slug, { mailbox, limit, keepOld: true }));
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         this.logger.warn({ err, slug: acct.slug }, "Failed syncing Sent mailbox");
         results.push({ accountSlug: acct.slug, syncedCount: 0, mailbox: "Sent", error: msg });
       }

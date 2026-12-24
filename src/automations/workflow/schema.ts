@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { errorMessage } from "../../utils/text.js";
 import type { Automation, Definition, Handler } from "../contracts.js";
 import { mailFilter } from "../mail-filter.js";
 import { CONDITION_OPERATORS, parseStringCondition } from "./conditions.js";
@@ -74,7 +75,7 @@ export const workflowConditionSchema: z.ZodType<WorkflowCondition> = z.lazy(() =
         } catch (err) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
-            message: err instanceof Error ? err.message : "Invalid condition expression",
+            message: errorMessage(err, "Invalid condition expression"),
           });
         }
       }),
