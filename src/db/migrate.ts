@@ -1054,4 +1054,11 @@ function migrateColumns(sqlite: Database.Database): void {
   if (!attentionCols.has("ping_message_id")) {
     sqlite.exec(`ALTER TABLE attention_items ADD COLUMN ping_message_id INTEGER`);
   }
+
+  // Existing queued messages start unclaimed, with their original window intact.
+  const triageCols = new Set(sqlite.prepare("SELECT name FROM pragma_table_info('triage_queue')").pluck().all());
+  if (!triageCols.has("lease_id")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN lease_id TEXT");
+  if (!triageCols.has("lease_until")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN lease_until INTEGER");
+  if (!triageCols.has("attempts")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+  if (!triageCols.has("retry_at")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN retry_at INTEGER");
 }

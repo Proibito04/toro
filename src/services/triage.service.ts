@@ -31,7 +31,7 @@ import type { ApprovalService, PendingActionType } from "./approval.service.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService } from "./conversation.service.js";
 import type { MemoryCategory, MemoryService, GoalPriority } from "./memory.service.js";
-import type { TriageQueueStore } from "./triage-queue.js";
+import { TRIAGE_LEASE_MS, type TriageClaim, type TriageQueueStore } from "./triage-queue.js";
 import type { JobTrackerService } from "./job-tracker.service.js";
 import { senderLabel, type ChatMessage } from "./sender-contact.service.js";
 import type { MessageHumanizerService } from "./style/message-humanizer.service.js";
@@ -54,12 +54,10 @@ export interface TriageNotification {
   attentionItemId: string | null;
 }
 
-interface TriageBatch {
+interface TriageBatch extends TriageClaim {
   conversation: ConversationRow;
   project: ProjectRow;
   link: ProjectLinkRow;
-  messages: MessageRow[];
-  windowStartedAt: string;
 }
 
 interface OpenWindow {
@@ -166,6 +164,7 @@ const MAX_MESSAGE_CHARS = 1500;
 const HISTORY_BEFORE_BATCH = 15;
 const SWEEP_INTERVAL_MS = 60_000;
 const RESUME_MIN_DELAY_MS = 5_000;
+const RETRY_DELAYS_MS = [30_000, 120_000];
 
 function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
@@ -179,6 +178,8 @@ export function mentionsMe(m: MessageRow): boolean {
 export class TriageService {
   /** Open stacking windows of monitored chats in this process, by project link id */
   private readonly windows = new Map<string, OpenWindow>();
+  private readonly retries = new Map<string, OpenWindow>();
+  private readonly renewals = new Set<NodeJS.Timeout>();
   private sweepTimer: NodeJS.Timeout | null = null;
   private notifier: ((notification: TriageNotification) => Promise<void>) | null = null;
   private codexCompletionNotifier: ((completion: CodexCompletion) => Promise<void>) | null = null;
@@ -295,8 +296,8 @@ export class TriageService {
 
   /** When the open window of a link closes (this process only), as ISO string. */
   nextCheckAt(linkId: string): string | null {
-    const w = this.windows.get(linkId);
-    return w ? new Date(w.dueAt).toISOString() : null;
+    const due = Math.min(this.windows.get(linkId)?.dueAt ?? Infinity, this.retries.get(linkId)?.dueAt ?? Infinity);
+    return Number.isFinite(due) ? new Date(due).toISOString() : null;
   }
 
   /** Close every pending window now (also those queued by other processes). */
@@ -313,33 +314,35 @@ export class TriageService {
     return runs;
   }
 
-  /** Close one link's window now and triage what it collected. Null when nothing was pending. */
-  async flushLink(linkId: string): Promise<TriageRunRow | null> {
-    const open = this.windows.get(linkId);
-    if (open) {
-      clearTimeout(open.timer);
-      this.windows.delete(linkId);
-    }
-
+  /** Manual checks can take either kind. Timers must only close the window they were set for. */
+  async flushLink(linkId: string, kind?: "fresh" | "retry"): Promise<TriageRunRow | null> {
     const linked = this.conversationService.getProjectLink(linkId);
     if (!linked || !linked.conversation || !linked.link.autoTriage) {
       // Monitoring was switched off (or the chat unlinked) while the window was open.
+      clearTimeout(this.windows.get(linkId)?.timer);
+      this.windows.delete(linkId);
+      this.scheduleRetry(linkId, null);
       this.queue.drop(linkId);
       return null;
     }
 
-    const { messages: batch, windowStartedAt } = this.queue.take(linkId);
-    if (batch.length === 0 || !windowStartedAt) return null;
+    const claim = this.queue.claim(linkId, kind);
+    if (kind !== "retry" && claim?.retryAt == null) {
+      clearTimeout(this.windows.get(linkId)?.timer);
+      this.windows.delete(linkId);
+    }
+    if (kind !== "fresh") this.scheduleRetry(linkId, this.queue.pendingWindow(linkId)?.retryAt ?? null);
+    if (!claim) return null;
+    const { messages: batch } = claim;
     this.logger.info(
       `[timer] closed: triage window of "${linked.conversation.title}" [${linked.project.slug}], evaluating ${batch.length} message(s)`
     );
 
     const entry: TriageBatch = {
+      ...claim,
       conversation: linked.conversation,
       project: linked.project,
       link: linked.link,
-      messages: batch,
-      windowStartedAt,
     };
 
     const job = this.jobTracker?.startJob({
@@ -352,45 +355,79 @@ export class TriageService {
       },
     });
 
+    // Keep long evaluations exclusive. stop() also clears this set before the DB closes.
+    const renewal = setInterval(() => {
+      try {
+        if (!this.queue.renew(claim)) {
+          clearInterval(renewal);
+          this.renewals.delete(renewal);
+        }
+      } catch (err) {
+        this.logger.warn({ err, linkId }, "Could not renew triage lease");
+      }
+    }, TRIAGE_LEASE_MS / 3);
+    renewal.unref?.();
+    this.renewals.add(renewal);
+    let notification: TriageNotification | undefined;
+    let run: TriageRunRow | null;
     try {
-      const outcome = await this.evaluateBatch(entry);
-      if (!outcome || !this.stillMonitored(entry)) {
-        job?.complete("Monitoring stopped");
+      const evaluated = await this.evaluateBatch(entry);
+      if (!this.renewals.has(renewal)) {
+        job?.cancel("Monitoring stopped or lease lost");
         return null;
       }
-      job?.complete(outcome.verdict);
-      return this.queue.recordRun({
-        linkId,
-        messageCount: batch.length,
-        verdict: outcome.verdict,
-        summary: outcome.summary,
-        reason: outcome.reason,
-        groupId: outcome.groupId,
-        windowStartedAt,
+      run = this.queue.finish(claim, () => {
+        if (!evaluated || !this.stillMonitored(entry)) return null;
+        const outcome = this.applyDecision(entry, evaluated.decision, evaluated.shown);
+        if ("actions" in outcome) notification = outcome;
+        return outcome;
       });
+      job?.complete(run?.verdict ?? "Monitoring stopped or lease lost");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       job?.fail(msg);
-      if (!this.stillMonitored(entry)) return null;
+      if (!this.renewals.has(renewal)) return null;
+      if (!this.stillMonitored(entry)) return this.queue.finish(claim, () => null);
       this.logger.error(
-        { err, project: entry.project.slug, chat: entry.conversation.title },
+        { err, project: entry.project.slug, chat: entry.conversation.title, attempt: claim.attempt },
         "Smart triage evaluation failed"
       );
-      return this.queue.recordRun({
-        linkId,
-        messageCount: batch.length,
-        verdict: "error",
-        reason: msg,
-        windowStartedAt,
-      });
+      const delay = RETRY_DELAYS_MS[claim.attempt - 1];
+      if (delay !== undefined) {
+        this.queue.retry(claim, delay);
+        this.scheduleRetry(linkId, this.queue.pendingWindow(linkId)?.retryAt ?? null);
+        return null;
+      }
+      const summary = `Smart triage failed after ${claim.attempt} attempts. Please check the chat manually.`;
+      run = this.queue.finish(claim, () => this.stillMonitored(entry) ? { verdict: "error", reason: msg, summary } : null);
+      notification = {
+        verdict: "notify_only", project: entry.project, conversation: entry.conversation,
+        summary, reason: msg, groupId: null, actions: [], messageCount: batch.length,
+        windowStartedAt: claim.windowStartedAt, replyMessage: null, attentionItemId: null,
+      };
+    } finally {
+      clearInterval(renewal);
+      this.renewals.delete(renewal);
     }
+
+    // Delivery can fail after Telegram accepted it. Never replay a committed decision.
+    if (run && notification && this.notifier) {
+      try {
+        await this.notifier(notification);
+      } catch (err) {
+        this.logger.error({ err, linkId, runId: run.id }, "Triage notification delivery failed");
+      }
+    }
+    return run;
   }
 
   stop(): void {
-    for (const w of this.windows.values()) {
-      clearTimeout(w.timer);
-    }
+    for (const w of this.windows.values()) clearTimeout(w.timer);
+    for (const w of this.retries.values()) clearTimeout(w.timer);
+    for (const renewal of this.renewals) clearInterval(renewal);
     this.windows.clear();
+    this.retries.clear();
+    this.renewals.clear();
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
@@ -399,7 +436,8 @@ export class TriageService {
 
   private openWindow(linkId: string, delayMs: number, label: string, why: string): void {
     const timer = setTimeout(() => {
-      this.flushLink(linkId).catch((err) => this.logger.error({ err, linkId }, "Could not drain triage queue"));
+      this.windows.delete(linkId);
+      this.flushLink(linkId, "fresh").catch((err) => this.logger.error({ err, linkId }, "Could not drain triage queue"));
     }, delayMs);
     const dueAt = Date.now() + delayMs;
     this.windows.set(linkId, { timer, dueAt });
@@ -408,11 +446,28 @@ export class TriageService {
     );
   }
 
+  private scheduleRetry(linkId: string, dueAt: number | null): void {
+    const current = this.retries.get(linkId);
+    if (current?.dueAt === dueAt) return;
+    clearTimeout(current?.timer);
+    this.retries.delete(linkId);
+    if (dueAt === null) return;
+    const timer = setTimeout(() => {
+      this.retries.delete(linkId);
+      this.flushLink(linkId, "retry").catch((err) => this.logger.error({ err, linkId }, "Could not retry triage"));
+    }, Math.max(0, dueAt - Date.now()));
+    timer.unref?.();
+    this.retries.set(linkId, { timer, dueAt });
+  }
+
   private adoptPendingWindows(): void {
-    const pending = this.queue.pendingWindows().filter((w) => !this.windows.has(w.linkId));
+    this.queue.releaseExpired();
+    const pending = this.queue.pendingWindows();
     if (pending.length === 0) return;
     const links = new Map(this.conversationService.listProjectLinks().map((l) => [l.link.id, l]));
     for (const w of pending) {
+      this.scheduleRetry(w.linkId, w.retryAt);
+      if (!w.windowStartedAt || this.windows.has(w.linkId)) continue;
       const elapsed = Date.now() - Date.parse(w.windowStartedAt);
       const minDelay = Math.min(RESUME_MIN_DELAY_MS, this.windowMs);
       const l = links.get(w.linkId);
@@ -454,12 +509,7 @@ export class TriageService {
       !!this.conversationService.getMessage(entry.messages[0].id);
   }
 
-  private async evaluateBatch(entry: TriageBatch): Promise<{
-    verdict: "ignore" | "silent" | "notify_only" | "propose_actions";
-    summary: string;
-    reason: string;
-    groupId: string | null;
-  } | null> {
+  private async evaluateBatch(entry: TriageBatch): Promise<{ decision: TriageDecision; shown: ChatMessage[] } | null> {
     const batchIds = new Set(entry.messages.map((m) => m.id));
     const omitted = Math.max(0, entry.messages.length - MAX_BATCH_MESSAGES);
     const queued = this.conversationService.withContacts(entry.conversation.source, entry.messages.slice(omitted));
@@ -490,7 +540,7 @@ export class TriageService {
               }`
           )
           .join("\n") || "(none)";
-    if (t3 && !this.stillMonitored(entry)) return null;
+    if (t3 && (!this.queue.owns(entry) || !this.stillMonitored(entry))) return null;
     const combinedNewText = shown.map((m, i) => this.formatLine(m, i + 1)).join("\n");
     const memoryContext = this.memoryService.buildContextDigest(
       clip(shown.map((m) => m.content).join("\n"), 4000),
@@ -556,7 +606,11 @@ export class TriageService {
       schemaName: "triage_decision",
       timeoutMs: 90_000,
     });
-    if (!this.stillMonitored(entry)) return null;
+    return { decision, shown };
+  }
+
+  private applyDecision(entry: TriageBatch, decision: TriageDecision, shown: ChatMessage[]):
+    TriageNotification | { verdict: "ignore" | "silent"; summary: string; reason: string; groupId: null } {
     // He wrote in the chat while the AI was reading it: nothing is waiting for him any more
     const needsReply = decision.needs_reply &&
       !this.conversationService.hasOwnMessageAfter(entry.conversation.id, shown[shown.length - 1].sentAt);
@@ -621,8 +675,7 @@ export class TriageService {
         const actionType = p.type as PendingActionType;
         const message = p.message_number === undefined ? replyMessage : shown[p.message_number - 1];
         const payload = this.buildProposalPayload(p, entry.project, entry.conversation, origin, message ?? undefined);
-        // A notification can be opened before the triage run is written. Keep the
-        // decision reason and the message reference with the proposal itself.
+        // Keep the decision reason and the message reference with the proposal itself.
         payload.triageSummary = decision.summary;
         payload.triageReason = decision.reason;
         if (p.type === "create_goal" || p.type === "save_memory") {
@@ -646,23 +699,19 @@ export class TriageService {
       actions = batch.actions;
     }
 
-    const verdict = actions.length > 0 ? "propose_actions" : "notify_only";
-    if (this.notifier) {
-      await this.notifier({
-        verdict,
-        project: entry.project,
-        conversation: entry.conversation,
-        summary: decision.summary,
-        reason: decision.reason,
-        groupId,
-        actions,
-        messageCount: entry.messages.length,
-        windowStartedAt: entry.windowStartedAt,
-        replyMessage,
-        attentionItemId,
-      });
-    }
-    return { verdict, summary: decision.summary, reason: decision.reason, groupId };
+    return {
+      verdict: actions.length > 0 ? "propose_actions" : "notify_only",
+      project: entry.project,
+      conversation: entry.conversation,
+      summary: decision.summary,
+      reason: decision.reason,
+      groupId,
+      actions,
+      messageCount: entry.messages.length,
+      windowStartedAt: entry.windowStartedAt,
+      replyMessage,
+      attentionItemId,
+    };
   }
 
   private buildProposalPayload(

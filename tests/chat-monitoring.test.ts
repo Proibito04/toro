@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
@@ -15,6 +18,24 @@ import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.j
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
 
 const WINDOW_MS = 1000;
+
+const proposal = {
+  verdict: "propose_actions", reason: "Release date", summary: "Release on Friday",
+  needs_reply: true, reply_message_number: 1,
+  proposals: [{ type: "save_memory", title: "Release", details: "Friday", category: "project" }],
+};
+
+function temporaryDbPath() {
+  const dir = mkdtempSync(join(os.tmpdir(), "toro-triage-"));
+  onTestFinished(() => rmSync(dir, { force: true, recursive: true }));
+  return join(dir, "test.db");
+}
+
+function nextDelay(service: TriageService, linkId: string): number {
+  const delay = Date.parse(service.nextCheckAt(linkId)!) - Date.now();
+  expect(delay).toBeGreaterThan(0);
+  return delay;
+}
 
 function setup(database: ToroDatabase, decision?: Record<string, unknown>) {
   const config = loadConfig({ TORO_DB_PATH: ":memory:", TRIAGE_WINDOW_MS: String(WINDOW_MS) });
@@ -115,6 +136,20 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     database?.close();
   });
 
+  it("upgrades an existing queue in place and preserves its messages across repeated startup", () => {
+    const path = temporaryDbPath();
+    const old = new Database(path);
+    old.exec(`CREATE TABLE triage_queue (link_id TEXT NOT NULL, message_id TEXT NOT NULL,
+      enqueued_at TEXT NOT NULL, PRIMARY KEY (link_id, message_id));
+      INSERT INTO triage_queue VALUES ('link', 'message', '2026-01-02')`);
+    old.close();
+    createDatabase(path).close();
+    database = createDatabase(path);
+    expect(database.sqlite.prepare("SELECT * FROM triage_queue").get()).toMatchObject({
+      message_id: "message", enqueued_at: "2026-01-02", attempts: 0, lease_id: null, lease_until: null, retry_at: null,
+    });
+  });
+
   it("loads the monitor with a fixed number of queries and preserves links without chats", () => {
     database = createDatabase(":memory:");
     const { convSvc, project, link, triageSvc, say } = setup(database);
@@ -155,8 +190,15 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     queue.enqueue(link.id, later.id, "2026-01-03");
     queue.enqueue(link.id, earlier.id, "2026-01-02");
     queue.enqueue(other.id, convSvc.appendMessage({ conversationId: chat.id, content: "other", role: "member" }).message.id);
-    expect(queue.take(link.id)).toEqual({ messages: [earlier, later], windowStartedAt: "2026-01-02" });
-    expect(queue.take(link.id)).toEqual({ messages: [], windowStartedAt: null });
+    const claim = queue.claim(link.id)!;
+    expect(claim.messages).toEqual([earlier, later]);
+    expect(claim.windowStartedAt).toBe("2026-01-02");
+    expect(queue.claim(link.id)).toBeNull();
+    expect(queue.finish(claim, () => ({ verdict: "ignore" }))).toMatchObject({
+      messageCount: 2, windowStartedAt: "2026-01-02",
+    });
+    expect(queue.claim(link.id)).toBeNull();
+    expect(queue.pendingWindow(link.id)).toBeNull();
     expect(queue.pendingWindow(other.id)?.count).toBe(1);
   });
 
@@ -280,17 +322,258 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     expect(await t.triageSvc.flushAll()).toEqual([]);
     expect(t.notifications).toEqual([]);
     expect(t.triageSvc.queue.listRuns()).toEqual([]);
+    expect(t.triageSvc.queue.pendingWindows()).toEqual([]);
   });
 
-  it("records failed evaluations instead of losing track of them", async () => {
+  it("retries a failed evaluation automatically after a durable delay, even across a restart", async () => {
+    vi.useFakeTimers();
     database = createDatabase(":memory:");
     const t = setup(database);
     vi.mocked(t.aiMock.completeStructured).mockRejectedValueOnce(new Error("codex timeout"));
     t.triageSvc.enqueueMessage({ conversation: t.conv, project: t.project, link: t.link, message: t.say("deploy rotto") });
 
-    const runs = await t.triageSvc.flushAll();
-    expect(runs[0]).toMatchObject({ verdict: "error", reason: "codex timeout", messageCount: 1 });
+    expect(await t.triageSvc.flushAll()).toEqual([]);
+    expect(t.triageSvc.queue.pendingWindow(t.link.id)?.count).toBe(1);
+    expect(t.triageSvc.queue.listRuns()).toEqual([]);
     expect(t.notifications).toHaveLength(0);
+    const delay = nextDelay(t.triageSvc, t.link.id);
+    expect(describeMonitoredChats(t.convSvc, t.triageSvc.queue)[0].next_check_at)
+      .toBe(t.triageSvc.nextCheckAt(t.link.id));
+    t.triageSvc.stop();
+    const restarted = t.makeTriage();
+    restarted.start();
+    expect(await restarted.flushLink(t.link.id)).toBeNull();
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    expect(t.aiMock.completeStructured).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.aiMock.completeStructured).toHaveBeenCalledTimes(2);
+    expect(t.calls[0].userPrompt).toContain("deploy rotto");
+    expect(restarted.queue.listRuns()).toMatchObject([{ verdict: "notify_only", messageCount: 1 }]);
+    expect(restarted.queue.pendingWindows()).toEqual([]);
+    restarted.stop();
+  });
+
+  it("backs off longer, records just the third failure and alerts the owner once", async () => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const service = t.triageSvc;
+    vi.mocked(t.aiMock.completeStructured).mockRejectedValue(new Error("codex timeout"));
+    service.setNotifier(async n => {
+      t.notifications.push(n);
+      throw new Error("possibly sent");
+    });
+    service.queue.enqueue(t.link.id, t.say("deploy rotto").id);
+    await service.flushAll();
+    const first = nextDelay(service, t.link.id);
+    await vi.advanceTimersByTimeAsync(first);
+    const second = nextDelay(service, t.link.id);
+    expect(second).toBeGreaterThan(first);
+    await vi.advanceTimersByTimeAsync(second - 1);
+    expect(t.aiMock.completeStructured).toHaveBeenCalledTimes(2);
+    expect(service.queue.listRuns()).toEqual([]);
+    expect(t.notifications).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.queue.listRuns()).toMatchObject([{ verdict: "error", reason: "codex timeout", messageCount: 1 }]);
+    expect(t.notifications).toMatchObject([{
+      conversation: t.convSvc.getConversationById(t.conv.id), project: t.project, summary: expect.stringMatching(/failed.*3/i),
+      actions: [], replyMessage: null, attentionItemId: null,
+    }]);
+    expect(service.queue.pendingWindows()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(t.aiMock.completeStructured).toHaveBeenCalledTimes(3);
+    expect(t.notifications).toHaveLength(1);
+  });
+
+  it("recovers messages after the database closes mid-evaluation and the lease expires", async () => {
+    vi.useFakeTimers();
+    const path = temporaryDbPath();
+    database = createDatabase(path);
+    const t = setup(database);
+    vi.mocked(t.aiMock.completeStructured).mockReturnValueOnce(new Promise(() => {}));
+    t.triageSvc.queue.enqueue(t.link.id, t.say("still here").id);
+    void t.triageSvc.flushLink(t.link.id);
+    expect(t.aiMock.completeStructured).toHaveBeenCalledOnce();
+    t.triageSvc.stop();
+    database.close();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    database = createDatabase(path);
+    const restarted = setup(database);
+    restarted.triageSvc.start();
+    await vi.advanceTimersByTimeAsync(WINDOW_MS);
+    expect(restarted.aiMock.completeStructured).toHaveBeenCalledOnce();
+    expect(restarted.calls[0].userPrompt).toContain("still here");
+    expect(restarted.triageSvc.queue.listRuns()).toMatchObject([{ messageCount: 1 }]);
+    expect(restarted.triageSvc.queue.pendingWindows()).toEqual([]);
+    restarted.triageSvc.stop();
+  });
+
+  it("keeps a live lease exclusive across two connections and leaves mid-call arrivals for the next window", async () => {
+    vi.useFakeTimers();
+    const path = temporaryDbPath();
+    database = createDatabase(path);
+    const t = setup(database);
+    const peer = createDatabase(path);
+    onTestFinished(() => peer.close());
+    const other = setup(peer);
+    const response = Promise.withResolvers<typeof proposal>();
+    vi.mocked(t.aiMock.completeStructured).mockReturnValueOnce(response.promise);
+    t.triageSvc.queue.enqueue(t.link.id, t.say("first").id);
+    const running = t.triageSvc.flushLink(t.link.id);
+    other.triageSvc.start();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(await other.triageSvc.flushLink(t.link.id)).toBeNull();
+    expect(other.aiMock.completeStructured).not.toHaveBeenCalled();
+    expect(peer.sqlite.prepare("SELECT attempts FROM triage_queue").get()).toEqual({ attempts: 1 });
+    const later = other.say("later");
+    other.triageSvc.enqueueMessage({ conversation: t.conv, project: t.project, link: t.link, message: later });
+    response.resolve(proposal);
+    expect(await running).toMatchObject({ messageCount: 1 });
+    expect(t.triageSvc.queue.pendingWindow(t.link.id)?.count).toBe(1);
+    await vi.advanceTimersByTimeAsync(WINDOW_MS);
+    expect(other.notifications.map(n => n.replyMessage?.id)).toEqual([later.id]);
+    expect(t.triageSvc.queue.pendingWindows()).toEqual([]);
+    other.triageSvc.stop();
+  });
+
+  it.each(["success", "failure"])("ignores an expired worker's late %s after another connection reclaims the rows", async result => {
+    vi.useFakeTimers();
+    const path = temporaryDbPath();
+    database = createDatabase(path);
+    const t = setup(database);
+    const peer = createDatabase(path);
+    onTestFinished(() => peer.close());
+    const other = setup(peer);
+    const old = Promise.withResolvers<typeof proposal>();
+    const current = Promise.withResolvers<typeof proposal>();
+    vi.mocked(t.aiMock.completeStructured).mockReturnValueOnce(old.promise);
+    vi.mocked(other.aiMock.completeStructured).mockReturnValueOnce(current.promise);
+    t.triageSvc.queue.enqueue(t.link.id, t.say("review?").id);
+    const stale = t.triageSvc.flushLink(t.link.id);
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    other.triageSvc.start();
+    const running = other.triageSvc.flushLink(t.link.id);
+    expect(other.aiMock.completeStructured).toHaveBeenCalledOnce();
+    if (result === "success") old.resolve(proposal);
+    else old.reject(new Error("late failure"));
+    expect(await stale).toBeNull();
+    expect(t.notifications).toEqual([]);
+    expect(t.approvalSvc.listPendingActions()).toEqual([]);
+    expect(t.triageSvc.queue.listRuns()).toEqual([]);
+    expect(await t.triageSvc.flushLink(t.link.id)).toBeNull();
+    current.resolve(proposal);
+    expect(await running).toMatchObject({ verdict: "propose_actions" });
+    expect(other.notifications).toHaveLength(1);
+    expect(t.approvalSvc.listPendingActions()).toHaveLength(1);
+    expect(t.triageSvc.queue.pendingWindows()).toEqual([]);
+    other.triageSvc.stop();
+  });
+
+  it("keeps new messages separate from a batch on its last attempt", async () => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const service = t.triageSvc;
+    const ai = vi.mocked(t.aiMock.completeStructured);
+    ai.mockRejectedValueOnce(new Error("one")).mockRejectedValueOnce(new Error("two"))
+      .mockRejectedValueOnce(new Error("three")).mockRejectedValueOnce(new Error("new first failure"));
+    service.queue.enqueue(t.link.id, t.say("old").id);
+    await service.flushAll();
+    await vi.advanceTimersByTimeAsync(nextDelay(service, t.link.id));
+    await vi.advanceTimersByTimeAsync(nextDelay(service, t.link.id) - 1);
+    const fresh = t.say("new");
+    service.enqueueMessage({ conversation: t.conv, project: t.project, link: t.link, message: fresh });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.queue.listRuns()).toMatchObject([{ verdict: "error", reason: "three", messageCount: 1 }]);
+    expect(service.queue.pendingWindow(t.link.id)?.count).toBe(1);
+    await vi.advanceTimersByTimeAsync(WINDOW_MS);
+    expect(ai).toHaveBeenCalledTimes(4);
+    expect(service.queue.listRuns()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(nextDelay(service, t.link.id));
+    expect(t.notifications.map(n => n.replyMessage?.id)).toEqual([undefined, fresh.id]);
+    expect(service.queue.pendingWindows()).toEqual([]);
+  });
+
+  it("keeps distinct attempt counts when two failed windows become due together", async () => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const service = t.triageSvc;
+    const ai = vi.mocked(t.aiMock.completeStructured).mockRejectedValue(new Error("offline"));
+    service.queue.enqueue(t.link.id, t.say("old").id);
+    await service.flushAll();
+    const first = nextDelay(service, t.link.id);
+    await vi.advanceTimersByTimeAsync(first);
+    const second = nextDelay(service, t.link.id);
+    await vi.advanceTimersByTimeAsync(second - first);
+    const fresh = t.say("fresh");
+    service.queue.enqueue(t.link.id, fresh.id);
+    await service.flushAll();
+    // Both rows are eligible at the same instant, on attempts 3 and 2 respectively.
+    await vi.advanceTimersByTimeAsync(first + 1);
+    expect(ai).toHaveBeenCalledTimes(5);
+    expect(service.queue.listRuns()).toMatchObject([{ messageCount: 1, verdict: "error" }]);
+    expect(database.sqlite.prepare("SELECT message_id, attempts FROM triage_queue").all())
+      .toEqual([{ message_id: fresh.id, attempts: 2 }]);
+    ai.mockResolvedValueOnce(proposal);
+    await vi.advanceTimersByTimeAsync(nextDelay(service, t.link.id));
+    expect(t.notifications.map(n => n.replyMessage?.id)).toEqual([undefined, fresh.id]);
+  });
+
+  it("fences an expired lease even before recovery and does not count a crash as a failed evaluation", () => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const queue = t.triageSvc.queue;
+    queue.enqueue(t.link.id, t.say("still waiting").id);
+    const claim = queue.claim(t.link.id)!;
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    expect(queue.renew(claim)).toBe(false);
+    const apply = vi.fn(() => ({ verdict: "ignore" as const }));
+    expect(queue.finish(claim, apply)).toBeNull();
+    expect(apply).not.toHaveBeenCalled();
+    queue.retry(claim, 60_000);
+    queue.releaseExpired();
+    expect(queue.claim(t.link.id)).toMatchObject({ attempt: 1, messages: claim.messages });
+  });
+
+  it.each(["INSERT ON triage_runs", "DELETE ON triage_queue"])("rolls back the run, proposals and queue changes on a failed %s", async statement => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database, proposal);
+    t.triageSvc.queue.enqueue(t.link.id, t.say("release?").id);
+    database.sqlite.exec(`CREATE TEMP TRIGGER fail_record BEFORE ${statement}
+      BEGIN SELECT RAISE(ABORT, 'record failed'); END`);
+    expect(await t.triageSvc.flushAll()).toEqual([]);
+    expect(t.notifications).toEqual([]);
+    expect(t.approvalSvc.listPendingActions()).toEqual([]);
+    expect(t.triageSvc.queue.listRuns()).toEqual([]);
+    expect(t.triageSvc.queue.pendingWindow(t.link.id)?.count).toBe(1);
+    database.sqlite.exec("DROP TRIGGER fail_record");
+    await vi.advanceTimersByTimeAsync(nextDelay(t.triageSvc, t.link.id));
+    expect(t.approvalSvc.listPendingActions()).toHaveLength(1);
+    expect(t.notifications).toHaveLength(1);
+    expect(t.triageSvc.queue.pendingWindows()).toEqual([]);
+  });
+
+  it("commits before delivery and never repeats proposals or a possibly sent notification", async () => {
+    vi.useFakeTimers();
+    database = createDatabase(":memory:");
+    const t = setup(database, proposal);
+    const atDelivery: string[] = [];
+    t.triageSvc.setNotifier(async n => {
+      t.notifications.push(n);
+      atDelivery.push(...t.triageSvc.queue.listRuns().map(r => r.verdict));
+      throw new Error("possibly sent");
+    });
+    t.triageSvc.queue.enqueue(t.link.id, t.say("release?").id);
+    expect(await t.triageSvc.flushAll()).toMatchObject([{ verdict: "propose_actions" }]);
+    expect(atDelivery).toEqual(["propose_actions"]);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(await t.triageSvc.flushAll()).toEqual([]);
+    expect(t.aiMock.completeStructured).toHaveBeenCalledOnce();
+    expect(t.approvalSvc.listPendingActions()).toHaveLength(1);
+    expect(t.notifications).toHaveLength(1);
   });
 
   it("tools: list, switch off by name, switch on with new instructions, run now", async () => {

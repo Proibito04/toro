@@ -91,6 +91,10 @@ export const triageQueue = sqliteTable(
       .notNull()
       .references(() => messages.id, { onDelete: "cascade" }),
     enqueuedAt: text("enqueued_at").notNull(),
+    leaseId: text("lease_id"),
+    leaseUntil: integer("lease_until"),
+    attempts: integer("attempts").notNull().default(0),
+    retryAt: integer("retry_at"),
   },
   (table) => [primaryKey({ columns: [table.linkId, table.messageId] })]
 );
