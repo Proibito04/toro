@@ -15,27 +15,15 @@ import {
   bestScore,
   normalizeForMatch,
   parseQuery,
-  platformLabel,
-  platformOfSource,
   rankChatsByNormalized,
-  scoreText,
-  sourceLabel,
   type ChatPlatform,
-  type ChatPlatformFilter,
 } from "./chat-match.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService, ConversationSource } from "./conversation.service.js";
 
-export {
-  normalizeForMatch,
-  parseQuery,
-  platformLabel,
-  platformOfSource,
-  scoreText,
-  sourceLabel,
-  type ChatPlatform,
-  type ChatPlatformFilter,
-};
+export { normalizeForMatch, parseQuery, type ChatPlatform };
+export { scoreText } from "./chat-match.js";
+export type ChatPlatformFilter = ChatPlatform | "any";
 type ChatIdentity = Pick<ConversationRow, "id" | "source" | "externalId" | "title" | "chatType" | "username">;
 
 export interface ChatCandidate {
@@ -143,7 +131,23 @@ function isConfident<T extends { score: number }>(
   return second.score < top.score - margin;
 }
 
+export function platformOfSource(source: string): ChatPlatform | null {
+  if (source === "telegram_user") return "telegram";
+  if (source === "whatsapp") return "whatsapp";
+  return null;
+}
+
+export function platformLabel(platform: ChatPlatform): string {
+  return platform === "telegram" ? "Telegram" : "WhatsApp";
+}
+
 export { TRACKED_SOURCES } from "./conversation.service.js";
+
+/** Name of any conversation source, including the ones that cannot be linked to a project. */
+export function sourceLabel(source: string): string {
+  const platform = platformOfSource(source);
+  return platform ? platformLabel(platform) : source === "email" ? "Email" : source;
+}
 
 function sourcesFor(platform: ChatPlatformFilter): ConversationSource[] {
   if (platform === "telegram") return ["telegram_user"];

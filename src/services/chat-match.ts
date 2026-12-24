@@ -1,5 +1,4 @@
 export type ChatPlatform = "telegram" | "whatsapp";
-export type ChatPlatformFilter = ChatPlatform | "any";
 
 export interface ChatMatchFields {
   title: string;
@@ -79,25 +78,6 @@ const PLATFORM_WORDS: Record<string, ChatPlatform> = {
   wa: "whatsapp",
   whats: "whatsapp",
 };
-
-/** At least this much of a name is in the chat's own: see `scoreText`. Below it they only share some words. */
-const WHOLE_NAME = 60;
-
-export function platformOfSource(source: string): ChatPlatform | null {
-  if (source === "telegram_user") return "telegram";
-  if (source === "whatsapp") return "whatsapp";
-  return null;
-}
-
-export function platformLabel(platform: ChatPlatform): string {
-  return platform === "telegram" ? "Telegram" : "WhatsApp";
-}
-
-/** Name of any conversation source, including the ones that cannot be linked to a project. */
-export function sourceLabel(source: string): string {
-  const platform = platformOfSource(source);
-  return platform ? platformLabel(platform) : source === "email" ? "Email" : source;
-}
 
 export function normalizeForMatch(input: string): string {
   return input
@@ -259,15 +239,4 @@ export function rankChatsByLiteral<T>(
 
   scored.sort((a, b) => b.score - a.score);
   return options.limit !== undefined ? scored.slice(0, options.limit) : scored;
-}
-
-/**
- * The one chat a name stands for, or null when Edoardo has to choose.
- * `sure` is for what cannot be taken back: there the only candidate is not enough when it merely shares a word.
- */
-export function pickChat<T extends { score: number }>(candidates: T[], sure = false): T | null {
-  const exact = candidates.filter((c) => c.score >= 95);
-  if (exact.length === 1) return exact[0];
-  const [only] = candidates;
-  return candidates.length === 1 && (!sure || only.score >= WHOLE_NAME) ? only : null;
 }

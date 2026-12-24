@@ -1,9 +1,11 @@
 import { z } from "zod";
 import type { CodexService } from "../services/codex.service.js";
+import { rankChatsByNormalized, scoreText } from "../services/chat-match.js";
 import type { ConversationService } from "../services/conversation.service.js";
-import { platformLabel, platformOfSource, rankChatsByNormalized, scoreText } from "../services/chat-match.js";
 import {
   describeLinkRequestForAi,
+  platformLabel,
+  platformOfSource,
   type LinkOutcome,
   type LinkService,
 } from "../services/link.service.js";

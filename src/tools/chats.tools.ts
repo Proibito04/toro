@@ -2,16 +2,10 @@ import { z } from "zod";
 import type { ConversationRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import { buildChatContextView, type ChatContextService } from "../services/chat-context.service.js";
+import { rankChatsByLiteral, rankChatsByNormalized } from "../services/chat-match.js";
 import type { ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { ImportanceRulesStore } from "../services/importance-rules.js";
-import {
-  platformLabel,
-  platformOfSource,
-  rankChatsByLiteral,
-  rankChatsByNormalized,
-  sourceLabel,
-} from "../services/chat-match.js";
-import type { LinkService } from "../services/link.service.js";
+import { platformLabel, platformOfSource, sourceLabel, type LinkService } from "../services/link.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import { whatsAppAttachmentSummary, withoutMediaKeys } from "../services/whatsapp-media.js";

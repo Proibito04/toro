@@ -1,8 +1,8 @@
 import { z } from "zod";
+import { rankChatsByNormalized } from "../services/chat-match.js";
 import type { ChatType, ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
-import { platformLabel, platformOfSource, rankChatsByNormalized } from "../services/chat-match.js";
-import type { LinkService } from "../services/link.service.js";
+import { platformLabel, platformOfSource, type LinkService } from "../services/link.service.js";
 import { whatsAppAttachmentSummary } from "../services/whatsapp-media.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
