@@ -6,11 +6,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Execution, Outcome } from "../src/automations/contracts.js";
-import {
-  ExternalActionApprovals, type ExternalActionProposal,
-} from "../src/automations/shared/action-approvals.js";
+import Fastify from "fastify";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { Outcome } from "../src/automations/contracts.js";
+import { registerReconciliation } from "../src/automations/reconciliation.js";
 import {
   checkDeliveryDeduplication, claimArtifact, getArtifact, getArtifactsForRun, getDeliveryByActionId, getLatestDelivery, insertDelivery,
   listOpenDeliveries, markArtifactArchived, migrateSharedDedup, transitionDeliveryState, type DeliveryState,
@@ -26,7 +25,8 @@ import {
 } from "../src/automations/shared/sites.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
-import { actionVersion, ApprovalService } from "../src/services/approval.service.js";
+import { actionVersion } from "../src/services/approval.service.js";
+import { messageRuns } from "./automation-approvals-fixture.js";
 
 let dir: string;
 let database: ToroDatabase;
@@ -676,113 +676,101 @@ describe("sites", () => {
 });
 
 describe("external actions on the real run store", () => {
-  const MESSAGE: ExternalActionProposal = {
-    namespace: "message", businessKey: "2026/1", actionType: "send_whatsapp_message",
-    payload: { jid: "390000000001@s.whatsapp.net", text: "Hello" }, previewText: "Hello",
-  };
+  const payload = { jid: "390000000001@s.whatsapp.net", text: "Hello" };
 
   function boot() {
-    const store = new AutomationStore(database);
-    const service = new ApprovalService(database);
-    const send = vi.fn(async (_payload: Record<string, unknown>): Promise<unknown> => ({ sent: true }));
-    service.registerHandler("send_whatsapp_message", send);
-    const bridge = new ExternalActionApprovals(database, store, service, () => true);
-    const [saved] = store.list();
-    const config = saved ?? store.setState(store.create({
-      name: "Send", handler: "heartbeat", version: 1, parameters: {}, trigger: { kind: "manual" }, mode: "live",
-    }, null).id, 1, "resume");
-    /** What the worker does with a new run. */
-    const work = (event: string, over: Partial<ExternalActionProposal> = {}) => {
-      const { id, revision } = store.get(config.id);
-      const run = store.admit(id, revision, event);
-      const claim = store.claim(store.due(10).find(({ runId }) => runId === run.id)!, 60_000)!;
-      const ctx: Execution = {
-        ...claim, signal: new AbortController().signal, checkpoint: (step) => store.checkpoint(claim, step),
-        guard: () => { if (!store.owns(claim)) throw new Error("Lost claim"); },
-      };
-      store.finish(claim, bridge.propose(ctx, { ...MESSAGE, ...over }));
-      const { status, result } = store.run(run.id);
-      return { id: run.id, status, result };
-    };
-    const [latest, version] = [
-      () => service.listPendingActions()[0]!.id, (id: string) => actionVersion(service.getAction(id)!),
-    ];
-    return { store, service, send, bridge, config, work, latest, version };
+    const workflow = messageRuns(database, payload.text, "2026/1");
+    const app = Fastify();
+    registerReconciliation(app, database, async () => {});
+    onTestFinished(async () => {
+      workflow.coordinator.dispose();
+      await app.close();
+    });
+    const decide = (runId: string, decision: string) => app.inject({
+      method: "POST", url: "/api/automations/runs/" + runId + "/reconcile", payload: { verified: true, decision },
+    });
+    const latest = () => workflow.service.listPendingActions()[0]!.id;
+    const version = (id: string) => actionVersion(workflow.service.getAction(id)!);
+    return { ...workflow, decide, latest, version };
   }
 
   it("proposes once, sends the reviewed version once and finishes the run", async () => {
     const t = boot();
-    const run = t.work("first");
+    const run = await t.work("first");
     expect(run).toMatchObject({ status: "waiting_for_approval", result: "waiting_for_owner" });
     const id = t.latest();
-    expect(t.service.getAction(id)).toMatchObject({ requestedBy: "automation", payloadJson: JSON.stringify(MESSAGE.payload) });
+    expect(t.service.getAction(id)).toMatchObject({ requestedBy: "automation", payloadJson: JSON.stringify(payload) });
     expect(getDeliveryByActionId(database.sqlite, id)).toMatchObject({
-      namespace: "message", businessKey: "2026/1", runId: run.id, automationId: t.config.id, revision: 1, actionVersion: t.version(id), state: "proposed",
+      namespace: "workflow", businessKey: t.config.id + ":key:2026/1:send", runId: run.id, automationId: t.config.id, revision: 1, actionVersion: t.version(id), state: "proposed",
     });
-    expect(t.work("copy")).toMatchObject({ status: "succeeded", result: "duplicate_delivery" });
+    const copy = await t.work("copy");
+    expect(copy).toMatchObject({ status: "succeeded", result: "workflow_succeeded" });
+    expect(JSON.parse(t.recovery.getStep(copy.id, "send")!.previewJson!)).toMatchObject({
+      deduplicated: true, deliveryId: getDeliveryByActionId(database.sqlite, id)!.id,
+    });
     expect(t.send).not.toHaveBeenCalled();
 
-    for (const wrong of ["", "short", "x".repeat(43)]) expect((await t.bridge.approve(id, wrong)).executed).toBe(false);
-    expect(t.bridge.state(id)).toBe("proposed");
+    for (const wrong of ["", "short", "x".repeat(43)]) expect((await t.service.approveExternalAction(id, wrong)).executed).toBe(false);
+    expect(t.coordinator.state(id)).toBe("proposed");
     const version = t.version(id);
-    const [first, second] = await Promise.all([t.bridge.approve(id, version), t.bridge.approve(id, version)]);
+    const [first, second] = await Promise.all([t.service.approveExternalAction(id, version), t.service.approveExternalAction(id, version)]);
     expect([first.executed, second.executed]).toEqual([true, false]);
-    expect(t.send).toHaveBeenCalledExactlyOnceWith(MESSAGE.payload, expect.objectContaining({ id }));
-    expect(t.store.run(run.id)).toMatchObject({ status: "succeeded", result: "action_executed" });
-    expect(t.bridge.state(id)).toBe("executed");
-    expect(t.bridge.state("act_missing")).toBeNull();
+    expect(t.send).toHaveBeenCalledExactlyOnceWith(payload, expect.objectContaining({ id }));
+    expect(t.store.run(run.id)).toMatchObject({ status: "succeeded", result: "workflow_succeeded" });
+    expect(t.coordinator.state(id)).toBe("executed");
+    expect(t.coordinator.state("act_missing")).toBeNull();
   });
 
   it("does not send what changed after the owner saw it", async () => {
     const t = boot();
-    t.work("first");
+    await t.work("first");
     const id = t.latest();
     const seen = t.version(id);
     database.sqlite.prepare("UPDATE pending_actions SET payload_json = ? WHERE id = ?").run('{"jid":"other","text":"Hello"}', id);
-    expect(await t.bridge.approve(id, seen)).toMatchObject({ executed: false, error: expect.stringContaining("changed") });
-    expect(await t.bridge.approve(id, t.version(id))).toMatchObject({ executed: false, error: "The proposed action changed. It needs a new review." });
+    expect(await t.service.approveExternalAction(id, seen)).toMatchObject({ executed: false, error: expect.stringContaining("changed") });
+    expect(await t.service.approveExternalAction(id, t.version(id))).toMatchObject({ executed: false, error: "The proposed action changed. It needs a new review." });
     expect(t.send).not.toHaveBeenCalled();
   });
 
   it("becomes uncertain when the transport fails, and only the owner's answer frees the key", async () => {
     const t = boot();
-    const run = t.work("first");
+    const run = await t.work("first");
     const id = t.latest();
     t.send.mockRejectedValueOnce(new Error("socket closed at 390000000001"));
-    const failed = await t.bridge.approve(id, t.version(id));
+    const failed = await t.service.approveExternalAction(id, t.version(id));
     expect(failed).toMatchObject({ executed: false, uncertain: true, error: expect.stringMatching(/^Delivery uncertain/) });
     expect(JSON.stringify(failed.action)).not.toContain("socket closed");
     expect(t.store.run(run.id)).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
-    expect(t.bridge.state(id)).toBe("uncertain");
-    expect((await t.bridge.approve(id, t.version(id))).executed).toBe(false);
+    expect(t.coordinator.state(id)).toBe("uncertain");
+    expect((await t.service.approveExternalAction(id, t.version(id))).executed).toBe(false);
     expect(() => t.store.retry(run.id)).toThrow("cannot be retried");
     expect(t.store.cancel(run.id).status).toBe("uncertain");
     // Neither the same nor another message for that key, not even after a restart
     const restarted = boot();
-    restarted.bridge.reconcile();
-    expect(restarted.work("same")).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
-    expect(restarted.work("other text", { payload: { text: "Other" } })).toMatchObject({ result: "earlier_delivery_uncertain" });
+    restarted.coordinator.reconcile();
+    expect(await restarted.work("same")).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
+    expect(await restarted.work("other text", "Other")).toMatchObject({ result: "earlier_delivery_uncertain" });
     expect([t.send.mock.calls.length, restarted.send.mock.calls.length]).toEqual([1, 0]);
 
-    const settled = restarted.bridge.reconcileUncertain(run.id, "not_sent");
+    const settled = (await restarted.decide(run.id, "not_sent")).json();
     expect(settled).toMatchObject({ runId: run.id, status: "cancelled", result: "owner_confirmed_not_sent", decision: "not_sent" });
-    expect(restarted.work("again")).toMatchObject({ status: "waiting_for_approval" });
+    expect(await restarted.work("again")).toMatchObject({ status: "waiting_for_approval" });
     expect(restarted.send).not.toHaveBeenCalled();
   });
 
   it("takes an open proposal back when the automation is edited", async () => {
     const t = boot();
-    const run = t.work("first");
+    const run = await t.work("first");
     const old = t.latest();
     const version = t.version(old);
     t.store.update(t.config.id, 1, { ...t.config, name: "Edited" }, null);
     t.store.setState(t.config.id, 2, "resume");
-    expect((await t.bridge.approve(old, version)).executed).toBe(false);
-    t.bridge.reconcile();
-    expect(t.bridge.state(old)).toBe("withdrawn");
+    expect((await t.service.approveExternalAction(old, version)).executed).toBe(false);
+    t.coordinator.reconcile();
+    expect(t.coordinator.state(old)).toBe("withdrawn");
     expect(t.service.getAction(old)).toMatchObject({ status: "rejected", resultJson: '{"dismissed":"automation_changed"}' });
     expect(t.store.run(run.id)).toMatchObject({ status: "cancelled", result: "edited" });
-    expect(t.work("second")).toMatchObject({ status: "waiting_for_approval" });
+    expect(await t.work("second")).toMatchObject({ status: "waiting_for_approval" });
     expect(t.latest()).not.toBe(old);
     expect(t.send).not.toHaveBeenCalled();
   });
@@ -792,37 +780,47 @@ describe("external actions on the real run store", () => {
     ["not_sent", "withdrawn", "cancelled", "owner_confirmed_not_sent"],
   ] as const)("records the owner's answer %s once and for good", async (decision, state, status, result) => {
     const t = boot();
-    const run = t.work("first");
-    expect(() => t.bridge.reconcileUncertain(run.id, decision)).toThrow(expect.objectContaining({ statusCode: 409 }));
-    expect(() => t.bridge.reconcileUncertain("run_missing", decision)).toThrow(expect.objectContaining({ statusCode: 404 }));
+    const run = await t.work("first");
+    expect((await t.decide(run.id, decision)).statusCode).toBe(409);
+    expect((await t.decide("run_missing", decision)).statusCode).toBe(404);
     const id = t.latest();
     t.send.mockRejectedValueOnce(new Error("offline"));
-    await t.bridge.approve(id, t.version(id));
+    await t.service.approveExternalAction(id, t.version(id));
 
-    const answer = t.bridge.reconcileUncertain(run.id, decision);
+    const deliveryId = getDeliveryByActionId(database.sqlite, id)!.id;
+    const response = await t.decide(run.id, decision);
+    expect(response.statusCode).toBe(200);
+    const answer = response.json();
+    expect(answer).toMatchObject({ runId: run.id, decision, status, result });
     const audit = () => database.sqlite.prepare("SELECT * FROM automation_delivery_reconciliations").all();
     expect(audit()).toEqual([{
-      delivery_id: answer.deliveryId, run_id: run.id, observed_state: "uncertain", decision, decided_at: answer.decidedAt,
+      delivery_id: deliveryId, run_id: run.id, observed_state: "uncertain", decision, decided_at: answer.decidedAt,
     }]);
-    expect(t.bridge.state(id)).toBe(state);
+    expect(t.coordinator.state(id)).toBe(state);
     expect(t.store.run(run.id)).toMatchObject({ status, result, updatedAt: answer.decidedAt });
     for (const again of ["sent", "not_sent"] as const) {
-      expect(() => t.bridge.reconcileUncertain(run.id, again)).toThrow(expect.objectContaining({ statusCode: 409 }));
+      expect((await t.decide(run.id, again)).statusCode).toBe(409);
     }
     expect(() => database.sqlite.exec("UPDATE automation_delivery_reconciliations SET decision = 'sent'")).toThrow("immutable");
     expect(() => database.sqlite.exec("DELETE FROM automation_delivery_reconciliations")).toThrow("immutable");
     expect(audit()).toHaveLength(1);
-    expect(t.work("copy")).toMatchObject(decision === "sent"
-      ? { status: "succeeded", result: "duplicate_delivery" } : { status: "waiting_for_approval" });
+    const copy = await t.work("copy");
+    expect(copy).toMatchObject(decision === "sent"
+      ? { status: "succeeded", result: "workflow_succeeded" } : { status: "waiting_for_approval" });
+    if (decision === "sent") {
+      expect(JSON.parse(t.recovery.getStep(copy.id, "send")!.previewJson!)).toMatchObject({ deduplicated: true, deliveryId });
+    }
     expect(t.send).toHaveBeenCalledOnce();
     expect(database.sqlite.pragma("foreign_key_check")).toEqual([]);
   });
 
-  it("refuses to settle an uncertain run that sent nothing", () => {
+  it("refuses to settle an uncertain run that sent nothing", async () => {
     const t = boot();
     const run = t.store.admit(t.config.id, 1, "timed out");
     t.store.finish(t.store.claim(t.store.due(1)[0]!, 60_000)!, { status: "uncertain", result: "timeout_unsettled" });
-    expect(() => t.bridge.reconcileUncertain(run.id, "sent")).toThrow("no uncertain delivery");
+    const response = await t.decide(run.id, "sent");
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toContain("no uncertain delivery");
     expect(t.store.run(run.id)).toMatchObject({ status: "uncertain", result: "timeout_unsettled" });
   });
 });

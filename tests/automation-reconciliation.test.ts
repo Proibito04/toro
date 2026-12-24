@@ -8,13 +8,12 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Outcome, RunStatus } from "../src/automations/contracts.js";
 import { registerReconciliation } from "../src/automations/reconciliation.js";
-import { ExternalActionApprovals } from "../src/automations/shared/action-approvals.js";
-import { sharedDedupSql } from "../src/automations/shared/dedup.js";
-import { AutomationStore } from "../src/automations/store.js";
+import { insertDelivery, sharedDedupSql, transitionDeliveryState } from "../src/automations/shared/dedup.js";
 import { automationReconciliations, reconciliationSql } from "../src/db/automation-reconciliation.js";
 import { createDatabase } from "../src/db/client.js";
-import { actionVersion, ApprovalService } from "../src/services/approval.service.js";
+import { actionVersion } from "../src/services/approval.service.js";
 import { runSummary } from "../src/tools/automations.js";
+import { messageRuns } from "./automation-approvals-fixture.js";
 
 const KEY = "owner-key";
 const owner = { "x-api-key": KEY };
@@ -46,59 +45,50 @@ afterEach(async () => {
 /** One Toro process on the test's database, with the real store and ledger. The transport is a mock that fails. */
 function boot() {
   const database = createDatabase(join(root, "toro.db"));
-  const store = new AutomationStore(database);
-  const service = new ApprovalService(database);
-  const send = vi.fn(async (): Promise<unknown> => { throw new Error("socket closed"); });
-  service.registerHandler("send_whatsapp_message", send);
-  const bridge = new ExternalActionApprovals(database, store, service, () => true);
+  const { store, service, send, coordinator, recovery, config, work } = messageRuns(database);
+  send.mockRejectedValue(new Error("socket closed"));
   const app = Fastify();
   // The same contract as requireOwner in src/api/server.ts
   registerReconciliation(app, database, async (req: FastifyRequest, reply: FastifyReply) => {
     if (req.headers["x-api-key"] !== KEY) return reply.code(401).send({ error: "Owner key required." });
   });
-  closing.push(() => database.close(), () => app.close());
+  closing.push(() => database.close(), () => coordinator.dispose(), () => app.close());
 
-  const automation = () => {
-    const [saved] = store.list();
-    if (saved) return saved;
-    const { id } = store.create({
-      name: "Reminder", handler: "heartbeat", version: 1, mode: "live", trigger: { kind: "manual" }, parameters: {},
-    }, null);
-    return store.setState(id, 1, "resume");
-  };
-  /** What the worker does with a new run that ends like this. */
-  const settle = (event: string, outcome: (claim: NonNullable<ReturnType<AutomationStore["claim"]>>) => Outcome) => {
-    const { id } = store.admit(automation().id, automation().revision, event);
+  const settle = (event: string, outcome: Outcome) => {
+    const { id } = store.admit(config.id, config.revision, event);
     const claim = store.claim(store.due(1)[0]!, 60_000)!;
-    store.finish(claim, outcome(claim));
+    store.finish(claim, outcome);
     return id;
   };
-  /** A new run that proposes the one message. */
-  const work = (event: string, text = "The meeting moved to 10:00.") => settle(event, (claim) => bridge.propose({
-    ...claim, signal: new AbortController().signal, checkpoint: (step) => store.checkpoint(claim, step),
-    guard: () => { if (!store.owns(claim)) throw new Error("Lost claim"); },
-  }, {
-    namespace: "reminder", businessKey: "2026/0042", actionType: "send_whatsapp_message",
-    payload: { jid: "390000000001@s.whatsapp.net", text }, previewText: text,
-  }));
+  // No workflow step can serve as an alternative basis for settling a historical delivery.
+  const legacyDelivery = () => {
+    const runId = settle("legacy", { status: "uncertain", result: "delivery_uncertain" });
+    const row = insertDelivery(database.sqlite, {
+      namespace: "reminder", businessKey: "2026/0042", runId, automationId: config.id,
+      revision: config.revision, actionId: null, actionVersion: null, payloadHash: "hash",
+    });
+    transitionDeliveryState(database.sqlite, row.id, "uncertain");
+    return runId;
+  };
   const approve = async () => {
     const [action] = service.listPendingActions();
-    await bridge.approve(action!.id, actionVersion(action!));
+    await service.approveExternalAction(action!.id, actionVersion(action!));
     return action!.id;
   };
   /** The owner approved the action and the transport failed midway. */
   const uncertain = async (kind: Kind = "delivery") => {
     if (kind === "bill") return uncertainBill();
-    const runId = work("first");
+    const { id: runId } = await work("first");
     const actionId = await approve();
     expect(store.run(runId)).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
+    expect(send).toHaveBeenCalledOnce();
     send.mockClear();
     const subject = database.sqlite.prepare("SELECT id FROM automation_deliveries").pluck().get() as string;
     return { runId, actionId, subject };
   };
   /** The same, as the version that sent bills left it. */
   const uncertainBill = () => {
-    const runId = settle("bill", () => ({ status: "uncertain", result: "delivery_uncertain" }));
+    const runId = settle("bill", { status: "uncertain", result: "delivery_uncertain" });
     const actionId = "act_bill";
     database.sqlite.prepare(`INSERT INTO pending_actions
       (id, action_type, payload_json, preview_text, status, requested_by, expires_at, resolved_at, result_json, created_at)
@@ -107,7 +97,7 @@ function boot() {
     database.sqlite.prepare(`INSERT INTO automation_bill_approvals
       (action_id, invoice_id, run_id, automation_id, revision, version, payload_hash, outcome, created_at, settled_at)
       VALUES (?, 'inv_1', ?, ?, 2, ?, 'hash', 'uncertain', ?, ?)`)
-      .run(actionId, runId, automation().id, actionVersion(service.getAction(actionId)!), SEEDED, SEEDED);
+      .run(actionId, runId, config.id, actionVersion(service.getAction(actionId)!), SEEDED, SEEDED);
     return { runId, actionId, subject: actionId };
   };
   const post = (runId: string, payload: unknown = SENT, { headers = owner as Record<string, string>, query = "" } = {}) =>
@@ -128,7 +118,7 @@ function boot() {
     actions: all("SELECT * FROM pending_actions"), dispatches: all("SELECT * FROM automation_dispatches"),
     attempts: all("SELECT * FROM automation_attempts"),
   });
-  return { database, store, service, send, bridge, app, automation, settle, work, approve, uncertain, post, audit, ledger, state, untouched };
+  return { database, store, service, send, coordinator, recovery, app, legacyDelivery, settle, work, approve, uncertain, post, audit, ledger, state, untouched };
 }
 
 describe.each(KINDS)("the owner's decision about a %s", (kind) => {
@@ -161,16 +151,17 @@ describe.each(KINDS)("the owner's decision about a %s", (kind) => {
     expect(t.ledger(kind)).toEqual([{ ...before, [column]: outcome }]);
     expect([t.audit(other), t.ledger(other)]).toEqual([[], []]);
     expect(t.store.run(runId)).toMatchObject({ status, result, updatedAt: decidedAt });
+    if (kind === "delivery") expect(t.recovery.getStep(runId, "send")?.status).toBe(status);
     // AI clients see codes only: this one is not hidden from them
     expect(runSummary(t.store.run(runId)).result).toBe(result);
 
     // Neither the next daemon tick, a restart nor another confirmation does anything with it
-    t.bridge.reconcile();
+    t.coordinator.reconcile();
     const restarted = boot();
     restarted.store.recover();
-    restarted.bridge.reconcile();
+    restarted.coordinator.reconcile();
     const version = actionVersion(t.service.getAction(actionId)!);
-    expect((await restarted.bridge.approve(actionId, version)).executed).toBe(false);
+    expect((await restarted.service.approveExternalAction(actionId, version)).executed).toBe(false);
     expect(t.untouched()).toEqual(untouched);
     expect(untouched.dispatches).toEqual([]);
     expect(t.audit(kind)).toHaveLength(1);
@@ -201,13 +192,29 @@ describe.each(KINDS)("the owner's decision about a %s", (kind) => {
   });
 });
 
+it.each([[SENT, "executed"], [NOT_SENT, "withdrawn"]] as const)(
+  "settles a historical non-workflow delivery with %o and never resends it", async (payload, outcome) => {
+    const t = boot();
+    const runId = t.legacyDelivery();
+    const [before] = t.ledger();
+    expect((await t.post(runId, payload)).statusCode).toBe(200);
+    expect(t.ledger()).toEqual([{ ...before, state: outcome }]);
+    expect(t.audit()).toEqual([expect.objectContaining({ delivery_id: before.id, decision: payload.decision })]);
+    expect((await boot().post(runId, payload)).statusCode).toBe(409);
+    expect(t.store.due(10)).toEqual([]);
+    expect(t.send).not.toHaveBeenCalled();
+  },
+);
+
 describe("the same message after the decision", () => {
   it("is not proposed again when it was sent", async () => {
     const t = boot();
     const { runId } = await t.uncertain();
     await t.post(runId, SENT);
-    expect(t.store.run(t.work("copy"))).toMatchObject({ status: "succeeded", result: "duplicate_delivery" });
-    expect(t.store.run(t.work("changed", "The meeting moved to 11:00."))).toMatchObject({ status: "review", result: "action_already_executed" });
+    const copy = await t.work("copy");
+    expect(copy).toMatchObject({ status: "succeeded", result: "workflow_succeeded" });
+    expect(JSON.parse(t.recovery.getStep(copy.id, "send")!.previewJson!)).toMatchObject({ deduplicated: true });
+    expect(await t.work("changed", "The meeting moved to 11:00.")).toMatchObject({ status: "review", result: "action_already_executed" });
     expect(t.service.listPendingActions()).toEqual([]);
     expect(t.send).not.toHaveBeenCalled();
   });
@@ -215,7 +222,7 @@ describe("the same message after the decision", () => {
   it("needs a new run and a new approval when it was not sent", async () => {
     const t = boot();
     const { runId, actionId } = await t.uncertain();
-    const blocked = t.work("before the check");
+    const { id: blocked } = await t.work("before the check");
     expect(t.store.run(blocked)).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
 
     await t.post(runId, NOT_SENT);
@@ -223,16 +230,16 @@ describe("the same message after the decision", () => {
     expect(t.store.due(10)).toEqual([]);
     expect(() => t.store.retry(runId)).toThrow("cannot be retried");
     expect(t.store.run(blocked).status).toBe("review");
-    expect((await t.bridge.approve(actionId, actionVersion(t.service.getAction(actionId)!))).executed).toBe(false);
+    expect((await t.service.approveExternalAction(actionId, actionVersion(t.service.getAction(actionId)!))).executed).toBe(false);
 
-    const next = t.work("after the check");
+    const { id: next } = await t.work("after the check");
     expect(t.store.run(next)).toMatchObject({ status: "waiting_for_approval" });
     expect(t.service.listPendingActions()).toMatchObject([{ status: "pending" }]);
     expect(t.send).not.toHaveBeenCalled();
     t.send.mockResolvedValueOnce({ sent: true });
     expect(await t.approve()).not.toBe(actionId);
     expect(t.send).toHaveBeenCalledTimes(1);
-    expect(t.store.run(next)).toMatchObject({ status: "succeeded", result: "action_executed" });
+    expect(t.store.run(next)).toMatchObject({ status: "succeeded", result: "workflow_succeeded" });
     expect(t.ledger().map((row) => row.state)).toEqual(["withdrawn", "executed"]);
   });
 });
@@ -336,7 +343,7 @@ describe("refusals change nothing", () => {
     ...[null, "executed", "rejected", "expired", "failed", "withdrawn"].map((state): [Kind, string | null] => ["bill", state]),
   ])("refuses an uncertain run whose %s is %s", async (kind, outcome) => {
     const t = boot();
-    const { runId } = await t.uncertain(kind);
+    const runId = kind === "delivery" ? t.legacyDelivery() : (await t.uncertain(kind)).runId;
     const open = outcome === null || outcome === "proposed" || outcome === "sending";
     t.database.sqlite.prepare(`UPDATE ${LEDGERS[kind].table} SET ${LEDGERS[kind].state} = ?, settled_at = ?`)
       .run(outcome, open ? null : "2026-12-23T00:00:00.000Z");
@@ -349,7 +356,7 @@ describe("refusals change nothing", () => {
     const t = boot();
     await t.uncertain();
     await t.uncertain("bill");
-    const id = t.settle("timed out", () => ({ status: "uncertain", result: "timeout_unsettled" }));
+    const id = t.settle("timed out", { status: "uncertain", result: "timeout_unsettled" });
     const before = t.state();
     const res = await t.post(id);
     expect([res.statusCode, res.json().error]).toEqual([409, "This run has no uncertain delivery to reconcile."]);

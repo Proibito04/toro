@@ -66,7 +66,6 @@ function fixture(checklist: WorkflowStep[]) {
       checkpoint(step) { store.checkpoint(claim, step); },
     });
     store.finish(claim, result);
-    bridge.reconcile();
     coordinator.reconcile();
     return result.status;
   }
@@ -75,7 +74,7 @@ function fixture(checklist: WorkflowStep[]) {
     expect(row).toBeDefined();
     return { ...row, version: actionVersion(row), url: base + "/" + row.id };
   }
-  return { db, run, store, bridge, actions, coordinator, recovery, config, app, filesRoot,
+  return { db, run, store, actions, coordinator, recovery, config, app, filesRoot,
     sendOwnerMessage, sendFile, execute, pending };
 }
 
@@ -117,7 +116,7 @@ describe("workflow approval coordinator across owner clients", () => {
     expect((await approve({ version, text: "altered" })).statusCode).toBe(400);
     expect((await approve({ version: version.slice(0, 20) })).statusCode).toBe(409);
     expect((await t.actions.approveAction(id)).executed).toBe(false);
-    expect((await t.bridge.approve(id, version.slice(0, 20))).executed).toBe(false);
+    expect((await t.actions.approveExternalAction(id, version.slice(0, 20))).executed).toBe(false);
     expect(() => t.actions.rejectAction(id)).toThrow(ReviewConflict);
     expect(() => t.coordinator.reject(id, version.slice(0, 20))).toThrow(ReviewConflict);
     expect(send).not.toHaveBeenCalled();
@@ -127,7 +126,6 @@ describe("workflow approval coordinator across owner clients", () => {
     expect((await t.coordinator.approve(id, version)).executed).toBe(false);
     expect((await approve({ version })).statusCode).toBe(409);
     expect((await t.app.inject({ method: "POST", url: url + "/reject", headers: owner, payload: { version } })).statusCode).toBe(409);
-    t.bridge.reconcile();
     t.coordinator.reconcile();
     expect(t.store.run(t.run.id).status).toBe("waiting_for_approval");
     sending.resolve();
@@ -148,7 +146,7 @@ describe("workflow approval coordinator across owner clients", () => {
     const { id, version, url, payloadJson } = t.pending();
     expect(payloadJson).not.toContain(file.toString("base64"));
     t.db.sqlite.prepare("UPDATE pending_whatsapp_attachments SET content = ? WHERE action_id = ?").run(Buffer.from("other"), id);
-    expect(await t.bridge.approve(id, version)).toMatchObject({ executed: false, action: { status: "pending" } });
+    expect(await t.actions.approveExternalAction(id, version)).toMatchObject({ executed: false, action: { status: "pending" } });
     expect(send).not.toHaveBeenCalled();
     const reject = () => t.app.inject({ method: "POST", url: url + "/reject", headers: owner, payload: { version } });
     expect((await reject()).statusCode).toBe(200);
@@ -165,8 +163,8 @@ describe("workflow approval coordinator across owner clients", () => {
     const { id, version, payloadJson } = t.pending();
     const change = t.db.sqlite.prepare("UPDATE pending_actions SET payload_json = ? WHERE id = ?");
     change.run(JSON.stringify({ jid, text: "Changed after review" }), id);
-    expect((await t.bridge.approve(id, version)).executed).toBe(false);
-    expect((await t.bridge.approve(id, actionVersion(t.actions.getAction(id)!))).executed).toBe(false);
+    expect((await t.actions.approveExternalAction(id, version)).executed).toBe(false);
+    expect((await t.actions.approveExternalAction(id, actionVersion(t.actions.getAction(id)!))).executed).toBe(false);
     change.run(payloadJson, id);
     t.db.sqlite.prepare(`
       UPDATE automation_step_approvals SET summary_json=json_set(summary_json, '$.recipient', 'other') WHERE action_id=?
@@ -188,7 +186,7 @@ describe("workflow approval coordinator across owner clients", () => {
     expect((await t.app.inject({ url, headers: owner })).json()).toMatchObject({
       recipient: "-12345", text: "A".repeat(900), locked: true,
     });
-    expect((await t.bridge.approve(id, version)).executed).toBe(true);
+    expect((await t.actions.approveExternalAction(id, version)).executed).toBe(true);
     expect(send).toHaveBeenCalledWith({ externalChatId: "-12345", text: "A".repeat(900), format: "plain" }, expect.anything());
     expect(t.store.run(t.run.id).status).toBe("succeeded");
     expect(t.sendOwnerMessage).not.toHaveBeenCalled();
@@ -207,7 +205,7 @@ describe("workflow approval coordinator across owner clients", () => {
     expect(await t.execute()).toBe("waiting_for_approval");
     const first = t.pending();
     expect(first.actionType).toBe("workflow_step");
-    expect((await t.bridge.approve(first.id, first.version)).executed).toBe(true);
+    expect((await t.actions.approveExternalAction(first.id, first.version)).executed).toBe(true);
     expect(t.recovery.getStep(t.run.id, "save")).toMatchObject({ status: "pending", attempt: 0, outputJson: null });
     expect(existsSync(target)).toBe(false);
     t.recovery.markStepSucceeded(t.run.id, "source", { output: { content: "B" } });
@@ -243,7 +241,7 @@ describe("workflow approval coordinator across owner clients", () => {
     expect(t.sendFile).not.toHaveBeenCalled();
     const second = t.pending();
     expect(second.id).not.toBe(first.id);
-    await t.bridge.approve(second.id, second.version);
+    await t.actions.approveExternalAction(second.id, second.version);
     expect(await t.execute()).toBe("succeeded");
     expect(t.sendFile).toHaveBeenCalledWith({
       bytes: Buffer.from("revised"), filename: "report.pdf", recipient: "owner", caption: "Ready", chatId: undefined,

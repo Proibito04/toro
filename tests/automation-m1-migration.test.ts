@@ -14,7 +14,6 @@ import { AutomationMail } from "../src/automations/mail.js";
 import { LitequeQueue } from "../src/automations/queue.js";
 import { registerReconciliation } from "../src/automations/reconciliation.js";
 import { createAutomationRuntime } from "../src/automations/runtime.js";
-import { ExternalActionApprovals } from "../src/automations/shared/action-approvals.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { loadConfig } from "../src/config/env.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
@@ -24,6 +23,7 @@ import { EmailService } from "../src/services/email.service.js";
 import { JobTrackerService } from "../src/services/job-tracker.service.js";
 import { definitionInput } from "../src/tools/automations.js";
 import { createLogger } from "../src/utils/logger.js";
+import { messageStep } from "./automation-approvals-fixture.js";
 import { emailFixture } from "./email-fixture.js";
 
 /** Every seeded row has this time, so a row the migration writes is easy to tell apart. */
@@ -485,13 +485,13 @@ describe("starting again after the upgrade", () => {
     bootstrapDatabase(sqlite);
     const store = new AutomationStore(database);
     const service = new ApprovalService(database);
-    const bridge = new ExternalActionApprovals(database, store, service, () => true);
+    const { request } = messageStep(database, store, service);
     const run = store.admit("beat", 1, "proposes");
     const claim = store.claim(store.due(10).find(({ runId }) => runId === run.id)!, 60_000)!;
     const ctx = { ...claim, signal: new AbortController().signal, guard() {}, checkpoint() {} } as Execution;
-    store.finish(claim, bridge.propose(ctx, {
-      namespace: "test", businessKey: "one", actionType: "send_whatsapp_message", payload: { jid: RECIPIENT, text: "Hi" }, previewText: "Hi",
-    }));
+    const proposal = request(ctx, { jid: RECIPIENT, text: "Hi", dedupKey: "one" });
+    if (proposal.kind !== "waiting") throw new Error("Missing workflow approval");
+    store.finish(claim, proposal.outcome);
     const saved = dump(sqlite);
     expect(saved.automation_deliveries).toMatchObject([{ state: "proposed", run_id: run.id }]);
 
@@ -528,7 +528,9 @@ describe("a delivery that may have happened", () => {
         const action = service.getAction(`act_${key}`);
         if (!action) continue;
         expect((await service.approveExternalAction(action.id, actionVersion(action))).executed, key).toBe(false);
-        expect((await runtime.approvals.approve(action.id, actionVersion(action))).executed, key).toBe(false);
+        await expect(runtime.workflowMonitor.approve(`run_${key}`, {
+          id: action.id, version: actionVersion(action),
+        }), key).rejects.toMatchObject({ statusCode: 409 });
         expect((await service.approveAction(action.id)).executed, key).toBe(false);
       }
     } finally {

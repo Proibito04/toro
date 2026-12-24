@@ -13,7 +13,8 @@ import { AutomationStore } from "../src/automations/store.js";
 import { LitequeQueue } from "../src/automations/queue.js";
 import { Dispatcher } from "../src/automations/dispatcher.js";
 import { HandlerRegistry, heartbeat } from "../src/automations/registry.js";
-import { ExternalActionApprovals, type ExternalActionProposal } from "../src/automations/shared/action-approvals.js";
+import { installedRegistry } from "../src/automations/handlers.js";
+import { WorkflowEngine, WorkflowRecoveryStore, WorkflowStepApprovals } from "../src/automations/workflow/index.js";
 import { ApprovalService, actionVersion } from "../src/services/approval.service.js";
 
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -23,8 +24,8 @@ const isolatedEnv = (root: string) => ({
   TORO_AUTOMATION_DIR: join(root, "private"), WHATSAPP_ENABLED: "false",
 });
 
-async function killAt(root: string, point: string, proposal?: ExternalActionProposal) {
-  const child = fork(resolve("tests/fixtures/automation-crash.ts"), [root, point, ...(proposal ? [JSON.stringify(proposal)] : [])], {
+async function killAt(root: string, point: string) {
+  const child = fork(resolve("tests/fixtures/automation-crash.ts"), [root, point], {
     execArgv: ["--import", loader], env: isolatedEnv(root), cwd: root,
   });
   const exit = once(child, "exit");
@@ -101,31 +102,30 @@ test("two actual stdio MCP clients open persisted state without starting the que
 
 test("SIGKILL after mocked acceptance requires manual reconciliation even on another copy", async () => {
   const root = mkdtempSync(join(tmpdir(), "toro-uncertain-"));
-  const proposal: ExternalActionProposal = {
-    namespace: "reminder", businessKey: "2026/0042", actionType: "send_whatsapp_message",
-    payload: { jid: "390000000001@s.whatsapp.net", text: "The meeting moved to 10:00." }, previewText: "The meeting moved to 10:00.",
-  };
   try {
-    const id = await killAt(root, "transport_accepted", proposal);
+    const id = await killAt(root, "transport_accepted");
     const db = createDatabase(join(root, "toro.db"));
     let now = Date.now();
     const store = new AutomationStore(db, () => now);
     const service = new ApprovalService(db);
     const send = vi.fn();
     service.registerHandler("send_whatsapp_message", send);
-    const approvals = new ExternalActionApprovals(db, store, service, () => true);
+    const recovery = new WorkflowRecoveryStore(db.sqlite);
+    const approvals = new WorkflowStepApprovals(db, store, service, recovery);
+    const engine = new WorkflowEngine({ store, recovery, approvals, services: {} });
     const executed: string[] = [];
-    const registry = new HandlerRegistry([{
-      ...heartbeat, async execute(ctx) {
+    const registry = installedRegistry({
+      workflow(ctx) {
         executed.push(ctx.run.id);
-        return approvals.propose(ctx, proposal);
+        return engine.execute(ctx);
       },
-    }]);
+    });
     const dispatcher = new Dispatcher(store, registry, new LitequeQueue(join(root, "automation-queue.db")));
     try {
       // A stale cancel during the interruption must not hide an unknown outcome.
       expect(store.cancel(id).status).toBe("waiting_for_approval");
       approvals.reconcile();
+      expect(recovery.getStep(id, "send")?.status).toBe("uncertain");
       expect(store.run(id)).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
       expect(() => store.retry(id)).toThrow();
       const actionId = db.sqlite.prepare("SELECT action_id FROM automation_deliveries").pluck().get() as string;
@@ -140,12 +140,14 @@ test("SIGKILL after mocked acceptance requires manual reconciliation even on ano
         expect(store.run(next.id)).toMatchObject({ status: "review", result: "earlier_delivery_uncertain" });
       }, { interval: 100, timeout: 5000 });
       expect(executed).toEqual([next.id]);
+      expect(recovery.getStep(next.id, "send")?.errorCode).toBe("earlier_delivery_uncertain");
       expect(store.run(id)).toMatchObject({ status: "uncertain", attempts: 1 });
       expect(service.listPendingActions()).toEqual([]);
       expect(send).not.toHaveBeenCalled();
       expect(db.sqlite.prepare("SELECT run_id FROM effects").pluck().all()).toEqual([id]);
     } finally {
       await dispatcher.stop();
+      approvals.dispose();
       db.close();
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
