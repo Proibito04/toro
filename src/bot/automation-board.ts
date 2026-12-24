@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { InlineKeyboard, type Context } from "grammy";
 import type { Automation, Controls, Run } from "../automations/contracts.js";
+import { clip } from "../utils/text.js";
 import {
   canCancel,
   canRetry,
@@ -74,7 +75,7 @@ class StaleControl extends Error {}
 
 export function reasonOf(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
-  return text.length > 300 ? `${text.slice(0, 299)}…` : text;
+  return clip(text, 300);
 }
 
 /**

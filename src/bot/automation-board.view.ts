@@ -1,6 +1,7 @@
 import { InlineKeyboard } from "grammy";
 import type { Automation, Definition, Run, RunStatus } from "../automations/contracts.js";
 import { describeMailFilter } from "../automations/mail-filter.js";
+import { clip } from "../utils/text.js";
 import { escapeRichHtml as esc } from "./rich.js";
 import { describeTrigger, isObject, showValue, stepName, type ActionLookup } from "./workflow-changes.js";
 
@@ -48,10 +49,6 @@ export function canCancel(run: Pick<Run, "status">): boolean {
 export function canRetry(run: Pick<Run, "status" | "preview" | "revision">, config: Automation): boolean {
   return RETRYABLE.includes(run.status) && !run.preview && config.enabled && !config.retired
     && config.revision === run.revision;
-}
-
-export function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 /** With the zone name, so the hour around a daylight-saving change is clear. */

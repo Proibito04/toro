@@ -2,7 +2,8 @@ import { InlineKeyboard } from "grammy";
 import type { Automation } from "../automations/contracts.js";
 import type { Draft, WorkflowReview } from "../automations/workflow/studio.js";
 import type { ValidationIssue, WorkflowDefinition } from "../automations/workflow/types.js";
-import { clip, formatInstant } from "./automation-board.view.js";
+import { clip } from "../utils/text.js";
+import { formatInstant } from "./automation-board.view.js";
 import { escapeRichHtml as esc, revealHidden } from "./rich.js";
 import {
   describeChanges, describeTrigger, isObject, showValue, stepName, type ActionLookup, type Json,

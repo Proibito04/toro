@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { listPhoneItems, type PhoneItem, type PhoneItemSources } from "../services/phone-notifications.js";
 import type { PushService } from "../services/push.service.js";
+import { clip } from "../utils/text.js";
 import { mobileDecision } from "./decisions.routes.js";
 import { requireService } from "./mobile-support.js";
 import type { ApiServerDeps } from "./server.js";
@@ -16,7 +17,7 @@ declare module "./server.js" {
 }
 
 const device = z.object({ token: z.string().trim().min(1).max(4096) }).strict();
-const clip = (text: string) => text.length > 300 ? `${text.slice(0, 299)}…` : text;
+const MAX_BODY = 300;
 
 /** What the notification says. The app writes the title of a proposal from its type. */
 function describe(deps: ApiServerDeps, { kind, id }: PhoneItem) {
@@ -27,17 +28,17 @@ function describe(deps: ApiServerDeps, { kind, id }: PhoneItem) {
     const entry = requireService(deps.attentionService).getBoardEntry(id);
     return entry && {
       title: `${entry.senderName || entry.conversation.title} · ${entry.platform}`,
-      body: clip(entry.summary || entry.messages.at(-1)?.content || ""),
+      body: clip(entry.summary || entry.messages.at(-1)?.content || "", MAX_BODY),
     };
   }
   if (kind === "reminder") {
     const reminder = deps.memoryService.reminders.get(id);
-    return reminder && { title: reminder.title, body: clip(reminder.notes ?? "") };
+    return reminder && { title: reminder.title, body: clip(reminder.notes ?? "", MAX_BODY) };
   }
   const row = deps.approvalService.getAction(id);
   if (!row) return null;
   const { actionType, phase, summary, previewText } = mobileDecision(deps, row);
-  return { title: "", body: clip(summary || previewText), actionType, phase };
+  return { title: "", body: clip(summary || previewText, MAX_BODY), actionType, phase };
 }
 
 export function registerNotificationRoutes(app: FastifyInstance, deps: ApiServerDeps) {

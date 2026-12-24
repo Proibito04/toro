@@ -1,4 +1,5 @@
 import { describeMailFilter, mailFilter } from "../automations/mail-filter.js";
+import { clip } from "../utils/text.js";
 
 /** Compares, merges and describes workflow drafts. A draft may be incomplete, so nothing here trusts its shape. */
 
@@ -125,11 +126,11 @@ export function stepName(step: Json, actions?: ActionLookup): string {
   return (typeof action === "string" && (actions?.(action)?.label ?? action)) || String(id ?? "Unnamed step");
 }
 
-export function showValue(value: unknown, clip = Infinity): string {
+export function showValue(value: unknown, max = Infinity): string {
   if (value === undefined || value === "") return "none";
   if (typeof value === "boolean") return value ? "yes" : "no";
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return text.length > clip ? `${text.slice(0, clip - 1)}…` : text;
+  return clip(text, max);
 }
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

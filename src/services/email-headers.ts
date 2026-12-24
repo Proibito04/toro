@@ -1,3 +1,4 @@
+import { clip } from "../utils/text.js";
 import { stripEmailQuotesAndSignature } from "./style/metrics.js";
 
 /** The few headers that say what kind of email this is, before any AI reads it. */
@@ -109,7 +110,7 @@ export function newEmailText(body: string): string {
   const full = body.trim();
   const forwarded = /^-{2,}\s*(forwarded message|messaggio inoltrato)\s*-{2,}\s*$/im.test(full);
   const own = forwarded ? full : stripEmailQuotesAndSignature(full) || full;
-  return own.length > MAX_CONTENT ? `${own.slice(0, MAX_CONTENT)}…` : own;
+  return clip(own, MAX_CONTENT, { append: "ellipsis" });
 }
 
 /** Message-IDs of a thread, oldest first, with this email's own ID last (RFC 5322 References). */

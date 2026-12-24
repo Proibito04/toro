@@ -12,6 +12,7 @@ import {
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow, newId } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import { formatClock, formatDuration } from "../utils/time.js";
 import type { ConversationService } from "./conversation.service.js";
 import { emailOriginOfMessage } from "./chat-reply.js";
@@ -193,10 +194,6 @@ function sentByToro(message: Pick<MessageRow, "metadataJson">): boolean {
   } catch {
     return false;
   }
-}
-
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 function words(text: string): string[] {
@@ -804,7 +801,7 @@ export class AttentionService {
         id: m.id,
         externalMsgId: m.externalMsgId,
         senderName: senderLabel(m),
-        content: clip(m.content, MAX_CHARS),
+        content: clip(m.content, MAX_CHARS, { append: "ellipsis" }),
         sentAt: m.sentAt,
       })),
       waitingMs: Math.max(0, nowMs - Date.parse(row.firstMessageAt)),
@@ -861,7 +858,7 @@ export class AttentionService {
       .map((m) => {
         const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "someone");
         const max = !isEmail ? MAX_CHARS : m.id === messageId ? 4000 : 1000;
-        return `[${m.sentAt}] ${who}: ${clip(m.content, max)}`;
+        return `[${m.sentAt}] ${who}: ${clip(m.content, max, { append: "ellipsis" })}`;
       })
       .join("\n");
 
@@ -1312,7 +1309,7 @@ export class AttentionService {
     const platform = this.platformName(conversation);
     const line = (m: ChatMessage, n?: number) => {
       const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "someone");
-      return `${n !== undefined ? `#${n} ` : ""}[${m.sentAt}] ${who}: ${clip(m.content, MAX_CHARS)}`;
+      return `${n !== undefined ? `#${n} ` : ""}[${m.sentAt}] ${who}: ${clip(m.content, MAX_CHARS, { append: "ellipsis" })}`;
     };
 
     const systemPrompt = [
@@ -1378,7 +1375,7 @@ export class AttentionService {
       senderName: request ? senderLabel(request) : null,
       messages: input.waiting.map((m) => ({
         senderName: senderLabel(m),
-        content: clip(m.content, MAX_CHARS),
+        content: clip(m.content, MAX_CHARS, { append: "ellipsis" }),
         sentAt: m.sentAt,
       })),
       summary: input.summary,

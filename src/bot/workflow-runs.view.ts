@@ -1,7 +1,8 @@
 import { InlineKeyboard } from "grammy";
 import type { Automation } from "../automations/contracts.js";
 import type { WorkflowMonitor } from "../automations/workflow/monitor.js";
-import { canCancel, canRetry, clip, RUN_STATUS } from "./automation-board.view.js";
+import { clip } from "../utils/text.js";
+import { canCancel, canRetry, RUN_STATUS } from "./automation-board.view.js";
 import { escapeRichHtml as esc, revealHidden, richHtmlToPlainText } from "./rich.js";
 import { stepName, type ActionLookup } from "./workflow-changes.js";
 import { fitsPlain, fullestThatFits, type WorkflowView } from "./workflow-port.js";

@@ -15,6 +15,7 @@ import {
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
+import { clip } from "../utils/text.js";
 import { pruneSenderPhones, trackedSenders, type ChatMessage, type SenderContact, type SenderContactService } from "./sender-contact.service.js";
 import { deleteWhatsAppDownloads, whatsAppAttachmentSummary, type WhatsAppAttachmentSummary } from "./whatsapp-media.js";
 
@@ -504,7 +505,7 @@ export class ConversationService {
         ? `${existing.summary.trim()}\n${trimmed}`
         : trimmed;
     const maxChars = input.maxChars ?? 4000;
-    const finalSummary = combined.length > maxChars ? `${combined.slice(0, maxChars)}…` : combined;
+    const finalSummary = clip(combined, maxChars, { append: "ellipsis" });
     const ts = input.updatedAt ?? nowIso();
     const summaryUntil =
       input.coversUntil !== undefined ? input.coversUntil : existing.summaryUntil;

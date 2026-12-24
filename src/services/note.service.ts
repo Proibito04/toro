@@ -3,6 +3,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { notes, type NoteRow } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
+import { clip } from "../utils/text.js";
 import { categoryKey, normalizeCategories, selectCategories } from "./categories.js";
 import { normalizeJournalDate } from "./dav/icalendar.js";
 
@@ -118,7 +119,7 @@ export function noteDisplayTitle(note: Pick<Note, "title" | "body">): string {
   if (note.title.trim()) return note.title.trim();
   const firstLine = note.body.split("\n").find((l) => l.trim())?.trim() ?? "";
   if (!firstLine) return "(empty note)";
-  return firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine;
+  return clip(firstLine, 80);
 }
 
 function normalizeDate(value: string | null | undefined): string | null {

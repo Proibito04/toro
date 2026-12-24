@@ -3,6 +3,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { telegramTopics, type ProjectRow, type TelegramTopicRow } from "../db/schema.js";
 import { newId, nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 
 export type TelegramTopicKind = "general" | "reminders" | "alerts" | "jobs" | "project";
 /** The topics every owner chat has (projects come and go) */
@@ -84,7 +85,7 @@ export function projectTopicKey(projectSlug: string): string {
 export function formatProjectTopicName(project: Pick<ProjectRow, "slug" | "name">): string {
   const label = (project.name || project.slug).trim();
   const full = `📂 ${label}`;
-  return full.length <= 128 ? full : `${full.slice(0, 127)}…`;
+  return clip(full, 128);
 }
 
 export function pickProjectTopicColor(projectSlug: string): TelegramTopicColor {

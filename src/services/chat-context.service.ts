@@ -11,6 +11,7 @@ import {
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import { formatDuration } from "../utils/time.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttentionService } from "./attention.service.js";
@@ -181,10 +182,6 @@ const MAX_CALLS_PER_SWEEP = 3;
 const MAX_CONTEXT_CHARS = 1500;
 /** Old messages (history sync, first run) update the context but never ping */
 const ALERT_MAX_AGE_MS = 12 * 3600_000;
-
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-}
 
 /**
  * Keeps a short running context of every tracked Telegram/WhatsApp chat (not blacklisted),
@@ -479,7 +476,7 @@ export class ChatContextService {
     }>;
     return rows.map(
       (r) =>
-        `- ${r.summary || clip(`${r.sender ?? "?"}: ${r.content ?? ""}`, 160)}${r.status === "answered" ? " (answered)" : ""}`
+        `- ${r.summary || clip(`${r.sender ?? "?"}: ${r.content ?? ""}`, 160, { append: "ellipsis" })}${r.status === "answered" ? " (answered)" : ""}`
     );
   }
 
@@ -490,7 +487,7 @@ export class ChatContextService {
     const lines = chat.fresh.map((m, i) => {
       const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "member");
       const tag = mentionsMe(m) ? " [tags Edoardo]" : "";
-      return `#${i + 1} [${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS)}`;
+      return `#${i + 1} [${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS, { append: "ellipsis" })}`;
     });
     return [
       `=== ${code}: ${this.platformName(c)} ${kind} "${c.title}"${chat.monitored ? " [monitored: context only]" : ""} ===`,
@@ -558,7 +555,7 @@ export class ChatContextService {
       const saved = this.database.db
         .update(conversations)
         .set({
-          summary: clip(r.context.trim(), MAX_CONTEXT_CHARS) || chat.conversation.summary,
+          summary: clip(r.context.trim(), MAX_CONTEXT_CHARS, { append: "ellipsis" }) || chat.conversation.summary,
           summaryUntil: chat.until,
           summaryUpdatedAt: ts,
         })

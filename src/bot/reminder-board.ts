@@ -15,6 +15,7 @@ import {
   type ReminderService,
 } from "../services/reminder.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import type { BoardPort } from "./board-port.js";
 import {
   categoryToken,
@@ -525,7 +526,7 @@ export class ReminderBoardController {
         } else {
           const who = senderLabel(message)?.slice(0, 60) || "Message";
           const preview = `${who} · ${formatDue(message.sentAt, this.now())}\n${message.content}`;
-          const text = preview.length > 200 ? `${preview.slice(0, 199)}…` : preview;
+          const text = clip(preview, 200);
           await ctx.answerCallbackQuery({ text, show_alert: true });
         }
       } else if (prefix === "rb") await this.onBoardButton(chatId, messageId, threadId, act ?? "", id, toast);

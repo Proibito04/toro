@@ -1,4 +1,5 @@
 import { ZodError } from "zod";
+import { clip } from "../../utils/text.js";
 import { BrowserError } from "../browser/errors.js";
 import { isOwnerPause } from "../dispatcher.js";
 import { validateBrowserWorkflow } from "./actions/browser.js";
@@ -65,7 +66,7 @@ function summarizeInput(input: Record<string, unknown>): Record<string, unknown>
       continue;
     }
     if (typeof v === "string") {
-      out[k] = v.length > 160 ? `${v.slice(0, 160)}…` : v;
+      out[k] = clip(v, 160, { append: "ellipsis" });
     } else if (Array.isArray(v)) {
       out[k] = `[Array(${v.length})]`;
     } else if (v && typeof v === "object") {

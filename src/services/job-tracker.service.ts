@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { escapeRichHtml } from "../bot/rich.js";
+import { clip } from "../utils/text.js";
 
 export type JobKind = "brain" | "codex" | "triage" | "email" | "automation";
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -125,6 +126,7 @@ interface InternalJob {
 
 const MAX_STEPS_PER_JOB = 12;
 const MAX_RECENT_JOBS = 20;
+const SINGLE_LINE = { whitespace: "collapse" } as const;
 
 const KIND_ICON: Record<JobKind, string> = {
   brain: "🧠",
@@ -151,14 +153,9 @@ export function formatDuration(ms: number): string {
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
-function clip(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
-}
-
 /** The Jobs table only has room for a one-line summary. */
 export function jobsApprovalPreview(text: string): string {
-  return clip(text.replace(/\n+/g, " · "), 75);
+  return clip(text.replace(/\n+/g, " · "), 75, SINGLE_LINE);
 }
 
 function cloneJob(job: TrackedJob): TrackedJob {
@@ -232,8 +229,8 @@ export class JobTrackerService {
       internal.data.finishedAt = doneAt;
       internal.data.canCancel = false;
       internal.cancelFn = null;
-      if (opts?.summary) internal.data.summary = clip(opts.summary, 160);
-      if (opts?.error) internal.data.error = clip(opts.error, 200);
+      if (opts?.summary) internal.data.summary = clip(opts.summary, 160, SINGLE_LINE);
+      if (opts?.error) internal.data.error = clip(opts.error, 200, SINGLE_LINE);
       if (status === "completed") internal.data.phase = "Done";
       else if (status === "cancelled") internal.data.phase = "Cancelled";
       else internal.data.phase = "Failed";
@@ -249,9 +246,9 @@ export class JobTrackerService {
       data: {
         id,
         kind: input.kind,
-        title: clip(input.title, 100),
+        title: clip(input.title, 100, SINGLE_LINE),
         status: input.status ?? "running",
-        phase: clip(input.phase, 140),
+        phase: clip(input.phase, 140, SINGLE_LINE),
         steps: [],
         startedAt: now,
         phaseStartedAt: now,
@@ -287,7 +284,7 @@ export class JobTrackerService {
       setPhase: (phase, status) => {
         if (!isActive()) return;
         const ts = Date.now();
-        const nextPhase = clip(phase, 140);
+        const nextPhase = clip(phase, 140, SINGLE_LINE);
         const changed = nextPhase !== internal.data.phase || (status !== undefined && status !== internal.data.status);
         if (nextPhase !== internal.data.phase) {
           internal.data.phase = nextPhase;
@@ -299,7 +296,7 @@ export class JobTrackerService {
       },
       startStep: (label) => {
         if (!isActive()) return -1;
-        return appendStep({ label: clip(label, 120), status: "running", startedAt: Date.now() });
+        return appendStep({ label: clip(label, 120, SINGLE_LINE), status: "running", startedAt: Date.now() });
       },
       finishStep: (index, status, detail) => {
         if (!isActive()) return;
@@ -307,7 +304,7 @@ export class JobTrackerService {
         if (!step) return;
         step.status = status;
         step.finishedAt = Date.now();
-        if (detail) step.detail = clip(detail, 120);
+        if (detail) step.detail = clip(detail, 120, SINGLE_LINE);
         internal.data.updatedAt = step.finishedAt;
         this.emitChange();
       },
@@ -315,11 +312,11 @@ export class JobTrackerService {
         if (!isActive()) return;
         const ts = Date.now();
         appendStep({
-          label: clip(label, 120),
+          label: clip(label, 120, SINGLE_LINE),
           status,
           startedAt: ts,
           finishedAt: ts,
-          ...(detail ? { detail: clip(detail, 120) } : {}),
+          ...(detail ? { detail: clip(detail, 120, SINGLE_LINE) } : {}),
         });
       },
       setCancel: (fn) => {
@@ -454,7 +451,7 @@ export function formatJobsReport(input: {
       const phaseSuffix = phaseElapsed >= 3000 ? ` <i>(${formatDuration(phaseElapsed)})</i>` : "";
       const stateTag = job.status === "queued" ? " <i>(queued)</i>" : "";
       blocks.push(
-        `<p>${icon} <b>${esc(clip(job.title, 120))}</b>${stateTag}<br>` +
+        `<p>${icon} <b>${esc(clip(job.title, 120, SINGLE_LINE))}</b>${stateTag}<br>` +
           `<code>${esc(job.id)}</code> · ${formatDuration(now - job.startedAt)}<br>` +
           `↳ ${esc(job.phase)}${phaseSuffix}</p>`
       );
@@ -467,7 +464,7 @@ export function formatJobsReport(input: {
             step.finishedAt && step.finishedAt - step.startedAt >= 1000
               ? ` <i>(${formatDuration(step.finishedAt - step.startedAt)})</i>`
               : "";
-          const det = step.detail ? ` — ${esc(clip(step.detail, 100))}` : "";
+          const det = step.detail ? ` — ${esc(clip(step.detail, 100, SINGLE_LINE))}` : "";
           return step.status === "done"
             ? `<li><input type="checkbox" checked>${esc(step.label)}${dur}${det}</li>`
             : `<li>❌ ${esc(step.label)}${dur}${det}</li>`;
@@ -508,7 +505,7 @@ export function formatJobsReport(input: {
       }
       const plat = w.platform ? `${esc(w.platform)} · ` : "";
       return (
-        `<tr><td><b>${esc(w.projectSlug)}</b></td><td>${plat}${esc(clip(w.chatTitle, 40))}</td>` +
+        `<tr><td><b>${esc(w.projectSlug)}</b></td><td>${plat}${esc(clip(w.chatTitle, 40, SINGLE_LINE))}</td>` +
         `<td align="right">${w.messageCount}</td><td align="right">${timing}</td></tr>`
       );
     });
@@ -528,14 +525,14 @@ export function formatJobsReport(input: {
       const ago = job.finishedAt ? `${formatDuration(now - job.finishedAt)} ago` : "";
       const note =
         job.status === "failed" && job.error
-          ? ` — <i>${esc(clip(job.error, 80))}</i>`
+          ? ` — <i>${esc(clip(job.error, 80, SINGLE_LINE))}</i>`
           : job.status === "cancelled"
             ? " — <i>cancelled</i>"
             : held
-              ? ` — <i>${esc(clip(held, 80))}</i>`
+              ? ` — <i>${esc(clip(held, 80, SINGLE_LINE))}</i>`
               : "";
       return (
-        `<tr><td>${mark}</td><td>${esc(clip(job.title, 60))}${note}</td>` +
+        `<tr><td>${mark}</td><td>${esc(clip(job.title, 60, SINGLE_LINE))}${note}</td>` +
         `<td align="right">${dur}</td><td align="right">${ago}</td></tr>`
       );
     });

@@ -18,6 +18,7 @@ import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import { attachmentDirectory } from "./attachment.service.js";
 import { prepareEmailAttachments, type EmailAttachment, type EmailAttachmentInput } from "./email-attachments.js";
 import { EMAIL_SECRET_FILE, emailLoginTarget, emailPassword, writeEmailSecret } from "./email-secret.js";
@@ -1451,7 +1452,7 @@ export class EmailService {
 
     return rows.map((r) => ({
       ...r,
-      textBody: maxChars && r.textBody.length > maxChars ? `${r.textBody.slice(0, maxChars)}…` : r.textBody,
+      textBody: maxChars ? clip(r.textBody, maxChars, { append: "ellipsis" }) : r.textBody,
       isRead: Boolean(r.isRead),
       isFlagged: Boolean(r.isFlagged),
     }));

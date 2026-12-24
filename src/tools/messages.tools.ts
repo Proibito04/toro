@@ -4,6 +4,7 @@ import type { ChatType, ConversationService, ConversationSource } from "../servi
 import type { EmailService } from "../services/email.service.js";
 import { platformLabel, platformOfSource, type LinkService } from "../services/link.service.js";
 import { whatsAppAttachmentSummary } from "../services/whatsapp-media.js";
+import { clip } from "../utils/text.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
 /** `{ attachment }` for a WhatsApp message with a file, else nothing. */
@@ -192,7 +193,7 @@ export function buildMessageTools(services: MessageToolServices): ToolDefinition
 
         const shrink = <T extends { content: string }>(m: T): T =>
           args.compact && m.content.length > 400
-            ? { ...m, content: `${m.content.slice(0, 400)}…` }
+            ? { ...m, content: clip(m.content, 400, { append: "ellipsis" }) }
             : m;
 
         return {
