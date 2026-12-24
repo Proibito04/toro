@@ -45,6 +45,25 @@ it("renders literals, typed records and the input to effects, reserving any for 
   );
 });
 
+it("describes a native refinement over any without running the predicate", () => {
+  const tools = registry();
+  const isText = vi.fn((v: unknown) => typeof v === "string");
+  const fixture = defineTool({
+    name: "refined", category: "second_brain", kind: "read", description: "Test refinement",
+    shape: {
+      constrained: z.any().refine(isText), unrestricted: z.any(), text: z.string().refine(isText),
+    },
+    execute: async () => ({}),
+  });
+  vi.spyOn(tools, "listTools").mockReturnValue([fixture]);
+  for (const projectMode of [false, true]) {
+    expect.soft(tools.renderToolCatalogForPrompt({ projectMode })).toContain(
+      "refined(constrained: unknown, unrestricted: any, text: string)"
+    );
+  }
+  expect(isText).not.toHaveBeenCalled();
+});
+
 function externalSignature(properties: Record<string, unknown>, required: string[] = []) {
   const tools = registry();
   vi.spyOn(tools, "listExternalTools").mockReturnValue([{

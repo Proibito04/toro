@@ -237,7 +237,11 @@ async function runCodexInBackground(
 function describeZodType(schema: ZodTypeAny): string {
   if (schema instanceof z.ZodOptional) return describeZodType(schema.unwrap());
   if (schema instanceof z.ZodDefault) return describeZodType(schema.removeDefault());
-  if (schema instanceof z.ZodEffects) return describeZodType(schema.innerType());
+  if (schema instanceof z.ZodEffects) {
+    const input = describeZodType(schema.innerType());
+    // A refinement can reject values even when its input is unrestricted.
+    return input === "any" && schema._def.effect.type === "refinement" ? "unknown" : input;
+  }
   if (schema instanceof z.ZodNullable) return `${describeZodType(schema.unwrap())} | null`;
   if (schema instanceof z.ZodString) return "string";
   if (schema instanceof z.ZodNumber) return "number";
