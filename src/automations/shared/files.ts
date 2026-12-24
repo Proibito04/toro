@@ -185,10 +185,7 @@ export interface StagedDownloadsOptions {
   isArchived?: (runId: string) => boolean;
 }
 
-/**
- * Crash-safe staging tracker for downloaded files. Decoupled from any domain table:
- * uses `automation_learning_downloads`, atomic `.part` writes, and generic artifact/run sweep.
- */
+/** Tracks staged downloads across restarts using atomic writes and the learning download ledger. */
 export class StagedDownloads {
   private readonly directory: string;
   private readonly maxBytes: number;
@@ -269,34 +266,22 @@ export class StagedDownloads {
     }
   }
 
-  /** Removes staged copies whose run has finished or whose artifact is already archived. */
+  /** Removes staged copies whose run has finished or whose file is already archived. */
   sweep(): void {
-    const hasArtifacts =
-      this.sqlite
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'automation_artifacts'")
-        .get() !== undefined;
     const rows = this.sqlite
       .prepare(
         `SELECT d.id, d.run_id AS runId,
                 EXISTS (
                   SELECT 1 FROM automation_runs r
                   WHERE r.id = d.run_id AND r.status IN ('succeeded', 'cancelled', 'rejected', 'expired')
-                ) AS finished,
-                ${
-                  hasArtifacts
-                    ? `EXISTS (
-                  SELECT 1 FROM automation_artifacts a
-                  WHERE a.run_id = d.run_id AND a.archived_at IS NOT NULL
-                )`
-                    : "0"
-                } AS archived
+                ) AS finished
          FROM automation_learning_downloads d
          WHERE d.state IN ('staged', 'verified')`,
       )
-      .all() as Array<{ id: string; runId: string; finished: number; archived: number }>;
+      .all() as Array<{ id: string; runId: string; finished: number }>;
 
-    for (const { id, runId, finished, archived } of rows) {
-      if (finished === 1 || archived === 1 || this.isArchived?.(runId)) {
+    for (const { id, runId, finished } of rows) {
+      if (finished === 1 || this.isArchived?.(runId)) {
         this.settle(id, "archived");
       }
     }

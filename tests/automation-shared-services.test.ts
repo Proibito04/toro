@@ -11,8 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import type { Outcome } from "../src/automations/contracts.js";
 import { registerReconciliation } from "../src/automations/reconciliation.js";
 import {
-  checkDeliveryDeduplication, claimArtifact, getArtifact, getArtifactsForRun, getDeliveryByActionId, getLatestDelivery, insertDelivery,
-  markArtifactArchived, migrateSharedDedup, transitionDeliveryState, type DeliveryState,
+  checkDeliveryDeduplication, getDeliveryByActionId, getLatestDelivery, insertDelivery,
+  migrateSharedDedup, transitionDeliveryState, type DeliveryState,
 } from "../src/automations/shared/dedup.js";
 import {
   assertOutsideCheckout, checkDirectory, ensurePrivateDirectory, opaqueFilePath, readBounded, readDocument, readVerifiedDocument,
@@ -431,62 +431,6 @@ describe("selection", () => {
       const result = selectLatest(order, (item) => item.at);
       expect(result).toEqual({ kind: "ambiguous", candidates: order });
     }
-  });
-});
-
-describe("artifact deduplication", () => {
-  const input = { namespace: "docs", businessKey: "2026/1", contentHash: "hash-1", runId: "run_1" };
-  const claim = (over: Partial<typeof input> & { metadata?: Record<string, unknown> } = {}) =>
-    claimArtifact(database.sqlite, { ...input, ...over });
-  const claimed = (over: Partial<typeof input> = {}) => (claim(over) as { id: string }).id;
-
-  it("claims a document once and recognises the same one again", () => {
-    const first = claim({ metadata: { period: "2026-11" } });
-    expect(first).toMatchObject({
-      kind: "claimed", row: { ...input, metadataJson: '{"period":"2026-11"}', archivedAt: null },
-    });
-    const { id } = first as { id: string };
-    expect(claim({ runId: "run_2" })).toMatchObject({ kind: "duplicate", id, row: { runId: "run_1" } });
-    expect(getArtifact(database.sqlite, id)).toMatchObject(input);
-    expect(getArtifact(database.sqlite, "art_missing")).toBeNull();
-  });
-
-  it("reports a conflict instead of replacing either side", () => {
-    const id = claimed();
-    expect(claim({ contentHash: "hash-2" })).toEqual({ kind: "conflict", reason: "content_hash_mismatch", existingIds: [id] });
-    expect(claim({ businessKey: "2026/2" })).toEqual({ kind: "conflict", reason: "business_key_mismatch", existingIds: [id] });
-    const other = claimed({ businessKey: "2026/2", contentHash: "hash-2" });
-    const both = claim({ contentHash: "hash-2" });
-    expect(both).toMatchObject({ kind: "conflict", reason: "key_hash_mismatch" });
-    expect((both as { existingIds: string[] }).existingIds.sort()).toEqual([id, other].sort());
-    expect(getArtifact(database.sqlite, id)).toMatchObject(input);
-    expect(database.sqlite.prepare("SELECT count(*) FROM automation_artifacts").pluck().get()).toBe(2);
-  });
-
-  it("keeps namespaces apart", () => {
-    claim();
-    expect(claim({ namespace: "receipts" }).kind).toBe("claimed");
-  });
-
-  it("archives once and lists the artifacts of a run", () => {
-    const id = claimed();
-    const second = claimed({ businessKey: "2026/2", contentHash: "hash-2" });
-    claimed({ businessKey: "2026/3", contentHash: "hash-3", runId: "run_2" });
-    expect(markArtifactArchived(database.sqlite, id)).toBe(true);
-    const { archivedAt } = getArtifact(database.sqlite, id)!;
-    expect(archivedAt).not.toBeNull();
-    expect(markArtifactArchived(database.sqlite, id)).toBe(false);
-    expect(getArtifact(database.sqlite, id)!.archivedAt).toBe(archivedAt);
-    expect(getArtifactsForRun(database.sqlite, "run_1").map((row) => row.id).sort()).toEqual([id, second].sort());
-  });
-
-  it("agrees with another process on the same file, and can be migrated again", () => {
-    const other = createDatabase(join(dir, "toro.db"));
-    const id = claimed();
-    expect(claimArtifact(other.sqlite, { ...input, runId: "run_2" })).toMatchObject({ kind: "duplicate", id });
-    migrateSharedDedup(other.sqlite);
-    other.close();
-    expect(getArtifact(database.sqlite, id)).toMatchObject(input);
   });
 });
 

@@ -116,9 +116,9 @@ const cron: Trigger = { kind: "cron", expression: "0 9 * * *", timezone: "Europe
 const email = { kind: "email", account: "home", provider: "fixture" };
 const billParameters = { provider: "fixture", account: "DEMO-001", recipient: RECIPIENT, shareBps: 5000 };
 
-/** Writes what the previous version left behind. Its schema is today's without the three shared tables. */
+/** Writes what the previous version left behind. Its schema is today's without the two shared delivery tables. */
 function seedLegacy(sqlite: Database.Database) {
-  sqlite.exec("DROP TABLE automation_delivery_reconciliations; DROP TABLE automation_deliveries; DROP TABLE automation_artifacts;");
+  sqlite.exec("DROP TABLE automation_delivery_reconciliations; DROP TABLE automation_deliveries;");
   const insert = (table: string, row: Row) => sqlite
     .prepare(`INSERT INTO ${table} (${Object.keys(row).join(", ")}) VALUES (${Object.keys(row).map(() => "?").join(", ")})`)
     .run(...Object.values(row));
