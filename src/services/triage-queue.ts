@@ -1,4 +1,4 @@
-import { asc, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   messages,
@@ -17,9 +17,37 @@ export type TriageRunVerdict = "ignore" | "silent" | "notify_only" | "propose_ac
 export interface PendingWindow {
   linkId: string;
   count: number;
-  /** When the first message of the still-open window was queued */
-  windowStartedAt: string;
+  /** Fresh messages and earlier failed batches have independent timers. */
+  windowStartedAt: string | null;
+  firstMessageId: string | null;
+  retryAt: number | null;
 }
+
+export interface TriageClaim {
+  linkId: string;
+  leaseId: string;
+  attempt: number;
+  retryAt: number | null;
+  windowStartedAt: string;
+  messages: MessageRow[];
+}
+
+interface RunOutcome {
+  verdict: TriageRunVerdict;
+  summary?: string;
+  reason?: string;
+  groupId?: string | null;
+}
+
+export const TRIAGE_LEASE_MS = 120_000;
+
+const PENDING = `SELECT link_id AS linkId, COUNT(*) AS count,
+  MIN(enqueued_at) FILTER (WHERE lease_id IS NULL AND retry_at IS NULL) AS windowStartedAt,
+  (SELECT message_id FROM triage_queue
+   WHERE link_id = q.link_id AND lease_id IS NULL AND retry_at IS NULL
+   ORDER BY enqueued_at, rowid LIMIT 1) AS firstMessageId,
+  MIN(retry_at) FILTER (WHERE lease_id IS NULL) AS retryAt
+  FROM triage_queue AS q`;
 
 /**
  * DB-backed stacking area for monitored chats. Messages already live in `messages`;
@@ -32,49 +60,118 @@ export class TriageQueueStore {
     readonly windowMs: number
   ) {}
 
-  enqueue(linkId: string, messageId: string, enqueuedAt: string = nowIso()): boolean {
-    const res = this.database.sqlite
-      .prepare(
-        `INSERT OR IGNORE INTO triage_queue (link_id, message_id, enqueued_at) VALUES (?, ?, ?)`
-      )
-      .run(linkId, messageId, enqueuedAt);
-    return res.changes > 0;
+  /** Snapshot this message's window before a peer can claim it and open another. */
+  enqueue(linkId: string, messageId: string, enqueuedAt: string = nowIso()): PendingWindow | null {
+    const { sqlite } = this.database;
+    return sqlite.transaction(() => {
+      const { changes } = sqlite.prepare(`INSERT OR IGNORE INTO triage_queue (link_id, message_id, enqueued_at)
+        VALUES (?, ?, ?)`).run(linkId, messageId, enqueuedAt);
+      // A repeated tag on a leased or delayed message cannot shorten the fresh window.
+      if (!changes && !sqlite.prepare(`SELECT 1 FROM triage_queue WHERE link_id = ? AND message_id = ?
+        AND lease_id IS NULL AND retry_at IS NULL`).get(linkId, messageId)) return null;
+      return this.pendingWindow(linkId);
+    }).immediate();
   }
 
   pendingWindows(): PendingWindow[] {
-    return this.database.sqlite
-      .prepare(
-        `SELECT link_id AS linkId, COUNT(*) AS count, MIN(enqueued_at) AS windowStartedAt
-         FROM triage_queue GROUP BY link_id`
-      )
-      .all() as PendingWindow[];
+    return this.database.sqlite.prepare(`${PENDING} GROUP BY link_id`).all() as PendingWindow[];
   }
 
   pendingWindow(linkId: string): PendingWindow | null {
     const row = this.database.sqlite
-      .prepare(
-        `SELECT link_id AS linkId, COUNT(*) AS count, MIN(enqueued_at) AS windowStartedAt
-         FROM triage_queue WHERE link_id = ? GROUP BY link_id`
-      )
+      .prepare(`${PENDING} WHERE link_id = ? GROUP BY link_id`)
       .get(linkId) as PendingWindow | undefined;
     return row ?? null;
   }
 
-  /** Atomically removes and returns the queued messages of one link, oldest first. */
-  take(linkId: string): { messages: MessageRow[]; windowStartedAt: string | null } {
-    return this.database.sqlite.transaction(() => {
-      const window = this.pendingWindow(linkId);
-      if (!window) return { messages: [], windowStartedAt: null };
+  /** An interrupted call isn't a confirmed failure. Resume the same attempt, already due. */
+  releaseExpired(): void {
+    this.database.sqlite.prepare(`UPDATE triage_queue
+      SET lease_id = NULL, retry_at = lease_until, lease_until = NULL, attempts = attempts - 1
+      WHERE lease_until <= ?`).run(Date.now());
+  }
+
+  /** A manual flush can close a fresh window early, but never bypass a retry delay. */
+  claim(linkId: string, kind?: "fresh" | "retry", firstMessageId?: string): TriageClaim | null {
+    const { sqlite } = this.database;
+    return sqlite.transaction(() => {
+      const now = Date.now();
+      // NULL retry_at sorts first so a manual check closes the open window first.
+      const batch = sqlite.prepare(`SELECT batch_id AS batchId, attempts, retry_at AS retryAt,
+          enqueued_at AS windowStartedAt, message_id AS firstMessageId
+        FROM triage_queue WHERE link_id = @linkId AND lease_id IS NULL
+          AND ((@fresh AND retry_at IS NULL) OR (@retry AND retry_at <= @now))
+        ORDER BY retry_at, enqueued_at, rowid LIMIT 1`)
+        .get({ linkId, now, fresh: Number(kind !== "retry"), retry: Number(kind !== "fresh") }) as
+        { batchId: string | null; attempts: number; retryAt: number | null; windowStartedAt: string; firstMessageId: string } | undefined;
+      // A peer may have claimed this timer's window. Never let it take the next one.
+      if (!batch || (firstMessageId !== undefined && firstMessageId !== batch.firstMessageId)) return null;
+
+      // Only fresh rows share a null batch ID. Keep the ID across retries and expired leases,
+      // even when separate windows have identical attempt counts and deadlines.
+      const batchId = batch.batchId ?? newId("tbatch");
+      const leaseId = newId("tlease");
+      sqlite.prepare(`UPDATE triage_queue SET batch_id = ?, lease_id = ?, lease_until = ?, attempts = attempts + 1
+        WHERE link_id = ? AND lease_id IS NULL AND batch_id IS ? AND attempts = ? AND retry_at IS ?`)
+        .run(batchId, leaseId, now + TRIAGE_LEASE_MS, linkId, batch.batchId, batch.attempts, batch.retryAt);
 
       const rows = this.database.db
         .select(getTableColumns(messages))
         .from(triageQueue)
         .innerJoin(messages, eq(messages.id, triageQueue.messageId))
-        .where(eq(triageQueue.linkId, linkId))
+        .where(and(eq(triageQueue.linkId, linkId), eq(triageQueue.leaseId, leaseId)))
         .orderBy(asc(messages.sentAt), asc(messages.createdAt))
         .all();
-      this.drop(linkId);
-      return { messages: rows, windowStartedAt: window.windowStartedAt };
+      return {
+        linkId, leaseId, attempt: batch.attempts + 1, retryAt: batch.retryAt,
+        messages: rows, windowStartedAt: batch.windowStartedAt,
+      };
+    }).immediate();
+  }
+
+  owns(claim: TriageClaim): boolean {
+    const count = this.database.sqlite.prepare(`SELECT COUNT(*) FROM triage_queue
+      WHERE link_id = ? AND lease_id = ? AND lease_until > ?`)
+      .pluck().get(claim.linkId, claim.leaseId, Date.now());
+    return count === claim.messages.length;
+  }
+
+  renew(claim: TriageClaim): boolean {
+    const now = Date.now();
+    return this.database.sqlite.prepare(`UPDATE triage_queue SET lease_until = ?
+      WHERE link_id = ? AND lease_id = ? AND lease_until > ?`)
+      .run(now + TRIAGE_LEASE_MS, claim.linkId, claim.leaseId, now).changes === claim.messages.length;
+  }
+
+  retry(claim: TriageClaim, delayMs: number): void {
+    const now = Date.now();
+    this.database.sqlite.prepare(`UPDATE triage_queue SET lease_id = NULL, lease_until = NULL, retry_at = ?
+      WHERE link_id = ? AND lease_id = ? AND lease_until > ?`)
+      .run(now + delayMs, claim.linkId, claim.leaseId, now);
+  }
+
+  /** Called inside finish so a late decision cannot move the chat's open draft backwards. */
+  hasNewerAlert(messageId: string): boolean {
+    return !!this.database.sqlite.prepare(`SELECT 1 FROM messages AS candidate
+      JOIN attention_items AS a ON a.conversation_id = candidate.conversation_id AND a.status = 'open'
+      JOIN messages AS target ON target.id = a.message_id
+      WHERE candidate.id = ? AND (target.sent_at, target.created_at, target.rowid)
+        > (candidate.sent_at, candidate.created_at, candidate.rowid) LIMIT 1`).get(messageId);
+  }
+
+  /** Apply local writes only while we still own every row. A null result discards a disabled window. */
+  finish(claim: TriageClaim, apply: () => RunOutcome | null): TriageRunRow | null {
+    const { sqlite } = this.database;
+    return sqlite.transaction(() => {
+      if (!this.owns(claim)) return null;
+      const outcome = apply();
+      const run = outcome && this.recordRun({
+        ...outcome, linkId: claim.linkId, messageCount: claim.messages.length, windowStartedAt: claim.windowStartedAt,
+      });
+      const deleted = sqlite.prepare("DELETE FROM triage_queue WHERE link_id = ? AND lease_id = ?")
+        .run(claim.linkId, claim.leaseId);
+      if (deleted.changes !== claim.messages.length) throw new Error("Triage batch changed during completion");
+      return run;
     }).immediate();
   }
 
@@ -82,13 +179,9 @@ export class TriageQueueStore {
     return this.database.db.delete(triageQueue).where(eq(triageQueue.linkId, linkId)).run().changes;
   }
 
-  recordRun(input: {
+  recordRun(input: RunOutcome & {
     linkId: string;
     messageCount: number;
-    verdict: TriageRunVerdict;
-    summary?: string;
-    reason?: string;
-    groupId?: string | null;
     windowStartedAt: string;
   }): TriageRunRow {
     const row: TriageRunRow = {
@@ -164,6 +257,10 @@ export function describeMonitoredChats(
   const latest = store.latestRuns(links.map(l => l.link.id));
   return links.map(({ link, project, conversation }) => {
     const win = pending.get(link.id);
+    const next = Math.min(
+      win?.windowStartedAt ? Date.parse(win.windowStartedAt) + store.windowMs : Infinity,
+      win?.retryAt ?? Infinity
+    );
     const last = latest.get(link.id);
     const platform = conversation ? platformOfSource(conversation.source) : null;
     return {
@@ -180,9 +277,7 @@ export function describeMonitoredChats(
       monitoring: link.autoTriage,
       triage_instructions: link.triageInstructions,
       pending_messages: win?.count ?? 0,
-      next_check_at: win
-        ? new Date(Date.parse(win.windowStartedAt) + store.windowMs).toISOString()
-        : null,
+      next_check_at: Number.isFinite(next) ? new Date(next).toISOString() : null,
       last_check: last
         ? {
             at: last.createdAt,

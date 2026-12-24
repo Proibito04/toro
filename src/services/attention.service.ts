@@ -113,6 +113,8 @@ interface TrackInput {
   summary: string;
   reason?: "monitored" | "context" | "vip";
   priority?: AttentionPriority;
+  /** Triage finished a tagged request after a newer request became the reply target. */
+  lateTriageTag?: boolean;
 }
 
 export interface AttentionDigestNotification {
@@ -574,8 +576,8 @@ export class AttentionService {
    * tracks it in the unified attention ledger (1 row per chat) and emits a live board update.
    * `ping` also sends the instant ping of an urgent alert (never during quiet hours).
    */
-  trackNotified(input: TrackInput & { ping?: boolean }): string | null {
-    const itemId = this.track(input);
+  trackNotified(input: TrackInput & { ping?: boolean }, afterCommit?: Array<() => void>): string | null {
+    const itemId = this.track(input, afterCommit);
     if (itemId && input.ping) {
       void this.notify({
         itemId,
@@ -593,15 +595,49 @@ export class AttentionService {
     return itemId;
   }
 
-  private track(input: TrackInput): string | null {
+  private track(input: TrackInput, afterCommit?: Array<() => void>): string | null {
     if (this.isMuted(input.conversation)) return null;
 
+    const publish = (event: AttentionChangeEvent) => {
+      if (afterCommit) afterCommit.push(() => this.emit(event));
+      else this.emit(event);
+    };
     const reason = input.reason ?? "monitored";
     const priority: AttentionPriority = input.priority ?? (reason === "context" ? "normal" : "urgent");
     const first = this.followupMinutes[0];
     const nowIso = new Date(this.now()).toISOString();
 
     const open = this.findItem(input.conversation.id, "open");
+    if (input.lateTriageTag) {
+      if (!open) return null;
+      // The reminder check counts an owner message tied with the tag as an answer.
+      const firstMessageAt =
+        input.message.sentAt < open.firstMessageAt && !this.hasAnswered(input.conversation.id, input.message.sentAt)
+          ? input.message.sentAt
+          : open.firstMessageAt;
+      const upgrading = open.priority !== "urgent";
+      if (upgrading || open.firstMessageAt !== firstMessageAt) {
+        // Waking from a snooze leaves an urgent alert open with its deadline cleared.
+        const next = this.followupMinutes[open.followupsSent];
+        const dueAt = upgrading && !open.dueAt && !open.snoozedUntil && next !== undefined
+          ? new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString()
+          : open.dueAt;
+        // The same alert can become VIP or resume reminders after a snooze clears the deadline.
+        const followupStartedAt = open.followupStartedAt ?? (upgrading ? null : open.firstMessageAt);
+        this.database.db
+          .update(attentionItems)
+          .set({
+            priority: "urgent", firstMessageAt, followupStartedAt, dueAt,
+            // While snoozed, updatedAt is the cutoff for waking on a newer message below.
+            updatedAt: open.snoozedUntil ? open.updatedAt : nowIso,
+          })
+          .where(eq(attentionItems.id, open.id))
+          .run();
+        publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
+      }
+      // The older notice must not offer a control for the newer request.
+      return null;
+    }
     if (open) {
       const nextPriority = higherPriority(open.priority, priority);
       const patch: Partial<Omit<AttentionItemRow, "id" | "createdAt">> = {
@@ -619,7 +655,7 @@ export class AttentionService {
         patch.snoozedUntil = null;
       }
       this.update(open.id, patch);
-      this.emit({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
+      publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
       return open.id;
     }
 
@@ -646,7 +682,7 @@ export class AttentionService {
     if (priority === "urgent" && first !== undefined && dueMs !== null) {
       this.logFollowupStarted(input.conversation, first, dueMs);
     }
-    this.emit({ kind: "created", itemId: id, conversationId: input.conversation.id });
+    publish({ kind: "created", itemId: id, conversationId: input.conversation.id });
     return id;
   }
 
@@ -1190,10 +1226,11 @@ export class AttentionService {
 
     const steps = this.followupMinutes;
     const firstMsgMs = Date.parse(item.firstMessageAt);
-    const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : firstMsgMs;
+    const scheduleStartMs = item.followupStartedAt ? Date.parse(item.followupStartedAt) : firstMsgMs;
+    const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : scheduleStartMs;
     // Overnight messages deferred to morning count follow-up steps from wake time, not sleep hours.
     const stepAnchorMs =
-      notifiedMs - firstMsgMs > this.config.ATTENTION_BURST_MS * 2 ? notifiedMs : firstMsgMs;
+      notifiedMs - scheduleStartMs > this.config.ATTENTION_BURST_MS * 2 ? notifiedMs : scheduleStartMs;
     const waitingMs = nowMs - firstMsgMs;
     const elapsedForStepsMs = Math.max(0, nowMs - stepAnchorMs);
     // After downtime several reminders can be overdue at once: send only the latest one.
@@ -1467,7 +1504,7 @@ export class AttentionService {
     );
   }
 
-  private insert(row: Omit<AttentionItemRow, "createdAt" | "updatedAt">): void {
+  private insert(row: Omit<AttentionItemRow, "createdAt" | "updatedAt" | "followupStartedAt">): void {
     const ts = new Date(this.now()).toISOString();
     this.database.db
       .insert(attentionItems)

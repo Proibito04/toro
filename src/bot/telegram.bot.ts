@@ -1538,6 +1538,15 @@ export class TelegramBotService {
   }
 
   async sendTriageNotification(notification: TriageNotification): Promise<void> {
+    if (notification.verdict === "error") {
+      const chat = literalMarkdown(notification.conversation.title);
+      const project = literalMarkdown(notification.project.slug);
+      await this.sendOwnerTopicMessage(
+        { kind: "project", project: notification.project },
+        `**Smart triage failed after 3 attempts** in "${chat}" [${project}]\n\nPlease check the chat manually.`
+      );
+      return;
+    }
     const reply = notification.replyMessage;
     const who = reply && senderLabel(reply);
     const where = notification.conversation.chatType === "dm" && reply?.contact
