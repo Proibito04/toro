@@ -64,13 +64,13 @@ it("describes a native refinement over any without running the predicate", () =>
   expect(isText).not.toHaveBeenCalled();
 });
 
-function externalSignature(properties: Record<string, unknown>, required: string[] = []) {
+function externalSignature(properties: Record<string, unknown>, required: string[] = [], projectMode = false) {
   const tools = registry();
   vi.spyOn(tools, "listExternalTools").mockReturnValue([{
     fullName: "test__lookup", serverName: "test", originalName: "lookup", description: "Lookup",
     requireApproval: false, inputSchema: { type: "object", properties, required },
   }]);
-  return tools.renderToolCatalogForPrompt().split("\n").find(line => line.startsWith("- test__lookup("));
+  return tools.renderToolCatalogForPrompt({ projectMode }).split("\n").find(line => line.startsWith("- test__lookup("));
 }
 
 it("distinguishes external MCP alternatives and constants from unrestricted parameters", () => {
@@ -118,4 +118,26 @@ it("keeps sibling constraints and exclusive alternatives when an external MCP br
   expect(line).toContain('bounded?: {"allOf":[{}],"minimum":1}');
   expect(line).toContain('exclusive?: {"oneOf":[true,{"type":"string"}]}');
   expect(line).toContain('mixed?: (integer | null) & {"minimum":0}');
+});
+
+it.each([false, true])("preserves overlapping external oneOf branches (project mode %s)", projectMode => {
+  const oneOf = [{ type: "string" }, { const: "reserved" }];
+  const line = externalSignature({
+    mode: { oneOf }, typed: { type: "string", oneOf },
+    numeric: { oneOf: [{ type: "number" }, { type: "integer" }] },
+    option: { oneOf: [{ type: "string" }, { type: "number" }] }, unrestricted: {},
+  }, ["mode"], projectMode);
+  expect(line).toContain(
+    'mode: {"oneOf":[{"type":"string"},{"const":"reserved"}]}, ' +
+    'typed?: {"type":"string","oneOf":[{"type":"string"},{"const":"reserved"}]}, ' +
+    'numeric?: {"oneOf":[{"type":"number"},{"type":"integer"}]}, option?: string | number, unrestricted?: any'
+  );
+});
+
+it.each([false, true])("groups unions in a single external array alternative (project mode %s)", projectMode => {
+  const line = externalSignature({
+    values: { allOf: [{ type: "array" }, { items: { anyOf: [{ type: ["integer", "null"] }] } }] },
+    colors: { items: { oneOf: [{ enum: ["red", "blue"] }] } },
+  }, ["values"], projectMode);
+  expect(line).toContain('values: array & (integer | null)[], colors?: ("red" | "blue")[]');
 });
