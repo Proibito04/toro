@@ -310,6 +310,34 @@ describe("Chat context for every tracked chat", () => {
     expect(second).not.toContain("partiamo il 3 gennaio");
   });
 
+  it("keeps updating and notifying the other chats when one notification fails", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const first = t.chat("whatsapp", "dm", "First");
+    const second = t.chat("telegram_user", "dm", "Second");
+    t.say(first, "one", -30 * MIN);
+    t.say(second, "two", -31 * MIN);
+    t.setReply(() => ({
+      chats: ["C1", "C2"].map(chat => ({
+        chat, context: `Summary ${chat}`, reminders: [],
+        alerts: [{ message_number: 1, needs_reply: false, text: "News" }],
+      })),
+    }));
+    t.context.setNotifier(async notification => {
+      t.notes.push(notification);
+      if (notification.conversation.id === first.id) throw new Error("Telegram unavailable");
+    });
+
+    expect(await t.context.sweep()).toBe(2);
+    expect(t.calls).toHaveLength(1);
+    expect(t.notes.map(n => n.conversation.id)).toEqual([first.id, second.id]);
+    expect(t.context.getContext(first.id)).toMatchObject({ context: "Summary C1", newMessages: 0 });
+    expect(t.context.getContext(second.id)).toMatchObject({ context: "Summary C2", newMessages: 0 });
+    t.setClock(2 * HOUR);
+    expect(await t.context.sweep()).toBe(0);
+    expect(t.notes).toHaveLength(2);
+  });
+
   it("alerts by the rule, proposes future reminders and arms the 1h follow-up", async () => {
     database = createDatabase(":memory:");
     const t = setup(database);

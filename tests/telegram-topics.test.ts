@@ -13,6 +13,9 @@ import { ApprovalService } from "../src/services/approval.service.js";
 import { EmailPasswordLinks } from "../src/services/email-password-links.js";
 import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
+import { ChatContextService } from "../src/services/chat-context.service.js";
+import { ImportanceRulesStore } from "../src/services/importance-rules.js";
+import { LinkService } from "../src/services/link.service.js";
 import { AttachmentService } from "../src/services/attachment.service.js";
 import { ProjectModeService } from "../src/services/project-mode.service.js";
 import {
@@ -25,7 +28,7 @@ import {
   projectTopicKey,
   type TelegramTopicsApi,
 } from "../src/services/telegram-topics.service.js";
-import { TelegramBotService } from "../src/bot/telegram.bot.js";
+import { TelegramBotService, type TelegramBotDeps } from "../src/bot/telegram.bot.js";
 import { createWorkerProgressReporter, downloadTelegramFile } from "../src/bot/project-mode.helpers.js";
 import { TOPIC_BUTTONS } from "../src/bot/topic-keyboards.js";
 import { ToolRegistry } from "../src/tools/registry.js";
@@ -1265,6 +1268,40 @@ describe("TelegramBotService subtopics integration", () => {
     return { ...s, errors, write };
   }
 
+  it.each(["/context", "ctx_view", "ctx_refresh"])("reports a failed context refresh once via %s", async (entry) => {
+    const s = await botRefusing(/never/);
+    const deps = (s.botService as unknown as { deps: TelegramBotDeps }).deps;
+    const completeStructured = vi.fn().mockRejectedValue(new Error("private provider details"));
+    deps.linkService = new LinkService(s.database, s.conversationService, s.codexService);
+    deps.chatContextService = new ChatContextService(
+      deps.config, s.database, s.conversationService,
+      { name: "test", healthCheck: vi.fn(), completeStructured },
+      s.approvalService, new ImportanceRulesStore(s.database), deps.logger
+    );
+    const { id } = s.conversationService.getOrCreateConversation({
+      source: "telegram_user", externalId: "555", title: "Launch", chatType: "group",
+    });
+    s.conversationService.setConversationContext(id, { context: "Stale summary" });
+    s.conversationService.appendMessage({ conversationId: id, role: "member", content: "News" });
+
+    if (entry === "/context") {
+      await s.write("/context Launch", 17);
+    } else {
+      await s.bot.handleUpdate({ update_id: 1, callback_query: {
+        id: "cb", from: { id: 42, is_bot: false, first_name: "Test" }, chat_instance: "x", data: `${entry}:${id}`,
+        message: { message_id: 5, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Context" },
+      } } as never);
+    }
+
+    expect(completeStructured).toHaveBeenCalledOnce();
+    const replies = s.calls.filter(isSendCall);
+    expect(replies.map(callText)).toEqual([
+      entry === "/context" ? "Chat context refresh failed." : "Action error: Chat context refresh failed.",
+    ]);
+    if (entry === "/context") expect(replies[0].payload.message_thread_id).toBe(17);
+    expect(JSON.stringify(replies)).not.toMatch(/Stale summary|private provider details/);
+  });
+
   it("logs a Codex or mail outcome it cannot deliver, instead of stopping Toro", async () => {
     const s = await botRefusing(/error/i);
     vi.spyOn(s.codexService, "startSession").mockRejectedValue(new Error("no such folder"));
@@ -1317,6 +1354,37 @@ describe("TelegramBotService subtopics integration", () => {
     } as never);
     await s.write("start it");
     expect(s.calls.filter(isSendCall).map(callText).join("\n")).toContain("all green");
+  });
+
+  it.each(["brain", "send"])("restores attachments only after a brain failure (%s fails)", async (failure) => {
+    const s = await botRefusing(failure === "send" ? /^Handled: process/ : /never/);
+    if (failure === "brain") s.brainService.handleMessage.mockRejectedValueOnce(new Error("brain offline"));
+    s.bot.api.config.use(async (prev, method, payload, signal) =>
+      method === "getFile" ? { ok: true, result: { file_path: "documents/test.txt" } } as never
+        : prev(method, payload, signal));
+    const upload = (id: number, caption?: string) => s.bot.handleUpdate({
+      update_id: id, message: {
+        message_id: id, date: 1, caption, from: { id: 42, is_bot: false, first_name: "Test" },
+        chat: { id: 42, type: "private", first_name: "Test" },
+        document: { file_id: String(id), file_unique_id: String(id), file_name: `${id}.txt` },
+      },
+    });
+    vi.stubGlobal("fetch", async () => new Response("test file"));
+    try {
+      await upload(10);
+      await upload(11, "process");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    await vi.waitFor(() => expect(s.errors).toContain("Failed handling Telegram text message"));
+    await s.write("next");
+    const calls = s.brainService.handleMessage.mock.calls;
+    expect(calls).toHaveLength(2);
+    const attachments = calls[0][0].attachments;
+    expect(attachments?.map(a => a.fileName)).toEqual([
+      expect.stringMatching(/^\d{8}-\d{6}-10\.txt$/), expect.stringMatching(/^\d{8}-\d{6}-11\.txt$/),
+    ]);
+    expect(calls[1][0].attachments).toEqual(failure === "brain" ? attachments : []);
   });
 
   it("goes on with the next message after one that could not even start", async () => {
