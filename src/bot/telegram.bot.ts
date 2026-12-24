@@ -77,7 +77,7 @@ import {
   richBlocksToPlainText,
   richHtmlToPlainText,
 } from "./rich.js";
-import type { Context, Filter } from "grammy";
+import type { CommandContext, Context, Filter } from "grammy";
 import type { AttachmentService, StoredAttachment } from "../services/attachment.service.js";
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import type { ProjectRow, TelegramTopicRow } from "../db/schema.js";
@@ -252,46 +252,12 @@ function quoteLines(text: string): string {
     .join("\n");
 }
 
-/**
- * The "/" menu Telegram shows for this bot. Telegram stores it server-side per bot token,
- * so it is overwritten on every start to keep it in step with the handlers registered below
- * (and to clear menus left by any other app that used the same token).
- */
-export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = [
-  { command: "status", description: "Check that every service works" },
-  { command: "password", description: "Set a new password for an email account" },
-  { command: "jobs", description: "See what Toro is currently doing" },
-  { command: "cancel", description: "Cancel a running job (/cancel [job_id])" },
-  { command: "automations", description: "Automations: create, review, run, pause, history" },
-  { command: "project", description: "Open or inspect a project subtopic (/project <name>)" },
-  { command: "topics", description: "List & sync Reminders and project subtopics" },
-  { command: "exit", description: "Leave project mode (in General chat)" },
-  { command: "clear", description: "Clear Toro's chat context (keeps Telegram messages)" },
-  { command: "briefing", description: "Reminders, goals, unread emails, Codex sessions" },
-  { command: "pending", description: "Pending permission requests" },
-  { command: "codex", description: "Run Codex (/codex <project> <prompt>)" },
-  { command: "reply", description: "Continue a Codex session (/reply <id> <prompt>)" },
-  { command: "sessions", description: "Recent Codex sessions (tap to read, continue or stop)" },
-  { command: "session", description: "Read a Codex session (/session [id], default the latest)" },
-  { command: "projects", description: "Registered projects" },
-  { command: "emails", description: "Sync and show unread emails" },
-  { command: "reminders", description: "Pending reminders" },
-  { command: "alerts", description: "Live waiting-on-you alerts board" },
-  { command: "goals", description: "Active goals" },
-  { command: "memory", description: "Search memories (/memory <query>)" },
-  { command: "chats", description: "Your Telegram chats" },
-  { command: "wa", description: "Your WhatsApp chats" },
-  { command: "context", description: "Read & update a chat's context (/context <chat>)" },
-  { command: "link", description: "Link a chat to a project (/link <chat> | <project>)" },
-  { command: "links", description: "Chat ⇄ project links" },
-  { command: "unlink", description: "Remove a link (/unlink <link_id>)" },
-  { command: "ignore", description: "Stop tracking a chat (/ignore <name>, or pick from the busiest)" },
-  { command: "ignored", description: "Blacklisted chats (tap to track again)" },
-  { command: "rules", description: "What is important to you (/rules <new rule>)" },
-  { command: "mcps", description: "Connected MCP servers" },
-  { command: "model", description: "Active AI models" },
-  { command: "help", description: "How to use Toro" },
-];
+type BotCommandContext = CommandContext<Context>;
+
+type TelegramCommand = {
+  command: string;
+  handler: (this: TelegramBotService, ctx: BotCommandContext, bot: Bot) => Promise<void>;
+} & ({ menuOrder: number; description: string } | { menuOrder: null });
 
 interface QueuedBrainTurn {
   ctx: Context;
@@ -1056,7 +1022,6 @@ export class TelegramBotService {
       await next();
     });
 
-    this.registerProjectModeCommands(bot);
     this.registerCommands(bot);
     this.registerCallbacks(bot);
     this.registerTextHandler(bot);
@@ -2602,668 +2567,808 @@ export class TelegramBotService {
     }
   }
 
+  /**
+   * Register in middleware order. Telegram shows the same commands in menuOrder, except /start.
+   * Each handler receives the bot it was registered on, including when /topics rechecks its settings.
+   */
+  static readonly commands: readonly TelegramCommand[] = [
+    {
+      command: "project", handler: this.prototype.commandProject, menuOrder: 6,
+      description: "Open or inspect a project subtopic (/project <name>)",
+    },
+    {
+      command: "exit", handler: this.prototype.commandExit, menuOrder: 8,
+      description: "Leave project mode (in General chat)",
+    },
+    { command: "start", handler: this.prototype.commandStart, menuOrder: null },
+    { command: "model", handler: this.prototype.commandModel, menuOrder: 32, description: "Active AI models" },
+    { command: "help", handler: this.prototype.commandHelp, menuOrder: 33, description: "How to use Toro" },
+    {
+      command: "clear", handler: this.prototype.commandClear, menuOrder: 9,
+      description: "Clear Toro's chat context (keeps Telegram messages)",
+    },
+    { command: "jobs", handler: this.prototype.commandJobs, menuOrder: 3, description: "See what Toro is currently doing" },
+    {
+      command: "automations", handler: this.prototype.commandAutomations, menuOrder: 5,
+      description: "Automations: create, review, run, pause, history",
+    },
+    { command: "status", handler: this.prototype.commandStatus, menuOrder: 1, description: "Check that every service works" },
+    {
+      command: "password", handler: this.prototype.commandPassword, menuOrder: 2,
+      description: "Set a new password for an email account",
+    },
+    {
+      command: "cancel", handler: this.prototype.commandCancel, menuOrder: 4,
+      description: "Cancel a running job (/cancel [job_id])",
+    },
+    {
+      command: "briefing", handler: this.prototype.commandBriefing, menuOrder: 10,
+      description: "Reminders, goals, unread emails, Codex sessions",
+    },
+    { command: "projects", handler: this.prototype.commandProjects, menuOrder: 16, description: "Registered projects" },
+    { command: "chats", handler: this.prototype.commandChats, menuOrder: 22, description: "Your Telegram chats" },
+    {
+      command: "context", handler: this.prototype.commandContext, menuOrder: 24,
+      description: "Read & update a chat's context (/context <chat>)",
+    },
+    {
+      command: "ignore", handler: this.prototype.commandIgnore, menuOrder: 28,
+      description: "Stop tracking a chat (/ignore <name>, or pick from the busiest)",
+    },
+    {
+      command: "ignored", handler: this.prototype.commandIgnored, menuOrder: 29,
+      description: "Blacklisted chats (tap to track again)",
+    },
+    {
+      command: "rules", handler: this.prototype.commandRules, menuOrder: 30,
+      description: "What is important to you (/rules <new rule>)",
+    },
+    { command: "mcps", handler: this.prototype.commandMcps, menuOrder: 31, description: "Connected MCP servers" },
+    { command: "wa", handler: this.prototype.commandWa, menuOrder: 23, description: "Your WhatsApp chats" },
+    {
+      command: "link", handler: this.prototype.commandLink, menuOrder: 25,
+      description: "Link a chat to a project (/link <chat> | <project>)",
+    },
+    { command: "links", handler: this.prototype.commandLinks, menuOrder: 26, description: "Chat ⇄ project links" },
+    {
+      command: "unlink", handler: this.prototype.commandUnlink, menuOrder: 27,
+      description: "Remove a link (/unlink <link_id>)",
+    },
+    {
+      command: "codex", handler: this.prototype.commandCodex, menuOrder: 12,
+      description: "Run Codex (/codex <project> <prompt>)",
+    },
+    {
+      command: "reply", handler: this.prototype.commandReply, menuOrder: 13,
+      description: "Continue a Codex session (/reply <id> <prompt>)",
+    },
+    {
+      command: "sessions", handler: this.prototype.commandSessions, menuOrder: 14,
+      description: "Recent Codex sessions (tap to read, continue or stop)",
+    },
+    {
+      command: "session", handler: this.prototype.commandSession, menuOrder: 15,
+      description: "Read a Codex session (/session [id], default the latest)",
+    },
+    { command: "emails", handler: this.prototype.commandEmails, menuOrder: 17, description: "Sync and show unread emails" },
+    { command: "reminders", handler: this.prototype.commandReminders, menuOrder: 18, description: "Pending reminders" },
+    {
+      command: "alerts", handler: this.prototype.commandAlerts, menuOrder: 19,
+      description: "Live waiting-on-you alerts board",
+    },
+    { command: "goals", handler: this.prototype.commandGoals, menuOrder: 20, description: "Active goals" },
+    {
+      command: "memory", handler: this.prototype.commandMemory, menuOrder: 21,
+      description: "Search memories (/memory <query>)",
+    },
+    { command: "pending", handler: this.prototype.commandPending, menuOrder: 11, description: "Pending permission requests" },
+    {
+      command: "topics", handler: this.prototype.commandTopics, menuOrder: 7,
+      description: "List & sync Reminders and project subtopics",
+    },
+  ];
+
   private registerCommands(bot: Bot): void {
-    bot.command("start", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      if (this.topicsEnabled) {
-        void this.syncOwnerTopics(ctx.chat.id);
-      }
-      await this.sendMarkdown(
-        ctx.chat.id,
-        [
-          "**Toro is ready.** Write what you need, no commands required.",
-          "",
-          this.topicsEnabled
-            ? "**To work on a project,** open its topic and write there: a question, a bug, a change. `/project <name>` opens the topic of another project."
-            : "**To work on a project,** send `/project <name>`, then write a question, a bug or a change. `/exit` leaves the project.",
-          '- "Fix the checkout bug and show me what changed"',
-          '- "How does the login work?"',
-          "",
-          "**For everything else,** write here:",
-          '- "Read the messages I received in the work group"',
-          '- "Check my emails about the invoice and remind me tomorrow at 9am"',
-          "",
-          "`/help` explains the commands.",
-        ].join("\n"),
-        undefined,
-        threadId
-      );
-    });
+    for (const { command, handler } of TelegramBotService.commands) {
+      bot.command(command, (ctx) => handler.call(this, ctx, bot));
+    }
+  }
 
-    bot.command("model", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const codexDefaults = readCodexDefaultConfig();
-      const brainModel =
-        this.deps.config.CODEX_BRAIN_MODEL ||
-        `${codexDefaults.model ?? "codex-default"} (from ~/.codex/config.toml)`;
-      const workModel =
-        this.deps.config.CODEX_WORK_MODEL ||
-        `${codexDefaults.model ?? "codex-default"} (from ~/.codex/config.toml)`;
-      const workEffort = codexDefaults.reasoningEffort ?? "default";
+  private async commandProject(ctx: BotCommandContext): Promise<void> {
+    const pms = this.deps.projectModeService;
+    const threadId = this.extractThreadId(ctx);
+    const parts = (ctx.match ?? "").trim().split(/\s+/).filter(Boolean);
+    if (!pms) {
+      await ctx.reply("Project mode is not available in this setup.");
+      return;
+    }
 
-      await this.sendMarkdown(
-        ctx.chat.id,
-        [
-          "### Active Models (ChatGPT Subscription via Codex CLI)",
-          `- **Chat / Triage Brain**: \`${brainModel}\` (reasoning effort: \`${this.deps.config.CODEX_BRAIN_REASONING_EFFORT}\`)`,
-          `- **Codex Work Sessions**: \`${workModel}\` (reasoning effort: \`${workEffort}\`, sandbox: \`${this.deps.config.CODEX_DEFAULT_SANDBOX}\`)`,
-          "",
-          "Override anytime in `.env` with `CODEX_BRAIN_MODEL`, `CODEX_BRAIN_REASONING_EFFORT`, or `CODEX_WORK_MODEL`.",
-        ].join("\n"),
-        undefined,
-        threadId
-      );
-    });
-
-    bot.command("help", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      await this.sendMarkdown(
-        ctx.chat.id,
-        [
-          "Write what you need in normal words: Toro picks the right tools.",
-          "",
-          "**Projects**",
-          this.topicsEnabled
-            ? "- Open the project's topic and write there. Results and questions come back in the same topic."
-            : "- `/project <name>` opens a project, then just write. `/exit` leaves it.",
-          this.topicsEnabled
-            ? "- `/project <name>` opens another project, `/projects` lists them, `/topics` lists or syncs the topics"
-            : "- `/projects` lists them",
-          "- `/codex` starts a Codex session directly, `/sessions` lists them, `/reply` continues one",
-          "- `/link`, `/links`: chats linked to a project",
-          "",
-          "**Your day**",
-          "- `/reminders`, `/goals`, `/briefing`, `/emails`",
-          "",
-          "**Chats**",
-          "- `/chats` lists them, `/context <name>` reads and updates what Toro knows about one",
-          "- `/ignore <name>` stops tracking a chat, `/ignored` tracks it again, `/rules` says what is important to you",
-          "",
-          "**Toro**",
-          "- `/jobs` shows what is running, `/cancel` stops a job, `/pending` lists what waits for your approval",
-          "- `/automations` creates, reviews, runs and pauses automations, and shows their history",
-          "- `/clear` resets the conversation context and keeps your messages",
-          "- `/status` checks every service, `/password` updates an email account, `/model` shows the models, `/memory` searches memories",
-        ].join("\n"),
-        undefined,
-        threadId
-      );
-    });
-
-    bot.command("clear", async (ctx) => {
-      await this.runClear(ctx.chat.id, this.extractThreadId(ctx), (ctx.match ?? "").trim());
-    });
-
-    bot.command("jobs", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
-      await this.sendRichHtml(ctx.chat.id, html, keyboard, threadId);
-    });
-
-    bot.command("automations", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      if (!this.automationBoard) {
-        await this.sendMarkdown(ctx.chat.id, "Automations are not available in this setup.", undefined, threadId);
-      } else if (!this.isTrustedOwner(ctx)) {
-        await this.sendMarkdown(
-          ctx.chat.id, "To manage automations here, set `TELEGRAM_OWNER_CHAT_ID` in `.env` and restart Toro.", undefined, threadId
-        );
-      } else {
-        await this.automationBoard.handleCommand(ctx.chat.id, threadId, (ctx.match ?? "").trim());
-      }
-    });
-
-    bot.command("status", async (ctx) => {
-      this.showServiceStatus(ctx.chat.id, this.extractThreadId(ctx));
-    });
-
-    bot.command("password", async (ctx) => {
-      await this.askEmailPassword(ctx.chat.id, this.extractThreadId(ctx), (ctx.match ?? "").trim());
-    });
-
-    bot.command("cancel", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      this.dropQuestions(ctx.chat.id, threadId);
-      const arg = (ctx.match ?? "").trim();
-      if (!arg) {
-        const cancellable = this.jobTracker.listActive().filter((j) => j.canCancel);
-        if (cancellable.length === 0) {
-          await ctx.reply("No active cancellable jobs right now.");
-          return;
-        }
-        if (cancellable.length === 1) {
-          const res = this.jobTracker.cancelJob(cancellable[0].id);
-          await this.sendMarkdown(
-            ctx.chat.id,
-            res.ok
-              ? `⏹ Cancelled **${cancellable[0].title}** (\`${cancellable[0].id}\`).`
-              : `Could not cancel: ${res.reason ?? "unknown error"}`,
-            undefined,
-            threadId
-          );
-          return;
-        }
-        const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
-        await this.sendRichHtml(
-          ctx.chat.id,
-          `<p>Multiple jobs are running. Pick one to cancel or run <code>/cancel &lt;job_id&gt;</code>:</p>${html}`,
-          keyboard,
-          threadId
-        );
+    if (parts.length === 0) {
+      const active = this.resolveContextScope(ctx.chat.id, threadId).project;
+      if (active) {
+        await this.showProjectStatus(ctx.chat.id, active, threadId);
         return;
       }
+      await this.enterProjectMode(ctx.chat.id, "", undefined, threadId); // no name: project picker
+      return;
+    }
 
-      if (arg.startsWith("cdx_") && !this.sessionInScope(ctx.chat.id, threadId, arg)) {
-        await ctx.reply("Codex session not found in this project.");
+    if (["off", "exit", "stop", "esci"].includes(parts[0].toLowerCase()) && parts.length === 1) {
+      await this.leaveProjectMode(ctx.chat.id, threadId);
+      return;
+    }
+
+    // `/project <name> [path]` — a path (starting with / or ~) registers the folder under that name.
+    const pathIdx = parts.findIndex((p, i) => i > 0 && /^[/~]/.test(p));
+    const name = (pathIdx === -1 ? parts : parts.slice(0, pathIdx)).join(" ");
+    const explicitPath = pathIdx === -1 ? undefined : parts.slice(pathIdx).join(" ");
+    await this.enterProjectMode(ctx.chat.id, name, explicitPath, threadId);
+  }
+
+  private async commandExit(ctx: BotCommandContext): Promise<void> {
+    await this.leaveProjectMode(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandStart(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    if (this.topicsEnabled) {
+      void this.syncOwnerTopics(ctx.chat.id);
+    }
+    await this.sendMarkdown(
+      ctx.chat.id,
+      [
+        "**Toro is ready.** Write what you need, no commands required.",
+        "",
+        this.topicsEnabled
+          ? "**To work on a project,** open its topic and write there: a question, a bug, a change. `/project <name>` opens the topic of another project."
+          : "**To work on a project,** send `/project <name>`, then write a question, a bug or a change. `/exit` leaves the project.",
+        '- "Fix the checkout bug and show me what changed"',
+        '- "How does the login work?"',
+        "",
+        "**For everything else,** write here:",
+        '- "Read the messages I received in the work group"',
+        '- "Check my emails about the invoice and remind me tomorrow at 9am"',
+        "",
+        "`/help` explains the commands.",
+      ].join("\n"),
+      undefined,
+      threadId
+    );
+  }
+
+  private async commandModel(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const codexDefaults = readCodexDefaultConfig();
+    const brainModel =
+      this.deps.config.CODEX_BRAIN_MODEL ||
+      `${codexDefaults.model ?? "codex-default"} (from ~/.codex/config.toml)`;
+    const workModel =
+      this.deps.config.CODEX_WORK_MODEL ||
+      `${codexDefaults.model ?? "codex-default"} (from ~/.codex/config.toml)`;
+    const workEffort = codexDefaults.reasoningEffort ?? "default";
+
+    await this.sendMarkdown(
+      ctx.chat.id,
+      [
+        "### Active Models (ChatGPT Subscription via Codex CLI)",
+        `- **Chat / Triage Brain**: \`${brainModel}\` (reasoning effort: \`${this.deps.config.CODEX_BRAIN_REASONING_EFFORT}\`)`,
+        `- **Codex Work Sessions**: \`${workModel}\` (reasoning effort: \`${workEffort}\`, sandbox: \`${this.deps.config.CODEX_DEFAULT_SANDBOX}\`)`,
+        "",
+        "Override anytime in `.env` with `CODEX_BRAIN_MODEL`, `CODEX_BRAIN_REASONING_EFFORT`, or `CODEX_WORK_MODEL`.",
+      ].join("\n"),
+      undefined,
+      threadId
+    );
+  }
+
+  private async commandHelp(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    await this.sendMarkdown(
+      ctx.chat.id,
+      [
+        "Write what you need in normal words: Toro picks the right tools.",
+        "",
+        "**Projects**",
+        this.topicsEnabled
+          ? "- Open the project's topic and write there. Results and questions come back in the same topic."
+          : "- `/project <name>` opens a project, then just write. `/exit` leaves it.",
+        this.topicsEnabled
+          ? "- `/project <name>` opens another project, `/projects` lists them, `/topics` lists or syncs the topics"
+          : "- `/projects` lists them",
+        "- `/codex` starts a Codex session directly, `/sessions` lists them, `/reply` continues one",
+        "- `/link`, `/links`: chats linked to a project",
+        "",
+        "**Your day**",
+        "- `/reminders`, `/goals`, `/briefing`, `/emails`",
+        "",
+        "**Chats**",
+        "- `/chats` lists them, `/context <name>` reads and updates what Toro knows about one",
+        "- `/ignore <name>` stops tracking a chat, `/ignored` tracks it again, `/rules` says what is important to you",
+        "",
+        "**Toro**",
+        "- `/jobs` shows what is running, `/cancel` stops a job, `/pending` lists what waits for your approval",
+        "- `/automations` creates, reviews, runs and pauses automations, and shows their history",
+        "- `/clear` resets the conversation context and keeps your messages",
+        "- `/status` checks every service, `/password` updates an email account, `/model` shows the models, `/memory` searches memories",
+      ].join("\n"),
+      undefined,
+      threadId
+    );
+  }
+
+  private async commandClear(ctx: BotCommandContext): Promise<void> {
+    await this.runClear(ctx.chat.id, this.extractThreadId(ctx), (ctx.match ?? "").trim());
+  }
+
+  private async commandJobs(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
+    await this.sendRichHtml(ctx.chat.id, html, keyboard, threadId);
+  }
+
+  private async commandAutomations(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    if (!this.automationBoard) {
+      await this.sendMarkdown(ctx.chat.id, "Automations are not available in this setup.", undefined, threadId);
+    } else if (!this.isTrustedOwner(ctx)) {
+      await this.sendMarkdown(
+        ctx.chat.id, "To manage automations here, set `TELEGRAM_OWNER_CHAT_ID` in `.env` and restart Toro.", undefined, threadId
+      );
+    } else {
+      await this.automationBoard.handleCommand(ctx.chat.id, threadId, (ctx.match ?? "").trim());
+    }
+  }
+
+  private async commandStatus(ctx: BotCommandContext): Promise<void> {
+    this.showServiceStatus(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandPassword(ctx: BotCommandContext): Promise<void> {
+    await this.askEmailPassword(ctx.chat.id, this.extractThreadId(ctx), (ctx.match ?? "").trim());
+  }
+
+  private async commandCancel(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    this.dropQuestions(ctx.chat.id, threadId);
+    const arg = (ctx.match ?? "").trim();
+    if (!arg) {
+      const cancellable = this.jobTracker.listActive().filter((j) => j.canCancel);
+      if (cancellable.length === 0) {
+        await ctx.reply("No active cancellable jobs right now.");
         return;
       }
-
-      // Allow cancelling either by job ID (`job_...`) or directly by Codex session ID (`cdx_...`).
-      const res = this.jobTracker.cancelJob(arg);
-      if (res.ok) {
+      if (cancellable.length === 1) {
+        const res = this.jobTracker.cancelJob(cancellable[0].id);
         await this.sendMarkdown(
           ctx.chat.id,
-          `⏹ Cancelled **${res.job?.title ?? arg}** (\`${arg}\`).`,
+          res.ok
+            ? `⏹ Cancelled **${cancellable[0].title}** (\`${cancellable[0].id}\`).`
+            : `Could not cancel: ${res.reason ?? "unknown error"}`,
           undefined,
           threadId
         );
         return;
       }
+      const { html, keyboard } = this.buildJobsView(ctx.chat.id, threadId);
+      await this.sendRichHtml(
+        ctx.chat.id,
+        `<p>Multiple jobs are running. Pick one to cancel or run <code>/cancel &lt;job_id&gt;</code>:</p>${html}`,
+        keyboard,
+        threadId
+      );
+      return;
+    }
 
-      if (arg.startsWith("cdx_")) {
-        const matchingJob = this.jobTracker
-          .listActive()
-          .find((j) => j.meta?.sessionId === arg);
-        if (matchingJob) {
-          const r2 = this.jobTracker.cancelJob(matchingJob.id);
-          if (r2.ok) {
-            await this.sendMarkdown(
-              ctx.chat.id,
-              `⏹ Cancelled Codex session \`${arg}\` (\`${matchingJob.id}\`).`,
-              undefined,
-              threadId
-            );
-            return;
-          }
-        }
-        if (await this.deps.codexService.cancelSession(arg)) {
+    if (arg.startsWith("cdx_") && !this.sessionInScope(ctx.chat.id, threadId, arg)) {
+      await ctx.reply("Codex session not found in this project.");
+      return;
+    }
+
+    // Allow cancelling either by job ID (`job_...`) or directly by Codex session ID (`cdx_...`).
+    const res = this.jobTracker.cancelJob(arg);
+    if (res.ok) {
+      await this.sendMarkdown(
+        ctx.chat.id,
+        `⏹ Cancelled **${res.job?.title ?? arg}** (\`${arg}\`).`,
+        undefined,
+        threadId
+      );
+      return;
+    }
+
+    if (arg.startsWith("cdx_")) {
+      const matchingJob = this.jobTracker
+        .listActive()
+        .find((j) => j.meta?.sessionId === arg);
+      if (matchingJob) {
+        const r2 = this.jobTracker.cancelJob(matchingJob.id);
+        if (r2.ok) {
           await this.sendMarkdown(
             ctx.chat.id,
-            `⏹ Cancelled Codex session \`${arg}\`.`,
+            `⏹ Cancelled Codex session \`${arg}\` (\`${matchingJob.id}\`).`,
             undefined,
             threadId
           );
           return;
         }
       }
-
-      await ctx.reply(res.reason ?? `Job not found: ${arg}`);
-    });
-
-    bot.command("briefing", async (ctx) => {
-      await this.sendBriefing(ctx.chat.id, this.extractThreadId(ctx));
-    });
-
-    bot.command("projects", async (ctx) => {
-      const list = this.deps.codexService.listProjects();
-      if (list.length === 0) {
-        await ctx.reply(
-          "No projects registered yet. Add one via CLI (`npm run cli -- project add <slug> <path>`) or ask me in chat."
+      if (await this.deps.codexService.cancelSession(arg)) {
+        await this.sendMarkdown(
+          ctx.chat.id,
+          `⏹ Cancelled Codex session \`${arg}\`.`,
+          undefined,
+          threadId
         );
         return;
       }
-      const links = this.deps.conversationService.listProjectLinks();
-      const lines = list.map((p) => {
-        const linkedChats = links
-          .filter((l) => l.project.id === p.id)
-          .map((l) => l.conversation?.title ?? l.link.conversationId);
-        const linkNote = linkedChats.length > 0 ? `\n  Linked chats: ${linkedChats.join(", ")}` : "";
-        return `- ${p.slug} (${p.name})\n  Path: ${p.rootPath}\n  Sandbox: ${p.defaultSandbox}${p.defaultWorktree ? " (worktree)" : ""}${linkNote}`;
-      });
-      for (const part of chunkTelegramMessage(lines.join("\n\n"))) await ctx.reply(part);
+    }
+
+    await ctx.reply(res.reason ?? `Job not found: ${arg}`);
+  }
+
+  private async commandBriefing(ctx: BotCommandContext): Promise<void> {
+    await this.sendBriefing(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandProjects(ctx: BotCommandContext): Promise<void> {
+    const list = this.deps.codexService.listProjects();
+    if (list.length === 0) {
+      await ctx.reply(
+        "No projects registered yet. Add one via CLI (`npm run cli -- project add <slug> <path>`) or ask me in chat."
+      );
+      return;
+    }
+    const links = this.deps.conversationService.listProjectLinks();
+    const lines = list.map((p) => {
+      const linkedChats = links
+        .filter((l) => l.project.id === p.id)
+        .map((l) => l.conversation?.title ?? l.link.conversationId);
+      const linkNote = linkedChats.length > 0 ? `\n  Linked chats: ${linkedChats.join(", ")}` : "";
+      return `- ${p.slug} (${p.name})\n  Path: ${p.rootPath}\n  Sandbox: ${p.defaultSandbox}${p.defaultWorktree ? " (worktree)" : ""}${linkNote}`;
     });
+    for (const part of chunkTelegramMessage(lines.join("\n\n"))) await ctx.reply(part);
+  }
 
-    bot.command("chats", async (ctx) => {
-      const dialogs = await this.deps.telegramUserService.listDialogs(25);
-      if (dialogs.length === 0) {
-        await ctx.reply(
-          "No personal Telegram chats found yet. Run `npm run cli -- telegram login` to connect your personal account."
-        );
-        return;
-      }
-      const lines = dialogs.map((d) => {
-        const linked = d.linkedProjects.length > 0 ? ` -> [${d.linkedProjects.join(", ")}]` : "";
-        return `- ${d.externalId} | (${d.chatType}) ${d.title}${linked}`;
-      });
-      for (const chunk of chunkTelegramMessage(`Your Telegram chats:\n\n${lines.join("\n")}`)) {
-        await ctx.reply(chunk);
-      }
+  private async commandChats(ctx: BotCommandContext): Promise<void> {
+    const dialogs = await this.deps.telegramUserService.listDialogs(25);
+    if (dialogs.length === 0) {
+      await ctx.reply(
+        "No personal Telegram chats found yet. Run `npm run cli -- telegram login` to connect your personal account."
+      );
+      return;
+    }
+    const lines = dialogs.map((d) => {
+      const linked = d.linkedProjects.length > 0 ? ` -> [${d.linkedProjects.join(", ")}]` : "";
+      return `- ${d.externalId} | (${d.chatType}) ${d.title}${linked}`;
     });
+    for (const chunk of chunkTelegramMessage(`Your Telegram chats:\n\n${lines.join("\n")}`)) {
+      await ctx.reply(chunk);
+    }
+  }
 
-    bot.command("context", async (ctx) => {
-      const query = (ctx.match ?? "").trim();
-      if (!query) {
-        const recent = this.deps.chatContextService
-          ? this.deps.chatContextService.listContexts({ limit: 10, includeEmpty: true })
-          : this.deps.conversationService
-              .listTrackedConversations(10)
-              .map((c) => buildChatContextView(this.deps.conversationService, c));
-        if (recent.length === 0) {
-          await ctx.reply("No tracked chats found yet. Use /context <chat name>.");
-          return;
-        }
-        const kb = new InlineKeyboard();
-        for (const c of recent) {
-          const shortPlat = c.platform === "WhatsApp" ? "WA" : c.platform === "Telegram" ? "TG" : c.platform;
-          kb.text(`${c.title} · ${shortPlat}`.slice(0, 60), `ctx_view:${c.conversationId}`).row();
-        }
-        await ctx.reply("Pick a chat to read & update its context (or use /context <chat name>):", {
-          reply_markup: kb,
-        });
-        return;
-      }
-
-      let candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
-      if (candidates.length === 0 && this.deps.telegramUserService.isConnected()) {
-        await this.deps.telegramUserService.listDialogs(100).catch(() => undefined);
-        candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
-      }
-      const pick = pickChat(candidates);
-      if (pick) {
-        await this.showChatContext(ctx.chat.id, pick.conversationId, {
-          threadId: this.extractThreadId(ctx),
-          fromCommand: true,
-        });
-        return;
-      }
-      if (candidates.length === 0) {
-        await ctx.reply(`No Telegram/WhatsApp chat matches "${query}".`);
+  private async commandContext(ctx: BotCommandContext): Promise<void> {
+    const query = (ctx.match ?? "").trim();
+    if (!query) {
+      const recent = this.deps.chatContextService
+        ? this.deps.chatContextService.listContexts({ limit: 10, includeEmpty: true })
+        : this.deps.conversationService
+            .listTrackedConversations(10)
+            .map((c) => buildChatContextView(this.deps.conversationService, c));
+      if (recent.length === 0) {
+        await ctx.reply("No tracked chats found yet. Use /context <chat name>.");
         return;
       }
       const kb = new InlineKeyboard();
-      for (const c of candidates.slice(0, 8)) {
-        kb.text(`${c.title} · ${platformLabel(c.platform)} (${c.chatType})`.slice(0, 60), `ctx_view:${c.conversationId}`).row();
+      for (const c of recent) {
+        const shortPlat = c.platform === "WhatsApp" ? "WA" : c.platform === "Telegram" ? "TG" : c.platform;
+        kb.text(`${c.title} · ${shortPlat}`.slice(0, 60), `ctx_view:${c.conversationId}`).row();
       }
-      await ctx.reply("Which chat's context do you want to read?", { reply_markup: kb });
-    });
-
-    bot.command("ignore", async (ctx) => {
-      const query = (ctx.match ?? "").trim();
-      if (!query) {
-        const since = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
-        const busiest = this.deps.conversationService.mostActiveChats(since, 10);
-        if (busiest.length === 0) {
-          await ctx.reply("No tracked chat had messages in the last 7 days. Use /ignore <name>.");
-          return;
-        }
-        const kb = new InlineKeyboard();
-        for (const { conversation: c, messages: n } of busiest) {
-          kb.text(`${c.title} · ${SHORT_LABEL[c.source] ?? c.source} · ${n}`.slice(0, 60), `ign:${c.id}`).row();
-        }
-        await ctx.reply("Your busiest tracked chats (messages in the last 7 days). Tap one to stop tracking it:", {
-          reply_markup: kb,
-        });
-        return;
-      }
-      const candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
-      const pick = pickChat(candidates, true);
-      if (pick) {
-        await this.ignoreChat(ctx.chat.id, pick.conversationId, this.extractThreadId(ctx));
-        return;
-      }
-      if (candidates.length === 0) {
-        await ctx.reply(`No Telegram/WhatsApp chat matches "${query}".`);
-        return;
-      }
-      const kb = new InlineKeyboard();
-      for (const c of candidates.slice(0, 8)) {
-        kb.text(`${c.title} · ${platformLabel(c.platform)} (${c.chatType})`.slice(0, 60), `ign:${c.conversationId}`).row();
-      }
-      await ctx.reply(`Which one should I stop tracking?`, { reply_markup: kb });
-    });
-
-    bot.command("ignored", async (ctx) => {
-      const list = this.deps.conversationService.listExclusions();
-      if (list.length === 0) {
-        await ctx.reply("No blacklisted chats: every chat is tracked. Use /ignore to stop tracking one.");
-        return;
-      }
-      const kb = new InlineKeyboard();
-      for (const e of list.slice(0, 40)) {
-        kb.text(`Track again: ${e.title} · ${SHORT_LABEL[e.source] ?? e.source}`.slice(0, 60), `unign:${e.id}`).row();
-      }
-      await ctx.reply(`Blacklisted chats (${list.length}): nothing is stored or notified for them.`, {
+      await ctx.reply("Pick a chat to read & update its context (or use /context <chat name>):", {
         reply_markup: kb,
       });
-    });
+      return;
+    }
 
-    bot.command("rules", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const store = this.deps.importanceRules;
-      if (!store) {
-        await ctx.reply("The importance rule is not available.");
+    let candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
+    if (candidates.length === 0 && this.deps.telegramUserService.isConnected()) {
+      await this.deps.telegramUserService.listDialogs(100).catch(() => undefined);
+      candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
+    }
+    const pick = pickChat(candidates);
+    if (pick) {
+      await this.showChatContext(ctx.chat.id, pick.conversationId, {
+        threadId: this.extractThreadId(ctx),
+        fromCommand: true,
+      });
+      return;
+    }
+    if (candidates.length === 0) {
+      await ctx.reply(`No Telegram/WhatsApp chat matches "${query}".`);
+      return;
+    }
+    const kb = new InlineKeyboard();
+    for (const c of candidates.slice(0, 8)) {
+      kb.text(`${c.title} · ${platformLabel(c.platform)} (${c.chatType})`.slice(0, 60), `ctx_view:${c.conversationId}`).row();
+    }
+    await ctx.reply("Which chat's context do you want to read?", { reply_markup: kb });
+  }
+
+  private async commandIgnore(ctx: BotCommandContext): Promise<void> {
+    const query = (ctx.match ?? "").trim();
+    if (!query) {
+      const since = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
+      const busiest = this.deps.conversationService.mostActiveChats(since, 10);
+      if (busiest.length === 0) {
+        await ctx.reply("No tracked chat had messages in the last 7 days. Use /ignore <name>.");
         return;
       }
-      const text = (ctx.match ?? "").trim();
-      if (text.toLowerCase() === "reset") {
-        store.reset();
-        await this.sendMarkdown(ctx.chat.id, `Back to the default rule:\n\n${store.get()}`, undefined, threadId);
-        return;
+      const kb = new InlineKeyboard();
+      for (const { conversation: c, messages: n } of busiest) {
+        kb.text(`${c.title} · ${SHORT_LABEL[c.source] ?? c.source} · ${n}`.slice(0, 60), `ign:${c.id}`).row();
       }
-      if (text) {
-        store.set(text);
-        await this.sendMarkdown(ctx.chat.id, `Saved. Every alert and chat check now follows:\n\n${store.get()}`, undefined, threadId);
-        return;
-      }
+      await ctx.reply("Your busiest tracked chats (messages in the last 7 days). Tap one to stop tracking it:", {
+        reply_markup: kb,
+      });
+      return;
+    }
+    const candidates = this.deps.linkService?.findChatCandidates(query) ?? [];
+    const pick = pickChat(candidates, true);
+    if (pick) {
+      await this.ignoreChat(ctx.chat.id, pick.conversationId, this.extractThreadId(ctx));
+      return;
+    }
+    if (candidates.length === 0) {
+      await ctx.reply(`No Telegram/WhatsApp chat matches "${query}".`);
+      return;
+    }
+    const kb = new InlineKeyboard();
+    for (const c of candidates.slice(0, 8)) {
+      kb.text(`${c.title} · ${platformLabel(c.platform)} (${c.chatType})`.slice(0, 60), `ign:${c.conversationId}`).row();
+    }
+    await ctx.reply(`Which one should I stop tracking?`, { reply_markup: kb });
+  }
+
+  private async commandIgnored(ctx: BotCommandContext): Promise<void> {
+    const list = this.deps.conversationService.listExclusions();
+    if (list.length === 0) {
+      await ctx.reply("No blacklisted chats: every chat is tracked. Use /ignore to stop tracking one.");
+      return;
+    }
+    const kb = new InlineKeyboard();
+    for (const e of list.slice(0, 40)) {
+      kb.text(`Track again: ${e.title} · ${SHORT_LABEL[e.source] ?? e.source}`.slice(0, 60), `unign:${e.id}`).row();
+    }
+    await ctx.reply(`Blacklisted chats (${list.length}): nothing is stored or notified for them.`, {
+      reply_markup: kb,
+    });
+  }
+
+  private async commandRules(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const store = this.deps.importanceRules;
+    if (!store) {
+      await ctx.reply("The importance rule is not available.");
+      return;
+    }
+    const text = (ctx.match ?? "").trim();
+    if (text.toLowerCase() === "reset") {
+      store.reset();
+      await this.sendMarkdown(ctx.chat.id, `Back to the default rule:\n\n${store.get()}`, undefined, threadId);
+      return;
+    }
+    if (text) {
+      store.set(text);
+      await this.sendMarkdown(ctx.chat.id, `Saved. Every alert and chat check now follows:\n\n${store.get()}`, undefined, threadId);
+      return;
+    }
+    await this.sendMarkdown(
+      ctx.chat.id,
+      [
+        `**What is important to you**${store.isCustom() ? "" : " (default)"}:`,
+        "",
+        store.get(),
+        "",
+        "_Replace it with /rules <new rule>, go back with /rules reset, or just tell me \"aggiungi alla regola: ...\"._",
+      ].join("\n"),
+      undefined,
+      threadId
+    );
+  }
+
+  private async commandMcps(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const servers = this.deps.mcpHub?.listServers() ?? [];
+    if (servers.length === 0) {
       await this.sendMarkdown(
         ctx.chat.id,
+        "No external MCP servers configured yet. Add them in `mcp-servers.json` or via `npm run cli -- mcp add ...`.",
+        undefined,
+        threadId
+      );
+      return;
+    }
+    const lines = servers.map(
+      (s) =>
+        `- **${s.name}** (\`${s.transport}\`, \`${s.status}\`) — ${s.toolCount} tool(s)${s.error ? `\n  Error: ${s.error}` : ""}`
+    );
+    await this.sendMarkdown(ctx.chat.id, `### Aggregated MCP Servers\n\n${lines.join("\n")}`, undefined, threadId);
+  }
+
+  private async commandWa(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const waConvs = this.deps.conversationService.listConversations({
+      source: "whatsapp",
+      limit: 25,
+    });
+    if (waConvs.length === 0) {
+      await this.sendMarkdown(
+        ctx.chat.id,
+        "No WhatsApp chats synced yet. Run `npm run cli -- whatsapp login` to scan the QR code.",
+        undefined,
+        threadId
+      );
+      return;
+    }
+    const lines = waConvs.map((c) => {
+      const linked = this.deps.conversationService
+        .getLinkedProjectsForConversation(c.id)
+        .map((l) => l.project.slug);
+      const linkNote = linked.length > 0 ? ` → [${linked.join(", ")}]` : "";
+      return `- \`${c.externalId}\` | (${c.chatType}) **${c.title}**${linkNote}`;
+    });
+    await this.sendMarkdown(ctx.chat.id, `### Your WhatsApp Chats\n\n${lines.join("\n")}`, undefined, threadId);
+  }
+
+  private async commandLink(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const raw = (ctx.match ?? "").trim();
+    let parts: string[];
+    if (raw.includes("|")) {
+      parts = raw.split("|").map((p) => p.trim());
+    } else {
+      const words = raw.split(/\s+/).filter(Boolean);
+      parts = words.length >= 2 ? [words[0], words[1], words.slice(2).join(" ")] : words;
+    }
+    const [chatQuery, projectQuery, notes] = parts;
+    if (!chatQuery || !projectQuery) {
+      await this.sendMarkdown(
+        ctx.chat.id,
+        "Usage: `/link <chat> <project>` or `/link Chat Name | project name | optional notes`.\nOr just write \"collega la chat X al progetto Y\".",
+        undefined,
+        threadId
+      );
+      return;
+    }
+    if (!this.deps.linkService) {
+      await ctx.reply("Chat/project linking is not available.");
+      return;
+    }
+    try {
+      const outcome = await this.deps.linkService.requestLink({
+        chatQuery,
+        projectQuery,
+        notes: notes || null,
+        sourceConversationId: this.botConversationId(ctx.chat.id),
+      });
+      await this.replyWithLinkOutcome(ctx.chat.id, outcome, threadId);
+    } catch (err) {
+      await ctx.reply(`Link error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async commandLinks(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const links = this.deps.conversationService.listProjectLinks();
+    if (links.length === 0) {
+      await this.sendMarkdown(
+        ctx.chat.id,
+        "No chat ⇄ project links yet. Write e.g. \"collega il gruppo Dev Team al progetto toro\".",
+        undefined,
+        threadId
+      );
+      return;
+    }
+    const bySlug = new Map<string, string[]>();
+    for (const l of links) {
+      const c = l.conversation;
+      const platform = c ? platformOfSource(c.source) : null;
+      const label = c ? `${platform ? platformLabel(platform) : c.source} · **${c.title}**` : l.link.conversationId;
+      const line = `- ${label}${l.link.autoTriage ? "" : " _(context only)_"} — \`${l.link.id}\``;
+      bySlug.set(l.project.slug, [...(bySlug.get(l.project.slug) ?? []), line]);
+    }
+    const text = [...bySlug.entries()]
+      .map(([slug, lines]) => `**${slug}**\n${lines.join("\n")}`)
+      .join("\n\n");
+    await this.sendMarkdown(ctx.chat.id, `### Chat ⇄ Project Links\n\n${text}\n\n_Remove with /unlink <link_id>_`, undefined, threadId);
+  }
+
+  private async commandUnlink(ctx: BotCommandContext): Promise<void> {
+    const linkId = (ctx.match ?? "").trim();
+    if (!linkId) {
+      await ctx.reply("Usage: /unlink <link_id>");
+      return;
+    }
+    const removed = this.deps.conversationService.unlinkProjectLink(linkId);
+    await ctx.reply(removed ? `Removed link ${linkId}.` : `Link not found: ${linkId}`);
+  }
+
+  private async commandCodex(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const raw = (ctx.match ?? "").trim();
+    const { project: activeProject } = this.resolveContextScope(ctx.chat.id, threadId);
+    if (activeProject && raw) {
+      // Project mode / project topic: `/codex <prompt>` always targets the active project.
+      const firstWord = raw.split(/\s+/)[0].toLowerCase();
+      const prompt = firstWord === activeProject.slug ? raw.slice(firstWord.length).trim() : raw;
+      if (prompt) {
+        await this.startProjectWorker(ctx, activeProject, prompt, threadId);
+        return;
+      }
+    }
+    const [, projectSlug, prompt] = TARGET_AND_PROMPT.exec(raw) ?? [];
+    if (!projectSlug || !prompt) {
+      await ctx.reply("Usage: /codex <project_slug|host> <prompt>");
+      return;
+    }
+    await ctx.reply(`Starting Codex on "${projectSlug}"...`);
+
+    void this.reportCodexRun(this.deps.codexService.startSession({ projectSlug, prompt }), {
+      chatId: ctx.chat.id, threadId, failure: `Codex error on "${projectSlug}"`,
+    });
+  }
+
+  private async commandReply(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const raw = (ctx.match ?? "").trim();
+    const [, sessionId, prompt] = TARGET_AND_PROMPT.exec(raw) ?? [];
+    if (!sessionId || !prompt) {
+      await ctx.reply("Usage: /reply <session_id> <prompt>");
+      return;
+    }
+    if (!this.sessionInScope(ctx.chat.id, threadId, sessionId)) {
+      await ctx.reply("Codex session not found in this project.");
+      return;
+    }
+    await ctx.reply(`Resuming Codex session ${sessionId}...`);
+
+    void this.reportCodexRun(this.deps.codexService.continueSession({ sessionId, prompt }), {
+      chatId: ctx.chat.id, threadId, title: "Codex resumed", failure: "Codex resume error",
+    });
+  }
+
+  private async commandSessions(ctx: BotCommandContext): Promise<void> {
+    await this.sendSessionsList(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandSession(ctx: BotCommandContext): Promise<void> {
+    const threadId = this.extractThreadId(ctx);
+    const { project } = this.resolveContextScope(ctx.chat.id, threadId);
+    const id =
+      (ctx.match ?? "").trim() ||
+      (await this.deps.codexService.listSharedSessions({
+        ...(project ? { projectSlug: project.slug } : {}),
+        limit: 1,
+      }))[0]?.id;
+    const view = id && this.sessionInScope(ctx.chat.id, threadId, id) ? await this.buildSessionView(id) : null;
+    if (!view) {
+      await ctx.reply(id ? `Codex session not found: ${id}` : "No Codex sessions yet.");
+      return;
+    }
+    await this.sendMarkdown(ctx.chat.id, view.text, view.keyboard, threadId);
+  }
+
+  private async commandEmails(ctx: BotCommandContext): Promise<void> {
+    const slug = (ctx.match ?? "").trim() || undefined;
+    await ctx.reply(slug ? `Syncing email account "${slug}"...` : "Syncing email accounts...");
+    const job = this.jobTracker.startJob({
+      kind: "email",
+      title: slug ? `Sync emails (${slug})` : "Sync all email accounts",
+      phase: "Connecting to IMAP…",
+      meta: { chatId: String(ctx.chat.id) },
+    });
+    // Run asynchronously so `/jobs` stays responsive if IMAP is slow.
+    void (async () => {
+      try {
+        if (slug) {
+          await this.deps.emailService.syncAccount(slug, { limit: 15 });
+        } else {
+          await this.deps.emailService.syncAllAccounts(15);
+        }
+        job.complete();
+        const list = this.deps.emailService.listEmails({ accountSlug: slug, limit: 10 });
+        if (list.length === 0) {
+          await ctx.reply("No emails found.");
+          return;
+        }
+        const lines = list.map(
+          (e) =>
+            `- [${e.accountSlug}] ${e.isRead ? "" : "(UNREAD) "}${e.subject}\n  From: ${e.fromAddr} | id: ${e.id}`
+        );
+        for (const chunk of chunkTelegramMessage(lines.join("\n\n"))) {
+          await ctx.reply(chunk);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        job.fail(msg);
+        await ctx.reply(`Email sync error: ${msg}`);
+      }
+    })().catch((err) => this.deps.logger.error({ err }, "Could not show the synced emails"));
+  }
+
+  private async commandReminders(ctx: BotCommandContext): Promise<void> {
+    await this.showReminders(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandAlerts(ctx: BotCommandContext): Promise<void> {
+    await this.showAlerts(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandGoals(ctx: BotCommandContext): Promise<void> {
+    await this.sendGoalsList(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandMemory(ctx: BotCommandContext): Promise<void> {
+    const q = (ctx.match ?? "").trim();
+    const list = q
+      ? this.deps.memoryService.searchMemories(q, { limit: 10 })
+      : this.deps.memoryService.listMemories({ limit: 10 });
+    if (list.length === 0) {
+      await ctx.reply("No matching memories.");
+      return;
+    }
+    const lines = list.map((m) => `- (${m.category}) ${m.title}: ${m.content}`);
+    for (const chunk of chunkTelegramMessage(lines.join("\n\n"))) {
+      await ctx.reply(chunk);
+    }
+  }
+
+  private async commandPending(ctx: BotCommandContext): Promise<void> {
+    await this.sendPendingList(ctx.chat.id, this.extractThreadId(ctx));
+  }
+
+  private async commandTopics(ctx: BotCommandContext, bot: Bot): Promise<void> {
+    const chatId = ctx.chat.id;
+    const threadId = this.extractThreadId(ctx);
+    if (!this.deps.topicsService) {
+      await ctx.reply("Subtopics are not configured in this setup.");
+      return;
+    }
+    if (!this.topicsEnabled) {
+      // Re-check with Telegram in case the user enabled Threaded Mode in @BotFather after startup
+      try {
+        let me = await bot.api.getMe();
+        if (
+          (!me.has_topics_enabled || !me.has_topic_sidebar || me.allows_users_to_create_topics) &&
+          typeof bot.api.setMySettings === "function"
+        ) {
+          await bot.api.setMySettings({
+            has_topics_enabled: true,
+            has_topic_sidebar: true,
+            allows_users_to_create_topics: false,
+          });
+          me = await bot.api.getMe();
+        }
+        this.topicsEnabled = Boolean(me.has_topics_enabled);
+      } catch {
+        // still disabled
+      }
+    }
+    if (!this.topicsEnabled) {
+      await this.sendMarkdown(
+        chatId,
         [
-          `**What is important to you**${store.isCustom() ? "" : " (default)"}:`,
-          "",
-          store.get(),
-          "",
-          "_Replace it with /rules <new rule>, go back with /rules reset, or just tell me \"aggiungi alla regola: ...\"._",
+          "Private-chat subtopics are **not enabled** on this bot yet.",
+          "Enable them in **@BotFather** → your bot → **Bot Settings** → **Threaded Mode**, then run `/topics` again.",
         ].join("\n"),
         undefined,
         threadId
       );
-    });
+      return;
+    }
 
-    bot.command("mcps", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const servers = this.deps.mcpHub?.listServers() ?? [];
-      if (servers.length === 0) {
-        await this.sendMarkdown(
-          ctx.chat.id,
-          "No external MCP servers configured yet. Add them in `mcp-servers.json` or via `npm run cli -- mcp add ...`.",
-          undefined,
-          threadId
-        );
-        return;
-      }
-      const lines = servers.map(
-        (s) =>
-          `- **${s.name}** (\`${s.transport}\`, \`${s.status}\`) — ${s.toolCount} tool(s)${s.error ? `\n  Error: ${s.error}` : ""}`
-      );
-      await this.sendMarkdown(ctx.chat.id, `### Aggregated MCP Servers\n\n${lines.join("\n")}`, undefined, threadId);
-    });
-
-    bot.command("wa", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const waConvs = this.deps.conversationService.listConversations({
-        source: "whatsapp",
-        limit: 25,
-      });
-      if (waConvs.length === 0) {
-        await this.sendMarkdown(
-          ctx.chat.id,
-          "No WhatsApp chats synced yet. Run `npm run cli -- whatsapp login` to scan the QR code.",
-          undefined,
-          threadId
-        );
-        return;
-      }
-      const lines = waConvs.map((c) => {
-        const linked = this.deps.conversationService
-          .getLinkedProjectsForConversation(c.id)
-          .map((l) => l.project.slug);
-        const linkNote = linked.length > 0 ? ` → [${linked.join(", ")}]` : "";
-        return `- \`${c.externalId}\` | (${c.chatType}) **${c.title}**${linkNote}`;
-      });
-      await this.sendMarkdown(ctx.chat.id, `### Your WhatsApp Chats\n\n${lines.join("\n")}`, undefined, threadId);
-    });
-
-    bot.command("link", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const raw = (ctx.match ?? "").trim();
-      let parts: string[];
-      if (raw.includes("|")) {
-        parts = raw.split("|").map((p) => p.trim());
-      } else {
-        const words = raw.split(/\s+/).filter(Boolean);
-        parts = words.length >= 2 ? [words[0], words[1], words.slice(2).join(" ")] : words;
-      }
-      const [chatQuery, projectQuery, notes] = parts;
-      if (!chatQuery || !projectQuery) {
-        await this.sendMarkdown(
-          ctx.chat.id,
-          "Usage: `/link <chat> <project>` or `/link Chat Name | project name | optional notes`.\nOr just write \"collega la chat X al progetto Y\".",
-          undefined,
-          threadId
-        );
-        return;
-      }
-      if (!this.deps.linkService) {
-        await ctx.reply("Chat/project linking is not available.");
-        return;
-      }
-      try {
-        const outcome = await this.deps.linkService.requestLink({
-          chatQuery,
-          projectQuery,
-          notes: notes || null,
-          sourceConversationId: this.botConversationId(ctx.chat.id),
-        });
-        await this.replyWithLinkOutcome(ctx.chat.id, outcome, threadId);
-      } catch (err) {
-        await ctx.reply(`Link error: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    });
-
-    bot.command("links", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const links = this.deps.conversationService.listProjectLinks();
-      if (links.length === 0) {
-        await this.sendMarkdown(
-          ctx.chat.id,
-          "No chat ⇄ project links yet. Write e.g. \"collega il gruppo Dev Team al progetto toro\".",
-          undefined,
-          threadId
-        );
-        return;
-      }
-      const bySlug = new Map<string, string[]>();
-      for (const l of links) {
-        const c = l.conversation;
-        const platform = c ? platformOfSource(c.source) : null;
-        const label = c ? `${platform ? platformLabel(platform) : c.source} · **${c.title}**` : l.link.conversationId;
-        const line = `- ${label}${l.link.autoTriage ? "" : " _(context only)_"} — \`${l.link.id}\``;
-        bySlug.set(l.project.slug, [...(bySlug.get(l.project.slug) ?? []), line]);
-      }
-      const text = [...bySlug.entries()]
-        .map(([slug, lines]) => `**${slug}**\n${lines.join("\n")}`)
-        .join("\n\n");
-      await this.sendMarkdown(ctx.chat.id, `### Chat ⇄ Project Links\n\n${text}\n\n_Remove with /unlink <link_id>_`, undefined, threadId);
-    });
-
-    bot.command("unlink", async (ctx) => {
-      const linkId = (ctx.match ?? "").trim();
-      if (!linkId) {
-        await ctx.reply("Usage: /unlink <link_id>");
-        return;
-      }
-      const removed = this.deps.conversationService.unlinkProjectLink(linkId);
-      await ctx.reply(removed ? `Removed link ${linkId}.` : `Link not found: ${linkId}`);
-    });
-
-    bot.command("codex", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const raw = (ctx.match ?? "").trim();
-      const { project: activeProject } = this.resolveContextScope(ctx.chat.id, threadId);
-      if (activeProject && raw) {
-        // Project mode / project topic: `/codex <prompt>` always targets the active project.
-        const firstWord = raw.split(/\s+/)[0].toLowerCase();
-        const prompt = firstWord === activeProject.slug ? raw.slice(firstWord.length).trim() : raw;
-        if (prompt) {
-          await this.startProjectWorker(ctx, activeProject, prompt, threadId);
-          return;
-        }
-      }
-      const [, projectSlug, prompt] = TARGET_AND_PROMPT.exec(raw) ?? [];
-      if (!projectSlug || !prompt) {
-        await ctx.reply("Usage: /codex <project_slug|host> <prompt>");
-        return;
-      }
-      await ctx.reply(`Starting Codex on "${projectSlug}"...`);
-
-      void this.reportCodexRun(this.deps.codexService.startSession({ projectSlug, prompt }), {
-        chatId: ctx.chat.id, threadId, failure: `Codex error on "${projectSlug}"`,
-      });
-    });
-
-    bot.command("reply", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const raw = (ctx.match ?? "").trim();
-      const [, sessionId, prompt] = TARGET_AND_PROMPT.exec(raw) ?? [];
-      if (!sessionId || !prompt) {
-        await ctx.reply("Usage: /reply <session_id> <prompt>");
-        return;
-      }
-      if (!this.sessionInScope(ctx.chat.id, threadId, sessionId)) {
-        await ctx.reply("Codex session not found in this project.");
-        return;
-      }
-      await ctx.reply(`Resuming Codex session ${sessionId}...`);
-
-      void this.reportCodexRun(this.deps.codexService.continueSession({ sessionId, prompt }), {
-        chatId: ctx.chat.id, threadId, title: "Codex resumed", failure: "Codex resume error",
-      });
-    });
-
-    bot.command("sessions", async (ctx) => {
-      await this.sendSessionsList(ctx.chat.id, this.extractThreadId(ctx));
-    });
-
-    bot.command("session", async (ctx) => {
-      const threadId = this.extractThreadId(ctx);
-      const { project } = this.resolveContextScope(ctx.chat.id, threadId);
-      const id =
-        (ctx.match ?? "").trim() ||
-        (await this.deps.codexService.listSharedSessions({
-          ...(project ? { projectSlug: project.slug } : {}),
-          limit: 1,
-        }))[0]?.id;
-      const view = id && this.sessionInScope(ctx.chat.id, threadId, id) ? await this.buildSessionView(id) : null;
-      if (!view) {
-        await ctx.reply(id ? `Codex session not found: ${id}` : "No Codex sessions yet.");
-        return;
-      }
-      await this.sendMarkdown(ctx.chat.id, view.text, view.keyboard, threadId);
-    });
-
-    bot.command("emails", async (ctx) => {
-      const slug = (ctx.match ?? "").trim() || undefined;
-      await ctx.reply(slug ? `Syncing email account "${slug}"...` : "Syncing email accounts...");
-      const job = this.jobTracker.startJob({
-        kind: "email",
-        title: slug ? `Sync emails (${slug})` : "Sync all email accounts",
-        phase: "Connecting to IMAP…",
-        meta: { chatId: String(ctx.chat.id) },
-      });
-      // Run asynchronously so `/jobs` stays responsive if IMAP is slow.
-      void (async () => {
-        try {
-          if (slug) {
-            await this.deps.emailService.syncAccount(slug, { limit: 15 });
-          } else {
-            await this.deps.emailService.syncAllAccounts(15);
-          }
-          job.complete();
-          const list = this.deps.emailService.listEmails({ accountSlug: slug, limit: 10 });
-          if (list.length === 0) {
-            await ctx.reply("No emails found.");
-            return;
-          }
-          const lines = list.map(
-            (e) =>
-              `- [${e.accountSlug}] ${e.isRead ? "" : "(UNREAD) "}${e.subject}\n  From: ${e.fromAddr} | id: ${e.id}`
-          );
-          for (const chunk of chunkTelegramMessage(lines.join("\n\n"))) {
-            await ctx.reply(chunk);
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          job.fail(msg);
-          await ctx.reply(`Email sync error: ${msg}`);
-        }
-      })().catch((err) => this.deps.logger.error({ err }, "Could not show the synced emails"));
-    });
-
-    bot.command("reminders", async (ctx) => {
-      await this.showReminders(ctx.chat.id, this.extractThreadId(ctx));
-    });
-
-    bot.command("alerts", async (ctx) => {
-      await this.showAlerts(ctx.chat.id, this.extractThreadId(ctx));
-    });
-
-    bot.command("goals", async (ctx) => {
-      await this.sendGoalsList(ctx.chat.id, this.extractThreadId(ctx));
-    });
-
-    bot.command("memory", async (ctx) => {
-      const q = (ctx.match ?? "").trim();
-      const list = q
-        ? this.deps.memoryService.searchMemories(q, { limit: 10 })
-        : this.deps.memoryService.listMemories({ limit: 10 });
-      if (list.length === 0) {
-        await ctx.reply("No matching memories.");
-        return;
-      }
-      const lines = list.map((m) => `- (${m.category}) ${m.title}: ${m.content}`);
-      for (const chunk of chunkTelegramMessage(lines.join("\n\n"))) {
-        await ctx.reply(chunk);
-      }
-    });
-
-    bot.command("pending", async (ctx) => {
-      await this.sendPendingList(ctx.chat.id, this.extractThreadId(ctx));
-    });
-
-    bot.command("topics", async (ctx) => {
-      const chatId = ctx.chat.id;
-      const threadId = this.extractThreadId(ctx);
-      if (!this.deps.topicsService) {
-        await ctx.reply("Subtopics are not configured in this setup.");
-        return;
-      }
-      if (!this.topicsEnabled) {
-        // Re-check with Telegram in case the user enabled Threaded Mode in @BotFather after startup
-        try {
-          let me = await bot.api.getMe();
-          if (
-            (!me.has_topics_enabled || !me.has_topic_sidebar || me.allows_users_to_create_topics) &&
-            typeof bot.api.setMySettings === "function"
-          ) {
-            await bot.api.setMySettings({
-              has_topics_enabled: true,
-              has_topic_sidebar: true,
-              allows_users_to_create_topics: false,
-            });
-            me = await bot.api.getMe();
-          }
-          this.topicsEnabled = Boolean(me.has_topics_enabled);
-        } catch {
-          // still disabled
-        }
-      }
-      if (!this.topicsEnabled) {
-        await this.sendMarkdown(
-          chatId,
-          [
-            "Private-chat subtopics are **not enabled** on this bot yet.",
-            "Enable them in **@BotFather** → your bot → **Bot Settings** → **Threaded Mode**, then run `/topics` again.",
-          ].join("\n"),
-          undefined,
-          threadId
-        );
-        return;
-      }
-
-      await this.syncOwnerTopics(chatId);
-      const { text, keyboard } = this.buildTopicsView(chatId);
-      await this.sendMarkdown(chatId, text, keyboard, threadId);
-    });
+    await this.syncOwnerTopics(chatId);
+    const { text, keyboard } = this.buildTopicsView(chatId);
+    await this.sendMarkdown(chatId, text, keyboard, threadId);
   }
 
   private buildTopicsView(chatId: number | string): { text: string; keyboard: InlineKeyboard } {
@@ -4329,43 +4434,6 @@ export class TelegramBotService {
     return true;
   }
 
-  private registerProjectModeCommands(bot: Bot): void {
-    bot.command("project", async (ctx) => {
-      const pms = this.deps.projectModeService;
-      const threadId = this.extractThreadId(ctx);
-      const parts = (ctx.match ?? "").trim().split(/\s+/).filter(Boolean);
-      if (!pms) {
-        await ctx.reply("Project mode is not available in this setup.");
-        return;
-      }
-
-      if (parts.length === 0) {
-        const active = this.resolveContextScope(ctx.chat.id, threadId).project;
-        if (active) {
-          await this.showProjectStatus(ctx.chat.id, active, threadId);
-          return;
-        }
-        await this.enterProjectMode(ctx.chat.id, "", undefined, threadId); // no name: project picker
-        return;
-      }
-
-      if (["off", "exit", "stop", "esci"].includes(parts[0].toLowerCase()) && parts.length === 1) {
-        await this.leaveProjectMode(ctx.chat.id, threadId);
-        return;
-      }
-
-      // `/project <name> [path]` — a path (starting with / or ~) registers the folder under that name.
-      const pathIdx = parts.findIndex((p, i) => i > 0 && /^[/~]/.test(p));
-      const name = (pathIdx === -1 ? parts : parts.slice(0, pathIdx)).join(" ");
-      const explicitPath = pathIdx === -1 ? undefined : parts.slice(pathIdx).join(" ");
-      await this.enterProjectMode(ctx.chat.id, name, explicitPath, threadId);
-    });
-
-    bot.command("exit", async (ctx) => {
-      await this.leaveProjectMode(ctx.chat.id, this.extractThreadId(ctx));
-    });
-  }
-
   private registerAttachmentHandler(bot: Bot): void {
     bot.on(["message:photo", "message:document"], async (ctx) => {
       const msg = ctx.message;
@@ -5266,3 +5334,9 @@ export class TelegramBotService {
     }
   }
 }
+
+/** Telegram stores the menu per token. Replace it on every start to reflect the registered handlers. */
+export const TORO_BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = TelegramBotService.commands
+  .filter((entry) => entry.menuOrder !== null)
+  .sort((a, b) => a.menuOrder - b.menuOrder)
+  .map(({ command, description }) => ({ command, description }));
