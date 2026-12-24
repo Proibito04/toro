@@ -1302,6 +1302,96 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     expect(resumed.getItem(id)).toMatchObject({ status: "done", followupsSent: 2, dueAt: null });
   });
 
+  describe.each([true, false])("late Alpha result (tagged: %s)", tagged => {
+    it.each([
+      ["VIP promotion before merge", [22_090]],
+      ["VIP promotion after merge", [130, 190]],
+      ["new question after automatic wake", [130, 230, 250]],
+      ["new question after manual unsnooze", [230, 250]],
+    ] as const)("keeps Beta's reminder schedule through %s", async (mode, expected) => {
+      vi.useFakeTimers();
+      const overnight = mode === "VIP promotion before merge";
+      const held = mode === "VIP promotion after merge";
+      const vip = overnight || held;
+      const start = Date.parse(overnight ? "2026-03-15T02:22:00Z" : "2026-03-15T10:00:00Z");
+      vi.setSystemTime(start);
+      const at = (second: number) => vi.advanceTimersByTimeAsync(start + second * 1_000 - Date.now());
+      const iso = (second: number) => new Date(start + second * 1_000).toISOString();
+      database = createDatabase(":memory:");
+      const decision = { ...proposal, verdict: "notify_only", proposals: [] };
+      const t = setup(database, decision);
+      t.config.TZ = "UTC";
+      if (vip) t.config.resolvedVipTelegram = ["Beta"];
+      if (overnight) t.config.TRIAGE_WINDOW_MS = 300_000;
+      else {
+        t.config.resolvedQuietHours = null;
+        t.config.resolvedFollowupMinutes = held ? [1, 2] : [1, 3];
+        if (held) t.config.ATTENTION_BURST_MS = 40_000;
+      }
+      const triage = t.makeTriage();
+      const attention = new AttentionService(t.config, database, t.convSvc, t.aiMock, createLogger("silent"));
+      triage.setAttentionTracker(attention);
+      const pings: number[] = [];
+      attention.setNotifier(async n => { if (n.kind === "followup") pings.push((Date.now() - start) / 1_000); });
+      const add = (senderName: string, mentionsMe = true) => {
+        const { message } = t.convSvc.appendMessage({
+          conversationId: t.conv.id, role: "member", senderName, content: "Question " + senderName, metadata: { mentionsMe },
+        });
+        triage.enqueueMessage({ conversation: t.conv, project: t.project, link: t.link, message, mentionsMe });
+        attention.onIncoming({ platform: "telegram", conversation: t.conv, message, fromMe: false, monitored: true, mentionsMe });
+      };
+      // Alpha finishes at 80, or fails twice and retries at 151 (612 overnight).
+      const ai = vi.mocked(t.aiMock.completeStructured);
+      const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+      if (held) ai.mockImplementationOnce(async () => { await wait(79_000); return decision; });
+      else {
+        const fail = async () => { if (overnight) await wait(81_000); throw new Error("offline"); };
+        ai.mockImplementationOnce(fail).mockImplementationOnce(fail);
+      }
+      try {
+        triage.start();
+        add("Alpha", tagged);
+        attention.start();
+        const beta = overnight ? 305 : 65;
+        await at(beta);
+        add("Beta");
+        await at(overnight ? 608 : 68);
+        const { item } = attention.listBoardEntries().waiting[0];
+        expect(item).toMatchObject({ reason: "monitored", firstMessageAt: iso(beta), priority: "urgent" });
+        if (vip) {
+          await at(overnight ? 611 : 81);
+          expect(attention.getItem(item.id)).toMatchObject({
+            reason: overnight ? "vip" : "monitored", firstMessageAt: iso(held && tagged ? 0 : beta), dueAt: item.dueAt,
+          });
+          await at(overnight ? 613 : 111);
+        } else {
+          attention.snooze(item.id, iso(128));
+          if (mode === "new question after manual unsnooze") {
+            await at(127);
+            attention.unsnooze(item.id);
+          }
+          await at(152);
+          expect(attention.getItem(item.id)).toMatchObject({ dueAt: null, snoozedUntil: null });
+          await at(161);
+          add("Gamma");
+          await at(163);
+        }
+        expect(attention.listBoardEntries().waiting).toMatchObject([{
+          senderName: vip ? "Beta" : "Gamma", reason: vip ? "vip" : "monitored",
+          item: { id: item.id, firstMessageAt: iso(tagged ? 0 : beta), dueAt: vip ? item.dueAt : iso(221) },
+        }]);
+        await at(overnight ? 22_500 : 400);
+        expect(pings).toEqual(expected);
+        expect(attention.getItem(item.id)).toMatchObject({
+          status: "done", dueAt: null, followupsSent: 2, followupStartedAt: tagged ? iso(beta) : null,
+        });
+      } finally {
+        attention.stop();
+        triage.stop();
+      }
+    });
+  });
+
   it.each(["failure", "expiry"])("re-evaluates 1 and 60 messages separately after simultaneous %s", async mode => {
     vi.useFakeTimers();
     const path = temporaryDbPath();

@@ -622,9 +622,8 @@ export class AttentionService {
         const dueAt = upgrading && !open.dueAt && !open.snoozedUntil && next !== undefined
           ? new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString()
           : open.dueAt;
-        // Save the original waiting start only once. Quiet hours can move the deadline independently.
-        const followupStartedAt = open.followupStartedAt ??
-          (!upgrading && open.reason === "monitored" && open.dueAt ? open.firstMessageAt : null);
+        // The same alert can become VIP or resume reminders after a snooze clears the deadline.
+        const followupStartedAt = open.followupStartedAt ?? (upgrading ? null : open.firstMessageAt);
         this.database.db
           .update(attentionItems)
           .set({
@@ -1227,9 +1226,7 @@ export class AttentionService {
 
     const steps = this.followupMinutes;
     const firstMsgMs = Date.parse(item.firstMessageAt);
-    const scheduleStartMs = item.reason === "monitored" && item.followupStartedAt
-      ? Date.parse(item.followupStartedAt)
-      : firstMsgMs;
+    const scheduleStartMs = item.followupStartedAt ? Date.parse(item.followupStartedAt) : firstMsgMs;
     const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : scheduleStartMs;
     // Overnight messages deferred to morning count follow-up steps from wake time, not sleep hours.
     const stepAnchorMs =
