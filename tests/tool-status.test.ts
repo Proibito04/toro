@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeTool, formatToolProgress } from "../src/bot/tool-status.js";
+import { describeTool, formatToolProgress, formatTurnStatus } from "../src/bot/tool-status.js";
 
 describe("Telegram tool progress status", () => {
   it("describes built-in tools in plain language", () => {
@@ -33,6 +33,10 @@ describe("Telegram tool progress status", () => {
   });
 
   it("escapes HTML in external server names", () => {
-    expect(formatToolProgress([["a<b>__list_events"]])).toBe("🧩 Listing events <i>(a&lt;b&gt;)</i>…");
+    const html = formatTurnStatus({
+      phaseIcon: "⚙️", phase: "Working", phaseStartedAt: 0, turnStartedAt: 0,
+      steps: [{ toolName: "a<b>__list_events", status: "running", startedAt: 0 }],
+    }, 0);
+    expect(html).toBe('<ul><li><input type="checkbox">🧩 Listing events <i>[a&lt;b&gt;]</i>…</li></ul>');
   });
 });
