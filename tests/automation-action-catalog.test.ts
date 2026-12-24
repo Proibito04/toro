@@ -120,7 +120,7 @@ describe("Unified Action Catalog (M3)", () => {
 
   it("registers all 9 built-in M3 categories and prevents duplicate registrations", () => {
     const catalog = createDefaultActionCatalog();
-    const categories = catalog.byCategory();
+    const categories = catalog.list().map(action => action.category);
 
     const expectedCategories = [
       "browser",
@@ -134,7 +134,7 @@ describe("Unified Action Catalog (M3)", () => {
       "control",
     ];
     for (const cat of expectedCategories) {
-      expect(categories[cat]?.length).toBeGreaterThan(0);
+      expect(categories).toContain(cat);
     }
 
     const expectedIds = [

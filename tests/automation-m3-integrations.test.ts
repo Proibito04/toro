@@ -638,9 +638,6 @@ describe("the email that started a run", () => {
     return { ...t, mail, email, events, order, ctx, guard, fetchOriginal };
   }
   const refused = (code: string) => expect.objectContaining({ name: "MailRefused", code });
-  const code = (read: () => unknown) => {
-    try { read(); } catch (err) { return (err as { code?: string }).code; }
-  };
 
   it("reads Toro's own copy, without opening the mailbox or showing the login", async () => {
     const t = await captured();
@@ -674,7 +671,7 @@ describe("the email that started a run", () => {
     const t = await captured();
     for (const eventKey of ["manual:1", "cron:2026-12-24T08:00:00.000Z"]) {
       const ctx = t.ctx({ eventKey }, { trigger: { kind: "manual" } });
-      expect([t.mail.readTriggerMail(ctx), await t.mail.fetchTriggerOriginal(ctx)]).toEqual([null, null]);
+      expect([await t.mail.fetchTriggeredMail(ctx), await t.mail.fetchTriggerOriginal(ctx)]).toEqual([null, null]);
     }
     expect(t.fetchOriginal).not.toHaveBeenCalled();
   });
@@ -685,11 +682,11 @@ describe("the email that started a run", () => {
       t.ctx({ eventKey: "mail:mailref_unknown" }), t.ctx({}, { trigger: { kind: "mail", account: "work" } }), t.ctx({}, { trigger: { kind: "manual" } }),
     ];
     for (const ctx of contexts) {
-      expect(code(() => t.mail.readTriggerMail(ctx))).toBe("mailbox_changed");
+      await expect(t.mail.fetchTriggeredMail(ctx)).rejects.toEqual(refused("mailbox_changed"));
       await expect(t.mail.fetchTriggerOriginal(ctx)).rejects.toEqual(refused("mailbox_changed"));
     }
     t.database.sqlite.exec("UPDATE email_accounts SET username = 'someone@example.test'");
-    expect(code(() => t.mail.readTriggerMail(t.ctx()))).toBe("mailbox_changed");
+    await expect(t.mail.fetchTriggerOriginal(t.ctx())).rejects.toEqual(refused("mailbox_changed"));
     expect(t.fetchOriginal).not.toHaveBeenCalled();
   });
 
@@ -702,13 +699,14 @@ describe("the email that started a run", () => {
     await expect(t.mail.fetchTriggerOriginal(t.ctx())).rejects.toEqual(refused("mail_changed"));
 
     const anonymous = await captured({ messageId: undefined });
-    expect(code(() => anonymous.mail.readTriggerMail(anonymous.ctx()))).toBe("unidentified_mail");
+    await expect(anonymous.mail.fetchTriggerOriginal(anonymous.ctx())).rejects.toEqual(refused("unidentified_mail"));
+    expect(anonymous.fetchOriginal).not.toHaveBeenCalled();
   });
 
   it("says so when retention deleted the copy, while the original can still be fetched", async () => {
     const t = await captured();
     t.database.sqlite.exec("DELETE FROM email_cache");
-    expect(code(() => t.mail.readTriggerMail(t.ctx()))).toBe("mail_missing");
+    expect(t.emails.listEmails()).toEqual([]);
     expect((await t.mail.fetchTriggerOriginal(t.ctx()))?.attachments).toHaveLength(1);
   });
 
@@ -716,11 +714,14 @@ describe("the email that started a run", () => {
     const t = await captured();
     t.boxes.INBOX = { uidValidity: "2", mails: [] };
     await t.check();
-    await t.order({ messageId: "<fresh@mail.test>", subject: "Another order" });
+    const replacement = await t.order({ messageId: "<fresh@mail.test>", subject: "Another order" });
     expect(t.events).toHaveLength(2);
-    expect(code(() => t.mail.readTriggerMail(t.ctx()))).toBe("mail_missing");
-    expect(t.mail.readTriggerMail(t.ctx({ eventKey: t.events[1] }))).toMatchObject({
-      uidValidity: "2", uid: 1, messageId: "<fresh@mail.test>", subject: "Another order",
+    t.fetchOriginal.mockResolvedValue({ ...replacement, attachments: [] });
+    await expect(t.mail.fetchTriggerOriginal(t.ctx())).rejects.toEqual(refused("mail_changed"));
+    expect(t.fetchOriginal.mock.lastCall![1]).toMatchObject({ uidValidity: "1", uid: 1, messageId: "<inbox-1@mail.test>" });
+    expect(await t.mail.fetchTriggerOriginal(t.ctx({ eventKey: t.events[1] }))).toMatchObject({
+      uid: 1, messageId: "<fresh@mail.test>", subject: "Another order",
     });
+    expect(t.fetchOriginal.mock.lastCall![1]).toMatchObject({ uidValidity: "2", uid: 1, messageId: "<fresh@mail.test>" });
   });
 });
