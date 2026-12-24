@@ -15,6 +15,7 @@ import {
   type ReminderService,
 } from "../services/reminder.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip, errorMessage } from "../utils/text.js";
 import type { BoardPort } from "./board-port.js";
 import {
   categoryToken,
@@ -33,6 +34,7 @@ import {
   type BoardProposal,
   type CardKind,
 } from "./reminder-board.view.js";
+import { escapeHtml as escapeText } from "./rich.js";
 
 /**
  * The ⏰ Reminders experience in Telegram, without AI in the loop:
@@ -483,7 +485,7 @@ export class ReminderBoardController {
     } catch (err) {
       const problem = err instanceof UnreadableDate
         ? `I could not read a date in “${escapeText(text)}”. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.`
-        : `⚠️ ${escapeText(err instanceof Error ? err.message : String(err))}`;
+        : `⚠️ ${escapeText(errorMessage(err))}`;
       await this.deps.port.sendHtml(chatId, `<p>${problem}</p>`, undefined, threadId);
       return true;
     }
@@ -525,14 +527,14 @@ export class ReminderBoardController {
         } else {
           const who = senderLabel(message)?.slice(0, 60) || "Message";
           const preview = `${who} · ${formatDue(message.sentAt, this.now())}\n${message.content}`;
-          const text = preview.length > 200 ? `${preview.slice(0, 199)}…` : preview;
+          const text = clip(preview, 200);
           await ctx.answerCallbackQuery({ text, show_alert: true });
         }
       } else if (prefix === "rb") await this.onBoardButton(chatId, messageId, threadId, act ?? "", id, toast);
       else if (prefix === "ri") await this.onReminderButton(chatId, messageId, threadId, act ?? "", id ?? "", arg, toast);
       else await this.onProposalButton(chatId, messageId, threadId, act ?? "", id ?? "", arg, toast);
     } catch (err) {
-      await toast(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+      await toast(`⚠️ ${errorMessage(err)}`);
     }
     return true;
   }
@@ -807,8 +809,4 @@ export function splitTodoLines(text: string): string[] {
     .map((l) => l.replace(/^\s*(?:[-*•·]|\d+[.)]|\[[ xX]?\])\s+/, "").trim())
     .filter((l) => l.length > 0)
     .slice(0, 30);
-}
-
-function escapeText(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }

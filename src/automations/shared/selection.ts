@@ -2,7 +2,7 @@
  * Deterministic candidate selection helpers. Never guesses or picks the first item on a tie.
  */
 
-export type SelectionResult<T> =
+type SelectionResult<T> =
   | { kind: "selected"; item: T }
   | { kind: "not_found" }
   | { kind: "ambiguous"; candidates: readonly T[] };

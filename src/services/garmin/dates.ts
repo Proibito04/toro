@@ -27,7 +27,7 @@ export const PERIOD_PRESETS = [
   "this_year",
   "last_year",
 ] as const;
-export type PeriodPreset = (typeof PERIOD_PRESETS)[number];
+type PeriodPreset = (typeof PERIOD_PRESETS)[number];
 
 export interface DateRange {
   from: string;
@@ -45,7 +45,7 @@ function fromEpochDay(day: number): string {
   return new Date(day * DAY_MS).toISOString().slice(0, 10);
 }
 
-export function isValidDate(date: string): boolean {
+function isValidDate(date: string): boolean {
   const m = DATE_RE.exec(date);
   if (!m) return false;
   const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
@@ -77,11 +77,11 @@ export function startOfWeek(date: string): string {
   return fromEpochDay(day - weekday);
 }
 
-export function startOfMonth(date: string): string {
+function startOfMonth(date: string): string {
   return `${date.slice(0, 7)}-01`;
 }
 
-export function endOfMonth(date: string): string {
+function endOfMonth(date: string): string {
   return addDays(addMonths(startOfMonth(date), 1), -1);
 }
 
@@ -266,7 +266,7 @@ export function parseDay(input: string | undefined, today: string, tz: string, l
   throw new Error(`Invalid ${label} "${input}". ${DATE_HELP}`);
 }
 
-export function presetRange(preset: PeriodPreset, today: string): { from: string; to: string } {
+function presetRange(preset: PeriodPreset, today: string): { from: string; to: string } {
   switch (preset) {
     case "today":
       return { from: today, to: today };

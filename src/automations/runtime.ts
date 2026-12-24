@@ -42,7 +42,7 @@ interface Dependencies {
   integrations?: Pick<WorkflowServices, "aiProvider" | "whatsapp" | "telegram" | "calendar" | "contacts" | "reminders">;
 }
 
-export interface AutomationRegisterCallbacks {
+interface AutomationRegisterCallbacks {
   notify?: (text: string) => Promise<void>;
   notifyApproval?: (actionId: string) => Promise<void>;
 }

@@ -4,7 +4,7 @@ import type { BrowserSession, ViewerInput } from "../contracts.js";
 
 /** The longest valid message is 64 escaped characters */
 export const MAX_INPUT_BYTES = 1024;
-export const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 /** Inputs the page has not taken yet */
 const MAX_PENDING_INPUTS = 32;
 const HEARTBEAT_MS = 10_000;
@@ -19,7 +19,7 @@ const viewerInput: z.ZodType<ViewerInput> = z.discriminatedUnion("type", [
   z.object({ type: z.literal("key"), key: z.enum(["Enter", "Tab", "Backspace", "ArrowUp", "ArrowDown"]) }).strict(),
 ]);
 
-export function parseInput(raw: string): ViewerInput | null {
+function parseInput(raw: string): ViewerInput | null {
   try {
     return viewerInput.parse(JSON.parse(raw));
   } catch {

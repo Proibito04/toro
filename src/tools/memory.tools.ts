@@ -3,7 +3,7 @@ import type { CodexService } from "../services/codex.service.js";
 import type { GoalPriority, GoalStatus, MemoryCategory, MemoryService } from "../services/memory.service.js";
 import { defineTool, projectIdOf, type ToolDefinition } from "./define.js";
 
-export interface MemoryToolServices {
+interface MemoryToolServices {
   memoryService: MemoryService;
   codexService: CodexService;
 }

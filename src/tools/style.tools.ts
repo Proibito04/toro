@@ -9,7 +9,7 @@ import {
 } from "../services/style/types.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
-export interface StyleToolServices {
+interface StyleToolServices {
   messageHumanizer: MessageHumanizerService;
   conversationService: ConversationService;
 }

@@ -12,7 +12,7 @@ import type { ConversationService } from "./conversation.service.js";
 import { platformLabel, platformOfSource } from "./link.service.js";
 
 /** silent = worth knowing, but nothing needed Edoardo's answer, so nothing was sent */
-export type TriageRunVerdict = "ignore" | "silent" | "notify_only" | "propose_actions" | "error";
+type TriageRunVerdict = "ignore" | "silent" | "notify_only" | "propose_actions" | "error";
 
 export interface PendingWindow {
   linkId: string;
@@ -218,7 +218,7 @@ export class TriageQueueStore {
   }
 }
 
-export interface MonitoredChatView {
+interface MonitoredChatView {
   link_id: string;
   project: string;
   chat: {

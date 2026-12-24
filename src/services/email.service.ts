@@ -18,6 +18,7 @@ import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { attachmentDirectory } from "./attachment.service.js";
 import { prepareEmailAttachments, type EmailAttachment, type EmailAttachmentInput } from "./email-attachments.js";
 import { EMAIL_SECRET_FILE, emailLoginTarget, emailPassword, writeEmailSecret } from "./email-secret.js";
@@ -39,7 +40,7 @@ export const MAX_ORIGINAL_BYTES = 15 * 1024 * 1024;
 export const EMAIL_DRAFT_TTL_MINUTES = 3 * 24 * 60;
 const DEADLINE_PATTERN = /\b(scadenz[ae]|scade|entro (oggi|domani)|deadline|due (today|tomorrow|by))\b/i;
 
-export interface AddEmailAccountInput {
+interface AddEmailAccountInput {
   slug: string;
   emailAddress: string;
   displayName?: string;
@@ -77,7 +78,7 @@ export interface SendEmailInput<Attachment = EmailAttachmentInput> {
 
 type PendingAttachment = Omit<EmailAttachment, "content"> & { sizeBytes: number };
 
-export interface EmailMailboxInfo {
+interface EmailMailboxInfo {
   path: string;
   specialUse?: string;
 }
@@ -108,7 +109,7 @@ export interface IntakeMail {
 }
 
 /** One exact email on the server. */
-export interface OriginalRef {
+interface OriginalRef {
   mailbox: string;
   uidValidity: string;
   uid: number;
@@ -128,12 +129,12 @@ export class MailRefused extends Error {
 }
 
 /** Where the listener stopped reading a mailbox. */
-export interface MailboxCursor {
+interface MailboxCursor {
   uidValidity: string;
   lastUid: number;
 }
 
-export interface NewMail {
+interface NewMail {
   mailbox: string;
   cursor: MailboxCursor;
   messages: FetchedImapMessage[];
@@ -171,7 +172,7 @@ export interface SentEmail {
   inReplyTo?: string;
 }
 
-export interface SentMessage {
+interface SentMessage {
   messageId: string;
   accepted: string[];
   /** The exact bytes handed to SMTP, so the Sent copy matches what recipients got. */
@@ -181,7 +182,7 @@ export interface SentMessage {
 // These providers file SMTP submissions in Sent themselves; another copy would be a duplicate.
 const SAVES_SENT_ITSELF = /(^|\.)(gmail|googlemail|office365|outlook)\.com$/i;
 
-export interface EmailLoginCheck {
+interface EmailLoginCheck {
   imapOk: boolean;
   smtpOk: boolean;
   /** A server answered and refused the login: the password is wrong, changed or expired */
@@ -617,7 +618,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     } catch (err) {
       loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
-        ? "IMAP connection failed" : `IMAP error: ${err instanceof Error ? err.message : String(err)}`);
+        ? "IMAP connection failed" : `IMAP error: ${errorMessage(err)}`);
     } finally {
       await imap.logout().catch(() => undefined);
     }
@@ -629,7 +630,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     } catch (err) {
       loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
-        ? "SMTP connection failed" : `SMTP error: ${err instanceof Error ? err.message : String(err)}`);
+        ? "SMTP connection failed" : `SMTP error: ${errorMessage(err)}`);
     } finally {
       smtp.close();
     }
@@ -643,7 +644,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
   }
 }
 
-export type PublicEmailAccount = Omit<EmailAccountRow, "password" | "smtpPassword">;
+type PublicEmailAccount = Omit<EmailAccountRow, "password" | "smtpPassword">;
 
 function toPublicAccount(row: EmailAccountRow): PublicEmailAccount {
   const { password: _password, smtpPassword: _smtpPassword, ...pub } = row;
@@ -1163,7 +1164,7 @@ export class EmailService {
           accountSlug: acct.slug,
           syncedCount: 0,
           mailbox: "INBOX",
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         });
       }
     }
@@ -1222,7 +1223,7 @@ export class EmailService {
         const mailbox = (await this.findSentMailbox(acct.slug)) ?? "Sent";
         results.push(await this.syncAccount(acct.slug, { mailbox, limit, keepOld: true }));
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         this.logger.warn({ err, slug: acct.slug }, "Failed syncing Sent mailbox");
         results.push({ accountSlug: acct.slug, syncedCount: 0, mailbox: "Sent", error: msg });
       }
@@ -1451,7 +1452,7 @@ export class EmailService {
 
     return rows.map((r) => ({
       ...r,
-      textBody: maxChars && r.textBody.length > maxChars ? `${r.textBody.slice(0, maxChars)}…` : r.textBody,
+      textBody: maxChars ? clip(r.textBody, maxChars, { append: "ellipsis" }) : r.textBody,
       isRead: Boolean(r.isRead),
       isFlagged: Boolean(r.isFlagged),
     }));

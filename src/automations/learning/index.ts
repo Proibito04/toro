@@ -30,7 +30,7 @@ export { LearningStop } from "./stop.js";
 export { registerProvider, type DocumentIdentity, type Provider } from "./provider.js";
 export type { Choice, Hooks, RecoveryRequest };
 
-export interface LearningOptions {
+interface LearningOptions {
   /** The target item that a trusted source named for this run. Null = none. */
   requested?: (ctx: Execution) => Wanted | null;
 }

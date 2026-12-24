@@ -1,3 +1,4 @@
+import { clip } from "../utils/text.js";
 import { stripEmailQuotesAndSignature } from "./style/metrics.js";
 
 /** The few headers that say what kind of email this is, before any AI reads it. */
@@ -66,7 +67,7 @@ export function senderCheckFailed(headers: EmailHeaders): boolean {
   return verdict("spf").some((v) => v === "fail" || v === "softfail") && !verdict("dkim").includes("pass");
 }
 
-export type EmailSkip = "own" | "unverified" | "newsletter" | "automatic";
+type EmailSkip = "own" | "unverified" | "newsletter" | "automatic";
 
 /** Emails nobody wrote to Edoardo personally: no AI call, no context, no alert. */
 export function skipReason(
@@ -109,7 +110,7 @@ export function newEmailText(body: string): string {
   const full = body.trim();
   const forwarded = /^-{2,}\s*(forwarded message|messaggio inoltrato)\s*-{2,}\s*$/im.test(full);
   const own = forwarded ? full : stripEmailQuotesAndSignature(full) || full;
-  return own.length > MAX_CONTENT ? `${own.slice(0, MAX_CONTENT)}…` : own;
+  return clip(own, MAX_CONTENT, { append: "ellipsis" });
 }
 
 /** Message-IDs of a thread, oldest first, with this email's own ID last (RFC 5322 References). */

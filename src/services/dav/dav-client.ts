@@ -5,7 +5,7 @@ import { XMLParser } from "fast-xml-parser";
  * discovery, collections, objects with ETags and address books.
  */
 
-export interface DavClientOptions {
+interface DavClientOptions {
   /** Server root, e.g. http://127.0.0.1:5232 */
   baseUrl: string;
   username: string;
@@ -14,7 +14,7 @@ export interface DavClientOptions {
   timeoutMs?: number;
 }
 
-export type DavCollectionKind = "calendar" | "addressbook";
+type DavCollectionKind = "calendar" | "addressbook";
 
 export interface DavCollection {
   href: string;

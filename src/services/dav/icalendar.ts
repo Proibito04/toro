@@ -13,7 +13,7 @@ type Timezone = InstanceType<typeof ICAL.Timezone>;
 
 const PRODID = "-//Toro//Personal assistant//IT";
 
-export type TaskStatus = "open" | "completed" | "cancelled";
+type TaskStatus = "open" | "completed" | "cancelled";
 export type SimpleRecurrence = "none" | "daily" | "weekly" | "monthly";
 
 export interface TaskData {
@@ -80,7 +80,7 @@ export interface EventChanges {
   recurrence?: SimpleRecurrence;
 }
 
-export interface ContactValue {
+interface ContactValue {
   value: string;
   types: string[];
 }
@@ -127,7 +127,7 @@ export interface JournalData {
   toroNoteId: string | null;
 }
 
-export interface JournalChanges {
+interface JournalChanges {
   title?: string;
   body?: string;
   categories?: string[];

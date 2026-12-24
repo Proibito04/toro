@@ -10,7 +10,7 @@ import { parseJson, readT3Body, T3Error, t3Fetch } from "./client.js";
  * What Toro may do in T3. Only `full-access` may add projects and work in full-access threads, and
  * T3 gives it only for a pairing code with all four scopes.
  */
-export const T3_ACCESS = "full-access";
+const T3_ACCESS = "full-access";
 export const T3_PAIRING_SCOPES = ["orchestration:read", "orchestration:operate", "settings:write", "source-control:write"];
 
 /** Never opened: T3 hands the code back in the answer, and OAuth only needs the address to match. */
@@ -22,9 +22,9 @@ const sessionSchema = z.object({
   // Keep the token readable for revocation even when the expiry is damaged.
   expiresAt: z.string(),
 });
-export type T3Session = z.infer<typeof sessionSchema>;
+type T3Session = z.infer<typeof sessionSchema>;
 
-export function t3SessionPath(): string {
+function t3SessionPath(): string {
   return join(homedir(), ".config", "toro", "t3", "session.json");
 }
 

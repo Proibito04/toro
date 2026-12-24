@@ -11,7 +11,7 @@ import {
 } from "../types.js";
 import { decodeWorkflowBase64, saveWorkflowFile, workflowFolderSchema } from "./files.js";
 
-export interface WorkflowEmailItem {
+interface WorkflowEmailItem {
   id: string;
   accountSlug: string;
   mailbox: string;
@@ -199,7 +199,7 @@ function sampleRows(ctx: WorkflowActionContext, limit: number) {
   return Array.isArray(sample) ? sample.slice(0, limit) : [];
 }
 
-export const emailReadAction: ActionDefinition = {
+const emailReadAction: ActionDefinition = {
   id: "email.read",
   category: "email",
   label: "Read emails",
@@ -259,7 +259,7 @@ export const emailReadAction: ActionDefinition = {
   },
 };
 
-export const emailSearchAction: ActionDefinition = {
+const emailSearchAction: ActionDefinition = {
   id: "email.search",
   category: "email",
   label: "Search emails",
@@ -303,7 +303,7 @@ export const emailSearchAction: ActionDefinition = {
   },
 };
 
-export const emailFilterAction: ActionDefinition = {
+const emailFilterAction: ActionDefinition = {
   id: "email.filter",
   category: "email",
   label: "Filter emails",
@@ -453,7 +453,7 @@ function archiveAttachment(ctx: WorkflowActionContext, folder: string, filename:
   }
 }
 
-export const emailAttachmentsAction: ActionDefinition = {
+const emailAttachmentsAction: ActionDefinition = {
   id: "email.attachments",
   category: "email",
   label: "Read email attachments",

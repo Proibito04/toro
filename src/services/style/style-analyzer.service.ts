@@ -36,7 +36,7 @@ const NEUTRALIZE_SCHEMA: Record<string, unknown> = {
   },
 };
 
-export interface AnalyzeSummary {
+interface AnalyzeSummary {
   updatedProfiles: Array<{
     scopeType: StyleScopeType;
     scopeId: string;
@@ -46,7 +46,7 @@ export interface AnalyzeSummary {
   skippedScopes: string[];
 }
 
-export interface HoldoutEvalItem {
+interface HoldoutEvalItem {
   register: StyleRegister;
   chatTitle: string;
   contextText: string;

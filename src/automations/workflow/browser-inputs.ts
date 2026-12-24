@@ -37,7 +37,7 @@ export const browserInputs = {
   }).strict().refine((v) => !v.fields || !!v.instruction, "Provide an instruction to extract named fields."),
 };
 
-export type BrowserAction = keyof typeof browserInputs;
+type BrowserAction = keyof typeof browserInputs;
 
 export function approvedRoute(site: SiteDescriptor, name: string, query?: Record<string, string>): URL {
   if (!site.routes || !Object.hasOwn(site.routes, name)) throw new BrowserErrorForPlan("unknown_route");

@@ -30,7 +30,7 @@ export interface Hooks {
   event?: (step: string, outcome: "attempted" | "verified" | "blocked") => void;
 }
 
-export interface Job {
+interface Job {
   ctx: Execution;
   page: SiteAutomation;
   provider: Provider;

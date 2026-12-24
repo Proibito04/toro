@@ -16,7 +16,7 @@ export type OpenProjectTopic = (project: ProjectRow) => Promise<{
   created: boolean;
 } | null>;
 
-export interface CodexToolServices {
+interface CodexToolServices {
   codexService: CodexService;
   conversationService: ConversationService;
   approvalService: ApprovalService;

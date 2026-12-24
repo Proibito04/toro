@@ -64,6 +64,7 @@ import type { McpHubService } from "../mcp/hub.service.js";
 import { pickChat } from "../tools/chat-match.js";
 import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { chunkTelegramMessage, markdownToTelegramHtml } from "./formatters.js";
 import {
   escapeRichHtml,
@@ -187,10 +188,6 @@ export interface TelegramBotDeps {
   workflowMonitor?: WorkflowMonitor;
   /** Optional Bot factory override (used in tests) */
   createBot?: (token: string) => Bot;
-}
-
-function clipText(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
 }
 
 interface CallbackTap {
@@ -1249,7 +1246,7 @@ export class TelegramBotService {
     const r = c.result;
     const took = r.run.durationMs ? `, ${formatDuration(r.run.durationMs)}` : "";
     const diff = gitSummaryMarkdown(r.gitDiffStat);
-    const body = r.responseText.length > 3000 ? `${r.responseText.slice(0, 3000)}…` : r.responseText;
+    const body = clip(r.responseText, 3000, { append: "ellipsis" });
     const doneText = `**Codex finished** on ${c.projectSlug}: ${r.session.title} (exit ${r.exitCode}${took})\n\n${body}${diff}`;
     const sent = project
       ? await this.messages.sendToTopic(ownerChatId, { kind: "project", project }, doneText, kb)
@@ -1273,7 +1270,7 @@ export class TelegramBotService {
     if (!this.bot || !ownerChatId) return undefined;
     const project = u.projectSlug ? this.deps.codexService.getProjectBySlug(u.projectSlug) : null;
     const what = u.kind === "needs_input" ? "needs your answer" : u.status === "completed" ? "finished" : u.status;
-    const body = u.text.length > 3000 ? `${u.text.slice(0, 3000)}…` : u.text;
+    const body = clip(u.text, 3000, { append: "ellipsis" });
     const icon = u.kind === "needs_input" ? "❓" : u.status === "completed" ? "✅" : "⚠️";
     const sent = await this.messages.sendToTopic(
       ownerChatId,
@@ -1590,25 +1587,24 @@ export class TelegramBotService {
     if (!data) return null;
     const { session, project, runs, turns } = data;
     const origin = sessionOrigin(session);
-    const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
     const lines = [
       `**Codex session** \`${session.id}\` · ${project?.slug ?? "host"} · ${session.status}`,
       `**${session.title}**`,
     ];
     if (origin) {
       const chat = this.deps.conversationService.getConversationById(origin.conversationId);
-      lines.push(`Asked by ${origin.requester ?? "?"} in "${chat?.title ?? "?"}": ${clip(origin.request, 200)}`);
+      lines.push(`Asked by ${origin.requester ?? "?"} in "${chat?.title ?? "?"}": ${clip(origin.request, 200, { append: "ellipsis" })}`);
     }
     if (session.codexThreadId) {
       lines.push(`On the PC: \`cd ${session.worktreePath ?? session.cwd} && codex resume ${session.codexThreadId}\``);
     }
     const recent = turns.length ? turns : runs.slice(0, 3);
     for (const r of recent.slice().reverse()) {
-      lines.push("", `**You:** ${clip(r.prompt, 600)}`);
+      lines.push("", `**You:** ${clip(r.prompt, 600, { append: "ellipsis" })}`);
       const state = "status" in r ? r.status : r.finishedAt ? `exit ${r.exitCode ?? "?"}` : "inProgress";
       const took = r.durationMs ? `, ${formatDuration(r.durationMs)}` : "";
       const label = state === "inProgress" ? "working…" : state;
-      lines.push(`**Codex** (${label}${took}) ${clip(r.responseText, 1500)}`);
+      lines.push(`**Codex** (${label}${took}) ${clip(r.responseText, 1500, { append: "ellipsis" })}`);
     }
     const kb = new InlineKeyboard();
     if (session.status === "running") {
@@ -1645,7 +1641,7 @@ export class TelegramBotService {
     const shown = n.kind === "followup" ? n.messages.slice(-3) : n.messages;
     const body = shown
       .map((m) => {
-        const content = clipText(m.content, 600);
+        const content = clip(m.content, 600, { append: "ellipsis", whitespace: "trimEndOnCut" });
         return isGroup ? `**${m.senderName ?? "?"}:** ${content}` : content;
       })
       .join("\n");
@@ -1690,7 +1686,7 @@ export class TelegramBotService {
     for (const a of n.alerts) {
       // The header already says it when every alert is the same kind; label them only when mixed.
       const label = mixed ? (a.needsReply ? "*Needs your answer:* " : "*FYI:* ") : "";
-      const content = clipText(a.message.content, 600);
+      const content = clip(a.message.content, 600, { append: "ellipsis", whitespace: "trimEndOnCut" });
       // In a DM the sender is the chat itself: no need to repeat the name in the quote.
       const quoted = isDm ? content : `**${senderLabel(a.message) ?? "?"}:** ${content}`;
       lines.push("", `${label}${a.text}`, quoteLines(quoted));
@@ -1904,7 +1900,6 @@ export class TelegramBotService {
   private buildLinkChoicePrompt(view: LinkRequestView): { text: string; keyboard: InlineKeyboard } {
     const kb = new InlineKeyboard();
     const lines: string[] = [];
-    const clip = (label: string) => (label.length > 48 ? `${label.slice(0, 47)}…` : label);
 
     if (view.needs.includes("chat")) {
       lines.push(`**Which chat do you mean by "${view.chatQuery}"?**`, "");
@@ -1912,7 +1907,7 @@ export class TelegramBotService {
         const linked = c.linkedProjects.length > 0 ? ` → ${c.linkedProjects.join(", ")}` : "";
         lines.push(`${i + 1}. ${platformLabel(c.platform)} · **${c.title}** (${c.chatType})${linked}`);
         const short = c.platform === "telegram" ? "TG" : "WA";
-        kb.text(clip(`${i + 1}. ${short} · ${c.title}`), `lk:${view.id}:c:${i + 1}`).row();
+        kb.text(clip(`${i + 1}. ${short} · ${c.title}`, 48), `lk:${view.id}:c:${i + 1}`).row();
       });
       if (view.needs.includes("project")) {
         lines.push("", `_Next I'll ask about the project "${view.projectQuery}"._`);
@@ -1931,7 +1926,7 @@ export class TelegramBotService {
         lines.push(
           `${i + 1}. **${p.slug}** — \`${p.rootPath}\`${p.registered ? "" : " _(folder, will be registered)_"}`
         );
-        kb.text(clip(`${i + 1}. ${p.slug}${p.registered ? "" : " (new)"}`), `lk:${view.id}:p:${i + 1}`).row();
+        kb.text(clip(`${i + 1}. ${p.slug}${p.registered ? "" : " (new)"}`, 48), `lk:${view.id}:p:${i + 1}`).row();
       });
     }
     lines.push("", "_(Tap an option, or just reply e.g. \"the 2nd one\".)_");
@@ -2057,7 +2052,7 @@ export class TelegramBotService {
         else await this.sendMarkdown(chatId, text, keyboard, threadId);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
       if (messageId) {
         await this.messages.editMarkdown(chatId, messageId, `Link request not applied: ${msg}`, undefined, threadId);
@@ -2666,7 +2661,7 @@ export class TelegramBotService {
       });
       await this.replyWithLinkOutcome(ctx.chat.id, outcome, threadId);
     } catch (err) {
-      await ctx.reply(`Link error: ${err instanceof Error ? err.message : String(err)}`);
+      await ctx.reply(`Link error: ${errorMessage(err)}`);
     }
   }
 
@@ -2802,7 +2797,7 @@ export class TelegramBotService {
           await ctx.reply(chunk);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         job.fail(msg);
         await ctx.reply(`Email sync error: ${msg}`);
       }
@@ -2991,7 +2986,7 @@ export class TelegramBotService {
       } catch (err) {
         this.deps.logger.error({ err, data }, "Callback query handler failed");
         await ctx.answerCallbackQuery({ text: "Error handling action" }).catch(() => undefined);
-        await ctx.reply(`Action error: ${err instanceof Error ? err.message : String(err)}`);
+        await ctx.reply(`Action error: ${errorMessage(err)}`);
       }
     });
   }
@@ -3480,7 +3475,7 @@ export class TelegramBotService {
     label: string,
     res: { session: { id: string }; exitCode: number; responseText: string; gitDiffStat: string | null }
   ): void {
-    const body = res.responseText.length > 3000 ? `${res.responseText.slice(0, 3000)}…` : res.responseText;
+    const body = clip(res.responseText, 3000, { append: "ellipsis" });
     this.deps.conversationService.appendMessage({
       conversationId,
       role: "assistant",
@@ -3503,13 +3498,13 @@ export class TelegramBotService {
       });
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       if (msg.toLowerCase().includes("message is not modified")) return true;
       try {
         await this.bot.api.editMessageText(chatId, messageId, markdownText);
         return true;
       } catch (err2) {
-        const msg2 = err2 instanceof Error ? err2.message : String(err2);
+        const msg2 = errorMessage(err2);
         if (msg2.toLowerCase().includes("message is not modified")) return true;
         return false;
       }
@@ -3652,7 +3647,7 @@ export class TelegramBotService {
     } catch (err) {
       await this.sendMarkdown(
         chatId,
-        `Could not open project "${query}": ${err instanceof Error ? err.message : String(err)}`,
+        `Could not open project "${query}": ${errorMessage(err)}`,
         undefined,
         threadId
       );
@@ -3840,7 +3835,7 @@ export class TelegramBotService {
       } else {
         const { err } = outcome;
         await this.bot?.api.sendMessage(
-          chatId, `${failure}: ${err instanceof Error ? err.message : String(err)}`,
+          chatId, `${failure}: ${errorMessage(err)}`,
           threadId !== undefined ? { message_thread_id: threadId } : {}
         );
       }
@@ -4017,7 +4012,7 @@ export class TelegramBotService {
         saved.push(attachmentService.save({ scope, fileName: f.fileName, data, mimeType: f.mimeType }));
       } catch (err) {
         this.deps.logger.warn({ err, fileName: f.fileName }, "Failed to download Telegram attachment");
-        failures.push(`${f.fileName}: ${err instanceof Error ? err.message : String(err)}`);
+        failures.push(`${f.fileName}: ${errorMessage(err)}`);
       }
     }
 
@@ -4086,7 +4081,7 @@ export class TelegramBotService {
     const kb = new InlineKeyboard().text("🔄 Refresh", "jobs:refresh");
     const cancellable = active.filter((j) => j.canCancel).slice(0, 4);
     for (const j of cancellable) {
-      const shortLabel = j.title.length > 28 ? `${j.title.slice(0, 27)}…` : j.title;
+      const shortLabel = clip(j.title, 28);
       kb.row().text(`⏹ Cancel ${shortLabel}`, `jobs:cancel:${j.id}`);
     }
     const shownPending = pendingActions.slice(0, 4);

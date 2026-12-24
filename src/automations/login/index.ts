@@ -52,7 +52,7 @@ const PHONE_WAITS_AFTER: ReadonlySet<number | null | undefined> = new Set([1001,
  * Why a viewer closed. Both viewers read the code; every code but 1000 needs a new grant to
  * continue. The phone treats a code it does not know as a lost connection.
  */
-export const VIEWER_CLOSE = {
+const VIEWER_CLOSE = {
   done: [1000, "login_complete"],
   stopping: [1001, "server_stopping"],
   superseded: [4000, "superseded"],
@@ -73,7 +73,7 @@ type GrantResult = { grant: string; expiresAt: string; origin: string } | { resu
 export type SessionPhase = "open" | "login" | "verified" | "working" | "closed";
 
 /** Resolves the approved site session descriptor for a persisted run (used across restarts and owner openings). */
-export type SiteResolver = (job: { run: Run; config: Automation }) => SiteSessionConfig | null;
+type SiteResolver = (job: { run: Run; config: Automation }) => SiteSessionConfig | null;
 
 export interface LoginCallbacks {
   /** Maximum duration for work executed inside a signed-in session (default 5 minutes). */

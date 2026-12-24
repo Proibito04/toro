@@ -6,7 +6,7 @@ import type { PendingActionRow } from "../db/schema.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
 /** /api/automations/<word> routes, so never an automation ID. The sign-in broker owns logins and viewer. */
-export const RESERVED_AUTOMATION_IDS = new Set(["runs", "logins", "viewer", "workflows"]);
+const RESERVED_AUTOMATION_IDS = new Set(["runs", "logins", "viewer", "workflows"]);
 export const automationId = z.string()
   .regex(/^[A-Za-z0-9_-]{1,128}$/, "Invalid ID")
   .refine((id) => !RESERVED_AUTOMATION_IDS.has(id), "Reserved ID");

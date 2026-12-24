@@ -7,7 +7,7 @@ import {
   type WorkflowActionContext,
 } from "../types.js";
 
-export interface FencedAiRequest {
+interface FencedAiRequest {
   task: string;
   instruction: string;
   untrustedData: unknown;
@@ -17,7 +17,7 @@ export interface FencedAiRequest {
   signal?: AbortSignal;
 }
 
-export interface FencedAiResult<T> {
+interface FencedAiResult<T> {
   data: T;
   aiUsed: true;
   aiModel: string;
@@ -147,7 +147,7 @@ const aiComposeSchema = z
   })
   .strict();
 
-export const aiAnalyzeAction: ActionDefinition = {
+const aiAnalyzeAction: ActionDefinition = {
   id: "ai.analyze",
   category: "ai",
   label: "AI analyze",
@@ -245,7 +245,7 @@ export const aiAnalyzeAction: ActionDefinition = {
   },
 };
 
-export const aiFilterAction: ActionDefinition = {
+const aiFilterAction: ActionDefinition = {
   id: "ai.filter",
   category: "ai",
   label: "AI filter",
@@ -331,7 +331,7 @@ export const aiFilterAction: ActionDefinition = {
   },
 };
 
-export const aiSelectAction: ActionDefinition = {
+const aiSelectAction: ActionDefinition = {
   id: "ai.select",
   category: "ai",
   label: "AI select",
@@ -481,7 +481,7 @@ export const aiSelectAction: ActionDefinition = {
   },
 };
 
-export const aiExtractAction: ActionDefinition = {
+const aiExtractAction: ActionDefinition = {
   id: "ai.extract",
   category: "ai",
   label: "AI extract",
@@ -559,7 +559,7 @@ export const aiExtractAction: ActionDefinition = {
   },
 };
 
-export const aiClassifyAction: ActionDefinition = {
+const aiClassifyAction: ActionDefinition = {
   id: "ai.classify",
   category: "ai",
   label: "AI classify",
@@ -644,7 +644,7 @@ export const aiClassifyAction: ActionDefinition = {
   },
 };
 
-export const aiComposeAction: ActionDefinition = {
+const aiComposeAction: ActionDefinition = {
   id: "ai.compose",
   category: "ai",
   label: "AI compose",

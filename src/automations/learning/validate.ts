@@ -10,7 +10,7 @@ export interface Validation {
   compatible: boolean | null;
   checks: { name: string; passed: boolean }[];
 }
-export interface Trace {
+interface Trace {
   steps: { step: string; action: string; target: string | null; alternative: number | null }[];
   /** Null = it would have downloaded the document */
   stopped: string | null;
@@ -62,7 +62,7 @@ function pageFor(step: Step, scene: Scene): PageModel | undefined {
   return page && scene.pages.get(page);
 }
 
-export function simulate(workflow: Workflow, scene: Scene): Outcome {
+function simulate(workflow: Workflow, scene: Scene): Outcome {
   const steps: Trace["steps"] = [];
   const stop = (stopped: string): Outcome => ({ steps, stopped, item: null });
   for (const step of workflow.steps) {

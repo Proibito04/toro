@@ -53,7 +53,7 @@ interface Node {
   children?: (Node | string)[];
 }
 type Found = Pick<Node, "url"> & { ref: string; role: Target["role"]; name: string; disabled: boolean };
-export interface Outline {
+interface Outline {
   items: (Wanted & { role: ScopeRole; controls: Found[] })[];
   controls: Found[];
 }
@@ -191,7 +191,7 @@ function normalize(name: string, wanted: Wanted | null): string {
 export const locate = ({ page }: SiteAutomation, control: Control): Locator => page.getByRef(control.ref);
 
 /** How to find this control again, or null when nothing about it is stable. */
-export function targetOf(control: Control): Target | null {
+function targetOf(control: Control): Target | null {
   if (control.name) return { role: control.role, name: control.name, exact: true };
   return control.identifier ? { role: control.role, identifier: control.identifier } : null;
 }
@@ -199,7 +199,7 @@ export function targetOf(control: Control): Target | null {
 const matches = (control: Control, target: Target) =>
   control.role === target.role && ("name" in target ? control.name === target.name : control.identifier === target.identifier);
 
-export type Resolution =
+type Resolution =
   /** `used` = 0 for the main target, n for the nth alternative */
   | { kind: "found"; control: Control; used: number }
   /** Nothing matches. The only result that a repair may follow */
@@ -259,7 +259,7 @@ export function pageState(page: PageModel, wanted: Wanted | null): string {
 }
 
 /** What a version keeps of a page to be tested against it later: no numbers, periods, accounts or references. */
-export type SavedControl = Omit<Control, "ref">;
+type SavedControl = Omit<Control, "ref">;
 export interface SavedPage {
   step: string;
   route: RouteName;

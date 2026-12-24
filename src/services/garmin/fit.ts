@@ -111,7 +111,7 @@ export const RECORD_FIELDS = [
 ] as const;
 export type RecordField = (typeof RECORD_FIELDS)[number];
 
-export interface FitRecords {
+interface FitRecords {
   /** epoch ms (UTC) */
   t: Float64Array;
   cols: Partial<Record<RecordField, Float64Array>>;

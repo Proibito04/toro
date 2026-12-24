@@ -4,6 +4,7 @@ import { and, desc, eq, lte } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import { pendingActions, type PendingActionRow } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
+import { errorMessage } from "../utils/text.js";
 
 export type PendingActionType =
   | "save_memory"
@@ -34,7 +35,7 @@ export function hasStoredPrompt(row: Pick<PendingActionRow, "payloadJson">): boo
   return typeof safeJsonParse<{ prompt?: unknown }>(row.payloadJson, {}).prompt === "string";
 }
 
-export type ActionHandler = (
+type ActionHandler = (
   payload: Record<string, unknown>,
   action: PendingActionRow
 ) => Promise<unknown>;
@@ -156,9 +157,9 @@ export function payloadHash(payloadJson: string): string {
 }
 
 /** Why a reply draft left the queue without a decision on the draft itself. */
-export type DraftDismissReason = "answered_in_chat" | "alert_dismissed" | "superseded";
+type DraftDismissReason = "answered_in_chat" | "alert_dismissed" | "superseded";
 
-export interface ChatDraftTarget {
+interface ChatDraftTarget {
   source: string;
   externalId: string;
 }
@@ -890,7 +891,7 @@ export class ApprovalService {
       return { action: this.getAction(id)!, executed: true, result };
     } catch (err) {
       const errMsg = uncertain.uncertain ? "Delivery uncertain. Verify the external target before taking further action."
-        : err instanceof Error ? err.message : String(err);
+        : errorMessage(err);
       this.database.db
         .update(pendingActions)
         .set({ status: "failed", resultJson: JSON.stringify({ error: errMsg, ...uncertain }) })

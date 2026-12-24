@@ -2,6 +2,7 @@ import { InlineKeyboard } from "grammy";
 import type { AlertMuteRow } from "../db/schema.js";
 import type { AttentionBoardEntry, AttentionNotification } from "../services/attention.service.js";
 import { sourceLabel } from "../services/link.service.js";
+import { clip } from "../utils/text.js";
 import { formatDuration } from "../utils/time.js";
 import { formatDue } from "./reminder-board.view.js";
 import { escapeRichHtml as esc } from "./rich.js";
@@ -19,16 +20,8 @@ const MAX_BOARD_ITEMS = 25;
 const URGENT_WAIT_MS = 3 * 3600_000;
 /** Together with its heading, this still fits in an ordinary message. */
 const MAX_REPLY_PREVIEW = 3500;
-
-function clip(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : clean;
-}
-
-function clipMultiline(text: string, max: number): string {
-  const clean = text.trim();
-  return clean.length > max ? `${clean.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : clean;
-}
+const SINGLE_LINE = { whitespace: "collapse", avoidSplitSurrogate: true } as const;
+const MULTILINE = { whitespace: "trim", avoidSplitSurrogate: true } as const;
 
 function entryHeadline(entry: AttentionBoardEntry): string {
   const isDm = entry.conversation.chatType === "dm";
@@ -37,19 +30,19 @@ function entryHeadline(entry: AttentionBoardEntry): string {
 }
 
 function entrySnippet(entry: AttentionBoardEntry): string {
-  if (entry.summary) return clip(entry.summary, 90);
+  if (entry.summary) return clip(entry.summary, 90, SINGLE_LINE);
   const last = entry.messages[entry.messages.length - 1];
   if (!last) return "";
   const isGroup = entry.conversation.chatType !== "dm";
   const prefix = isGroup && last.senderName ? `${last.senderName}: ` : "";
-  return clip(`${prefix}${last.content}`, 90);
+  return clip(`${prefix}${last.content}`, 90, SINGLE_LINE);
 }
 
 function ageLabel(waitingMs: number): string {
   return waitingMs < 60_000 ? "now" : formatDuration(waitingMs);
 }
 
-export interface AlertsBoardViewData {
+interface AlertsBoardViewData {
   waiting: AttentionBoardEntry[];
   snoozedCount: number;
   mutedCount: number;
@@ -84,7 +77,7 @@ export function renderAlertsBoard(data: AlertsBoardViewData): { html: string; ke
       const lines = section.items.map((entry) => {
         ordered.push(entry);
         const n = ordered.length;
-        const name = esc(clip(entryHeadline(entry), 38));
+        const name = esc(clip(entryHeadline(entry), 38, SINGLE_LINE));
         const meta = `${esc(entry.platform)} · ${esc(ageLabel(entry.waitingMs))}`;
         const snippet = entrySnippet(entry);
         const tail = snippet ? ` — ${esc(snippet)}` : "";
@@ -126,18 +119,18 @@ export function renderAlertDetail(
   metaParts.push(`waiting ${ageLabel(entry.waitingMs)}`);
 
   const blocks: string[] = [
-    `<h3>${icon} ${esc(clip(title, 60))}</h3>`,
+    `<h3>${icon} ${esc(clip(title, 60, SINGLE_LINE))}</h3>`,
     `<p><i>${esc(metaParts.join(" · "))}</i></p>`,
   ];
   if (entry.summary) {
-    blocks.push(`<p>${esc(clipMultiline(entry.summary, 300))}</p>`);
+    blocks.push(`<p>${esc(clip(entry.summary, 300, MULTILINE))}</p>`);
   }
 
   const msgs = entry.messages.slice(-4);
   if (msgs.length > 0) {
     const quoted = msgs
       .map((m) => {
-        const body = esc(clipMultiline(m.content, 400));
+        const body = esc(clip(m.content, 400, MULTILINE));
         return isGroup ? `<b>${esc(m.senderName ?? "?")}:</b> ${body}` : body;
       })
       .join("<br>");
@@ -145,7 +138,7 @@ export function renderAlertDetail(
   }
 
   if (entry.conversation.summary) {
-    blocks.push(`<p><i>📝 ${esc(clip(entry.conversation.summary, 220))}</i></p>`);
+    blocks.push(`<p><i>📝 ${esc(clip(entry.conversation.summary, 220, SINGLE_LINE))}</i></p>`);
   }
   if (options.statusNote) {
     blocks.push(`<p><b>${esc(options.statusNote)}</b></p>`);
@@ -176,7 +169,7 @@ export function renderAlertDrafting(entry: AttentionBoardEntry): { html: string;
   const title = entryHeadline(entry);
   const html = [
     `<h3>✍️ Drafting reply…</h3>`,
-    `<p><i>Reading recent messages in ${esc(clip(title, 50))} (${esc(entry.platform)})…</i></p>`,
+    `<p><i>Reading recent messages in ${esc(clip(title, 50, SINGLE_LINE))} (${esc(entry.platform)})…</i></p>`,
   ].join("\n");
   const kb = new InlineKeyboard().text("← Cancel", `ai:o:${entry.item.id}`);
   return { html, keyboard: kb };
@@ -197,12 +190,12 @@ export function renderAlertReplyPreview(input: {
     ? `${entry.conversation.title}`
     : (entry.senderName ?? entry.conversation.title);
   const heading = source === "ai" ? "✍️ Draft reply" : "💬 Reply ready";
-  const shown = clipMultiline(text, MAX_REPLY_PREVIEW);
+  const shown = clip(text, MAX_REPLY_PREVIEW, MULTILINE);
 
   const blocks = [
-    `<h3>${heading} · ${esc(clip(target, 50))}</h3>`,
+    `<h3>${heading} · ${esc(clip(target, 50, SINGLE_LINE))}</h3>`,
     `<p><i>${esc(entry.platform)}${isGroup && entry.senderName ? ` · replying to ${esc(entry.senderName)}` : ""}</i></p>`,
-    ...(destination ? [`<p><i>${esc(clip(destination, 200))}</i></p>`] : []),
+    ...(destination ? [`<p><i>${esc(clip(destination, 200, SINGLE_LINE))}</i></p>`] : []),
     `<blockquote>${esc(shown)}</blockquote>`,
   ];
   // Send delivers the whole text, also the part that does not fit here
@@ -256,16 +249,16 @@ export function renderUrgentPingCard(
     header = `🔔 ${who} · ${where}`;
   }
 
-  const blocks: string[] = [`<h4>${esc(clip(header, 110))}</h4>`];
+  const blocks: string[] = [`<h4>${esc(clip(header, 110, SINGLE_LINE))}</h4>`];
   if (entry.summary) {
-    blocks.push(`<p>${esc(clipMultiline(entry.summary, 280))}</p>`);
+    blocks.push(`<p>${esc(clip(entry.summary, 280, MULTILINE))}</p>`);
   }
 
   const shown = entry.messages.slice(-3);
   if (shown.length > 0) {
     const quoted = shown
       .map((m) => {
-        const body = esc(clipMultiline(m.content, 450));
+        const body = esc(clip(m.content, 450, MULTILINE));
         return isGroup ? `<b>${esc(m.senderName ?? "?")}:</b> ${body}` : body;
       })
       .join("<br>");
@@ -295,7 +288,7 @@ export function renderDigestPing(input: {
       ? `🌅 Overnight waiting · ${entries.length}`
       : `🔔 Waiting on you · ${entries.length}`;
   const lines = entries.slice(0, 8).map((e) => {
-    const name = esc(clip(entryHeadline(e), 35));
+    const name = esc(clip(entryHeadline(e), 35, SINGLE_LINE));
     const meta = `${esc(e.platform)} · ${esc(ageLabel(e.waitingMs))}`;
     const snippet = entrySnippet(e);
     return `• <b>${name}</b> · <i>${meta}</i>${snippet ? ` — ${esc(snippet)}` : ""}`;
@@ -319,7 +312,7 @@ export function renderSnoozedView(
   } else {
     const shown = snoozed.slice(0, 15);
     const lines = shown.map((entry, i) => {
-      const name = esc(clip(entryHeadline(entry), 38));
+      const name = esc(clip(entryHeadline(entry), 38, SINGLE_LINE));
       const until = entry.snoozedUntil ? formatDue(entry.snoozedUntil, now) : "soon";
       const snippet = entrySnippet(entry);
       return `<b>${i + 1}.</b> <b>${name}</b> · <i>${esc(entry.platform)} · until ${esc(until)}</i>${snippet ? ` — ${esc(snippet)}` : ""}`;
@@ -345,7 +338,7 @@ export function renderMutedView(muted: AlertMuteRow[]): { html: string; keyboard
     const shown = muted.slice(0, 15);
     const lines = shown.map((m, i) => {
       const plat = sourceLabel(m.source);
-      return `<b>${i + 1}.</b> <b>${esc(clip(m.title || m.externalId, 45))}</b> · <i>${esc(plat)}</i>`;
+      return `<b>${i + 1}.</b> <b>${esc(clip(m.title || m.externalId, 45, SINGLE_LINE))}</b> · <i>${esc(plat)}</i>`;
     });
     blocks.push(`<p>${lines.join("<br>")}</p>`);
     blocks.push("<p><i>Messages and context stay tracked. Tap a number to unmute alerts:</i></p>");

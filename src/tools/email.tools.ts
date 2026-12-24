@@ -9,7 +9,7 @@ import type { MessageHumanizerService } from "../services/style/message-humanize
 import { proposeSend } from "./approvals.tools.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
-export interface EmailToolServices {
+interface EmailToolServices {
   emailService: EmailService;
   emailListener?: EmailListenerService;
   approvalService: ApprovalService;

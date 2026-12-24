@@ -1,6 +1,7 @@
 import { InlineKeyboard } from "grammy";
 import type { Automation, Definition, Run, RunStatus } from "../automations/contracts.js";
 import { describeMailFilter } from "../automations/mail-filter.js";
+import { clip } from "../utils/text.js";
 import { escapeRichHtml as esc } from "./rich.js";
 import { describeTrigger, isObject, showValue, stepName, type ActionLookup } from "./workflow-changes.js";
 
@@ -50,10 +51,6 @@ export function canRetry(run: Pick<Run, "status" | "preview" | "revision">, conf
     && config.revision === run.revision;
 }
 
-export function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-}
-
 /** With the zone name, so the hour around a daylight-saving change is clear. */
 export function formatInstant(iso: string, timeZone: string): string {
   const date = new Date(iso);
@@ -91,7 +88,7 @@ function triggerLabel({ trigger }: Definition): string {
 }
 
 /** Everything a configuration can do. The review, the details and the list of changes all use it. */
-export function configRows(def: Definition, actions?: ActionLookup): Array<[label: string, value: string]> {
+function configRows(def: Definition, actions?: ActionLookup): Array<[label: string, value: string]> {
   const rows = (values: object): Array<[string, string]> => Object.entries(values).map(([key, value]) => [
     key,
     typeof value === "string" ? value : JSON.stringify(value),
@@ -128,7 +125,7 @@ export function configChanges(before: Definition, after: Definition): string[] {
 }
 
 /** What Edit shows and expects back: the settings without Toro's own bookkeeping. */
-export function definitionJson({ name, handler, version, mode, trigger, parameters }: Definition): string {
+function definitionJson({ name, handler, version, mode, trigger, parameters }: Definition): string {
   return JSON.stringify({ name, handler, version, mode, trigger, parameters }, null, 2);
 }
 

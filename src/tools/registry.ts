@@ -29,6 +29,7 @@ import type { NotebookCatalog } from "../services/notebooks.js";
 import type { GarminService } from "../services/garmin/garmin.service.js";
 import type { T3Service } from "../services/t3/t3.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import { errorMessage } from "../utils/text.js";
 import type { ToolDefinition, ToolExecutionContext } from "./define.js";
 import { buildApprovalTools } from "./approvals.tools.js";
 import { buildAutomationTools } from "./automations.js";
@@ -101,7 +102,7 @@ export interface ToolServices {
 const MAX_ARGUMENTS_PREVIEW = 3000;
 
 /** Tools hidden from the brain (and refused) while in project mode: they are about other projects. */
-export const PROJECT_MODE_EXCLUDED_TOOLS = new Set([
+const PROJECT_MODE_EXCLUDED_TOOLS = new Set([
   "list_projects",
   "register_project",
   "open_project_topic",
@@ -231,7 +232,7 @@ export class ToolRegistry {
       } catch (err) {
         return {
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         };
       }
     }
@@ -270,7 +271,7 @@ export class ToolRegistry {
       } catch (err) {
         return {
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         };
       }
     }

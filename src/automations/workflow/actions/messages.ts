@@ -12,7 +12,7 @@ import {
 } from "../types.js";
 import { decodeWorkflowBase64, loadWorkflowFile } from "./files.js";
 
-export interface ResolvedAttachment {
+interface ResolvedAttachment {
   filename: string;
   sha256: string;
   sizeBytes: number;
@@ -341,7 +341,7 @@ async function sendTelegramFile(input: TelegramInput, ctx: WorkflowActionContext
   }
 }
 
-export const whatsappResolveContactAction: ActionDefinition = {
+const whatsappResolveContactAction: ActionDefinition = {
   id: "whatsapp.resolve_contact",
   category: "whatsapp",
   label: "Resolve WhatsApp contact",
@@ -391,7 +391,7 @@ export const whatsappResolveContactAction: ActionDefinition = {
   },
 };
 
-export const whatsappSendAction: ActionDefinition = {
+const whatsappSendAction: ActionDefinition = {
   id: "whatsapp.send",
   category: "whatsapp",
   label: "Send WhatsApp message",
@@ -494,7 +494,7 @@ export const whatsappSendAction: ActionDefinition = {
   },
 };
 
-export const telegramSendAction: ActionDefinition = {
+const telegramSendAction: ActionDefinition = {
   id: "telegram.send",
   category: "telegram",
   label: "Send Telegram message",
@@ -560,7 +560,7 @@ export const telegramSendAction: ActionDefinition = {
   },
 };
 
-export const telegramSendFileAction: ActionDefinition = {
+const telegramSendFileAction: ActionDefinition = {
   id: "telegram.send_file",
   category: "telegram",
   label: "Send Telegram file",
@@ -599,7 +599,7 @@ export const telegramSendFileAction: ActionDefinition = {
   },
 };
 
-export const messageSendAction: ActionDefinition = {
+const messageSendAction: ActionDefinition = {
   id: "message.send",
   category: "telegram",
   label: "Send message",

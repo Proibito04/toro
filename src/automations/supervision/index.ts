@@ -63,9 +63,9 @@ export interface SupervisionOptions {
 
 type ViewMode = "watch" | "control";
 interface OpenView { viewer: Viewer; mode: ViewMode; client: string; live: LiveBrowser; until: number }
-export interface Grant { runId: string; revision: number; mode: ViewMode; client: string; live: LiveBrowser; expiresAt: number }
+interface Grant { runId: string; revision: number; mode: ViewMode; client: string; live: LiveBrowser; expiresAt: number }
 
-export interface RunList { active: RunCard[]; history: RunCard[]; cursor: number; at: string; degraded: boolean }
+interface RunList { active: RunCard[]; history: RunCard[]; cursor: number; at: string; degraded: boolean }
 
 const ROW_SQL = `
   SELECT r.id, r.automation_id AS automationId, r.revision AS runRevision, r.preview, r.while_disabled AS whileDisabled,

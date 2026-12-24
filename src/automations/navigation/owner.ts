@@ -11,12 +11,12 @@ import type { SiteRegistry } from "../shared/sites.js";
 import { accountKey, allowance, NavigationBudget, NavigationStop } from "./budget.js";
 import type { Teaching } from "./teaching.js";
 
-export interface SiteAccountRef {
+interface SiteAccountRef {
   siteId: string;
   account: string;
 }
 
-export interface OwnerServices {
+interface OwnerServices {
   controls: Controls;
   database: ToroDatabase;
   budget: NavigationBudget;

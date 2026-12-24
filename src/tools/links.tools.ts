@@ -13,7 +13,7 @@ import { describeMonitoredChats, type TriageQueueStore } from "../services/triag
 import type { TriageService } from "../services/triage.service.js";
 import { defineTool, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
-export interface LinkToolServices {
+interface LinkToolServices {
   conversationService: ConversationService;
   codexService: CodexService;
   linkService?: LinkService;

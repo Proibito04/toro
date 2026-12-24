@@ -48,7 +48,7 @@ export function detectLanguage(text: string): StyleLanguage {
   return it >= en ? "it" : "en";
 }
 
-export function extractEmojis(text: string): string[] {
+function extractEmojis(text: string): string[] {
   const matches = text.match(EMOJI_RE);
   if (!matches) return [];
   // Filter out plain ASCII/digit keycaps
@@ -286,7 +286,7 @@ export function formatMetricsForPrompt(metrics: LinguisticMetrics): string {
   return lines.join("\n");
 }
 
-export interface ProtectedEntities {
+interface ProtectedEntities {
   urls: string[];
   emails: string[];
   mentions: string[];
@@ -294,7 +294,7 @@ export interface ProtectedEntities {
   numbers: string[];
 }
 
-export function extractProtectedEntities(text: string): ProtectedEntities {
+function extractProtectedEntities(text: string): ProtectedEntities {
   const urls = [
     ...new Set(
       (text.match(/https?:\/\/[^\s)>\]"']+/gi) ?? [])

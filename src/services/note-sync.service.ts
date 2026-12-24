@@ -3,6 +3,7 @@ import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import { notes } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
 import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import { buildJournal, objectFileName, parseJournal, type JournalData } from "./dav/icalendar.js";
@@ -17,7 +18,7 @@ interface SyncedFields {
   date: string;
 }
 
-export interface NoteSyncReport {
+interface NoteSyncReport {
   skipped: boolean;
   /** Notes updated from the phone */
   pulled: number;
@@ -60,11 +61,7 @@ function emptyReport(skipped = false): NoteSyncReport {
   return { skipped, pulled: 0, imported: 0, deletedLocal: 0, pushed: 0, created: 0, deletedRemote: 0, errors: [] };
 }
 
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-export type NoteSyncOptions = PhoneSyncOptions;
+type NoteSyncOptions = PhoneSyncOptions;
 
 export class NoteSyncService extends PhoneSyncLoop<NoteSyncReport> {
   private lastCtag: string | null = null;
@@ -161,7 +158,7 @@ export class NoteSyncService extends PhoneSyncLoop<NoteSyncReport> {
         }
         this.pullOne(n, obj, report, false);
       } catch (err) {
-        report.errors.push(`pull ${n.id}: ${errorText(err)}`);
+        report.errors.push(`pull ${n.id}: ${errorMessage(err)}`);
       }
     }
 
@@ -173,7 +170,7 @@ export class NoteSyncService extends PhoneSyncLoop<NoteSyncReport> {
       try {
         this.importOne(obj, report);
       } catch (err) {
-        report.errors.push(`import ${obj.href}: ${errorText(err)}`);
+        report.errors.push(`import ${obj.href}: ${errorMessage(err)}`);
       }
     }
 
@@ -188,7 +185,7 @@ export class NoteSyncService extends PhoneSyncLoop<NoteSyncReport> {
         if (n.status === "deleted") await this.deleteRemote(n, report);
         else await this.pushOne(n, obj, report);
       } catch (err) {
-        report.errors.push(`push ${n.id}: ${errorText(err)}`);
+        report.errors.push(`push ${n.id}: ${errorMessage(err)}`);
       }
     }
     const unlinkedActive = this.database.db
@@ -201,7 +198,7 @@ export class NoteSyncService extends PhoneSyncLoop<NoteSyncReport> {
       try {
         await this.createRemote(n, calendar, report);
       } catch (err) {
-        report.errors.push(`create ${n.id}: ${errorText(err)}`);
+        report.errors.push(`create ${n.id}: ${errorMessage(err)}`);
       }
     }
 

@@ -1,4 +1,5 @@
 import { describeMailFilter, mailFilter } from "../automations/mail-filter.js";
+import { clip } from "../utils/text.js";
 
 /** Compares, merges and describes workflow drafts. A draft may be incomplete, so nothing here trusts its shape. */
 
@@ -34,7 +35,7 @@ function stepsOf({ checklist = [] }: Json): Step[] | null {
 /** Compared field by field. Every other setting counts as one value. */
 const SECTIONS = new Set(["trigger", "parameters", "policy", "notifications"]);
 
-export interface Merged {
+interface Merged {
   definition: Json;
   /** Places that both sides changed in different ways. The preferred side won there. */
   conflicts: string[];
@@ -113,7 +114,7 @@ export function mergeDefinitions(base: Json, mine: Json, theirs: Json, prefer: "
 /** What the catalog knows about an action */
 export type ActionLookup = (action: string) => { label: string; aiAssisted: boolean } | undefined;
 
-export interface DescribeOptions {
+interface DescribeOptions {
   /** Longest value shown. Left out for a review, where nothing may be cut. */
   clip?: number;
   actions?: ActionLookup;
@@ -125,11 +126,11 @@ export function stepName(step: Json, actions?: ActionLookup): string {
   return (typeof action === "string" && (actions?.(action)?.label ?? action)) || String(id ?? "Unnamed step");
 }
 
-export function showValue(value: unknown, clip = Infinity): string {
+export function showValue(value: unknown, max = Infinity): string {
   if (value === undefined || value === "") return "none";
   if (typeof value === "boolean") return value ? "yes" : "no";
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return text.length > clip ? `${text.slice(0, clip - 1)}…` : text;
+  return clip(text, max);
 }
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

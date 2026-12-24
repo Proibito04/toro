@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { simpleParser } from "mailparser";
+import { errorMessage } from "../../utils/text.js";
 import type { ConversationService } from "../conversation.service.js";
 import { scoreText } from "../link.service.js";
 import { stripEmailQuotesAndSignature } from "./metrics.js";
@@ -35,13 +36,13 @@ const WA_SYSTEM_ANDROID_RE =
 const WA_SYSTEM_IOS_RE =
   /^\[\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4},?\s+\d{1,2}[:.]\d{2}(?:[:.]\d{2})?(?:\s*[APap][Mm])?\]\s/;
 
-export interface ParsedChatLine {
+interface ParsedChatLine {
   sender: string;
   content: string;
   sentAt: string;
 }
 
-export interface DirectoryImportReport {
+interface DirectoryImportReport {
   importsDir: string;
   filesProcessed: number;
   filesSkipped: string[];
@@ -385,7 +386,7 @@ export function parseTelegramJsonExport(
 }
 
 /** Parses one .eml file into a style example (stripping quoted replies & signatures). */
-export async function parseEmlContent(
+async function parseEmlContent(
   raw: Buffer | string,
   options: { register: StyleRegister; minChars?: number }
 ): Promise<StyleExampleInput | null> {
@@ -424,7 +425,7 @@ export async function parseEmlContent(
 }
 
 /** Parses a standard .mbox file containing multiple emails into style examples. */
-export async function parseMboxContent(
+async function parseMboxContent(
   rawText: string,
   options: { register: StyleRegister; minChars?: number; maxEmails?: number }
 ): Promise<StyleExampleInput[]> {
@@ -609,7 +610,7 @@ export async function importStyleFromDirectory(
       report.byFile.push({ file: rel, ...inferred, ...source, inserted, skipped });
     } catch (err) {
       // The other files are still worth importing
-      report.filesSkipped.push(`${rel} (could not be read: ${err instanceof Error ? err.message : String(err)})`);
+      report.filesSkipped.push(`${rel} (could not be read: ${errorMessage(err)})`);
     }
   }
 

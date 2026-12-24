@@ -2,6 +2,7 @@ import type { AppConfig } from "../../config/env.js";
 import type { ConversationRow } from "../../db/schema.js";
 import type { AiProvider } from "../../providers/ai-provider.js";
 import type { Logger } from "../../utils/logger.js";
+import { errorMessage } from "../../utils/text.js";
 import type { ConversationService } from "../conversation.service.js";
 import type { EmailService } from "../email.service.js";
 import { senderLabel } from "../sender-contact.service.js";
@@ -404,7 +405,7 @@ export class MessageHumanizerService {
         usedProfileScopes,
         usedExampleCount: fewShots.length,
         usedCorrectionCount: corrections.length,
-        warning: err instanceof Error ? err.message : String(err),
+        warning: errorMessage(err),
       };
     }
   }

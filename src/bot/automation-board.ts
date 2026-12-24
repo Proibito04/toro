@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { InlineKeyboard, type Context } from "grammy";
 import type { Automation, Controls, Run } from "../automations/contracts.js";
+import { clip, errorMessage } from "../utils/text.js";
 import {
   canCancel,
   canRetry,
@@ -21,7 +22,7 @@ import type { WorkflowDraftsController } from "./workflow-drafts.js";
 import type { WorkflowRunsController } from "./workflow-runs.js";
 
 /** What the bot lends the board. The bot has already checked that the owner is asking. */
-export interface AutomationBoardPort {
+interface AutomationBoardPort {
   sendHtml(chatId: number | string, html: string, keyboard?: InlineKeyboard, threadId?: number): Promise<number | null>;
   editHtml(chatId: number | string, messageId: number, html: string, keyboard?: InlineKeyboard): Promise<boolean>;
   /** Opens Telegram's reply box; other questions waiting for a text in this chat are dropped first */
@@ -46,7 +47,7 @@ interface Confirmation {
 const INPUT_TTL_MS = 15 * 60_000;
 const CONFIRM_TTL_MS = 10 * 60_000;
 /** Workflows have their own screens for drafts and runs. The board leads to them. */
-export interface WorkflowScreens {
+interface WorkflowScreens {
   drafts: Pick<WorkflowDraftsController, "count" | "describe" | "importNew" | "sendMenu" | "sendList">;
   runs: Pick<WorkflowRunsController, "showRun">;
   actions: ActionLookup;
@@ -73,8 +74,8 @@ function isWorkflow(json: string): boolean {
 class StaleControl extends Error {}
 
 export function reasonOf(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err);
-  return text.length > 300 ? `${text.slice(0, 299)}…` : text;
+  const text = errorMessage(err);
+  return clip(text, 300);
 }
 
 /**

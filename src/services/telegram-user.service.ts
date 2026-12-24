@@ -68,7 +68,7 @@ export function extractTelegramMessageContent(msg: {
   return "";
 }
 
-export interface TelegramDialogSummary {
+interface TelegramDialogSummary {
   externalId: string;
   conversationId: string;
   title: string;
@@ -77,7 +77,7 @@ export interface TelegramDialogSummary {
   linkedProjects: string[];
 }
 
-export interface ReadTelegramChatResult {
+interface ReadTelegramChatResult {
   found: boolean;
   chat: TelegramDialogSummary | null;
   syncedLive: boolean;

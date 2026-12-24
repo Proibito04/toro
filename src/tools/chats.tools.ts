@@ -14,7 +14,7 @@ import { proposeSend, type SendDraft } from "./approvals.tools.js";
 import { pickChat } from "./chat-match.js";
 import { defineTool, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
-export interface ChatToolServices {
+interface ChatToolServices {
   conversationService: ConversationService;
   approvalService: ApprovalService;
   telegramUserService?: TelegramUserService;
@@ -378,7 +378,7 @@ export function buildConversationTools(conversationService: ConversationService)
   ];
 }
 
-export interface ChatContextToolServices {
+interface ChatContextToolServices {
   conversationService: ConversationService;
   telegramUserService?: TelegramUserService;
   linkService?: LinkService;

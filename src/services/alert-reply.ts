@@ -9,7 +9,7 @@ import type { ConversationService } from "./conversation.service.js";
 import { emailAddresses } from "./email-headers.js";
 import type { EmailService, SendEmailInput } from "./email.service.js";
 
-export interface AlertReplyDeps {
+interface AlertReplyDeps {
   database: ToroDatabase;
   attentionService: AttentionService;
   approvalService: ApprovalService;
@@ -33,7 +33,7 @@ export function requireOpenAlert(deps: Pick<AlertReplyDeps, "attentionService">,
   return entry;
 }
 
-export interface ReplyOptions {
+interface ReplyOptions {
   /** What Edoardo wrote; omitted = drafted by the AI */
   text?: string;
   /** Nobody asked for it: it stands back when he already worked on a reply to this sender */

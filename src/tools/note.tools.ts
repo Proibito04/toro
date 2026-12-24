@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { CodexService } from "../services/codex.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
 import { noteDisplayTitle, type Note, type NoteService, type NoteSource, type NoteStatusFilter } from "../services/note.service.js";
+import { clip } from "../utils/text.js";
 import { defineTool, projectIdOf, requireProjectId, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
 /**
@@ -9,7 +10,7 @@ import { defineTool, projectIdOf, requireProjectId, type ToolDefinition, type To
  * REST API and the phone sync, so every path behaves the same and every change reaches the phone.
  */
 
-export interface NoteToolServices {
+interface NoteToolServices {
   noteService: NoteService;
   notebooks?: NotebookCatalog;
   codexService: CodexService;
@@ -32,7 +33,7 @@ export function buildNoteTools(services: NoteToolServices): ToolDefinition[] {
     return {
       id: n.id,
       title: noteDisplayTitle(n),
-      body: truncated ? `${n.body.slice(0, EXCERPT_CHARS)}…` : n.body,
+      body: truncated ? clip(n.body, EXCERPT_CHARS, { append: "ellipsis" }) : n.body,
       ...(truncated ? { truncated: true } : {}),
       ...(n.tags.length ? { tags: n.tags } : {}),
       notebook: notebookName(n.notebookSlug),

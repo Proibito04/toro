@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { errorMessage } from "../utils/text.js";
 import type { DavClient, DavCollection } from "./dav/dav-client.js";
 import { sameHref } from "./dav/dav-client.js";
 import {
@@ -20,7 +21,7 @@ export interface ContactItem extends ContactData {
   addressBook: string;
 }
 
-export interface ContactImportResult {
+interface ContactImportResult {
   addressBook: string;
   total: number;
   written: number;
@@ -192,7 +193,7 @@ export class ContactService {
         await this.client.putObject(href, vcard, "text/vcard", { overwrite: true });
         result.written++;
       } catch (err) {
-        result.failed.push({ name, error: err instanceof Error ? err.message : String(err) });
+        result.failed.push({ name, error: errorMessage(err) });
       }
       options.onProgress?.(++done, cards.length);
     }

@@ -2,7 +2,7 @@ import type { Handler } from "./contracts.js";
 import { HandlerRegistry, heartbeat } from "./registry.js";
 import { workflowHandlerDefinition } from "./workflow/schema.js";
 
-export interface HandlerServices {
+interface HandlerServices {
   workflow?: Handler["execute"];
   handlers?: Handler[];
 }

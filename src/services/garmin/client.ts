@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../utils/logger.js";
+import { errorMessage } from "../../utils/text.js";
 
 /**
  * Garmin Connect Personal API client (official API, https://developer.garmin.com/gc-developer-program/personal/).
@@ -17,9 +18,9 @@ import type { Logger } from "../../utils/logger.js";
  */
 
 export const GARMIN_KEY_SETTINGS_URL = "https://connect.garmin.com/app/settings/personalApiToken";
-export const GARMIN_TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
+const GARMIN_TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
 
-export type GarminErrorCode =
+type GarminErrorCode =
   | "auth"
   | "forbidden"
   | "not_found"
@@ -55,7 +56,7 @@ export function newFetchStats(): FetchStats {
 
 export type QueryValue = string | number | boolean | undefined | null | Array<string | number>;
 
-export interface GetOptions {
+interface GetOptions {
   params?: Record<string, QueryValue>;
   /** Cache lifetime; 0/undefined = not cached */
   ttlMs?: number;
@@ -64,7 +65,7 @@ export interface GetOptions {
   stats?: FetchStats;
 }
 
-export interface GarminClientOptions {
+interface GarminClientOptions {
   apiKey: string;
   baseUrl: string;
   timeoutMs?: number;
@@ -492,7 +493,7 @@ export class GarminClient {
       await fs.rename(tmp, file);
     } catch (err) {
       await fs.rm(tmp, { force: true }).catch(() => undefined);
-      this.opts.logger?.warn({ err: err instanceof Error ? err.message : String(err) }, "Could not cache the Garmin token on disk");
+      this.opts.logger?.warn({ err: errorMessage(err) }, "Could not cache the Garmin token on disk");
     }
   }
 

@@ -3,6 +3,7 @@ import type { ToroDatabase } from "../db/client.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { notes, type NoteRow } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { categoryKey, normalizeCategories, selectCategories } from "./categories.js";
 import { normalizeJournalDate } from "./dav/icalendar.js";
 
@@ -14,7 +15,7 @@ import { normalizeJournalDate } from "./dav/icalendar.js";
  * Notes are Edoardo's own writing. Facts Toro keeps about him are memories (memory.service.ts).
  */
 
-export type NoteStatus = "active" | "deleted";
+type NoteStatus = "active" | "deleted";
 export type NoteStatusFilter = NoteStatus | "all";
 /** me = Edoardo in a chat with Toro · app = his phone's notes app · toro = written by Toro */
 export type NoteSource = "me" | "app" | "toro" | "telegram" | "whatsapp" | "email" | "api" | "mcp";
@@ -42,7 +43,7 @@ export interface Note {
   updatedAt: string;
 }
 
-export interface NoteInput {
+interface NoteInput {
   title?: string;
   body?: string;
   tags?: string[];
@@ -55,7 +56,7 @@ export interface NoteInput {
   sourceConversationId?: string | null;
 }
 
-export interface NotePatch {
+interface NotePatch {
   title?: string;
   body?: string;
   tags?: string[];
@@ -65,7 +66,7 @@ export interface NotePatch {
   date?: string | null;
 }
 
-export interface NoteFilter {
+interface NoteFilter {
   /** Default "active" */
   status?: NoteStatusFilter;
   /** undefined = every category, null = uncategorized */
@@ -79,7 +80,7 @@ export interface NoteFilter {
   limit?: number;
 }
 
-export type NoteChangeKind = "created" | "updated" | "deleted" | "restored" | "external";
+type NoteChangeKind = "created" | "updated" | "deleted" | "restored" | "external";
 
 export interface NoteChange {
   kind: NoteChangeKind;
@@ -118,14 +119,14 @@ export function noteDisplayTitle(note: Pick<Note, "title" | "body">): string {
   if (note.title.trim()) return note.title.trim();
   const firstLine = note.body.split("\n").find((l) => l.trim())?.trim() ?? "";
   if (!firstLine) return "(empty note)";
-  return firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine;
+  return clip(firstLine, 80);
 }
 
 function normalizeDate(value: string | null | undefined): string | null {
   try {
     return normalizeJournalDate(value);
   } catch (err) {
-    throw new NoteInputError(err instanceof Error ? err.message : String(err));
+    throw new NoteInputError(errorMessage(err));
   }
 }
 

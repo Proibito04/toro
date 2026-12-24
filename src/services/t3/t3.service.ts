@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { AppConfig } from "../../config/env.js";
 import type { ProjectRow } from "../../db/schema.js";
+import { errorMessage } from "../../utils/text.js";
 import type { ProjectService } from "../project.service.js";
 import { T3Auth, type T3AuthOptions } from "./auth.js";
 import { T3Client } from "./client.js";
@@ -10,10 +11,10 @@ export const T3_THREAD_STATUSES = [
   "idle", "preparing", "queued", "starting", "running", "waiting",
   "completed", "interrupted", "failed", "cancelled", "rolled_back",
 ] as const;
-export type T3ThreadStatus = (typeof T3_THREAD_STATUSES)[number];
+type T3ThreadStatus = (typeof T3_THREAD_STATUSES)[number];
 
 /** A folder both apps can know. `slug` null = only in T3; `t3ProjectId` null = only in Toro. */
-export interface T3ProjectView {
+interface T3ProjectView {
   slug: string | null;
   name: string;
   folder: string;
@@ -35,7 +36,7 @@ export interface T3ThreadView {
   updatedAt: string;
 }
 
-export interface T3ThreadDetail extends T3ThreadView {
+interface T3ThreadDetail extends T3ThreadView {
   branch: string | null;
   worktreePath: string | null;
   archived: boolean;
@@ -56,19 +57,19 @@ export interface T3StartInput {
   origin: string;
 }
 
-export interface T3Run {
+interface T3Run {
   threadId: string;
   link?: string;
   runId: string | null;
   status: string | null;
 }
 
-export interface T3QuestionRequest {
+interface T3QuestionRequest {
   requestId: string;
   questions: Record<string, unknown>[];
 }
 
-export interface T3Status {
+interface T3Status {
   url: string;
   signedIn: boolean;
   expiresAt: string | null;
@@ -252,7 +253,7 @@ export class T3Service {
         `- thread_id="${t.threadId}" project="${t.projectSlug ?? t.projectName ?? "none"}" status="${t.status}"${t.waitingForInput ? " WAITING FOR AN ANSWER" : ""} updated="${t.updatedAt}" title="${t.title}"`
       ).join("\n") || "- (none yet)";
     } catch (err) {
-      return `- (T3 is not reachable: ${err instanceof Error ? err.message : String(err)})`;
+      return `- (T3 is not reachable: ${errorMessage(err)})`;
     }
   }
 

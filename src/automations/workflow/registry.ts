@@ -1,3 +1,4 @@
+import { errorMessage } from "../../utils/text.js";
 import { aiActions } from "./actions/ai.js";
 import { browserActions } from "./actions/browser.js";
 import { calendarActions } from "./actions/calendar.js";
@@ -179,7 +180,7 @@ export class ActionCatalog {
         issues.push({
           code: "invalid_condition",
           severity: "error",
-          message: `Step "${step.id}" has an invalid "when" condition: ${err instanceof Error ? err.message : String(err)}`,
+          message: `Step "${step.id}" has an invalid "when" condition: ${errorMessage(err)}`,
           stepId: step.id,
           stepIndex,
           fixHint: 'Use a valid condition like "{{unanswered.length}} > 0" or a structured { field, op, value } object.',

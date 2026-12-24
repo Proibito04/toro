@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import type { ApprovalService } from "../services/approval.service.js";
 
 const serverConfigEntrySchema = z.object({
@@ -31,8 +32,8 @@ const mcpServersFileSchema = z.object({
   mcpServers: z.record(serverConfigEntrySchema).default({}),
 });
 
-export type ExternalMcpServerConfig = z.infer<typeof serverConfigEntrySchema>;
-export type McpServersFile = z.infer<typeof mcpServersFileSchema>;
+type ExternalMcpServerConfig = z.infer<typeof serverConfigEntrySchema>;
+type McpServersFile = z.infer<typeof mcpServersFileSchema>;
 
 export interface ExternalMcpTool {
   fullName: string; // e.g. calendar__list_events
@@ -43,7 +44,7 @@ export interface ExternalMcpTool {
   requireApproval: boolean;
 }
 
-export interface ExternalMcpServerStatus {
+interface ExternalMcpServerStatus {
   name: string;
   transport: "stdio" | "http";
   enabled: boolean;
@@ -61,7 +62,7 @@ interface Connection {
 
 type ListedTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
 
-export type ExternalTransportFactory = (
+type ExternalTransportFactory = (
   name: string,
   cfg: ExternalMcpServerConfig
 ) => { transportType: "stdio" | "http"; transport: Transport };
@@ -333,7 +334,7 @@ export class McpHubService {
       this.logger.error({ err, server: name }, "Failed connecting external MCP server");
       this.statuses.set(name, {
         name, transport, enabled: true, status: "error", toolCount: 0, tools: [],
-        error: err instanceof Error ? err.message : String(err),
+        error: errorMessage(err),
       });
       return;
     }

@@ -7,7 +7,7 @@ import { oauthAuthCodes, oauthClients, oauthTokens } from "../db/schema.js";
 import { safeJsonParse } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
 
-export const SUPPORTED_SCOPES = ["mcp", "mcp:read", "mcp:write"] as const;
+const SUPPORTED_SCOPES = ["mcp", "mcp:read", "mcp:write"] as const;
 const AUTH_CODE_TTL_SEC = 300; // 5 minutes
 
 export class OAuthError extends Error {
@@ -37,7 +37,7 @@ export interface RegisterClientInput {
   scope?: string;
 }
 
-export interface RegisteredClientResponse {
+interface RegisteredClientResponse {
   client_id: string;
   client_secret?: string;
   client_id_issued_at: number;
@@ -50,7 +50,7 @@ export interface RegisteredClientResponse {
   scope: string;
 }
 
-export interface OAuthClientRecord {
+interface OAuthClientRecord {
   clientId: string;
   clientSecretHash: string | null;
   clientName: string;
@@ -61,7 +61,7 @@ export interface OAuthClientRecord {
   createdAt: number;
 }
 
-export interface TokenResponse {
+interface TokenResponse {
   access_token: string;
   token_type: "Bearer";
   expires_in: number;
@@ -69,7 +69,7 @@ export interface TokenResponse {
   scope: string;
 }
 
-export interface ValidatedAccessToken {
+interface ValidatedAccessToken {
   clientId: string;
   clientName: string;
   scope: string;

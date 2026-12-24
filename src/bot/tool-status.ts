@@ -7,6 +7,9 @@
  *   🧠 Searching memories…
  */
 
+import { clip } from "../utils/text.js";
+import { escapeHtml } from "./rich.js";
+
 /** [in progress, done] */
 const VERBS: Record<string, [string, string]> = {
   add: ["Adding", "Added"],
@@ -98,15 +101,11 @@ const ICONS: Array<[string, string]> = [
 const DEFAULT_ICON = "⚙️";
 const EXTERNAL_ICON = "🧩";
 
-function escapeHtml(input: string): string {
-  return input.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
 function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-export interface ToolDescription {
+interface ToolDescription {
   icon: string;
   active: string;
   done: string;
@@ -138,7 +137,7 @@ export function describeTool(fullName: string): ToolDescription {
   return { icon, active: label, done: label, server };
 }
 
-export interface TurnToolStep {
+interface TurnToolStep {
   toolName: string;
   target?: string;
   status: "running" | "done" | "failed";
@@ -170,11 +169,6 @@ const TARGET_KEYS = [
   "jid",
 ];
 
-function clipInline(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
-}
-
 function formatShortElapsed(ms: number): string {
   const secs = Math.max(0, Math.floor(ms / 1000));
   if (secs < 60) return `${secs}s`;
@@ -190,7 +184,7 @@ export function extractToolTarget(args: unknown): string | undefined {
   for (const key of TARGET_KEYS) {
     const val = record[key];
     if (typeof val === "string" && val.trim()) {
-      return clipInline(val, 36);
+      return clip(val, 36, { whitespace: "collapse" });
     }
   }
   return undefined;
@@ -249,7 +243,7 @@ export function formatTurnStatus(state: TurnProgressState, now: number = Date.no
         `<li><input type="checkbox" checked>${escapeHtml(d.done)}${target}${server}${durTag}</li>`
       );
     } else {
-      const errNote = step.error ? ` — <i>${escapeHtml(clipInline(step.error, 60))}</i>` : "";
+      const errNote = step.error ? ` — <i>${escapeHtml(clip(step.error, 60, { whitespace: "collapse" }))}</i>` : "";
       items.push(`<li>❌ ${escapeHtml(d.done)}${target}${server}${errNote}</li>`);
     }
   }

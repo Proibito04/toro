@@ -25,6 +25,7 @@ import { CodexAppServer, type CodexThread, type TurnSummary } from "./codex-app-
 import type { JobHandle, JobTrackerService } from "./job-tracker.service.js";
 import { ProjectService, type CodexSandboxMode, type RegisterProjectInput } from "./project.service.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -51,7 +52,7 @@ export interface StartCodexSessionInput {
   onSessionCreated?: (session: CodexSessionRow) => void;
 }
 
-export interface ContinueCodexSessionInput {
+interface ContinueCodexSessionInput {
   sessionId: string;
   prompt: string;
   model?: string;
@@ -454,7 +455,7 @@ export class CodexService {
     try {
       input.onSessionCreated?.(sessionRow);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       this.database.db
         .update(codexSessions)
         .set({ status: "failed", lastResponse: msg, updatedAt: nowIso() })
@@ -675,7 +676,7 @@ export class CodexService {
         }
       } catch (err) {
         const error = signal.aborted ? signal.reason : err;
-        stderrChunks.push(error instanceof Error ? error.message : String(error));
+        stderrChunks.push(errorMessage(error));
         parsed.eventsSummary.push(`error: ${stderrChunks.at(-1)}`);
       } finally {
         clearTimeout(timer);
@@ -756,7 +757,7 @@ export class CodexService {
       };
     } catch (err) {
       if (!persisted) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         const finishedAt = nowIso();
         const durationMs = Date.now() - startedMs;
         if (job && !job.isFinished()) job.fail(msg);

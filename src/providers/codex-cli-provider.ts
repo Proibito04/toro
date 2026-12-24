@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/env.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import type { AiProvider, StructuredCompletionParams } from "./ai-provider.js";
 
 const execFileAsync = promisify(execFile);
@@ -47,7 +48,7 @@ export class CodexCliProvider implements AiProvider {
     } catch (err) {
       return {
         ok: false,
-        details: err instanceof Error ? err.message : String(err),
+        details: errorMessage(err),
       };
     }
   }
@@ -189,7 +190,7 @@ export class CodexCliProvider implements AiProvider {
       .then(({ stdout }) => new Set(stdout.split("\n").map((line) => line.trim().split(/\s+/)[0]).filter(Boolean)))
       .catch((err) => {
         this.knownFeatures = null;
-        throw new Error(`Could not list the Codex features: ${err instanceof Error ? err.message : String(err)}`);
+        throw new Error(`Could not list the Codex features: ${errorMessage(err)}`);
       });
     return this.knownFeatures;
   }

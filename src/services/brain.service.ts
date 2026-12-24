@@ -8,6 +8,7 @@ import type {
 } from "../tools/registry.js";
 import { formatLocalNow } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { actionVersion, type ApprovalService } from "./approval.service.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService, ConversationSource } from "./conversation.service.js";
@@ -32,7 +33,7 @@ export type BrainStatusEvent =
   | { type: "tool_end"; step: number; name: string; ok: boolean; durationMs: number; error?: string }
   | { type: "finalizing" };
 
-export interface BrainProjectMode {
+interface BrainProjectMode {
   project: ProjectRow;
   /** Builds the project context block (git, docs, memories, workers, attachments...). */
   buildContext: (args: { conversationId: string; query: string }) => Promise<string>;
@@ -85,7 +86,7 @@ function formatAttachmentsForPrompt(attachments: StoredAttachment[], onT3: boole
   ].join("\n");
 }
 
-export interface BrainToolCallRecord {
+interface BrainToolCallRecord {
   name: string;
   arguments: unknown;
   ok: boolean;
@@ -249,7 +250,7 @@ export class BrainService {
       return result;
     } catch (err) {
       if (ownedJob && job && !job.isFinished()) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         if (signal?.aborted) job.cancel("Cancelled");
         else job.fail(msg);
       }
@@ -461,7 +462,7 @@ export class BrainService {
       try {
         parsedArgs = JSON.parse(call.arguments_json);
       } catch (err) {
-        parseError = `Malformed JSON in arguments_json: ${err instanceof Error ? err.message : String(err)}`;
+        parseError = `Malformed JSON in arguments_json: ${errorMessage(err)}`;
       }
     }
 

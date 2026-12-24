@@ -12,7 +12,7 @@ import { outgoingChannel, outgoingPreview } from "./outgoing-draft.js";
 import { senderLabel } from "./sender-contact.service.js";
 
 export const CHATGPT_KINDS = ["alert", "decision", "email"] as const;
-export type ChatgptKind = (typeof CHATGPT_KINDS)[number];
+type ChatgptKind = (typeof CHATGPT_KINDS)[number];
 
 const TTL_MS = 24 * 3600_000;
 const MAX_MESSAGE_CHARS = 20_000;

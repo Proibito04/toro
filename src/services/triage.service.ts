@@ -11,6 +11,7 @@ import type {
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow, safeJsonParse } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { formatClock, formatDuration } from "../utils/time.js";
 import type { AttentionService } from "./attention.service.js";
 import type { ImportanceRulesStore } from "./importance-rules.js";
@@ -148,10 +149,6 @@ const HISTORY_BEFORE_BATCH = 15;
 const SWEEP_INTERVAL_MS = 60_000;
 const RESUME_MIN_DELAY_MS = 5_000;
 const RETRY_DELAYS_MS = [30_000, 120_000];
-
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-}
 
 /** Listeners store `{ mentionsMe: true }` on messages that tag Edoardo or reply to him. */
 export function mentionsMe(m: MessageRow): boolean {
@@ -371,7 +368,7 @@ export class TriageService {
       if (run) for (const publish of afterCommit) publish();
       job?.complete(run?.verdict ?? "Monitoring stopped or lease lost");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       job?.fail(msg);
       if (!this.renewals.has(renewal)) return null;
       if (!this.stillMonitored(entry)) return this.queue.finish(claim, () => null);
@@ -496,7 +493,7 @@ export class TriageService {
   private formatLine(m: ChatMessage, number?: number): string {
     const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "member");
     const tag = mentionsMe(m) ? " [tags Edoardo]" : "";
-    return `${number !== undefined ? `#${number} ` : ""}[${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS)}`;
+    return `${number !== undefined ? `#${number} ` : ""}[${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS, { append: "ellipsis" })}`;
   }
 
   /** Recheck after external calls. A removed link also cascades its run history. */
@@ -533,14 +530,14 @@ export class TriageService {
           .map(
             (s) =>
               `- [${s.id}] (${s.status}, updated ${this.formatTime(s.updatedAt)}) ${s.title}${
-                s.lastPrompt ? ` — last prompt: ${clip(s.lastPrompt.replace(/\s+/g, " "), 200)}` : ""
+                s.lastPrompt ? ` — last prompt: ${clip(s.lastPrompt.replace(/\s+/g, " "), 200, { append: "ellipsis" })}` : ""
               }`
           )
           .join("\n") || "(none)";
     if (t3 && (!this.queue.owns(entry) || !this.stillMonitored(entry))) return null;
     const combinedNewText = shown.map((m, i) => this.formatLine(m, i + 1)).join("\n");
     const memoryContext = this.memoryService.buildContextDigest(
-      clip(shown.map((m) => m.content).join("\n"), 4000),
+      clip(shown.map((m) => m.content).join("\n"), 4000, { append: "ellipsis" }),
       entry.project.id
     );
     const platform = entry.conversation.source === "whatsapp" ? "WhatsApp" : "Telegram";
@@ -664,7 +661,7 @@ export class TriageService {
           conversationId: entry.conversation.id,
           messageId: replyMessage.id,
           requester: replyMessage.senderName,
-          request: clip(replyMessage.content, 1500),
+          request: clip(replyMessage.content, 1500, { append: "ellipsis" }),
           ackReply: decision.ack_reply?.trim() ?? "",
         }
       : null;

@@ -3,6 +3,7 @@ import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import { reminders, type ReminderRow } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
 import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import { buildTask, objectFileName, parseTask, type TaskData } from "./dav/icalendar.js";
@@ -19,7 +20,7 @@ interface SyncedFields {
   recurrence: ReminderRecurrence;
 }
 
-export interface ReminderTaskSyncReport {
+interface ReminderTaskSyncReport {
   skipped: boolean;
   pulled: number;
   imported: number;
@@ -73,7 +74,7 @@ function emptyReport(skipped = false): ReminderTaskSyncReport {
   return { skipped, pulled: 0, imported: 0, cancelled: 0, pushed: 0, created: 0, deleted: 0, errors: [] };
 }
 
-export type ReminderTaskSyncOptions = PhoneSyncOptions;
+type ReminderTaskSyncOptions = PhoneSyncOptions;
 
 export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncReport> {
   private lastCtag: string | null = null;
@@ -148,7 +149,7 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
         }
         this.pullOne(r, obj, report);
       } catch (err) {
-        report.errors.push(`pull ${r.id}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`pull ${r.id}: ${errorMessage(err)}`);
       }
     }
 
@@ -161,7 +162,7 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
       try {
         this.importOne(obj, report);
       } catch (err) {
-        report.errors.push(`import ${obj.href}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`import ${obj.href}: ${errorMessage(err)}`);
       }
     }
 
@@ -174,7 +175,7 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
         const obj = findRemote(r.taskHref!);
         await this.pushOne(r, obj, report);
       } catch (err) {
-        report.errors.push(`push ${r.id}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`push ${r.id}: ${errorMessage(err)}`);
       }
     }
     const unlinkedOpen = this.database.db
@@ -186,7 +187,7 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
       try {
         await this.createRemote(r, calendar, report);
       } catch (err) {
-        report.errors.push(`create ${r.id}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`create ${r.id}: ${errorMessage(err)}`);
       }
     }
 

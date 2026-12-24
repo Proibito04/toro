@@ -11,7 +11,7 @@ import { validate, type Validation } from "./validate.js";
 import { changeKind, compare, describe, TASK, workflowSchema, type Change, type Selection, type Wanted, type Workflow } from "./workflow.js";
 
 export type Source = "teach" | "discovery" | "repair" | "answer" | "proposal";
-export type Status = "candidate" | "active" | "superseded" | "rejected" | "stale" | "revoked";
+type Status = "candidate" | "active" | "superseded" | "rejected" | "stale" | "revoked";
 export type Path = "adapter" | "replay" | "repair" | "discovery" | "teach";
 
 export interface WorkflowRow {
@@ -28,7 +28,7 @@ export interface WorkflowRow {
   pendingAutomation: string | null;
   pendingSelection: Selection | null;
 }
-export interface VersionRow {
+interface VersionRow {
   id: string;
   workflowId: string;
   number: number;
@@ -42,7 +42,7 @@ export interface VersionRow {
   createdAt: string;
   status: Status;
 }
-export interface RunRow {
+interface RunRow {
   runId: string;
   workflowId: string;
   versionId: string | null;

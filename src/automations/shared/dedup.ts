@@ -76,7 +76,7 @@ export interface DeliveryRow {
   settledAt: string | null;
 }
 
-export type DeliveryCheckResult =
+type DeliveryCheckResult =
   | { kind: "clear" }
   | { kind: "duplicate"; delivery: DeliveryRow }
   | { kind: "blocked_uncertain"; delivery: DeliveryRow }

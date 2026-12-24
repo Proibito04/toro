@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { PendingActionRow } from "../db/schema.js";
 import type { AiProvider } from "../providers/ai-provider.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import type { ApprovalService } from "./approval.service.js";
 import {
   draftReplyFromCodex,
@@ -144,7 +145,7 @@ export function registerApprovalHandlers(deps: ApprovalHandlerDeps) {
     err: unknown,
     origin: CodexOrigin | null
   ): Promise<void> {
-    const error = err instanceof Error ? err.message : String(err);
+    const error = errorMessage(err);
     logger.warn({ sessionId, error }, `[codex] failed on ${projectSlug}`);
     await deps.notifyCodexCompletion?.({
       kind: "failed",

@@ -17,6 +17,7 @@ import { reminderSourceOfConversation, type ReminderService } from "../services/
 import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import type { BoardPort } from "./board-port.js";
 import {
   renderAlertDetail,
@@ -83,11 +84,6 @@ interface AlertCallbackContext {
 
 const MAX_STATES = 300;
 const INPUT_TTL_MS = 15 * 60_000;
-
-function clipTitle(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
-}
 
 export class AlertsBoardController {
   private readonly states = new Map<string, BoardState>();
@@ -731,8 +727,8 @@ export class AlertsBoardController {
       : null;
     const rawSummary = entry.summary || entry.messages[entry.messages.length - 1]?.content || "";
     const title = rawSummary
-      ? clipTitle(`Reply to ${who}: ${rawSummary}`, 110)
-      : clipTitle(`Reply to ${who}`, 110);
+      ? clip(`Reply to ${who}: ${rawSummary}`, 110, { whitespace: "collapse" })
+      : clip(`Reply to ${who}`, 110, { whitespace: "collapse" });
     const notes = entry.messages
       .slice(-3)
       .map((m) => `${m.senderName ?? who}: ${m.content}`)

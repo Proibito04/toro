@@ -7,6 +7,7 @@ import {
   type EnsureTopicResult, type FixedTopicKind, type TelegramTopicsService,
 } from "../services/telegram-topics.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import { chunkTelegramMessage, markdownToTelegramHtml } from "./formatters.js";
 import {
   PLAIN_MAX_LEN, RICH_MAX_LEN, isMessageNotModifiedError, prepareRichMarkdown, richHtmlToPlainText,
@@ -462,7 +463,7 @@ export class TelegramMessages {
     }
     const fileName = plainFileName(input.fileName);
     const text = input.caption?.trim() ?? "";
-    const caption = text.length > MAX_CAPTION_LENGTH ? `${text.slice(0, MAX_CAPTION_LENGTH - 1)}…` : text;
+    const caption = clip(text, MAX_CAPTION_LENGTH);
 
     const { bot } = this;
     if (!bot) return { messageId: null, sent: false };

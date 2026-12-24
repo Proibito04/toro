@@ -1,4 +1,5 @@
 import type { AiProvider } from "../../providers/ai-provider.js";
+import { errorMessage } from "../../utils/text.js";
 import { textFeatures } from "../shared/names.js";
 import { validateWorkflowReferences } from "./context.js";
 import type { ActionCatalog } from "./registry.js";
@@ -656,7 +657,7 @@ export async function planFromPlainLanguage(
       };
     } catch (err) {
       warnings.push(
-        `AI planner failed (${err instanceof Error ? err.message : "unknown error"}); fell back to deterministic planner.`,
+        `AI planner failed (${errorMessage(err, "unknown error")}); fell back to deterministic planner.`,
       );
     }
   }

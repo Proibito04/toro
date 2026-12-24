@@ -17,7 +17,7 @@ import type { Note, NoteService, NoteStatusFilter } from "../services/note.servi
  *   GET    /api/notebooks
  */
 
-export interface NoteRouteDeps {
+interface NoteRouteDeps {
   noteService: NoteService;
   notebooks?: NotebookCatalog;
   codexService: CodexService;

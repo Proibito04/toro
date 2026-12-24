@@ -9,6 +9,7 @@ import type { ToroDatabase } from "../db/client.js";
 import type { CodexSessionRow, ProjectRow } from "../db/schema.js";
 import { nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip, errorMessage } from "../utils/text.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttachmentService } from "./attachment.service.js";
 import type { CodexService } from "./codex.service.js";
@@ -39,14 +40,15 @@ const SKIPPED_TOP_LEVEL = new Set([
 ]);
 
 const DOC_CANDIDATES = ["AGENTS.md", "CLAUDE.md", "README.md", "readme.md", "README"];
+const EXCERPT = { whitespace: "trim", append: "count" } as const;
 
-export interface ProjectModeState {
+interface ProjectModeState {
   projectSlug: string;
   enteredAt: string;
   pinnedMessageId?: number;
 }
 
-export interface ProjectStatusSnapshot {
+interface ProjectStatusSnapshot {
   project: ProjectRow;
   git: {
     branch: string;
@@ -60,7 +62,7 @@ export interface ProjectStatusSnapshot {
   waitingAttachments: number;
 }
 
-export interface ProjectOption {
+interface ProjectOption {
   registered: boolean;
   slug: string;
   name: string;
@@ -68,12 +70,12 @@ export interface ProjectOption {
   description: string;
 }
 
-export type ResolveProjectResult =
+type ResolveProjectResult =
   | { status: "found"; project: ProjectRow; newlyRegistered: boolean }
   | { status: "ambiguous"; options: ProjectOption[] }
   | { status: "not_found"; options: ProjectOption[] };
 
-export function slugifyProjectName(input: string): string {
+function slugifyProjectName(input: string): string {
   return input
     .trim()
     .toLowerCase()
@@ -81,11 +83,6 @@ export function slugifyProjectName(input: string): string {
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
-}
-
-function clip(text: string, max: number): string {
-  const t = text.trim();
-  return t.length > max ? `${t.slice(0, max)}… [+${t.length - max} chars]` : t;
 }
 
 /**
@@ -444,7 +441,7 @@ export class ProjectModeService {
       sections.push(
         `branch: ${git.branch}`,
         "status --short:",
-        git.status ? clip(git.status.split("\n").slice(0, 40).join("\n"), 2500) : "(clean)",
+        git.status ? clip(git.status.split("\n").slice(0, 40).join("\n"), 2500, EXCERPT) : "(clean)",
         "recent commits:",
         git.log || "(none)"
       );
@@ -476,7 +473,7 @@ export class ProjectModeService {
           `- session_id="${s.id}" status="${s.status}" updated="${s.updatedAt}" title="${s.title}"${s.worktreePath ? ` worktree="${s.worktreePath}"` : ""}`
         );
         if (s.lastResponse) {
-          sections.push(`  last result: ${clip(s.lastResponse.replace(/\n+/g, " "), idx === 0 ? 1500 : 300)}`);
+          sections.push(`  last result: ${clip(s.lastResponse.replace(/\n+/g, " "), idx === 0 ? 1500 : 300, EXCERPT)}`);
         }
       });
     }
@@ -535,7 +532,7 @@ export class ProjectModeService {
       if (entries.length > 60) names.push(`… (+${entries.length - 60} more)`);
       return names.join("  ") || "(empty)";
     } catch (err) {
-      return `(cannot read: ${err instanceof Error ? err.message : String(err)})`;
+      return `(cannot read: ${errorMessage(err)})`;
     }
   }
 
@@ -573,7 +570,7 @@ const LARGE_DOC_READ_BYTES = 16_384;
 
 function readDocExcerpt(filePath: string, sizeBytes: number, maxChars: number): string {
   if (sizeBytes <= MAX_FULL_DOC_BYTES) {
-    return clip(fs.readFileSync(filePath, "utf8"), maxChars);
+    return clip(fs.readFileSync(filePath, "utf8"), maxChars, EXCERPT);
   }
   const fd = fs.openSync(filePath, "r");
   try {

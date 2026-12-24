@@ -53,7 +53,7 @@ const common = {
   retryable: false,
 } satisfies Partial<ActionDefinition>;
 
-export const browserOpenAction: ActionDefinition = {
+const browserOpenAction: ActionDefinition = {
   ...common, id: "browser.open", label: "Open approved site",
   description: "Open the approved site in an isolated profile. Pause for owner sign-in or MFA when required.",
   inputSchema: browserInputs["browser.open"],
@@ -84,7 +84,7 @@ export const browserOpenAction: ActionDefinition = {
   },
 };
 
-export const browserNavigateAction: ActionDefinition = {
+const browserNavigateAction: ActionDefinition = {
   ...common, id: "browser.navigate", label: "Navigate site route",
   description: "Open a named read-only route and verify its destination.",
   inputSchema: browserInputs["browser.navigate"],
@@ -123,7 +123,7 @@ export const browserNavigateAction: ActionDefinition = {
   },
 };
 
-export const browserClickAction: ActionDefinition = {
+const browserClickAction: ActionDefinition = {
   ...common, id: "browser.click", label: "Follow approved link",
   description: "Follow one exact, visible link to an approved route. Submissions are disabled.",
   inputSchema: browserInputs["browser.click"],
@@ -174,7 +174,7 @@ export const browserClickAction: ActionDefinition = {
   },
 };
 
-export const browserFillAction: ActionDefinition = {
+const browserFillAction: ActionDefinition = {
   ...common, id: "browser.fill", label: "Fill an approved filter",
   description: "Fill a registered text or search filter and verify its value without submitting.",
   inputSchema: browserInputs["browser.fill"],
@@ -220,7 +220,7 @@ export const browserFillAction: ActionDefinition = {
   },
 };
 
-export const browserDownloadAction: ActionDefinition = {
+const browserDownloadAction: ActionDefinition = {
   ...common, id: "browser.download", label: "Retrieve verified PDF",
   description: "Retrieve one document by its number and period or the unique latest period. Verify its identity before saving.",
   inputSchema: browserInputs["browser.download"],
@@ -301,7 +301,7 @@ function extractFields(response: unknown, fields?: string[]): Record<string, unk
   }
 }
 
-export const browserExtractAction: ActionDefinition = {
+const browserExtractAction: ActionDefinition = {
   ...common, id: "browser.extract", label: "Extract page data",
   description: "Read a single visible main region or table from a verified page.",
   inputSchema: browserInputs["browser.extract"],

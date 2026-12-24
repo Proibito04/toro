@@ -43,7 +43,7 @@ const site = z.object({
     [...paths, ...value.loginPaths, ...value.assets].every((item) => !/\.pdf$/i.test(item));
 });
 
-export type ApprovedSite = z.infer<typeof site>;
+type ApprovedSite = z.infer<typeof site>;
 export const approvedSites = z.string().max(65536).transform((value, ctx) => {
   try {
     const parsed = z.array(site).max(24).parse(JSON.parse(value));
