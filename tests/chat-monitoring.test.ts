@@ -759,6 +759,164 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     other.triageSvc.stop();
   });
 
+  function taggedRequest() {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-15T10:00:00Z")); // Both follow-ups are outside quiet hours.
+    database = createDatabase(":memory:");
+    const decision = { ...proposal, verdict: "notify_only", summary: "Alpha", proposals: [] };
+    const t = setup(database, decision);
+    const { attention, events } = observeChanges(t);
+    const alpha = t.convSvc.appendMessage({
+      conversationId: t.conv.id, role: "member", senderName: "Alpha", content: "@Edoardo, release?", metadata: { mentionsMe: true },
+    }).message;
+    t.triageSvc.queue.enqueue(t.link.id, alpha.id);
+    const ai = vi.mocked(t.aiMock.completeStructured);
+    const flush = () => t.triageSvc.flushLink(t.link.id);
+    const checkBeta = async (mentionsMe = false) => {
+      await vi.advanceTimersByTimeAsync(1_000);
+      const beta = t.convSvc.appendMessage({
+        conversationId: t.conv.id, role: "member", senderName: "Beta", content: "Logs?", metadata: { mentionsMe },
+      }).message;
+      t.triageSvc.queue.enqueue(t.link.id, beta.id);
+      ai.mockResolvedValueOnce({ ...decision, summary: "Beta" });
+      await flush();
+      return beta;
+    };
+    const followups: Array<[string, number]> = [];
+    attention.setNotifier(async n => { followups.push([n.kind, (Date.now() - Date.parse(alpha.sentAt)) / 60_000]); });
+    const retry = () => vi.advanceTimersByTimeAsync(nextDelay(t.triageSvc, t.link.id));
+    return { t, attention, events, alpha, decision, ai, flush, checkBeta, followups, retry };
+  }
+
+  it.each(["tag first", "tag last", "retry last"])("keeps the unanswered tag's history and reminders with the newer draft (%s)", async order => {
+    const { t, attention, events, alpha, decision, ai, flush, checkBeta, followups, retry } = taggedRequest();
+    let release!: () => void;
+    if (order === "tag last") ai.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(decision); }));
+    if (order === "retry last") ai.mockRejectedValueOnce(new Error("offline"));
+    const running = flush();
+    if (order !== "tag last") await running;
+    const beta = await checkBeta();
+    if (order === "tag last") {
+      release();
+      await running;
+    }
+    if (order === "retry last") await retry();
+
+    const { waiting } = attention.listBoardEntries();
+    expect(waiting).toHaveLength(1);
+    const { item, messages } = waiting[0];
+    const tag = [alpha.id, "Alpha", order === "tag first" ? item.id : null];
+    const newer = [beta.id, "Beta", item.id];
+    expect(t.notifications.map(n => [n.replyMessage?.id, n.summary, n.attentionItemId]))
+      .toEqual(order === "tag first" ? [tag, newer] : [newer, tag]);
+    ai.mockResolvedValueOnce({ reply: "Checking now" });
+    expect(await attention.draftReply(item.id)).toMatchObject({ targetMessageId: beta.id, requester: "Beta" });
+    expect(item).toMatchObject({ messageId: beta.id, summary: "Beta" });
+    expect.soft(messages.map(m => m.id)).toEqual([alpha.id, beta.id]);
+    expect.soft(item).toMatchObject({
+      priority: "urgent", firstMessageAt: alpha.sentAt, dueAt: new Date(Date.parse(alpha.sentAt) + 60 * 60_000).toISOString(),
+    });
+    expect.soft(events).toMatchObject([
+      { kind: "created", itemId: item.id, inTransaction: false, runs: 1 },
+      { kind: "updated", itemId: item.id, inTransaction: false, runs: 2 },
+    ]);
+    for (const minute of [59, 60, 359, 360, 361]) {
+      vi.setSystemTime(Date.parse(alpha.sentAt) + minute * 60_000);
+      await attention.tick();
+    }
+    expect(followups).toEqual([["followup", 60], ["followup", 360]]);
+  });
+
+  it("leaves the newer alert normal when the owner answered the older tag during backoff", async () => {
+    const { t, attention, events, ai, flush, checkBeta, followups, retry } = taggedRequest();
+    ai.mockRejectedValueOnce(new Error("offline"));
+    await flush();
+    await vi.advanceTimersByTimeAsync(1);
+    t.convSvc.appendMessage({ conversationId: t.conv.id, role: "user", content: "Released." });
+    const beta = await checkBeta();
+    await retry();
+    expect(t.notifications.map(n => n.replyMessage?.id)).toEqual([beta.id]);
+    expect(events.map(e => e.kind)).toEqual(["created"]);
+    expect(attention.listBoardEntries().waiting).toMatchObject([{
+      item: { messageId: beta.id, priority: "normal", firstMessageAt: beta.sentAt, dueAt: null },
+      messages: [{ id: beta.id }],
+    }]);
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60_000);
+    await attention.tick();
+    expect(followups).toEqual([]);
+  });
+
+  it.each(["scheduled", "missing", "exhausted"])("keeps reminder progress when a late tag arrives with the next step %s", async state => {
+    const { t, attention, alpha, ai, flush, checkBeta, followups } = taggedRequest();
+    ai.mockRejectedValueOnce(new Error("offline"));
+    await flush();
+    const beta = await checkBeta(true);
+    t.triageSvc.stop(); // The retry remains queued while the first reminder for Beta fires.
+    const id = t.notifications[0].attentionItemId!;
+    const at = (minute: number) => Date.parse(alpha.sentAt) + minute * 60_000;
+    vi.setSystemTime(at(61));
+    await attention.tick();
+    const progress = attention.getItem(id)!;
+    expect(progress).toMatchObject({ followupsSent: 1, dueAt: new Date(Date.parse(beta.sentAt) + 360 * 60_000).toISOString() });
+    if (state !== "scheduled") {
+      attention.snooze(id, new Date(at(120)).toISOString());
+      attention.unsnooze(id); // Clears the due date without resetting the count.
+    }
+    if (state === "exhausted") t.config.resolvedFollowupMinutes = [60];
+
+    await flush();
+    const dueAt = state === "scheduled" ? progress.dueAt : state === "missing" ? new Date(at(360)).toISOString() : null;
+    expect.soft(attention.getItem(id)).toMatchObject({
+      messageId: beta.id, summary: "Beta", firstMessageAt: alpha.sentAt, followupsSent: 1, dueAt,
+    });
+    expect(t.notifications[1]).toMatchObject({ replyMessage: { id: alpha.id }, attentionItemId: null });
+    await attention.tick();
+    expect(followups).toEqual([["followup", 61]]);
+    vi.setSystemTime(at(361));
+    await attention.tick();
+    expect(followups.map(([, minute]) => minute)).toEqual(state === "exhausted" ? [61] : [61, 361]);
+  });
+
+  it("keeps an even earlier waiting start when a late tag upgrades a newer alert", async () => {
+    const { t, attention, alpha, ai, flush, checkBeta, retry } = taggedRequest();
+    const first = t.say("First?", "First", new Date(Date.parse(alpha.sentAt) - 1_000).toISOString());
+    const id = attention.trackNotified({ conversation: t.conv, message: first, summary: "First", priority: "normal" })!;
+    ai.mockRejectedValueOnce(new Error("offline"));
+    await flush();
+    const beta = await checkBeta();
+    await retry();
+    expect(attention.getItem(id)).toMatchObject({
+      messageId: beta.id, summary: "Beta", priority: "urgent", firstMessageAt: first.sentAt,
+    });
+    expect(attention.getBoardEntry(id)?.messages.map(m => m.id)).toEqual([first.id, alpha.id, beta.id]);
+  });
+
+  it.each(["INSERT ON triage_runs", "DELETE ON triage_queue"])("preserves the snooze and publishes a late tag only after recovery from failed %s", async statement => {
+    const { t, attention, events, alpha, ai, flush, checkBeta, followups, retry } = taggedRequest();
+    ai.mockRejectedValueOnce(new Error("offline"));
+    await flush();
+    const beta = await checkBeta();
+    const id = t.notifications[0].attentionItemId!;
+    const until = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+    const snoozed = attention.snooze(id, until);
+    events.length = 0;
+    database.sqlite.exec(`CREATE TEMP TRIGGER fail_tag BEFORE ${statement} BEGIN SELECT RAISE(ABORT, 'fail'); END`);
+    await retry();
+    expect(attention.getItem(id)).toEqual(snoozed);
+    expect(events).toEqual([]);
+    expect(t.notifications).toHaveLength(1);
+    database.sqlite.exec("DROP TRIGGER fail_tag");
+    await retry();
+    expect(t.notifications[1]).toMatchObject({ replyMessage: { id: alpha.id }, attentionItemId: null });
+    expect.soft(events).toMatchObject([{ kind: "updated", itemId: id, inTransaction: false, runs: 2 }]);
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    await attention.tick();
+    expect(followups).toEqual([]);
+    expect(attention.listBoardEntries()).toMatchObject({ waiting: [], snoozed: [{
+      item: { id, messageId: beta.id, summary: "Beta", priority: "urgent", firstMessageAt: alpha.sentAt, snoozedUntil: until, dueAt: until },
+    }] });
+  });
+
   it.each(["failure", "expiry"])("re-evaluates 1 and 60 messages separately after simultaneous %s", async mode => {
     vi.useFakeTimers();
     const path = temporaryDbPath();

@@ -113,6 +113,8 @@ interface TrackInput {
   summary: string;
   reason?: "monitored" | "context" | "vip";
   priority?: AttentionPriority;
+  /** Triage finished a tagged request after a newer request became the reply target. */
+  lateTriageTag?: boolean;
 }
 
 export interface AttentionDigestNotification {
@@ -606,6 +608,20 @@ export class AttentionService {
     const nowIso = new Date(this.now()).toISOString();
 
     const open = this.findItem(input.conversation.id, "open");
+    if (input.lateTriageTag) {
+      if (!open) return null;
+      const firstMessageAt = input.message.sentAt < open.firstMessageAt ? input.message.sentAt : open.firstMessageAt;
+      const next = this.followupMinutes[open.followupsSent];
+      const dueAt = open.dueAt ?? open.snoozedUntil ?? (next === undefined
+        ? null
+        : new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString());
+      if (open.priority !== "urgent" || open.firstMessageAt !== firstMessageAt || open.dueAt !== dueAt) {
+        this.update(open.id, { priority: "urgent", firstMessageAt, dueAt });
+        publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
+      }
+      // The older notice must not offer a control for the newer request.
+      return null;
+    }
     if (open) {
       const nextPriority = higherPriority(open.priority, priority);
       const patch: Partial<Omit<AttentionItemRow, "id" | "createdAt">> = {

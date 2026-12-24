@@ -646,14 +646,17 @@ export class TriageService {
       };
     }
 
+    const tagged = mentionsMe(replyMessage);
+    const newerAlert = !!this.attention && this.queue.hasNewerAlert(replyMessage.id);
     const attentionItemId =
-      this.attention && !this.queue.hasNewerAlert(replyMessage.id)
+      this.attention && (!newerAlert || tagged)
         ? this.attention.trackNotified({
             conversation: entry.conversation,
             message: replyMessage,
             summary: decision.summary,
             reason: "monitored",
-            priority: mentionsMe(replyMessage) ? "urgent" : "normal",
+            priority: tagged ? "urgent" : "normal",
+            lateTriageTag: newerAlert,
           }, afterCommit)
         : null;
 
