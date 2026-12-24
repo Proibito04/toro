@@ -171,7 +171,7 @@ export class WhatsAppService {
   constructor(
     private readonly config: AppConfig,
     private readonly conversationService: ConversationService,
-    private readonly triageService: Pick<TriageService, "enqueueMessage">,
+    private readonly triageService: TriageService,
     private readonly logger: Logger,
     private readonly attentionService?: AttentionService
   ) {}
