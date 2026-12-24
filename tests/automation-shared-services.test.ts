@@ -320,7 +320,8 @@ describe("files: staged downloads", () => {
       name: "Check", handler: "heartbeat", version: 1, parameters: {}, trigger: { kind: "manual" }, mode: "live",
     }, null);
     store.setState(automation, 1, "resume");
-    const downloads = staged({ isArchived: (runId) => runId === elsewhere });
+    const archived = new Set<string>();
+    const downloads = staged({ isArchived: (runId) => archived.has(runId) });
     const add = (status: Outcome["status"] | "queued", end: "staged" | "verified" | "requested" = "staged") => {
       const run = store.admit(automation, 1, `${status}:${end}:${Math.random()}`);
       const id = downloads.arm(run.id);
@@ -336,14 +337,14 @@ describe("files: staged downloads", () => {
     const active = [add("queued"), add("review"), add("failed"), add("uncertain"), add("waiting_for_login")].map(({ id }) => id);
     const requested = add("succeeded", "requested").id;
     const { id: archivedId, runId } = add("queued");
-    const claim = claimArtifact(database.sqlite, { namespace: "docs", businessKey: "a", contentHash: "h", runId });
     const { id: elsewhereId, runId: elsewhere } = add("queued");
+    archived.add(elsewhere);
 
     downloads.sweep();
     expect(finished.map(state)).toEqual(Array(4).fill("archived"));
     expect(active.map(state)).toEqual(Array(5).fill("staged"));
     expect([state(requested), state(archivedId), state(elsewhereId)]).toEqual(["requested", "staged", "archived"]);
-    markArtifactArchived(database.sqlite, (claim as { id: string }).id);
+    archived.add(runId);
     downloads.sweep();
     expect(state(archivedId)).toBe("archived");
     expect(readdirSync(join(dir, "staged")).sort()).toEqual([...active, requested].map((id) => `${id}.pdf`).sort());
@@ -519,6 +520,20 @@ describe("delivery deduplication", () => {
     expect(check("p2")).toMatchObject(found(other));
     expect(check("p1", "2026/2")).toEqual({ kind: "clear" });
     expect(check("p1", "2026/1", "other")).toEqual({ kind: "clear" });
+  });
+
+  it("recognises the same delivery across connections and repeated migrations", () => {
+    const id = deliver("executed");
+    const other = createDatabase(join(dir, "toro.db"));
+    try {
+      expect(checkDeliveryDeduplication(other.sqlite, "share", "2026/1", "p1")).toMatchObject({
+        kind: "duplicate", delivery: { id, state: "executed" },
+      });
+      migrateSharedDedup(other.sqlite);
+    } finally {
+      other.close();
+    }
+    expect(check()).toMatchObject({ kind: "duplicate", delivery: { id, state: "executed" } });
   });
 
   it("goes by the latest delivery", () => {
