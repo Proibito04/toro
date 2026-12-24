@@ -189,6 +189,7 @@ const UNTOUCHED = "json_extract(payload_json, '$.autoDraft') IS NOT NULL AND jso
 
 const NOT_AUTOMATION = "requested_by != 'automation'";
 const AUTOMATION_DEDICATED_REVIEW = "Only Edoardo can confirm an automation action through its dedicated review.";
+const INTERRUPTED_APPROVAL_ERROR = "Interrupted by a restart; check before trying again.";
 export const WORKFLOW_DELIVERY_NAMESPACE = "workflow";
 
 export function isUntouchedDraft(row: Pick<PendingActionRow, "payloadJson">): boolean {
@@ -782,6 +783,29 @@ export class ApprovalService {
   /** True while this process waits for the handler. An approved action that is not sending was interrupted. */
   isSending(id: string): boolean {
     return this.sending.has(id);
+  }
+
+  /**
+   * Settles non-automation approvals left in `approved` by a crashed process before accepting decisions.
+   * Never replays handlers: external actions may already have been sent, so the owner must check first.
+   */
+  recoverInterruptedActions(options?: { emit?: boolean }): Array<{ id: string; actionType: PendingActionType }> {
+    const recovered = this.database.sqlite.transaction(() =>
+      this.database.sqlite.prepare(`
+        UPDATE pending_actions
+        SET status = 'failed', resolved_at = COALESCE(resolved_at, ?), result_json = ?
+        WHERE status = 'approved' AND ${NOT_AUTOMATION}
+          AND id NOT IN (SELECT value FROM json_each(?))
+        RETURNING id, action_type AS actionType
+      `).all(
+        nowIso(),
+        JSON.stringify({ error: INTERRUPTED_APPROVAL_ERROR, interrupted: true }),
+        JSON.stringify([...this.sending])
+      ) as Array<{ id: string; actionType: PendingActionType }>
+    ).immediate();
+    for (const { id } of recovered) this.takeProposal(id);
+    if (recovered.length > 0 && options?.emit !== false) this.emitChange();
+    return recovered;
   }
 
   /** Waits for in-flight automation external actions to finish before shutdown. */

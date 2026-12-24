@@ -1,3 +1,4 @@
+import { Bot } from "grammy";
 import { createAutomationRuntime } from "./automations/runtime.js";
 import { targetsTelegramOwner } from "./automations/workflow/policy.js";
 import { loadConfig } from "./config/env.js";
@@ -339,6 +340,7 @@ async function main() {
 
   const topicsService = new TelegramTopicsService(database, logger);
 
+  let telegramBot: Bot | null = null;
   const telegramBotService = new TelegramBotService({
     automations: automations?.controls,
     workflowStudio: automations?.workflowStudio,
@@ -369,6 +371,10 @@ async function main() {
     chatgptRequests,
     serviceStatus,
     emailPasswordLinks,
+    createBot: (token) => {
+      telegramBot = new Bot(token);
+      return telegramBot;
+    },
   });
   telegramBotServiceRef = telegramBotService;
   const t3Watcher = t3Service && new T3EventWatcher(
@@ -496,15 +502,91 @@ async function main() {
   automations?.register(apiServer, {
     notify: privateAutomationOwner ? (message) => telegramBotService.sendOwnerMessage(message) : undefined,
   });
-  await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
+  let interruptedApprovals: ReturnType<ApprovalService["recoverInterruptedActions"]> = [];
+  let recoverySettled = false;
+  let recoveryError: unknown;
+  apiServer.addHook("onRequest", async (_req, reply) => {
+    if (!recoverySettled) {
+      return reply.code(503).send({ error: "Startup recovery incomplete." });
+    }
+  });
+  const settleInterruptedOnBind = () => {
+    try {
+      interruptedApprovals = approvalService.recoverInterruptedActions({ emit: false });
+      recoverySettled = true;
+      if (interruptedApprovals.length > 0) {
+        logger.warn(
+          { count: interruptedApprovals.length, actionIds: interruptedApprovals.map((action) => action.id) },
+          "Marked interrupted approved actions as failed after restart"
+        );
+      }
+    } catch (err) {
+      recoveryError = err;
+    }
+  };
+  apiServer.server.once("listening", settleInterruptedOnBind);
+  try {
+    await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
+  } finally {
+    apiServer.server.off("listening", settleInterruptedOnBind);
+  }
+  if (recoveryError) {
+    await apiServer.close().catch(() => undefined);
+    throw recoveryError;
+  }
   logger.info(
     { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
     "Toro local API + MCP server listening"
   );
 
-  await telegramBotService.start().catch((err) => {
+  const botStarted = await telegramBotService.start().catch((err) => {
     logger.error({ err }, "Failed starting Telegram bot");
+    return false;
   });
+
+  let stopping = false;
+  let interruptedNoticeTimer: NodeJS.Timeout | null = null;
+  if (botStarted && interruptedApprovals.length > 0) {
+    let notified = false;
+    const notifyInterruptedOnce = async () => {
+      if (notified || stopping || !telegramBotService.isReady()) return;
+      notified = true;
+      if (interruptedNoticeTimer) {
+        clearInterval(interruptedNoticeTimer);
+        interruptedNoticeTimer = null;
+      }
+      const ownerChatId = telegramBotService.getOwnerChatId();
+      if (!ownerChatId || !/^[1-9]\d*$/.test(ownerChatId) || !telegramBot) {
+        logger.warn("Cannot notify owner about interrupted approvals: no private Telegram owner chat ID available.");
+        return;
+      }
+      const shown = interruptedApprovals.slice(0, 10).map((a) => `- ${a.actionType} (${a.id})`);
+      if (interruptedApprovals.length > shown.length) {
+        shown.push(`- ...and ${interruptedApprovals.length - shown.length} more.`);
+      }
+      const heading =
+        interruptedApprovals.length === 1
+          ? "1 approved action was interrupted by a restart."
+          : `${interruptedApprovals.length} approved actions were interrupted by a restart.`;
+      const notice = [
+        heading,
+        "Marked as failed and not re-run. Check whether each action already completed before trying again:",
+        ...shown,
+      ].join("\n");
+      await telegramBot.api
+        .sendMessage(ownerChatId, notice, { link_preview_options: { is_disabled: true } })
+        .catch((err) => {
+          logger.warn({ err }, "Could not notify owner about interrupted approvals");
+        });
+    };
+
+    if (telegramBotService.isReady()) {
+      void notifyInterruptedOnce();
+    } else {
+      interruptedNoticeTimer = setInterval(() => void notifyInterruptedOnce(), 1_000);
+      interruptedNoticeTimer.unref?.();
+    }
+  }
 
   await telegramUserService.start().catch((err) => {
     logger.error({ err }, "Failed starting Telegram personal account client");
@@ -528,10 +610,13 @@ async function main() {
   retentionService.start();
   messageHumanizer.start();
 
-  let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    if (interruptedNoticeTimer) {
+      clearInterval(interruptedNoticeTimer);
+      interruptedNoticeTimer = null;
+    }
     logger.info("Shutting down Toro...");
     const clean = await shutdownServices({
       senderContacts: () => senderContacts?.stop(),
