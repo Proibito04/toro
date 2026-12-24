@@ -1044,6 +1044,107 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     });
   });
 
+  describe.each(["short", "default"])("late tag with the %s reminder schedule", schedule => {
+    it.each(["on time", "downtime", "normal upgrade"])("keeps the active deadlines and waiting history (%s)", async mode => {
+      const { t, attention, alpha, decision, ai, flush } = taggedRequest();
+      if (schedule === "short") t.config.resolvedFollowupMinutes = [1, 2];
+      const start = Date.parse(alpha.sentAt);
+      const iso = (second: number) => new Date(start + second * 1_000).toISOString();
+      const tick = async (second: number) => {
+        vi.setSystemTime(start + second * 1_000);
+        await attention.tick();
+      };
+      const pings: number[] = [];
+      attention.setNotifier(async n => { if (n.kind === "followup") pings.push((Date.now() - start) / 1_000); });
+
+      // Alpha starts at second 1 and finishes at 80. Beta arrives at 65 and is evaluated at 66.
+      let release!: () => void;
+      ai.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(decision); }));
+      await vi.advanceTimersByTimeAsync(1_000);
+      const pending = flush();
+      await vi.advanceTimersByTimeAsync(64_000);
+      const upgrade = mode === "normal upgrade";
+      const beta = t.convSvc.appendMessage({
+        conversationId: t.conv.id, role: "member", senderName: "Beta", content: "Logs?", metadata: { mentionsMe: !upgrade },
+      }).message;
+      t.triageSvc.queue.enqueue(t.link.id, beta.id);
+      ai.mockResolvedValueOnce({ ...decision, summary: "Beta" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flush();
+      const id = t.notifications[0].attentionItemId!;
+      const anchor = upgrade ? 0 : 65;
+      const first = anchor + (schedule === "short" ? 60 : 3_600);
+      const second = anchor + (schedule === "short" ? 120 : 21_600);
+      expect(attention.getItem(id)).toMatchObject({
+        firstMessageAt: beta.sentAt, notifiedAt: iso(66), dueAt: upgrade ? null : iso(first), followupsSent: 0,
+      });
+      await vi.advanceTimersByTimeAsync(14_000);
+      release();
+      await pending;
+      expect(attention.getItem(id)).toMatchObject({
+        priority: "urgent", firstMessageAt: alpha.sentAt, messageId: beta.id, summary: "Beta", dueAt: iso(first), followupsSent: 0,
+      });
+      expect(attention.getBoardEntry(id)?.messages.map(m => m.id)).toEqual([alpha.id, beta.id]);
+      ai.mockResolvedValueOnce({ reply: "Checking now" });
+      expect(await attention.draftReply(id)).toMatchObject({ targetMessageId: beta.id, requester: "Beta" });
+
+      if (mode === "downtime") {
+        await tick(second + 15);
+        expect(pings).toEqual([second + 15]);
+      } else {
+        if (first > 80) await tick(first - 1);
+        expect(pings).toEqual([]);
+        const firstTick = Math.max(first, 80);
+        await tick(firstTick);
+        expect.soft(attention.getItem(id)).toMatchObject({ status: "open", followupsSent: 1, dueAt: iso(second) });
+        await tick(second - 1);
+        expect.soft(pings).toEqual([firstTick]);
+        await tick(second);
+        expect.soft(pings).toEqual([firstTick, second]);
+      }
+      expect(attention.getItem(id)).toMatchObject({ status: "done", followupsSent: 2, dueAt: null });
+    });
+  });
+
+  it.each(["Beta", "Gamma"])("keeps the third deadline after a retry between pings when the draft targets %s", async target => {
+    const { t, attention, alpha, decision, ai, flush, checkBeta } = taggedRequest();
+    t.config.resolvedFollowupMinutes = [1, 2, 4];
+    ai.mockRejectedValueOnce(new Error("offline"));
+    await flush();
+    t.triageSvc.stop(); // Resume Alpha only after Beta's first reminder.
+    await vi.advanceTimersByTimeAsync(64_000);
+    const beta = await checkBeta(true);
+    const id = t.notifications[0].attentionItemId!;
+    const start = Date.parse(alpha.sentAt);
+    const at = (second: number) => vi.setSystemTime(start + second * 1_000);
+    const pings: Array<[number, string | null]> = [];
+    attention.setNotifier(async n => { pings.push([(Date.now() - start) / 1_000, n.senderName]); });
+    at(125);
+    await attention.tick();
+    const progress = attention.getItem(id)!;
+    expect(progress).toMatchObject({ followupsSent: 1, dueAt: new Date(start + 185_000).toISOString() });
+    at(151);
+    await flush();
+    expect(attention.getItem(id)).toMatchObject({
+      messageId: beta.id, firstMessageAt: alpha.sentAt, followupsSent: 1, dueAt: progress.dueAt,
+    });
+    if (target === "Gamma") {
+      at(160);
+      t.triageSvc.queue.enqueue(t.link.id, t.say("Posted?", "Gamma").id);
+      ai.mockResolvedValueOnce({ ...decision, summary: "Gamma" });
+      await flush();
+    }
+    at(185);
+    await attention.tick();
+    expect.soft(attention.getItem(id)).toMatchObject({ followupsSent: 2, dueAt: new Date(start + 305_000).toISOString() });
+    for (const second of [240, 304, 305]) {
+      at(second);
+      await attention.tick();
+    }
+    expect(pings).toEqual([[125, "Beta"], [185, target], [305, target]]);
+    expect(attention.getItem(id)).toMatchObject({ status: "done", followupsSent: 3, dueAt: null });
+  });
+
   it.each(["failure", "expiry"])("re-evaluates 1 and 60 messages separately after simultaneous %s", async mode => {
     vi.useFakeTimers();
     const path = temporaryDbPath();
