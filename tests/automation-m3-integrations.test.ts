@@ -521,7 +521,7 @@ describe("TelegramBotService.sendOwnerDocument", () => {
     // Only what this method needs: start() would also open and fill every topic
     Object.assign(service, { bot, topicsEnabled: topics });
     const documents = () => calls.filter(({ method }) => method === "sendDocument").map(({ payload }) => payload);
-    const thread = (kind: "general" | "alerts" | "jobs") => topicsService.getFixedTopic("42", kind)?.threadId;
+    const thread = (kind: "general" | "alerts" | "jobs") => topicsService.getTopicByKey("42", kind)?.threadId;
     return { service, calls, refuse, documents, thread };
   }
   const bytesOf = async (file: unknown) => {
