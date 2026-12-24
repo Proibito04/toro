@@ -1,5 +1,5 @@
 import ICAL from "ical.js";
-import { makeCalendar } from "./dav-fixture.js";
+import { makeCalendar, phoneTasks } from "./dav-fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { loadConfig } from "../src/config/env.js";
@@ -337,7 +337,7 @@ describe("iCalendar / vCard helpers", () => {
     await expect(cal.collectionOf("/edo/main/..%2Fother%2Fsecret.ics")).rejects.toThrow(/Not a calendar item id/);
     await expect(cal.collectionOf("https://evil.test/edo/main/a.ics")).rejects.toThrow(/Not a calendar item id/);
     await expect(cal.collectionOf("/edo/main/a.ics?raw=1")).rejects.toThrow(/Not a calendar item id/);
-    await expect(cal.listTasks({ dueBefore: "not-a-date" })).rejects.toThrow(/ISO-8601/);
+    await expect(cal.listEvents({ from: "not-a-date", to: "2030-01-01" })).rejects.toThrow(/ISO-8601/);
 
     const contacts = new ContactService(client, { defaultAddressBookSlug: "contacts" });
     vi.spyOn(contacts, "listAddressBooks").mockResolvedValue([
@@ -506,7 +506,10 @@ describe("phone sync without a server", () => {
       ["Senza data", null], ["Pagare", "2027-01-10T09:00:00.000Z"], ["Da Toro", null],
     ]));
     expect(t.reminders.require(mine.id).taskHref).not.toBeNull();
-    expect((await t.calendar.listTasks()).map((task) => task.title).sort()).toEqual(["Da Toro", "Pagare", "Senza data"]);
+    const objects = await t.calendar.listTaskObjects(await t.calendar.primaryCalendar());
+    const tasks = objects.map(({ data }) => parseTask(data)!);
+    expect(tasks.map((task) => task.title).sort()).toEqual(["Da Toro", "Pagare", "Senza data"]);
+    expect(tasks.every((task) => task.status === "open")).toBe(true);
   });
 
   it("distinguishes malformed dates on linked items from intentionally removed dates", async () => {
@@ -603,13 +606,17 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     const homes = await calendarService.client.discoverHomes();
     await expect(sync.syncNow()).rejects.toThrow("CALDAV_CALENDAR");
     expect(await calendarService.listCalendars()).toEqual([]);
-    await makeCalendar(calendarService.client, `${homes.calendar}main/`, "Main", ["VEVENT", "VTODO", "VJOURNAL"]);
+    const main = `${homes.calendar}main/`;
+    await makeCalendar(calendarService.client, main, "Main", ["VEVENT", "VTODO", "VJOURNAL"]);
+    const phone = phoneTasks(calendarService.client, main);
     const rem = reminders.create({ title: "Chiamare il commercialista", dueAt: "2026-12-18T09:00:00Z" });
     const daily = reminders.create({ title: "Vitamine", dueAt: "2026-12-18T07:00:00Z", recurrence: "daily" });
     const undated = reminders.create({ title: "Idee regali" });
     expect((await sync.syncNow({ force: true })).created).toBe(3);
-    let tasks = await calendarService.listTasks({ list: "main" });
+    expect((await calendarService.resolveCollection("main", "VTODO")).href).toBe(main);
+    const tasks = await phone.list();
     expect(tasks.map((t) => t.title).sort()).toEqual(["Chiamare il commercialista", "Idee regali", "Vitamine"]);
+    expect(tasks.every((t) => t.status === "open")).toBe(true);
     expect(tasks.find((t) => t.title === "Vitamine")!.recurrence).toBe("daily");
     expect(tasks.find((t) => t.title === "Idee regali")!.due).toBeNull();
 
@@ -620,18 +627,18 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     // Phone moves and renames a task -> the reminder follows and pings again
     reminders.markNotified(rem.id);
     const remTask = tasks.find((t) => t.title === "Chiamare il commercialista")!;
-    await calendarService.updateTask(remTask.id, { title: "Chiamare Rossi", due: "2026-12-19T10:00:00Z" });
+    await phone.edit(remTask.href, { title: "Chiamare Rossi", due: "2026-12-19T10:00:00Z" });
     expect((await sync.syncNow()).pulled).toBe(1);
     expect(reminders.require(rem.id)).toMatchObject({ title: "Chiamare Rossi", dueAt: "2026-12-19T10:00:00.000Z", status: "pending" });
 
     // Toro snoozes -> phone sees the new due time
     reminders.snoozeUntil(rem.id, "2026-12-19T11:00:00Z");
     expect((await sync.syncNow()).pushed).toBe(1);
-    expect((await calendarService.getTask(remTask.id)).due).toBe("2026-12-19T11:00:00.000Z");
+    expect((await phone.read(remTask.href)).due).toBe("2026-12-19T11:00:00.000Z");
 
     // Phone completes the daily one -> Toro completes it and the task moves to the next day
     const dailyTask = tasks.find((t) => t.title === "Vitamine")!;
-    await calendarService.updateTask(dailyTask.id, { status: "completed" });
+    await phone.edit(dailyTask.href, { status: "completed" });
     // Complete it on its due date. Late completions skip every missed occurrence.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-18T08:00:00Z"));
@@ -643,31 +650,31 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     expect(reminders.require(daily.id).status).toBe("done");
     const next = reminders.list({ status: "open" }).find((r) => r.title === "Vitamine")!;
     expect(next.dueAt).toBe("2026-12-19T07:00:00.000Z");
-    expect(next.taskHref).toBe(dailyTask.id);
-    expect(await calendarService.getTask(dailyTask.id)).toMatchObject({ status: "open", due: "2026-12-19T07:00:00.000Z" });
+    expect(next.taskHref).toBe(dailyTask.href);
+    expect(await phone.read(dailyTask.href)).toMatchObject({ status: "open", due: "2026-12-19T07:00:00.000Z" });
 
     // Other collections are ignored. A category change edits the same resource in place.
     await makeCalendar(calendarService.client, `${homes.calendar}casa/`, "Casa", ["VTODO"]);
     await calendarService.client.putObject(`${homes.calendar}casa/x.ics`, buildTask(null, "x", { title: "Other" }), "text/calendar");
-    await calendarService.createTask({ title: "Ritirare pacco", due: "2026-12-20T16:00:00Z", categories: ["Casa", "Servizi"] });
+    await phone.add("pacco", { title: "Ritirare pacco", due: "2026-12-20T16:00:00Z", status: "open", categories: ["Casa", "Servizi"] });
     expect((await sync.syncNow()).imported).toBe(1);
     const pacco = reminders.list({ status: "open", category: "servizi" })[0]!;
     expect(pacco).toMatchObject({ source: "app", categories: ["Casa", "Servizi"] });
     const href = reminders.require(undated.id).taskHref!;
     reminders.update(undated.id, { categories: ["Spesa", "Produce"] });
     expect((await sync.syncNow()).pushed).toBe(1);
-    expect((await calendarService.getTask(href)).categories).toEqual(["Spesa", "Produce"]);
-    await calendarService.updateTask(href, { categories: ["Città", "Spesa"] });
+    expect((await phone.read(href)).categories).toEqual(["Spesa", "Produce"]);
+    await phone.edit(href, { categories: ["Città", "Spesa"] });
     expect((await sync.syncNow()).pulled).toBe(1);
     expect(reminders.require(undated.id).categories).toEqual(["Città", "Spesa"]);
     reminders.update(undated.id, { listSlug: "urgente" });
     await sync.syncNow();
-    expect((await calendarService.getTask(href)).categories).toEqual(["Urgente", "Spesa"]);
+    expect((await phone.read(href)).categories).toEqual(["Urgente", "Spesa"]);
     expect((await calendarService.listCollections(true)).map((c) => c.displayName).sort()).toEqual(["Casa", "Main"]);
-    await expect(calendarService.createTask({ title: "Wrong", list: "Casa" })).rejects.toThrow("Only");
+    await expect(calendarService.resolveCollection("Casa", "VTODO")).rejects.toThrow("Only");
 
     // Phone deletes a task -> reminder deleted; Toro deletes one -> gone from the phone
-    await calendarService.deleteTask(remTask.id);
+    await phone.remove(remTask.href);
     expect((await sync.syncNow()).cancelled).toBe(1);
     expect(reminders.require(rem.id).status).toBe("cancelled");
     reminders.delete(undated.id);
@@ -677,8 +684,7 @@ describe.skipIf(!liveUrl)("Radicale (live)", () => {
     // Toro completes a reminder -> task completed on the phone
     reminders.complete(pacco.id);
     expect((await sync.syncNow()).pushed).toBe(1);
-    tasks = await calendarService.listTasks({ list: "main", status: "all" });
-    expect(tasks.find((t) => t.title === "Ritirare pacco")!.status).toBe("completed");
+    expect((await phone.list()).find((t) => t.title === "Ritirare pacco")!.status).toBe("completed");
   });
 
   it("serves events and contacts through the tools", async () => {

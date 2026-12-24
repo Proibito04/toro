@@ -138,32 +138,6 @@ export function describeTool(fullName: string): ToolDescription {
   return { icon, active: label, done: label, server };
 }
 
-function formatStep(toolNames: string[], state: "active" | "done"): string[] {
-  const counts = new Map<string, number>();
-  for (const n of toolNames) counts.set(n, (counts.get(n) ?? 0) + 1);
-
-  return [...counts].map(([name, count]) => {
-    const d = describeTool(name);
-    const times = count > 1 ? ` ×${count}` : "";
-    const server = d.server ? ` <i>(${escapeHtml(d.server)})</i>` : "";
-    return state === "done"
-      ? `✓ ${escapeHtml(d.done)}${times}${server}`
-      : `${d.icon} ${escapeHtml(d.active)}${times}${server}…`;
-  });
-}
-
-/**
- * Renders the progress of a brain turn as Telegram HTML. `steps` holds the tool
- * names of each step in order; the last step is the one currently running.
- */
-export function formatToolProgress(steps: string[][]): string {
-  const lines: string[] = [];
-  steps.forEach((step, i) => {
-    lines.push(...formatStep(step, i === steps.length - 1 ? "active" : "done"));
-  });
-  return lines.join("\n");
-}
-
 export interface TurnToolStep {
   toolName: string;
   target?: string;

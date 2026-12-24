@@ -436,11 +436,6 @@ export class ReminderBoardController {
     this.inputs.set(this.inputKey(chatId, threadId), { input, target, promptMessageId, expiresAt: Date.now() + INPUT_TTL_MS });
   }
 
-  hasPendingInput(chatId: number | string, threadId?: number): boolean {
-    const entry = this.inputs.get(this.inputKey(chatId, threadId));
-    return Boolean(entry && entry.expiresAt > Date.now());
-  }
-
   cancelInput(chatId: number | string, threadId?: number): void {
     this.inputs.delete(this.inputKey(chatId, threadId));
   }

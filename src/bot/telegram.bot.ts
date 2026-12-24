@@ -332,14 +332,6 @@ export class TelegramBotService {
     this.automationBoard = automations ? this.createAutomationBoard(automations) : null;
   }
 
-  getBotUserId(): string | null {
-    return this.botUserId;
-  }
-
-  isTopicsEnabled(): boolean {
-    return this.topicsEnabled;
-  }
-
   getOwnerChatId(): string | null {
     return (
       this.deps.config.TELEGRAM_OWNER_CHAT_ID ||

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeTool, formatToolProgress } from "../src/bot/tool-status.js";
+import { describeTool, formatTurnStatus } from "../src/bot/tool-status.js";
 
 describe("Telegram tool progress status", () => {
   it("describes built-in tools in plain language", () => {
@@ -22,17 +22,11 @@ describe("Telegram tool progress status", () => {
     expect(describeTool("summarize_inbox")).toMatchObject({ icon: "⚙️", active: "Summarize inbox" });
   });
 
-  it("marks earlier steps done, shows the current step, and groups repeats", () => {
-    const html = formatToolProgress([
-      ["read_whatsapp_chat"],
-      ["search_emails", "search_memories", "search_memories"],
-    ]);
-    expect(html).toBe(
-      ["✓ Read WhatsApp chat", "📧 Searching emails…", "🧠 Searching memories ×2…"].join("\n")
-    );
-  });
-
   it("escapes HTML in external server names", () => {
-    expect(formatToolProgress([["a<b>__list_events"]])).toBe("🧩 Listing events <i>(a&lt;b&gt;)</i>…");
+    const html = formatTurnStatus({
+      phaseIcon: "⚙️", phase: "Working", phaseStartedAt: 0, turnStartedAt: 0,
+      steps: [{ toolName: "a<b>__list_events", status: "running", startedAt: 0 }],
+    }, 0);
+    expect(html).toBe('<ul><li><input type="checkbox">🧩 Listing events <i>[a&lt;b&gt;]</i>…</li></ul>');
   });
 });

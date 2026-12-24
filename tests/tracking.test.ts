@@ -5,6 +5,7 @@ import path from "node:path";
 import { whatsAppMediaDirectory } from "../src/services/whatsapp-media.js";
 import type { WAMessage } from "@whiskeysockets/baileys";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { attentionItems } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
 import { ConversationService } from "../src/services/conversation.service.js";
@@ -170,12 +171,14 @@ describe("Blacklist", () => {
       mentionsMe: true,
       monitored: false,
     });
-    expect(t.attention.listActive()).toHaveLength(1);
+    expect(database.db.select().from(attentionItems).all()).toMatchObject([
+      { conversationId: group.id, status: "pending" },
+    ]);
 
     const res = t.convSvc.excludeChat(group.id);
     expect(res).toMatchObject({ alreadyExcluded: false, deletedMessages: 2, monitoringStopped: ["toro"] });
     expect(t.convSvc.getMessages(group.id)).toHaveLength(0);
-    expect(t.attention.listActive()).toHaveLength(0);
+    expect(database.db.select().from(attentionItems).all()).toHaveLength(0);
     expect(t.convSvc.listProjectLinks()[0].link.autoTriage).toBe(false);
     expect(t.convSvc.excludeChat(group.id).alreadyExcluded).toBe(true);
 
@@ -377,7 +380,7 @@ describe("Chat context for every tracked chat", () => {
 
     // The alert that needs an answer gets the 1h reminder
     expect(t.notes[0].attentionItemId).toBeTruthy();
-    expect(t.attention.listActive()[0]).toMatchObject({ reason: "context", status: "open" });
+    expect(t.attention.getItem(t.notes[0].attentionItemId!)).toMatchObject({ reason: "context", status: "open" });
   });
 
   it("does not ask for an answer he gave while the AI was reading, nor repeat old reminders on a rebuild", async () => {
@@ -397,7 +400,7 @@ describe("Chat context for every tracked chat", () => {
     expect(t.notes).toHaveLength(1);
     expect(t.notes[0]).toMatchObject({ alerts: [], attentionItemId: null });
     expect(t.notes[0].actions).toHaveLength(1);
-    expect(t.attention.listActive()).toEqual([]);
+    expect(database.db.select().from(attentionItems).all()).toEqual([]);
 
     // A rebuild reads the covered messages again: only the new one can bring a reminder
     t.say(luca, "e domenica pranzo da me", 5 * MIN, "Luca");

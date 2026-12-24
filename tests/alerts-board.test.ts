@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Context, InlineKeyboard } from "grammy";
 import type { WAMessage } from "@whiskeysockets/baileys";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { attentionItems } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
 import { ConversationService } from "../src/services/conversation.service.js";
@@ -621,7 +622,8 @@ describe("Alerts Board v2 & low-noise Attention", () => {
     const jid = "393339999999@s.whatsapp.net";
     const conv = h.chat("whatsapp", "dm", "Alex", jid);
     h.receive(conv, "ci sei?");
-    expect(h.attention.listActive()).toHaveLength(1);
+    const items = () => database.db.select().from(attentionItems).all();
+    expect(items()).toMatchObject([{ conversationId: conv.id, status: "pending" }]);
 
     const reacted = wa.ingestMessage(
       {
@@ -632,7 +634,7 @@ describe("Alerts Board v2 & low-noise Attention", () => {
       false
     );
     expect(reacted).toBe(false); // reaction not stored as message clutter
-    expect(h.attention.listActive()).toHaveLength(0); // alert cleared!
+    expect(items()).toMatchObject([{ conversationId: conv.id, status: "answered" }]);
     triage.stop();
   });
 

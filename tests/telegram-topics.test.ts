@@ -266,18 +266,18 @@ describe("TelegramTopicsService", () => {
     expect(buildTelegramTopicLink("@toro_bot", 54)).toBe("https://t.me/toro_bot/54");
 
     // Recreate replaces stale thread ID
-    const fresh = await service.recreateRemindersTopic(api, 42);
+    const fresh = await service.recreateFixedTopic(api, 42, "reminders");
     expect(fresh.created).toBe(true);
     expect(fresh.topic.threadId).toBe(56);
-    expect(service.getRemindersTopic(42)?.threadId).toBe(56);
+    expect(service.getTopicByKey(42, "reminders")?.threadId).toBe(56);
     expect(service.getTopicByThreadId(42, 51)).toBeNull();
-    expect(service.getRemindersTopic(42)?.name).toBe(REMINDERS_TOPIC_NAME);
+    expect(service.getTopicByKey(42, "reminders")?.name).toBe(REMINDERS_TOPIC_NAME);
 
     // Explicit delete removes both Telegram topic and DB row
     const deleted = await service.deleteTopic(api, 42, projectTopicKey("shop-app"));
     expect(deleted?.projectSlug).toBe("shop-app");
     expect(deleteForumTopic).toHaveBeenCalledWith(42, 55);
-    expect(service.getProjectTopic(42, "shop-app")).toBeNull();
+    expect(service.getTopicByKey(42, projectTopicKey("shop-app"))).toBeNull();
   });
 });
 
@@ -670,12 +670,12 @@ describe("TelegramBotService subtopics integration", () => {
       },
     });
     for (const slug of ["one", "two", "three", "four", "fifth"]) {
-      s.emailService.addAccount({
+      const account = s.emailService.addAccount({
         slug, emailAddress: slug + "@example.test", username: slug,
         imapHost: "imap.example.test", smtpHost: "smtp.example.test", password: "fixture",
       });
+      if (slug === "fifth") s.database.setSetting(`email_triage:${account.id}`, "[]");
     }
-    s.emailService.setBriefingTriage("fifth", true);
     await s.botService.start();
     await flushAsync();
     s.calls.length = 0;
@@ -733,11 +733,11 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     // The pinned banner waits for the Git snapshot and the project's session list.
     await vi.waitFor(() => {
-      expect(s.topicsService.getProjectTopic(42, "shop-app")?.pinnedMessageId).toBeTruthy();
+      expect(s.topicsService.getTopicByKey(42, projectTopicKey("shop-app"))?.pinnedMessageId).toBeTruthy();
     });
 
     // Auto-enabled via setMySettings with sidebar enabled & allows_users_to_create_topics: false
-    expect(s.botService.isTopicsEnabled()).toBe(true);
+    expect(await s.botService.openProjectTopicForOwner(shop)).toMatchObject({ created: false, topicName: "📂 Shop App" });
     expect(
       s.calls.some(
         (c) =>
@@ -748,10 +748,10 @@ describe("TelegramBotService subtopics integration", () => {
       )
     ).toBe(true);
     const generalTopic = s.topicsService.getGeneralTopic(42)!;
-    const remindersTopic = s.topicsService.getRemindersTopic(42)!;
-    const alertsTopic = s.topicsService.getAlertsTopic(42)!;
-    const jobsTopic = s.topicsService.getJobsTopic(42)!;
-    const shopTopic = s.topicsService.getProjectTopic(42, "shop-app")!;
+    const remindersTopic = s.topicsService.getTopicByKey(42, "reminders")!;
+    const alertsTopic = s.topicsService.getTopicByKey(42, "alerts")!;
+    const jobsTopic = s.topicsService.getTopicByKey(42, "jobs")!;
+    const shopTopic = s.topicsService.getTopicByKey(42, projectTopicKey("shop-app"))!;
     expect(generalTopic).not.toBeNull();
     expect(remindersTopic).not.toBeNull();
     expect(jobsTopic).not.toBeNull();
@@ -781,7 +781,7 @@ describe("TelegramBotService subtopics integration", () => {
       conversationId: waConv.id,
     });
     await flushAsync();
-    const otherTopic = s.topicsService.getProjectTopic(42, "other-app")!;
+    const otherTopic = s.topicsService.getTopicByKey(42, projectTopicKey("other-app"))!;
     expect(otherTopic).not.toBeNull();
     expect(otherTopic.name).toBe("📂 Other App");
 
@@ -955,7 +955,7 @@ describe("TelegramBotService subtopics integration", () => {
       },
     });
     await flushAsync();
-    expect(s.topicsService.getProjectTopic(42, "shop-app")).not.toBeNull();
+    expect(s.topicsService.getTopicByKey(42, projectTopicKey("shop-app"))).not.toBeNull();
     const exitReply = s.calls.find(
       (c) => isSendCall(c) && callText(c).includes("stays open")
     );
@@ -1088,7 +1088,7 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     await flushAsync();
 
-    const original = s.topicsService.getRemindersTopic(42)!;
+    const original = s.topicsService.getTopicByKey(42, "reminders")!;
     expect(original).not.toBeNull();
 
     // Simulate Edoardo manually deleting the Reminders topic in Telegram
@@ -1101,7 +1101,7 @@ describe("TelegramBotService subtopics integration", () => {
     });
     await s.botService.sendReminderAlert(reminder);
 
-    const recreated = s.topicsService.getRemindersTopic(42)!;
+    const recreated = s.topicsService.getTopicByKey(42, "reminders")!;
     expect(recreated.threadId).not.toBe(original.threadId);
     const delivered = s.calls.find(
       (c) =>
@@ -1118,7 +1118,7 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     await flushAsync();
 
-    const jobsTopic = s.topicsService.getJobsTopic(42)!;
+    const jobsTopic = s.topicsService.getTopicByKey(42, "jobs")!;
     expect(jobsTopic).not.toBeNull();
     expect(jobsTopic.pinnedMessageId).not.toBeNull();
 
@@ -1226,7 +1226,9 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     await flushAsync();
 
-    expect(s.botService.isTopicsEnabled()).toBe(false);
+    expect(await s.botService.syncOwnerTopics()).toEqual({
+      general: null, reminders: null, alerts: null, jobs: null, projects: [],
+    });
     expect(s.topicsService.listTopics(42)).toEqual([]);
 
     s.calls.length = 0;

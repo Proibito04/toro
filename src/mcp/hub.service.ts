@@ -152,22 +152,6 @@ export class McpHubService {
     writePrivateFile(target, `${JSON.stringify(file, null, 2)}\n`);
   }
 
-  async addServerConfig(name: string, entry: Partial<ExternalMcpServerConfig>): Promise<void> {
-    const file = this.loadConfigFile();
-    file.mcpServers[name] = serverConfigEntrySchema.parse(entry);
-    this.saveConfigFile(file);
-    await this.reload();
-  }
-
-  async removeServerConfig(name: string): Promise<boolean> {
-    const file = this.loadConfigFile();
-    if (!Object.hasOwn(file.mcpServers, name)) return false;
-    delete file.mcpServers[name];
-    this.saveConfigFile(file);
-    await this.reload();
-    return true;
-  }
-
   /** One at a time: two together would connect every server twice and lose one of the connections. */
   private inTurn<T>(change: () => Promise<T>): Promise<T> {
     const done = this.lastChange.then(change);

@@ -48,6 +48,7 @@ describe("ReminderService (TODOs)", () => {
     expect(later.status).toBe("pending");
     expect(() => reminders.create({ title: "  " })).toThrow(ReminderInputError);
     expect(() => reminders.create({ title: "x", dueAt: "not a date" })).toThrow(ReminderInputError);
+    expect(() => reminders.list({ dueBefore: "not-a-date" })).toThrow(ReminderInputError);
   });
 
   it("puts a project's TODOs in its list and announces every change", () => {
@@ -381,8 +382,9 @@ describe("Reminders board (Telegram, no AI)", () => {
 
     await t.tap(cardId, `ri:e:${r.id}`);
     expect(t.port.askText).toHaveBeenCalled();
-    expect(t.board.hasPendingInput(42, 7)).toBe(true);
+    expect(await t.board.consumeInput(42, 8, "wrong topic")).toBe(false);
     expect(await t.board.consumeInput(42, 7, "comprare latte e pane #spesa #urgente")).toBe(true);
+    expect(await t.board.consumeInput(42, 7, "already answered")).toBe(false);
     expect(t.memory.reminders.require(r.id).categories).toEqual(["Spesa", "Urgente"]);
     expect(t.memory.reminders.require(r.id).title).toBe("comprare latte e pane");
     expect(t.edits.get(cardId)!.html).toContain("comprare latte e pane");

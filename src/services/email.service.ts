@@ -991,15 +991,6 @@ export class EmailService {
     return stored;
   }
 
-  /** Opt in per account. Store only INBOX UIDs, never message text, in the briefing state. */
-  setBriefingTriage(slug: string, enabled: boolean): void {
-    const acct = this.getAccountBySlug(slug);
-    if (!acct) throw new Error(`Email account not found: ${slug}`);
-    const key = TRIAGE_PREFIX + acct.id;
-    if (!enabled) this.database.sqlite.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
-    else if (this.database.getSetting(key) === null) this.database.setSetting(key, "[]");
-  }
-
   private updateBriefingTriage(accountId: string): void {
     const key = TRIAGE_PREFIX + accountId;
     if (this.database.getSetting(key) === null) return;

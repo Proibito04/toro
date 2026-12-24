@@ -1,7 +1,10 @@
 import { describe, expect, it, afterEach } from "vitest";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -263,9 +266,22 @@ describe("McpHubService connections", () => {
     fs.symlinkSync(file, link);
     const hub = new McpHubService(link, createLogger("silent"));
     const previous = fs.statSync(file);
-    expect(await hub.removeServerConfig("constructor")).toBe(false);
+    const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const missing = spawnSync(process.execPath, ["--import", loader, cli, "mcp", "remove", "constructor"], {
+      cwd: dir, encoding: "utf8", timeout: 10_000,
+      env: { HOME: dir, VITEST: "true", TORO_DB_PATH: ":memory:", CODEX_APP_SERVER_SOCKET: "off", T3_URL: "off" },
+    });
+    expect(missing.status, missing.stderr).toBe(0);
+    expect(missing.stdout).toContain('Server "constructor" not found');
     expect(fs.statSync(file).ino).toBe(previous.ino);
-    await hub.addServerConfig("private", { enabled: false, headers: { authorization: "synthetic" } });
+    const config = hub.loadConfigFile();
+    config.mcpServers.private = {
+      enabled: false, headers: { authorization: "synthetic" },
+      args: [], env: {}, allowTools: [], denyTools: [], requireApprovalTools: [],
+    };
+    hub.saveConfigFile(config);
+    expect(await hub.reload()).toMatchObject([{ name: "private", status: "disabled" }]);
     expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
     expect(fs.statSync(file).ino).not.toBe(previous.ino);
     expect(fs.statSync(file).mode & 0o077).toBe(0);

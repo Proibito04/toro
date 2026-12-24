@@ -736,15 +736,6 @@ export class AttentionService {
     return this.getItem(itemId);
   }
 
-  listActive(): AttentionItemRow[] {
-    return this.database.db
-      .select()
-      .from(attentionItems)
-      .where(inArray(attentionItems.status, ["pending", "open"]))
-      .orderBy(asc(attentionItems.dueAt))
-      .all();
-  }
-
   /** Enriched open items for rendering the live Alerts board (excludes muted/excluded chats). */
   listBoardEntries(options?: { includeSnoozed?: boolean }): {
     waiting: AttentionBoardEntry[];

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { inArray } from "drizzle-orm";
 import os from "node:os";
 import { Writable } from "node:stream";
 import type { WAMessage } from "@whiskeysockets/baileys";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { attentionItems } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
 import { ConversationService } from "../src/services/conversation.service.js";
@@ -96,6 +98,9 @@ function setup(database: ToroDatabase, overrides: Record<string, string> = {}) {
     config,
     convSvc,
     attention,
+    // Pending timers are not visible on the board yet. Check them as well as open alerts.
+    activeItems: () => database.db.select().from(attentionItems)
+      .where(inArray(attentionItems.status, ["pending", "open"])).all(),
     aiMock,
     calls,
     notes,
@@ -153,7 +158,7 @@ describe("Important-only notifications (attention)", () => {
 
     await t.at(48 * 60 * MIN);
     expect(t.notes).toHaveLength(3); // only two reminders
-    expect(t.attention.listActive()).toHaveLength(0);
+    expect(t.activeItems()).toHaveLength(0);
   });
 
   it("answering cancels the reminders (also when the reply was not seen live)", async () => {
@@ -184,7 +189,7 @@ describe("Important-only notifications (attention)", () => {
     });
     await t.at(3 * 60 * MIN);
     expect(t.notes).toHaveLength(2);
-    expect(t.attention.listActive()).toHaveLength(0);
+    expect(t.activeItems()).toHaveLength(0);
   });
 
   it("does not reopen an alert answered while the classifier is working", async () => {
@@ -198,7 +203,7 @@ describe("Important-only notifications (attention)", () => {
     });
     await t.at(BURST);
     expect(t.aiMock.completeStructured).toHaveBeenCalledOnce();
-    expect(t.attention.listActive()).toEqual([]);
+    expect(t.activeItems()).toEqual([]);
     expect(t.notes).toEqual([]);
   });
 
@@ -208,7 +213,7 @@ describe("Important-only notifications (attention)", () => {
     const luca = t.chat("telegram_user", "dm", "Luca");
 
     t.receive(luca, "ahaha bella");
-    expect(t.attention.listActive()).toHaveLength(0); // no timer for chatter
+    expect(t.activeItems()).toHaveLength(0); // no timer for chatter
 
     t.receive(luca, "domani ci vediamo per il progetto");
     t.setDecision({ needs_reply: false, kind: "none", summary: "" });
@@ -229,7 +234,7 @@ describe("Important-only notifications (attention)", () => {
     // VIP names only apply to WhatsApp
     const samTg = t.chat("telegram_user", "dm", "Sam");
     t.receive(samTg, "ok");
-    expect(t.attention.listActive().filter((i) => i.conversationId === samTg.id)).toHaveLength(0);
+    expect(t.activeItems().filter((i) => i.conversationId === samTg.id)).toHaveLength(0);
   });
 
   it("groups: only tags/replies to me count, and monitored chats are left to Smart Triage", async () => {
@@ -239,10 +244,10 @@ describe("Important-only notifications (attention)", () => {
     const lab = t.chat("telegram_user", "group", "Demo Lab");
 
     t.receive(trip, "chi prenota il volo?", { sender: "Marco" });
-    expect(t.attention.listActive()).toHaveLength(0);
+    expect(t.activeItems()).toHaveLength(0);
 
     t.receive(lab, "@Edoardo puoi provare?", { sender: "Barbara", mentionsMe: true, monitored: true });
-    expect(t.attention.listActive()).toHaveLength(0);
+    expect(t.activeItems()).toHaveLength(0);
 
     t.receive(trip, "@Edoardo prenoti tu?", { sender: "Marco", mentionsMe: true });
     await t.at(BURST);
@@ -269,7 +274,7 @@ describe("Important-only notifications (attention)", () => {
     await t.at(7 * 60 * MIN); // the Pi was off from 0:01 to 7:00
     expect(t.notes).toHaveLength(2);
     expect(t.notes[1].waitingMs).toBe(7 * 60 * MIN);
-    expect(t.attention.listActive()).toHaveLength(0);
+    expect(t.activeItems()).toHaveLength(0);
 
     t.setClock(8 * 60 * MIN);
     t.receive(alex, "??");
@@ -319,7 +324,7 @@ describe("Important-only notifications (attention)", () => {
     const other = t.chat("telegram_user", "dm", "Marta");
     t.receive(other, "ci vediamo domani");
     await t.at(10 * MIN);
-    expect(t.attention.listActive().filter((i) => i.conversationId === other.id)).toEqual([]);
+    expect(t.activeItems().filter((i) => i.conversationId === other.id)).toEqual([]);
   });
 
   it("keeps an alert on the board for 72 hours after it was snoozed or asked again", async () => {
@@ -333,12 +338,12 @@ describe("Important-only notifications (attention)", () => {
       await t.at(ms + BURST);
       return chat;
     };
-    const open = () => t.attention.listActive().map((i) => i.conversationId);
+    const open = () => t.activeItems().map((i) => i.conversationId);
 
     const snoozed = await ask("Luca", 0);
     const again = await ask("Marta", 0);
     const untouched = await ask("Paolo", 0);
-    const item = t.attention.listActive().find((i) => i.conversationId === snoozed.id)!;
+    const item = t.attention.listBoardEntries().waiting.find((e) => e.item.conversationId === snoozed.id)!.item;
     t.attention.snooze(item.id, new Date(START + 100 * HOUR).toISOString());
     await ask("Marta", 70 * HOUR);
 
@@ -495,7 +500,7 @@ describe("Smart Triage + attention", () => {
     expect(aiMock.completeStructured).toHaveBeenCalledTimes(2);
     expect(sent).toHaveLength(1);
     expect(triage.queue.listRuns({ linkId: link.id }).map((r) => r.verdict).sort()).toEqual(["propose_actions", "silent"]);
-    expect(t.attention.listActive().filter((i) => i.firstMessageAt > last.sentAt)).toEqual([]);
+    expect(t.activeItems().filter((i) => i.firstMessageAt > last.sentAt)).toEqual([]);
     triage.stop();
   });
 });
