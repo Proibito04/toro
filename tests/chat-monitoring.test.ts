@@ -1145,6 +1145,163 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     expect(attention.getItem(id)).toMatchObject({ status: "done", followupsSent: 3, dueAt: null });
   });
 
+  it.each([
+    ["one window", [240]],
+    ["quiet hours", [190, 250]],
+    ["prior upgrade", [130, 170]],
+    ["overnight retries", [22_090]],
+  ] as const)("preserves follow-ups with %s", async (mode, expected) => {
+    vi.useFakeTimers();
+    const overnight = mode === "overnight retries";
+    const oneWindow = mode === "one window";
+    const upgrade = mode === "prior upgrade";
+    const start = Date.parse(overnight ? "2026-03-15T02:22:00Z" : "2026-03-15T10:00:00Z");
+    vi.setSystemTime(start);
+    database = createDatabase(":memory:");
+    const t = setup(database, { ...proposal, verdict: "notify_only", summary: "Check", proposals: [] });
+    Object.assign(t.config, loadConfig({
+      TORO_DB_PATH: ":memory:", TZ: "UTC", T3_URL: "off", CODEX_APP_SERVER_SOCKET: "off",
+      ...(!overnight && {
+        TRIAGE_WINDOW_MS: oneWindow ? "180000" : "1000",
+        ATTENTION_FOLLOWUP_MINUTES: oneWindow ? "2,4" : upgrade ? "1,2" : "1,3",
+        ATTENTION_QUIET_HOURS: oneWindow ? "10:01-10:04" : upgrade ? "off" : "10:01-10:03",
+      }),
+    }));
+    const triage = t.makeTriage();
+    const attention = new AttentionService(t.config, database, t.convSvc, t.aiMock, createLogger("silent"));
+    triage.setAttentionTracker(attention);
+    triage.setNotifier(async n => { t.notifications.push(n); });
+    const pings: number[] = [];
+    attention.setNotifier(async n => { if (n.kind === "followup") pings.push((Date.now() - start) / 1_000); });
+
+    const ai = vi.mocked(t.aiMock.completeStructured);
+    const respond = ai.getMockImplementation()!;
+    const alphaCalls: number[] = [];
+    ai.mockImplementation(async params => {
+      const batch = params.userPrompt.split("NEW messages from this window to evaluate (").at(-1)!;
+      if (batch.includes("Question Alpha")) {
+        alphaCalls.push((Date.now() - start) / 1_000);
+        if (overnight && alphaCalls.length <= 2) {
+          await new Promise(resolve => setTimeout(resolve, 80_000));
+          throw new Error("offline");
+        }
+        if (!oneWindow && !overnight) await new Promise(resolve => setTimeout(resolve, 79_000));
+      }
+      return respond(params);
+    });
+    const add = (senderName: string, mentionsMe = true) => {
+      const message = t.convSvc.appendMessage({
+        conversationId: t.conv.id, role: "member", senderName, content: "Question " + senderName, metadata: { mentionsMe },
+      }).message;
+      triage.enqueueMessage({ conversation: t.conv, project: t.project, link: t.link, message, mentionsMe });
+    };
+    const at = (second: number) => vi.advanceTimersByTimeAsync(start + second * 1_000 - Date.now());
+    try {
+      triage.start();
+      add("Alpha");
+      attention.start();
+      if (upgrade) {
+        await at(50);
+        add("Beta", false);
+      }
+      await at(overnight ? 305 : oneWindow ? 120 : 65);
+      add(upgrade ? "Gamma" : "Beta");
+      await at(overnight ? 22_500 : 400);
+      expect(alphaCalls).toEqual(overnight ? [300, 410, 610] : oneWindow ? [180] : [1]);
+      expect(t.notifications.map(n => n.replyMessage?.senderName))
+        .toEqual(oneWindow ? ["Alpha"] : upgrade ? ["Beta", "Gamma", "Alpha"] : ["Beta", "Alpha"]);
+      if (oneWindow) expect(triage.queue.listRuns()).toMatchObject([{ messageCount: 2 }]);
+      expect(pings).toEqual(expected);
+    } finally {
+      attention.stop();
+      triage.stop();
+    }
+  });
+
+  it("adds a nullable follow-up start without changing existing alerts on upgrade or reopen", () => {
+    const path = temporaryDbPath();
+    const old = new Database(path);
+    old.exec(`CREATE TABLE attention_items (
+      id TEXT PRIMARY KEY, conversation_id TEXT, message_id TEXT, status TEXT, reason TEXT, priority TEXT,
+      summary TEXT, first_message_at TEXT, due_at TEXT, snoozed_until TEXT, notified_at TEXT,
+      ping_message_id INTEGER, followups_sent INTEGER, created_at TEXT, updated_at TEXT
+    );
+    INSERT INTO attention_items VALUES ('existing', 'chat', 'request', 'open', 'monitored', 'urgent', 'Waiting',
+      '2026-03-15T10:00:00.000Z', '2026-03-15T16:00:00.000Z', NULL, '2026-03-15T10:01:00.000Z',
+      42, 1, '2026-03-15T10:01:00.000Z', '2026-03-15T11:00:00.000Z')`);
+    const before = old.prepare("SELECT * FROM attention_items").get() as Record<string, unknown>;
+    old.close();
+    createDatabase(path).close();
+    database = createDatabase(path);
+    expect(database.sqlite.prepare("SELECT * FROM attention_items").all()).toEqual([{ ...before, followup_started_at: null }]);
+  });
+
+  it.each(["urgent", "normal"])("keeps the original schedule through two late tags, quiet hours and restart (%s target)", async priority => {
+    vi.useFakeTimers();
+    const start = Date.parse("2026-03-15T10:00:00Z");
+    vi.setSystemTime(start);
+    const at = (second: number) => vi.advanceTimersByTimeAsync(start + second * 1_000 - Date.now());
+    const iso = (second: number) => new Date(start + second * 1_000).toISOString();
+    const path = temporaryDbPath();
+    database = createDatabase(path);
+    const decision = { ...proposal, verdict: "notify_only", summary: "Gamma", proposals: [] };
+    const t = setup(database, decision);
+    t.config.TZ = "UTC";
+    t.config.resolvedQuietHours = { startMin: 601, endMin: 603 };
+    t.config.resolvedFollowupMinutes = [1, 3];
+    const { attention } = observeChanges(t);
+    const ai = vi.mocked(t.aiMock.completeStructured);
+    const evaluate = (senderName: string, mentionsMe = true) => {
+      const { message } = t.convSvc.appendMessage({
+        conversationId: t.conv.id, role: "member", senderName, content: "Question " + senderName, metadata: { mentionsMe },
+      });
+      t.triageSvc.queue.enqueue(t.link.id, message.id);
+      return t.triageSvc.flushLink(t.link.id);
+    };
+    // Gamma finishes first. Beta extends the wait to second 25, then Alpha to second 0.
+    ai.mockReturnValueOnce(new Promise(resolve => setTimeout(() => resolve({ ...decision, summary: "Alpha" }), 80_000)));
+    const alpha = evaluate("Alpha");
+    await at(25);
+    ai.mockReturnValueOnce(new Promise(resolve => setTimeout(() => resolve({ ...decision, summary: "Beta" }), 50_000)));
+    const beta = evaluate("Beta");
+    await at(65);
+    const urgent = priority === "urgent";
+    await evaluate("Gamma", urgent);
+    const id = t.notifications[0].attentionItemId!;
+    const schedule = urgent ? 65 : 25;
+    await at(75);
+    await beta;
+    expect.soft(attention.getItem(id)).toMatchObject({
+      firstMessageAt: iso(25), followupStartedAt: urgent ? iso(65) : null, dueAt: iso(schedule + 60),
+    });
+    await at(80);
+    await alpha;
+    expect.soft(attention.getItem(id)).toMatchObject({
+      firstMessageAt: iso(0), followupStartedAt: iso(schedule), dueAt: iso(schedule + 60),
+    });
+    await at(130);
+    await attention.tick();
+    expect(attention.getItem(id)?.dueAt).toBe(iso(190));
+    t.triageSvc.stop();
+    database.close();
+
+    database = createDatabase(path);
+    const resumed = new AttentionService(t.config, database, new ConversationService(database), t.aiMock, createLogger("silent"));
+    const pings: number[] = [];
+    resumed.setNotifier(async n => { if (n.kind === "followup") pings.push((Date.now() - start) / 1_000); });
+    expect.soft(resumed.getItem(id)).toMatchObject({ followupStartedAt: iso(schedule), summary: "Gamma", dueAt: iso(190) });
+    expect(resumed.getBoardEntry(id)?.messages.map(m => m.senderName)).toEqual(["Alpha", "Beta", "Gamma"]);
+    ai.mockResolvedValueOnce({ reply: "Checking now" });
+    expect(await resumed.draftReply(id)).toMatchObject({ targetMessageId: t.notifications[0].replyMessage?.id, requester: "Gamma" });
+    await at(190);
+    await resumed.tick();
+    expect.soft(resumed.getItem(id)).toMatchObject({ status: "open", followupsSent: 1, dueAt: iso(schedule + 180) });
+    await at(schedule + 180);
+    await resumed.tick();
+    expect(pings).toEqual([190, schedule + 180]);
+    expect(resumed.getItem(id)).toMatchObject({ status: "done", followupsSent: 2, dueAt: null });
+  });
+
   it.each(["failure", "expiry"])("re-evaluates 1 and 60 messages separately after simultaneous %s", async mode => {
     vi.useFakeTimers();
     const path = temporaryDbPath();

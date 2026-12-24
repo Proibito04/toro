@@ -622,10 +622,16 @@ export class AttentionService {
         const dueAt = upgrading && !open.dueAt && !open.snoozedUntil && next !== undefined
           ? new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString()
           : open.dueAt;
-        // While snoozed, updatedAt is the cutoff for waking on a newer message below.
+        // Save the original waiting start only once. Quiet hours can move the deadline independently.
+        const followupStartedAt = open.followupStartedAt ??
+          (!upgrading && open.reason === "monitored" && open.dueAt ? open.firstMessageAt : null);
         this.database.db
           .update(attentionItems)
-          .set({ priority: "urgent", firstMessageAt, dueAt, updatedAt: open.snoozedUntil ? open.updatedAt : nowIso })
+          .set({
+            priority: "urgent", firstMessageAt, followupStartedAt, dueAt,
+            // While snoozed, updatedAt is the cutoff for waking on a newer message below.
+            updatedAt: open.snoozedUntil ? open.updatedAt : nowIso,
+          })
           .where(eq(attentionItems.id, open.id))
           .run();
         publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
@@ -1221,23 +1227,10 @@ export class AttentionService {
 
     const steps = this.followupMinutes;
     const firstMsgMs = Date.parse(item.firstMessageAt);
-    const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : firstMsgMs;
-    let scheduleStartMs = firstMsgMs;
-    const step = steps[item.followupsSent];
-    if (item.reason === "monitored" && item.dueAt && step !== undefined) {
-      // A late tag can extend the waiting history while a newer tag's schedule is running.
-      // Check both tag times so a normal upgrade, quiet hours or a changed interval
-      // cannot establish a new start just by changing the deadline.
-      const startMs = Date.parse(item.dueAt) - step * 60_000;
-      if (startMs > firstMsgMs && startMs <= notifiedMs) {
-        const taggedTimes = this.database.sqlite.prepare(`
-          SELECT COUNT(DISTINCT sent_at) FROM messages
-          WHERE conversation_id = ? AND role = 'member' AND sent_at IN (?, ?)
-            AND json_valid(metadata_json) AND json_type(metadata_json, '$.mentionsMe') = 'true'
-        `).pluck().get(conversation.id, item.firstMessageAt, new Date(startMs).toISOString());
-        if (taggedTimes === 2) scheduleStartMs = startMs;
-      }
-    }
+    const scheduleStartMs = item.reason === "monitored" && item.followupStartedAt
+      ? Date.parse(item.followupStartedAt)
+      : firstMsgMs;
+    const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : scheduleStartMs;
     // Overnight messages deferred to morning count follow-up steps from wake time, not sleep hours.
     const stepAnchorMs =
       notifiedMs - scheduleStartMs > this.config.ATTENTION_BURST_MS * 2 ? notifiedMs : scheduleStartMs;
@@ -1514,7 +1507,7 @@ export class AttentionService {
     );
   }
 
-  private insert(row: Omit<AttentionItemRow, "createdAt" | "updatedAt">): void {
+  private insert(row: Omit<AttentionItemRow, "createdAt" | "updatedAt" | "followupStartedAt">): void {
     const ts = new Date(this.now()).toISOString();
     this.database.db
       .insert(attentionItems)
