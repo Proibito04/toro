@@ -60,13 +60,17 @@ export class TriageQueueStore {
     readonly windowMs: number
   ) {}
 
-  enqueue(linkId: string, messageId: string, enqueuedAt: string = nowIso()): boolean {
-    const res = this.database.sqlite
-      .prepare(
-        `INSERT OR IGNORE INTO triage_queue (link_id, message_id, enqueued_at) VALUES (?, ?, ?)`
-      )
-      .run(linkId, messageId, enqueuedAt);
-    return res.changes > 0;
+  /** Snapshot this message's window before a peer can claim it and open another. */
+  enqueue(linkId: string, messageId: string, enqueuedAt: string = nowIso()): PendingWindow | null {
+    const { sqlite } = this.database;
+    return sqlite.transaction(() => {
+      const { changes } = sqlite.prepare(`INSERT OR IGNORE INTO triage_queue (link_id, message_id, enqueued_at)
+        VALUES (?, ?, ?)`).run(linkId, messageId, enqueuedAt);
+      // A repeated tag on a leased or delayed message cannot shorten the fresh window.
+      if (!changes && !sqlite.prepare(`SELECT 1 FROM triage_queue WHERE link_id = ? AND message_id = ?
+        AND lease_id IS NULL AND retry_at IS NULL`).get(linkId, messageId)) return null;
+      return this.pendingWindow(linkId);
+    }).immediate();
   }
 
   pendingWindows(): PendingWindow[] {
@@ -93,20 +97,23 @@ export class TriageQueueStore {
     return sqlite.transaction(() => {
       const now = Date.now();
       // NULL retry_at sorts first so a manual check closes the open window first.
-      const batch = sqlite.prepare(`SELECT attempts, retry_at AS retryAt, enqueued_at AS windowStartedAt, message_id AS firstMessageId
+      const batch = sqlite.prepare(`SELECT batch_id AS batchId, attempts, retry_at AS retryAt,
+          enqueued_at AS windowStartedAt, message_id AS firstMessageId
         FROM triage_queue WHERE link_id = @linkId AND lease_id IS NULL
           AND ((@fresh AND retry_at IS NULL) OR (@retry AND retry_at <= @now))
         ORDER BY retry_at, enqueued_at, rowid LIMIT 1`)
         .get({ linkId, now, fresh: Number(kind !== "retry"), retry: Number(kind !== "fresh") }) as
-        { attempts: number; retryAt: number | null; windowStartedAt: string; firstMessageId: string } | undefined;
+        { batchId: string | null; attempts: number; retryAt: number | null; windowStartedAt: string; firstMessageId: string } | undefined;
       // A peer may have claimed this timer's window. Never let it take the next one.
       if (!batch || (firstMessageId !== undefined && firstMessageId !== batch.firstMessageId)) return null;
 
-      // Keep rows with different retry histories on separate attempts.
+      // Only fresh rows share a null batch ID. Keep the ID across retries and expired leases,
+      // even when separate windows have identical attempt counts and deadlines.
+      const batchId = batch.batchId ?? newId("tbatch");
       const leaseId = newId("tlease");
-      sqlite.prepare(`UPDATE triage_queue SET lease_id = ?, lease_until = ?, attempts = attempts + 1
-        WHERE link_id = ? AND lease_id IS NULL AND attempts = ? AND retry_at IS ?`)
-        .run(leaseId, now + TRIAGE_LEASE_MS, linkId, batch.attempts, batch.retryAt);
+      sqlite.prepare(`UPDATE triage_queue SET batch_id = ?, lease_id = ?, lease_until = ?, attempts = attempts + 1
+        WHERE link_id = ? AND lease_id IS NULL AND batch_id IS ? AND attempts = ? AND retry_at IS ?`)
+        .run(batchId, leaseId, now + TRIAGE_LEASE_MS, linkId, batch.batchId, batch.attempts, batch.retryAt);
 
       const rows = this.database.db
         .select(getTableColumns(messages))
@@ -141,6 +148,15 @@ export class TriageQueueStore {
     this.database.sqlite.prepare(`UPDATE triage_queue SET lease_id = NULL, lease_until = NULL, retry_at = ?
       WHERE link_id = ? AND lease_id = ? AND lease_until > ?`)
       .run(now + delayMs, claim.linkId, claim.leaseId, now);
+  }
+
+  /** Called inside finish so a late decision cannot move the chat's open draft backwards. */
+  hasNewerAlert(messageId: string): boolean {
+    return !!this.database.sqlite.prepare(`SELECT 1 FROM messages AS candidate
+      JOIN attention_items AS a ON a.conversation_id = candidate.conversation_id AND a.status = 'open'
+      JOIN messages AS target ON target.id = a.message_id
+      WHERE candidate.id = ? AND (target.sent_at, target.created_at, target.rowid)
+        > (candidate.sent_at, candidate.created_at, candidate.rowid) LIMIT 1`).get(messageId);
   }
 
   /** Apply local writes only while we still own every row. A null result discards a disabled window. */

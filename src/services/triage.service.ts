@@ -271,9 +271,8 @@ export class TriageService {
     message: MessageRow;
     mentionsMe?: boolean;
   }): void {
-    this.queue.enqueue(input.link.id, input.message.id);
+    const pending = this.queue.enqueue(input.link.id, input.message.id);
     const label = `"${input.conversation.title}" [${input.project.slug}]`;
-    const pending = this.queue.pendingWindow(input.link.id);
     if (pending) this.openWindow(pending, label, input.mentionsMe ? "tag" : "message");
   }
 
@@ -613,16 +612,15 @@ export class TriageService {
 
   private applyDecision(entry: TriageBatch, decision: TriageDecision, shown: ChatMessage[], afterCommit: Array<() => void>):
     TriageNotification | { verdict: "ignore" | "silent"; summary: string; reason: string; groupId: null } {
-    const others = shown.filter((m) => m.role !== "user");
+    const others = shown.filter((m) => m.role === "member");
     const selected = shown[decision.reply_message_number - 1];
-    const replyMessage =
-      (selected?.role === "member" ? selected : null) ??
-      [...others].reverse().find(mentionsMe) ??
-      others[others.length - 1] ??
-      null;
-    // The owner's answer may already be in the retry prompt, followed by another question.
-    const needsReply = decision.needs_reply && replyMessage !== null &&
-      !this.conversationService.hasOwnMessageAfter(entry.conversation.id, replyMessage.sentAt);
+    const unanswered = (message?: ChatMessage) => decision.needs_reply && message &&
+      !this.conversationService.hasOwnMessageAfter(entry.conversation.id, message.sentAt) ? message : null;
+    // Only fall back for an invalid index. An explicitly selected, answered request stays silent.
+    const replyMessage = selected?.role === "member"
+      ? unanswered(selected)
+      : unanswered(others.findLast(mentionsMe)) ?? unanswered(others.at(-1));
+    const needsReply = replyMessage !== null;
 
     this.logger.info(
       {
@@ -649,7 +647,7 @@ export class TriageService {
     }
 
     const attentionItemId =
-      replyMessage && this.attention
+      this.attention && !this.queue.hasNewerAlert(replyMessage.id)
         ? this.attention.trackNotified({
             conversation: entry.conversation,
             message: replyMessage,

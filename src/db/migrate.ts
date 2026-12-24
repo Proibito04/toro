@@ -1061,4 +1061,5 @@ function migrateColumns(sqlite: Database.Database): void {
   if (!triageCols.has("lease_until")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN lease_until INTEGER");
   if (!triageCols.has("attempts")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
   if (!triageCols.has("retry_at")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN retry_at INTEGER");
+  if (!triageCols.has("batch_id")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN batch_id TEXT");
 }
