@@ -610,7 +610,11 @@ export class AttentionService {
     const open = this.findItem(input.conversation.id, "open");
     if (input.lateTriageTag) {
       if (!open) return null;
-      const firstMessageAt = input.message.sentAt < open.firstMessageAt ? input.message.sentAt : open.firstMessageAt;
+      // The reminder check counts an owner message tied with the tag as an answer.
+      const firstMessageAt =
+        input.message.sentAt < open.firstMessageAt && !this.hasAnswered(input.conversation.id, input.message.sentAt)
+          ? input.message.sentAt
+          : open.firstMessageAt;
       const upgrading = open.priority !== "urgent";
       if (upgrading || open.firstMessageAt !== firstMessageAt) {
         // Waking from a snooze leaves an urgent alert open with its deadline cleared.
@@ -618,7 +622,12 @@ export class AttentionService {
         const dueAt = upgrading && !open.dueAt && !open.snoozedUntil && next !== undefined
           ? new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString()
           : open.dueAt;
-        this.update(open.id, { priority: "urgent", firstMessageAt, dueAt });
+        // While snoozed, updatedAt is the cutoff for waking on a newer message below.
+        this.database.db
+          .update(attentionItems)
+          .set({ priority: "urgent", firstMessageAt, dueAt, updatedAt: open.snoozedUntil ? open.updatedAt : nowIso })
+          .where(eq(attentionItems.id, open.id))
+          .run();
         publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
       }
       // The older notice must not offer a control for the newer request.
