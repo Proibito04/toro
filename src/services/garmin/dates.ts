@@ -185,12 +185,6 @@ export function isoInZone(epochMs: number, tz: string): string {
   return `${w.date}T${w.time}${formatOffset(w.offsetMinutes)}`;
 }
 
-/** "YYYY-MM-DDTHH:MM" wall-clock time of an instant in the zone. */
-export function wallMinute(epochMs: number, tz: string): string {
-  const w = wallClock(epochMs, tz);
-  return `${w.date}T${w.time.slice(0, 5)}`;
-}
-
 /** "HH:MM" wall-clock time of an instant in the zone (for intraday series). */
 export function wallTime(epochMs: number, tz: string): string {
   return wallClock(epochMs, tz).time.slice(0, 5);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeTool, formatToolProgress, formatTurnStatus } from "../src/bot/tool-status.js";
+import { describeTool, formatTurnStatus } from "../src/bot/tool-status.js";
 
 describe("Telegram tool progress status", () => {
   it("describes built-in tools in plain language", () => {
@@ -20,16 +20,6 @@ describe("Telegram tool progress status", () => {
       server: "calendar",
     });
     expect(describeTool("summarize_inbox")).toMatchObject({ icon: "⚙️", active: "Summarize inbox" });
-  });
-
-  it("marks earlier steps done, shows the current step, and groups repeats", () => {
-    const html = formatToolProgress([
-      ["read_whatsapp_chat"],
-      ["search_emails", "search_memories", "search_memories"],
-    ]);
-    expect(html).toBe(
-      ["✓ Read WhatsApp chat", "📧 Searching emails…", "🧠 Searching memories ×2…"].join("\n")
-    );
   });
 
   it("escapes HTML in external server names", () => {

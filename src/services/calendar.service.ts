@@ -3,16 +3,10 @@ import type { AppConfig } from "../config/env.js";
 import { DavClient, DavError, sameHref, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import {
   buildEvent,
-  buildTask,
   expandEvents,
   objectFileName,
-  parseTask,
   type EventChanges,
   type EventOccurrence,
-  type SimpleRecurrence,
-  type TaskChanges,
-  type TaskData,
-  type TaskStatus,
 } from "./dav/icalendar.js";
 
 /**
@@ -31,14 +25,6 @@ export interface CalendarSummary {
   isNotebook: boolean;
   isReminderList: boolean;
   isDefaultEventCalendar: boolean;
-}
-
-export interface TaskItem extends TaskData {
-  id: string;
-  list: string;
-  listSlug: string;
-  /** Tasks with a due time are also Telegram reminders */
-  isReminder: boolean;
 }
 
 export interface EventItem extends EventOccurrence {
@@ -168,18 +154,6 @@ export class CalendarService {
 
   // ------------------------------------------------------------- tasks
 
-  private toTaskItem(obj: DavObject, collection: DavCollection): TaskItem | null {
-    const task = parseTask(obj.data);
-    if (!task) return null;
-    return {
-      ...task,
-      id: obj.href,
-      list: collection.displayName,
-      listSlug: collectionSlug(collection),
-      isReminder: Boolean(task.due) && task.status === "open",
-    };
-  }
-
   /** Raw VTODO objects of one list (used by the reminder sync). */
   async listTaskObjects(list: DavCollection): Promise<DavObject[]> {
     return this.client.listCalendarObjects(list.href, "VTODO");
@@ -188,92 +162,6 @@ export class CalendarService {
   /** Raw VJOURNAL objects (notes, journal entries) of one notebook (used by the note sync). */
   async listJournalObjects(notebook: DavCollection): Promise<DavObject[]> {
     return this.client.listCalendarObjects(notebook.href, "VJOURNAL");
-  }
-
-  async listTasks(filter: {
-    list?: string;
-    status?: TaskStatus | "all";
-    dueBefore?: string;
-    query?: string;
-    limit?: number;
-  } = {}): Promise<TaskItem[]> {
-    const list = await this.resolveCollection(filter.list, "VTODO");
-    const status = filter.status ?? "open";
-    const dueBefore = filter.dueBefore ? new Date(filter.dueBefore).getTime() : null;
-    if (dueBefore !== null && Number.isNaN(dueBefore)) throw new Error("dueBefore must be an ISO-8601 date");
-    const q = filter.query ? normalize(filter.query) : null;
-
-    const items: TaskItem[] = [];
-    for (const obj of await this.client.listCalendarObjects(list.href, "VTODO")) {
-      const item = this.toTaskItem(obj, list);
-      if (!item) continue;
-      if (status !== "all" && item.status !== status) continue;
-      if (dueBefore !== null && (!item.due || new Date(item.due).getTime() > dueBefore)) continue;
-      if (q && !normalize(`${item.title} ${item.notes} ${item.categories.join(" ")}`).includes(q)) continue;
-      items.push(item);
-    }
-    // Open tasks with a due date first (soonest first), then the rest by title
-    items.sort((a, b) => {
-      if (a.due && b.due) return a.due.localeCompare(b.due);
-      if (a.due) return -1;
-      if (b.due) return 1;
-      return a.title.localeCompare(b.title);
-    });
-    return items.slice(0, filter.limit ?? 100);
-  }
-
-  async getTask(id: string): Promise<TaskItem & { etag: string | null }> {
-    const obj = await this.getObject(id);
-    const item = this.toTaskItem(obj, obj.collection);
-    if (!item) throw new Error(`Not a task: ${id}`);
-    return { ...item, etag: obj.etag };
-  }
-
-  async createTask(input: {
-    title: string;
-    notes?: string;
-    due?: string | null;
-    priority?: number | null;
-    recurrence?: SimpleRecurrence;
-    categories?: string[];
-    list?: string;
-    uid?: string;
-    toroReminderId?: string | null;
-  }): Promise<TaskItem & { etag: string | null }> {
-    const list = await this.resolveCollection(input.list, "VTODO");
-    const uid = input.uid ?? randomUUID();
-    const href = `${list.href.replace(/\/*$/, "/")}${objectFileName(uid, "ics")}`;
-    const data = buildTask(null, uid, {
-      title: input.title,
-      notes: input.notes,
-      due: input.due ?? undefined,
-      status: "open",
-      priority: input.priority,
-      recurrence: input.recurrence,
-      categories: input.categories,
-      toroReminderId: input.toroReminderId,
-    });
-    const etag = await this.client.putObject(href, data, "text/calendar");
-    const item = this.toTaskItem({ href, etag, data }, list)!;
-    return { ...item, etag };
-  }
-
-  /** Applies changes to a stored task (If-Match on its ETag, so a phone edit is never overwritten blindly). */
-  async updateTask(id: string, changes: TaskChanges): Promise<TaskItem & { etag: string | null }> {
-    const obj = await this.getObject(id);
-    const task = parseTask(obj.data);
-    if (!task) throw new Error(`Not a task: ${id}`);
-    const data = buildTask(obj.data, task.uid, changes);
-    const etag = await this.client.putObject(id, data, "text/calendar", { ifMatch: obj.etag ?? "*" });
-    const item = this.toTaskItem({ href: id, etag, data }, obj.collection)!;
-    return { ...item, etag };
-  }
-
-  async deleteTask(id: string): Promise<{ deleted: string }> {
-    const obj = await this.getObject(id);
-    if (!parseTask(obj.data)) throw new Error(`Not a task: ${id}`);
-    await this.client.deleteObject(id, obj.etag ?? undefined);
-    return { deleted: id };
   }
 
   // ------------------------------------------------------------- events

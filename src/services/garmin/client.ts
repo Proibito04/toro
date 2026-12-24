@@ -312,11 +312,6 @@ export class GarminClient {
     return { expiresAt: new Date(token.expiresAt * 1000).toISOString(), keyExpiresAt: this.keyExpiry(token) };
   }
 
-  clearCache(): void {
-    this.cache.clear();
-    this.cacheBytes = 0;
-  }
-
   status() {
     const now = this.now();
     const token = this.token;

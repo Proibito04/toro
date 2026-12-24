@@ -208,10 +208,6 @@ export class TriageQueueStore {
       .all();
   }
 
-  lastRun(linkId: string): TriageRunRow | null {
-    return this.listRuns({ linkId, limit: 1 })[0] ?? null;
-  }
-
   /** One indexed seek per visible link, without reading the full run history. */
   latestRuns(linkIds: string[]): Map<string, TriageRunRow> {
     const rows = this.database.db.select().from(triageRuns).where(sql`rowid IN (

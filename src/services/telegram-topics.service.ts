@@ -156,24 +156,8 @@ export class TelegramTopicsService {
     return this.getTopicByKey(chatId, GENERAL_TOPIC_KEY);
   }
 
-  getRemindersTopic(chatId: number | string): TelegramTopicRow | null {
-    return this.getTopicByKey(chatId, REMINDERS_TOPIC_KEY);
-  }
-
-  getJobsTopic(chatId: number | string): TelegramTopicRow | null {
-    return this.getTopicByKey(chatId, JOBS_TOPIC_KEY);
-  }
-
-  getAlertsTopic(chatId: number | string): TelegramTopicRow | null {
-    return this.getTopicByKey(chatId, ALERTS_TOPIC_KEY);
-  }
-
   getFixedTopic(chatId: number | string, kind: FixedTopicKind): TelegramTopicRow | null {
     return this.getTopicByKey(chatId, FIXED_TOPICS[kind].key);
-  }
-
-  getProjectTopic(chatId: number | string, projectSlug: string): TelegramTopicRow | null {
-    return this.getTopicByKey(chatId, projectTopicKey(projectSlug));
   }
 
   getTopicByThreadId(chatId: number | string, threadId: number): TelegramTopicRow | null {
@@ -367,18 +351,6 @@ export class TelegramTopicsService {
       );
       return { topic: row, created: true };
     });
-  }
-
-  recreateGeneralTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
-    return this.recreateFixedTopic(api, chatId, "general");
-  }
-
-  recreateRemindersTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
-    return this.recreateFixedTopic(api, chatId, "reminders");
-  }
-
-  recreateAlertsTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
-    return this.recreateFixedTopic(api, chatId, "alerts");
   }
 
   recreateJobsTopic(api: TelegramTopicsApi, chatId: number | string): Promise<EnsureTopicResult> {
