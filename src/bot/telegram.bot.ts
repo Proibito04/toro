@@ -77,7 +77,7 @@ import {
   richBlocksToPlainText,
   richHtmlToPlainText,
 } from "./rich.js";
-import type { Context } from "grammy";
+import type { Context, Filter } from "grammy";
 import type { AttachmentService, StoredAttachment } from "../services/attachment.service.js";
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import type { ProjectRow, TelegramTopicRow } from "../db/schema.js";
@@ -214,6 +214,20 @@ interface SendOptions {
   /** Collects the id of every message sent (one per chunk) */
   sentIds?: number[];
 }
+
+interface CallbackTap {
+  ctx: Filter<Context, "callback_query:data">;
+  chatId: number;
+  threadId?: number;
+  cardMessageId?: number;
+  prefix: string;
+  arg1?: string;
+  arg2?: string;
+  arg3?: string;
+}
+
+/** Returning undefined lets a disabled or incomplete button get the default answer. */
+type CallbackHandler = (tap: CallbackTap) => Promise<unknown> | undefined;
 
 /** Buttons that decide the proposals on the card they sit on. */
 const CARD_DECISION_PREFIXES = new Set(["act_ok", "act_no", "grp_all", "grp_info", "grp_codex", "grp_no", "cx_go", "rp_send"]);
@@ -3292,14 +3306,37 @@ export class TelegramBotService {
   }
 
   private registerCallbacks(bot: Bot): void {
+    // These screens require the configured owner, even if a different chat was saved at /start.
+    const screens = new Map<string, AutomationBoardController | WorkflowDraftsController | WorkflowRunsController | null | undefined>([
+      ["au", this.automationBoard],
+      ["wf", this.workflows?.drafts],
+      ["wr", this.workflows?.runs],
+    ]);
+    // Boards are created on connect and replaced on reconnect. Look them up at tap time.
+    const reminders = ({ ctx, threadId }: CallbackTap) => this.reminderBoard?.handleCallback(ctx, threadId);
+    const alerts = ({ ctx, threadId }: CallbackTap) => this.alertsBoard?.handleCallback(ctx, threadId);
+    const navigation = new Map<string, CallbackHandler>([
+      ["rb", reminders], ["ri", reminders], ["rp", reminders],
+      ["ab", alerts], ["ai", alerts],
+      ["jobs", ({ ctx, arg1, arg2, arg3 }) => this.handleJobsCallback(ctx, arg1, arg2, arg3)],
+      ["st", (tap) => this.statusCallback(tap)],
+      ["lk", ({ ctx }) => this.handleLinkCallback(ctx, ctx.callbackQuery.data)],
+      ["top_sync", (tap) => this.syncTopicsCallback(tap)],
+      ["top_del", (tap) => tap.arg1 ? this.deleteTopicCallback(tap, tap.arg1) : undefined],
+      ["prj", (tap) => this.projectCallback(tap)],
+      ["prj_exit", (tap) => this.projectCallback(tap)],
+    ]);
+    const actions = this.actionCallbacks();
+
     bot.on("callback_query:data", async (ctx) => {
       const data = ctx.callbackQuery.data;
       const [prefix, arg1, arg2, arg3] = data.split(":");
       const chatId = ctx.chat?.id ?? ctx.from.id;
       const threadId = this.extractThreadId(ctx);
       const cardMessageId = ctx.callbackQuery.message?.message_id;
-      if (prefix === "au" || prefix === "wf" || prefix === "wr") {
-        const screen = prefix === "au" ? this.automationBoard : prefix === "wf" ? this.workflows?.drafts : this.workflows?.runs;
+      const tap = { ctx, chatId, threadId, cardMessageId, prefix, arg1, arg2, arg3 };
+      if (screens.has(prefix)) {
+        const screen = screens.get(prefix);
         if (!screen || !this.isTrustedOwner(ctx)) {
           await ctx.answerCallbackQuery({ text: "Not available" }).catch(() => undefined);
           return;
@@ -3321,454 +3358,454 @@ export class TelegramBotService {
         this.deps.approvalService.untrackCard(String(chatId), cardMessageId);
       }
 
-      if (this.reminderBoard && (prefix === "rb" || prefix === "ri" || prefix === "rp")) {
-        await this.reminderBoard.handleCallback(ctx, threadId);
-        return;
-      }
-
-      if (this.alertsBoard && (prefix === "ab" || prefix === "ai")) {
-        await this.alertsBoard.handleCallback(ctx, threadId);
-        return;
-      }
-
-      if (prefix === "jobs") {
-        await this.handleJobsCallback(ctx, arg1, arg2, arg3);
-        return;
-      }
-
-      if (prefix === "st") {
-        await ctx.answerCallbackQuery(arg1 === "refresh" ? { text: "Checking…" } : undefined).catch(() => undefined);
-        if (arg1 === "refresh") this.showServiceStatus(chatId, threadId, cardMessageId);
-        else await this.askEmailPassword(chatId, threadId, arg2);
-        return;
-      }
-
-      if (prefix === "lk") {
-        await this.handleLinkCallback(ctx, data);
-        return;
-      }
-
-      if (prefix === "top_sync") {
-        await ctx.answerCallbackQuery({ text: "Syncing topics…" }).catch(() => undefined);
-        await this.syncOwnerTopics(chatId);
-        const { text, keyboard } = this.buildTopicsView(chatId);
-        const messageId = ctx.callbackQuery.message?.message_id;
-        if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
-        else await this.sendMarkdown(chatId, text, keyboard, threadId);
-        return;
-      }
-
-      if (prefix === "top_del" && arg1) {
-        if (!this.bot || !this.deps.topicsService) {
-          await ctx.answerCallbackQuery({ text: "Not available" }).catch(() => undefined);
-          return;
-        }
-        const removed = await this.deps.topicsService.deleteTopic(
-          this.bot.api,
-          chatId,
-          projectTopicKey(arg1)
-        );
-        await ctx
-          .answerCallbackQuery({ text: removed ? `Closed ${arg1}` : "Already closed" })
-          .catch(() => undefined);
-        const { text, keyboard } = this.buildTopicsView(chatId);
-        const messageId = ctx.callbackQuery.message?.message_id;
-        if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
-        else await this.sendMarkdown(chatId, text, keyboard, threadId);
-        return;
-      }
-
-      if (prefix === "prj" || prefix === "prj_exit") {
-        await ctx.answerCallbackQuery().catch(() => undefined);
-        if (prefix === "prj_exit") {
-          await this.leaveProjectMode(chatId, threadId);
-        } else if (arg1) {
-          await this.enterProjectMode(chatId, arg1, undefined, threadId);
-        }
+      // Navigation handles its own errors. Only actions and the default answer use the error reply below.
+      const navigating = navigation.get(prefix)?.(tap);
+      if (navigating) {
+        await navigating;
         return;
       }
 
       try {
-        if (prefix === "act_ok" && arg1) {
-          const res = await this.deps.approvalService.approveAction(arg1, arg2);
-          const label = formatActionTypeLabel(res.action.actionType);
-          const isCodex =
-            res.action.actionType === "start_codex_session" ||
-            res.action.actionType === "continue_codex_session";
-          if (res.executed) {
-            const out = (res.result ?? {}) as { sessionId?: string; projectSlug?: string };
-            await ctx.answerCallbackQuery({
-              text: isCodex ? `🚀 Started ${label}` : `✅ ${label}`,
-            });
-            const kb = isCodex ? new InlineKeyboard().text("📊 Progress", "cx_jobs") : undefined;
-            if (isCodex && out.sessionId && kb) kb.text("👁 Show session", `cx_show:${out.sessionId}`);
-            const footer = isCodex
-              ? `🚀 **Approved & started** (${label}${out.sessionId ? ` · \`${out.sessionId}\`` : ""})`
-              : `✅ **Approved & executed** (${label})`;
-            await this.closeCard(ctx, footer, kb);
-          } else {
-            const error = res.error ?? "Already handled";
-            await ctx.answerCallbackQuery({ text: error.slice(0, 180) });
-            // An action that failed just now has a reason to show. One decided before only has a state.
-            await this.closeCard(ctx, /^Action already /.test(error)
-              ? `ℹ️ **Already ${res.action.status}**`
-              : `⚠️ **Failed:** ${literalMarkdown(error)}`);
-          }
-          return;
-        }
-
-        if (prefix === "act_no" && arg1) {
-          const existing = this.deps.approvalService.getAction(arg1);
-          const wasPending = existing?.status === "pending";
-          this.deps.approvalService.rejectAction(arg1);
-          await ctx.answerCallbackQuery({ text: wasPending ? "❌ Rejected" : "Already handled" });
-          await this.closeCard(
-            ctx,
-            wasPending
-              ? `❌ **Rejected**${existing ? ` (${formatActionTypeLabel(existing.actionType)})` : ""}`
-              : `ℹ️ **Already ${existing?.status ?? "handled"}**`
-          );
-          return;
-        }
-
-        if (prefix === "grp_all" && arg1) {
-          const shown = arg2 ? this.groupOnCard(arg1) : this.deps.approvalService.listGroupActions(arg1);
-          const open = shown.filter((row) => row.status === "pending");
-          if (arg2 && open.length > 0 && groupVersion(shown) !== arg2) {
-            await ctx.answerCallbackQuery({ text: "Nothing was approved: a draft changed." });
-            await this.closeCard(ctx, "✏️ **A draft changed.** Nothing was approved. Check it again:", undefined, arg1);
-            return;
-          }
-          const reviewed = open.map((row) => ({ id: row.id, version: actionVersion(row) }));
-          const results = reviewed.length
-            ? await this.deps.approvalService.resolveReviewedActions(reviewed, "approve", arg1)
-            : [];
-          if (results.length === 0) {
-            await ctx.answerCallbackQuery({ text: "Already handled" });
-            await this.updateCallbackMessageStatus(ctx, "ℹ️ **Already handled**");
-            return;
-          }
-          const okCount = results.filter((r) => r.status === "executed").length;
-          await ctx.answerCallbackQuery({ text: `✅ Approved ${okCount}/${results.length}` });
-          const summary = results
-            .map((r) => `- ${formatActionTypeLabel(r.actionType)}: ${r.status === "executed" ? "✅" : "⚠️"}`)
-            .join("\n");
-          await this.updateCallbackMessageStatus(ctx, `✅ **Approved (${okCount}/${results.length}):**\n${summary}`);
-          return;
-        }
-
-        if (prefix === "grp_info" && arg1) {
-          const rows = this.deps.approvalService.listGroupActions(arg1);
-          const open = rows.filter((row) => row.status === "pending");
-          if (arg2 && open.length > 0 && groupVersion(rows.filter((row) => !isCodingAction(row.actionType))) !== arg2) {
-            await ctx.answerCallbackQuery({ text: "Draft changed. Review it in /pending." });
-            if (cardMessageId !== undefined) this.trackCard(chatId, [cardMessageId], open.map((row) => row.id), "strip");
-            return;
-          }
-          const results = await this.deps.approvalService.approveGroupByTypes(
-            arg1,
-            ["save_memory", "create_reminder", "create_goal"],
-            true
-          );
-          await ctx.answerCallbackQuery({ text: results.length > 0 ? "✅ Saved info" : "Already handled" });
-          const summary = results
-            .map((r) => `- ${formatActionTypeLabel(r.action.actionType)}: ${r.executed ? "✅" : `⚠️ ${r.error}`}`)
-            .join("\n");
-          await this.updateCallbackMessageStatus(
-            ctx,
-            results.length > 0 ? `✅ **Saved info** (coding work skipped):\n${summary}` : "ℹ️ **Already handled**"
-          );
-          return;
-        }
-
-        if (prefix === "grp_codex" && arg1) {
-          const results = await this.deps.approvalService.approveGroupByTypes(
-            arg1,
-            CODING_ACTIONS,
-            true
-          );
-          await ctx.answerCallbackQuery({ text: results.length > 0 ? "🚀 Started" : "Already handled" });
-          const summary = results
-            .map((r) => `- ${formatActionTypeLabel(r.action.actionType)}: ${r.executed ? "🚀 Started" : `⚠️ ${r.error}`}`)
-            .join("\n");
-          await this.updateCallbackMessageStatus(
-            ctx,
-            results.length > 0 ? `🚀 **Launched:**\n${summary}` : "ℹ️ **Already handled**",
-            results.some((r) => r.executed) ? new InlineKeyboard().text("📊 Progress", "cx_jobs") : undefined
-          );
-          return;
-        }
-
-        if (prefix === "grp_no" && arg1) {
-          const count = this.deps.approvalService.rejectGroup(arg1);
-          await ctx.answerCallbackQuery({ text: count > 0 ? "❌ Dismissed" : "Already handled" });
-          await this.updateCallbackMessageStatus(
-            ctx,
-            count > 0 ? `❌ **Dismissed** (${count} proposal${count === 1 ? "" : "s"})` : "ℹ️ **Already handled**"
-          );
-          return;
-        }
-
-        if (prefix === "cx_go" && arg1) {
-          await ctx.answerCallbackQuery({ text: "🚀 Starting…" });
-          await this.startCodexProposal(chatId, arg1, threadId, ctx, arg2);
-          return;
-        }
-
-        if (prefix === "cx_edit" && arg1) {
-          const action = this.deps.approvalService.getAction(arg1);
-          await ctx.answerCallbackQuery();
-          if (!action || action.status !== "pending") {
-            await this.updateCallbackMessageStatus(
-              ctx,
-              `ℹ️ **Already ${action?.status ?? "handled"}**`
-            );
-            return;
-          }
-          const prompt = String((JSON.parse(action.payloadJson) as { prompt?: unknown }).prompt ?? "");
-          await this.askForInput(
-            chatId,
-            "codex_prompt",
-            action.id,
-            `Send me the prompt for ${agentOf(action)}: copy the one below, change it and send it. The work starts with it right away.`,
-            prompt,
-            `Prompt for ${agentOf(action)}`,
-            threadId,
-            actionVersion(action)
-          );
-          return;
-        }
-
-        if (prefix === "rp_send" && arg1) {
-          await ctx.answerCallbackQuery({ text: "📤 Sending…" });
-          await this.sendChatReply(chatId, arg1, threadId, ctx, arg2);
-          return;
-        }
-
-        if (prefix === "gpt" && arg1 && this.deps.chatgptRequests) {
-          try {
-            const { url } = this.deps.chatgptRequests.create("decision", arg1);
-            await ctx.answerCallbackQuery();
-            await this.sendMarkdown(
-              chatId,
-              "**Ask ChatGPT**\nIt reads the message from Toro and saves the reply you confirm as this draft. Nothing is sent until you approve it.",
-              new InlineKeyboard().url("Open ChatGPT ↗️", url),
-              threadId
-            );
-          } catch (err) {
-            if (!(err instanceof ChatgptRequestError)) throw err;
-            await ctx.answerCallbackQuery({ text: "Already handled" });
-          }
-          return;
-        }
-
-        if (prefix === "rp_edit" && arg1) {
-          const action = this.deps.approvalService.getAction(arg1);
-          await ctx.answerCallbackQuery();
-          if (!action || action.status !== "pending") {
-            await this.updateCallbackMessageStatus(
-              ctx,
-              `ℹ️ **Already ${action?.status ?? "handled"}**`
-            );
-            return;
-          }
-          await this.askForInput(
-            chatId,
-            "reply",
-            action.id,
-            "Send me the reply as it should go out (copy the draft below and change it). It is sent right away.",
-            replyTextOf(action),
-            "Your reply",
-            threadId,
-            actionVersion(action)
-          );
-          return;
-        }
-
-        if ((prefix === "rp_restyle" || prefix === "rp_orig") && arg1) {
-          const action = this.deps.approvalService.getAction(arg1);
-          if (!action || action.status !== "pending") {
-            await ctx.answerCallbackQuery({ text: `Already ${action?.status ?? "handled"}` });
-            await this.updateCallbackMessageStatus(
-              ctx,
-              `ℹ️ **Already ${action?.status ?? "handled"}**`
-            );
-            return;
-          }
-          const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
-          const currentText = typeof payload.text === "string" ? payload.text : "";
-          const originalText = typeof payload.originalText === "string" ? payload.originalText : currentText;
-          let nextText = currentText;
-          let nextPayload: Record<string, unknown> = { ...payload };
-
-          if (prefix === "rp_orig") {
-            const showingOrig = Boolean(payload.showingOriginal);
-            if (showingOrig && typeof payload.styledText === "string" && payload.styledText.trim()) {
-              nextText = payload.styledText;
-              nextPayload = { ...payload, text: nextText, showingOriginal: false, ...stillGenerated(payload, nextText) };
-              await ctx.answerCallbackQuery({ text: "✨ Showing humanized draft" });
-            } else {
-              nextText = originalText;
-              nextPayload = {
-                ...payload,
-                text: nextText,
-                styledText: currentText,
-                originalText,
-                showingOriginal: true,
-                ...stillGenerated(payload, nextText),
-              };
-              await ctx.answerCallbackQuery({ text: "📄 Showing original draft" });
-            }
-          } else {
-            if (!this.deps.messageHumanizer) {
-              await ctx.answerCallbackQuery({ text: "Style humanizer is not configured" });
-              return;
-            }
-            await ctx.answerCallbackQuery({ text: "🔄 Restyling in your voice…" });
-            const styled = await restyleDraft(this.deps, action, payload);
-            nextPayload = styled;
-            nextText = styled.text;
-          }
-
-          const nextPreview = outgoingPreview(action, nextPayload, nextText);
-          const updated = this.deps.approvalService.updatePendingAction(action.id, nextPayload, nextPreview, actionVersion(action));
-          // Refused when the draft changed meanwhile: then the card shows the one that waits now
-          const current = updated ?? this.deps.approvalService.getAction(action.id);
-          if (cardMessageId !== undefined && current?.status === "pending") {
-            const { text, keyboard } = this.buildActionPrompt(current);
-            const sentIds: number[] = [];
-            await this.editMarkdown(chatId, cardMessageId, text, keyboard, threadId, { sentIds });
-            if (sentIds.length) this.deps.approvalService.untrackCard(String(chatId), cardMessageId);
-            this.trackCard(chatId, sentIds, [current.id], "delete");
-          }
-          return;
-        }
-
-        if (["cx_more", "cx_stop", "cx_show"].includes(prefix) && arg1 &&
-            !this.sessionInScope(chatId, threadId, arg1)) {
-          await ctx.answerCallbackQuery({ text: "Codex session not found in this project." });
-          return;
-        }
-
-        if (prefix === "cx_more" && arg1) {
-          await ctx.answerCallbackQuery();
-          await this.askForInput(
-            chatId,
-            "codex_followup",
-            arg1,
-            `What should Codex do next in session \`${arg1}\`?`,
-            null,
-            "Next instruction for Codex",
-            threadId
-          );
-          return;
-        }
-
-        if (prefix === "cx_show" && arg1) {
-          await ctx.answerCallbackQuery();
-          const view = await this.buildSessionView(arg1);
-          if (!view) await ctx.reply(`Codex session not found: ${arg1}`);
-          else await this.sendMarkdown(chatId, view.text, view.keyboard, threadId);
-          return;
-        }
-
-        if (prefix === "cx_stop" && arg1) {
-          // Legacy buttons with no turn ID must not stop a newer run.
-          const stopped = arg2 && await this.deps.codexService.cancelSession(arg1, arg2);
-          await ctx.answerCallbackQuery({ text: stopped ? "Stopping Codex" : "Turn ended or changed, refresh the session." });
-          return;
-        }
-
-        if (prefix === "cx_jobs") {
-          await ctx.answerCallbackQuery();
-          const { html, keyboard } = this.buildJobsView(chatId, threadId);
-          await this.sendRichHtml(chatId, html, keyboard, threadId);
-          return;
-        }
-
-        if (prefix === "in_cancel") {
-          this.dropQuestions(chatId, threadId);
-          await ctx.answerCallbackQuery({ text: "Cancelled" });
-          return;
-        }
-
-        if (prefix === "ctx_view" && arg1) {
-          await ctx.answerCallbackQuery({ text: "Updating context…" });
-          await this.showChatContext(chatId, arg1, { threadId });
-          return;
-        }
-
-        if (prefix === "ctx_refresh" && arg1) {
-          await ctx.answerCallbackQuery({ text: "Refreshing context…" });
-          await this.showChatContext(chatId, arg1, { force: true, threadId });
-          return;
-        }
-
-        if (prefix === "ign" && arg1) {
-          await ctx.answerCallbackQuery({ text: "Not tracking it anymore" });
-          await this.ignoreChat(chatId, arg1, threadId);
-          return;
-        }
-
-        if (prefix === "unign" && arg1) {
-          const entry = this.deps.conversationService.includeChat(arg1);
-          await ctx.answerCallbackQuery({ text: entry ? "Tracking it again" : "Already tracked" });
-          if (entry) await ctx.reply(`Tracking "${entry.title}" again from now on.`);
-          return;
-        }
-
-        if (prefix === "att_done" && arg1) {
-          const stopped = this.deps.attentionService?.dismiss(arg1) ?? false;
-          await ctx.answerCallbackQuery({
-            text: stopped ? "✅ Done — no more alerts for this" : "Already answered or finished",
-          });
-          await this.updateCallbackMessageStatus(
-            ctx,
-            stopped ? "✅ **Done**" : "ℹ️ **Already handled**"
-          );
-          return;
-        }
-
-        // Buttons of pings sent before the reminders board (kept so old messages still work)
-        if (prefix === "rem_done" && arg1) {
-          const res = this.deps.memoryService.reminders.get(arg1)
-            ? this.deps.memoryService.reminders.complete(arg1)
-            : null;
-          await ctx.answerCallbackQuery({ text: res ? "✅ Marked done" : "Already handled" });
-          if (res?.nextReminder) {
-            await this.updateCallbackMessageStatus(
-              ctx,
-              `✅ **Done** · Next recurring reminder: \`${res.nextReminder.dueAt}\``
-            );
-          } else if (res) {
-            await this.updateCallbackMessageStatus(ctx, "✅ **Done**");
-          } else {
-            await this.updateCallbackMessageStatus(ctx, "ℹ️ **Already completed**");
-          }
-          return;
-        }
-
-        if (prefix === "rem_snz" && arg1 && arg2) {
-          const mins = Number(arg2) || 60;
-          const updated = this.deps.memoryService.reminders.get(arg1)
-            ? this.deps.memoryService.reminders.snooze(arg1, mins)
-            : null;
-          await ctx.answerCallbackQuery({ text: updated ? `⏰ Snoozed ${mins}m` : "Already handled" });
-          if (updated) {
-            await this.updateCallbackMessageStatus(ctx, `⏰ **Snoozed** until \`${updated.dueAt}\``);
-          } else {
-            await this.updateCallbackMessageStatus(ctx, "ℹ️ **Already handled**");
-          }
-          return;
-        }
-
-        await ctx.answerCallbackQuery();
+        const action = actions.get(prefix)?.(tap);
+        if (action) await action;
+        else await ctx.answerCallbackQuery();
       } catch (err) {
         this.deps.logger.error({ err, data }, "Callback query handler failed");
         await ctx.answerCallbackQuery({ text: "Error handling action" }).catch(() => undefined);
         await ctx.reply(`Action error: ${err instanceof Error ? err.message : String(err)}`);
       }
     });
+  }
+
+  private actionCallbacks(): Map<string, CallbackHandler> {
+    // A missing id falls through to the same empty answer as an unknown button.
+    const withId = (handler: (tap: CallbackTap, id: string) => Promise<void>): CallbackHandler =>
+      (tap) => tap.arg1 ? handler.call(this, tap, tap.arg1) : undefined;
+    return new Map<string, CallbackHandler>([
+      ["act_ok", withId(this.approveCallback)],
+      ["act_no", withId(this.rejectCallback)],
+      ["grp_all", withId(this.approveGroupCallback)],
+      ["grp_info", withId(this.saveGroupInfoCallback)],
+      ["grp_codex", withId(this.startGroupCodingCallback)],
+      ["grp_no", withId(this.dismissGroupCallback)],
+      ["cx_go", withId(this.startCodingCallback)],
+      ["cx_edit", withId(this.editPromptCallback)],
+      ["cx_more", withId(this.sessionCallback)],
+      ["cx_show", withId(this.sessionCallback)],
+      ["cx_stop", withId(this.sessionCallback)],
+      ["cx_jobs", async ({ ctx, chatId, threadId }) => {
+        await ctx.answerCallbackQuery();
+        const { html, keyboard } = this.buildJobsView(chatId, threadId);
+        await this.sendRichHtml(chatId, html, keyboard, threadId);
+      }],
+      ["rp_send", withId(this.sendReplyCallback)],
+      ["rp_edit", withId(this.editReplyCallback)],
+      ["rp_restyle", withId(this.changeDraftCallback)],
+      ["rp_orig", withId(this.changeDraftCallback)],
+      ["gpt", withId(this.chatgptCallback)],
+      ["in_cancel", async ({ ctx, chatId, threadId }) => {
+        this.dropQuestions(chatId, threadId);
+        await ctx.answerCallbackQuery({ text: "Cancelled" });
+      }],
+      ["ctx_view", withId(this.contextCallback)],
+      ["ctx_refresh", withId(this.contextCallback)],
+      ["ign", withId(this.ignoreCallback)],
+      ["unign", withId(this.includeCallback)],
+      ["att_done", withId(this.dismissAlertCallback)],
+      // Buttons of pings sent before the reminders board
+      ["rem_done", withId(this.completeReminderCallback)],
+      ["rem_snz", withId(this.snoozeReminderCallback)],
+    ]);
+  }
+
+  private async statusCallback({ ctx, chatId, threadId, cardMessageId, arg1, arg2 }: CallbackTap): Promise<void> {
+    await ctx.answerCallbackQuery(arg1 === "refresh" ? { text: "Checking…" } : undefined).catch(() => undefined);
+    if (arg1 === "refresh") this.showServiceStatus(chatId, threadId, cardMessageId);
+    else await this.askEmailPassword(chatId, threadId, arg2);
+  }
+
+  private async syncTopicsCallback({ ctx, chatId, threadId }: CallbackTap): Promise<void> {
+    await ctx.answerCallbackQuery({ text: "Syncing topics…" }).catch(() => undefined);
+    await this.syncOwnerTopics(chatId);
+    const { text, keyboard } = this.buildTopicsView(chatId);
+    const messageId = ctx.callbackQuery.message?.message_id;
+    if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+    else await this.sendMarkdown(chatId, text, keyboard, threadId);
+  }
+
+  private async deleteTopicCallback({ ctx, chatId, threadId }: CallbackTap, slug: string): Promise<void> {
+    if (!this.bot || !this.deps.topicsService) {
+      await ctx.answerCallbackQuery({ text: "Not available" }).catch(() => undefined);
+      return;
+    }
+    const removed = await this.deps.topicsService.deleteTopic(
+      this.bot.api,
+      chatId,
+      projectTopicKey(slug)
+    );
+    await ctx
+      .answerCallbackQuery({ text: removed ? `Closed ${slug}` : "Already closed" })
+      .catch(() => undefined);
+    const { text, keyboard } = this.buildTopicsView(chatId);
+    const messageId = ctx.callbackQuery.message?.message_id;
+    if (messageId) await this.editMarkdown(chatId, messageId, text, keyboard, threadId);
+    else await this.sendMarkdown(chatId, text, keyboard, threadId);
+  }
+
+  private async projectCallback({ ctx, chatId, threadId, prefix, arg1 }: CallbackTap): Promise<void> {
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    if (prefix === "prj_exit") {
+      await this.leaveProjectMode(chatId, threadId);
+    } else if (arg1) {
+      await this.enterProjectMode(chatId, arg1, undefined, threadId);
+    }
+  }
+
+  private async approveCallback({ ctx, arg2 }: CallbackTap, actionId: string): Promise<void> {
+    const res = await this.deps.approvalService.approveAction(actionId, arg2);
+    const label = formatActionTypeLabel(res.action.actionType);
+    const isCodex =
+      res.action.actionType === "start_codex_session" ||
+      res.action.actionType === "continue_codex_session";
+    if (res.executed) {
+      const out = (res.result ?? {}) as { sessionId?: string; projectSlug?: string };
+      await ctx.answerCallbackQuery({
+        text: isCodex ? `🚀 Started ${label}` : `✅ ${label}`,
+      });
+      const kb = isCodex ? new InlineKeyboard().text("📊 Progress", "cx_jobs") : undefined;
+      if (isCodex && out.sessionId && kb) kb.text("👁 Show session", `cx_show:${out.sessionId}`);
+      const footer = isCodex
+        ? `🚀 **Approved & started** (${label}${out.sessionId ? ` · \`${out.sessionId}\`` : ""})`
+        : `✅ **Approved & executed** (${label})`;
+      await this.closeCard(ctx, footer, kb);
+    } else {
+      const error = res.error ?? "Already handled";
+      await ctx.answerCallbackQuery({ text: error.slice(0, 180) });
+      // An action that failed just now has a reason to show. One decided before only has a state.
+      await this.closeCard(ctx, /^Action already /.test(error)
+        ? `ℹ️ **Already ${res.action.status}**`
+        : `⚠️ **Failed:** ${literalMarkdown(error)}`);
+    }
+  }
+
+  private async rejectCallback({ ctx }: CallbackTap, actionId: string): Promise<void> {
+    const existing = this.deps.approvalService.getAction(actionId);
+    const wasPending = existing?.status === "pending";
+    this.deps.approvalService.rejectAction(actionId);
+    await ctx.answerCallbackQuery({ text: wasPending ? "❌ Rejected" : "Already handled" });
+    await this.closeCard(
+      ctx,
+      wasPending
+        ? `❌ **Rejected**${existing ? ` (${formatActionTypeLabel(existing.actionType)})` : ""}`
+        : `ℹ️ **Already ${existing?.status ?? "handled"}**`
+    );
+  }
+
+  private async approveGroupCallback({ ctx, arg2 }: CallbackTap, groupId: string): Promise<void> {
+    const shown = arg2 ? this.groupOnCard(groupId) : this.deps.approvalService.listGroupActions(groupId);
+    const open = shown.filter((row) => row.status === "pending");
+    if (arg2 && open.length > 0 && groupVersion(shown) !== arg2) {
+      await ctx.answerCallbackQuery({ text: "Nothing was approved: a draft changed." });
+      await this.closeCard(ctx, "✏️ **A draft changed.** Nothing was approved. Check it again:", undefined, groupId);
+      return;
+    }
+    const reviewed = open.map((row) => ({ id: row.id, version: actionVersion(row) }));
+    const results = reviewed.length
+      ? await this.deps.approvalService.resolveReviewedActions(reviewed, "approve", groupId)
+      : [];
+    if (results.length === 0) {
+      await ctx.answerCallbackQuery({ text: "Already handled" });
+      await this.updateCallbackMessageStatus(ctx, "ℹ️ **Already handled**");
+      return;
+    }
+    const okCount = results.filter((r) => r.status === "executed").length;
+    await ctx.answerCallbackQuery({ text: `✅ Approved ${okCount}/${results.length}` });
+    const summary = results
+      .map((r) => `- ${formatActionTypeLabel(r.actionType)}: ${r.status === "executed" ? "✅" : "⚠️"}`)
+      .join("\n");
+    await this.updateCallbackMessageStatus(ctx, `✅ **Approved (${okCount}/${results.length}):**\n${summary}`);
+  }
+
+  private async saveGroupInfoCallback(
+    { ctx, chatId, cardMessageId, arg2 }: CallbackTap,
+    groupId: string
+  ): Promise<void> {
+    const rows = this.deps.approvalService.listGroupActions(groupId);
+    const open = rows.filter((row) => row.status === "pending");
+    if (arg2 && open.length > 0 && groupVersion(rows.filter((row) => !isCodingAction(row.actionType))) !== arg2) {
+      await ctx.answerCallbackQuery({ text: "Draft changed. Review it in /pending." });
+      if (cardMessageId !== undefined) this.trackCard(chatId, [cardMessageId], open.map((row) => row.id), "strip");
+      return;
+    }
+    const results = await this.deps.approvalService.approveGroupByTypes(
+      groupId,
+      ["save_memory", "create_reminder", "create_goal"],
+      true
+    );
+    await ctx.answerCallbackQuery({ text: results.length > 0 ? "✅ Saved info" : "Already handled" });
+    const summary = results
+      .map((r) => `- ${formatActionTypeLabel(r.action.actionType)}: ${r.executed ? "✅" : `⚠️ ${r.error}`}`)
+      .join("\n");
+    await this.updateCallbackMessageStatus(
+      ctx,
+      results.length > 0 ? `✅ **Saved info** (coding work skipped):\n${summary}` : "ℹ️ **Already handled**"
+    );
+  }
+
+  private async startGroupCodingCallback({ ctx }: CallbackTap, groupId: string): Promise<void> {
+    const results = await this.deps.approvalService.approveGroupByTypes(
+      groupId,
+      CODING_ACTIONS,
+      true
+    );
+    await ctx.answerCallbackQuery({ text: results.length > 0 ? "🚀 Started" : "Already handled" });
+    const summary = results
+      .map((r) => `- ${formatActionTypeLabel(r.action.actionType)}: ${r.executed ? "🚀 Started" : `⚠️ ${r.error}`}`)
+      .join("\n");
+    await this.updateCallbackMessageStatus(
+      ctx,
+      results.length > 0 ? `🚀 **Launched:**\n${summary}` : "ℹ️ **Already handled**",
+      results.some((r) => r.executed) ? new InlineKeyboard().text("📊 Progress", "cx_jobs") : undefined
+    );
+  }
+
+  private async dismissGroupCallback({ ctx }: CallbackTap, groupId: string): Promise<void> {
+    const count = this.deps.approvalService.rejectGroup(groupId);
+    await ctx.answerCallbackQuery({ text: count > 0 ? "❌ Dismissed" : "Already handled" });
+    await this.updateCallbackMessageStatus(
+      ctx,
+      count > 0 ? `❌ **Dismissed** (${count} proposal${count === 1 ? "" : "s"})` : "ℹ️ **Already handled**"
+    );
+  }
+
+  private async startCodingCallback({ ctx, chatId, threadId, arg2 }: CallbackTap, actionId: string): Promise<void> {
+    await ctx.answerCallbackQuery({ text: "🚀 Starting…" });
+    await this.startCodexProposal(chatId, actionId, threadId, ctx, arg2);
+  }
+
+  private async editPromptCallback({ ctx, chatId, threadId }: CallbackTap, actionId: string): Promise<void> {
+    const action = this.deps.approvalService.getAction(actionId);
+    await ctx.answerCallbackQuery();
+    if (!action || action.status !== "pending") {
+      await this.updateCallbackMessageStatus(
+        ctx,
+        `ℹ️ **Already ${action?.status ?? "handled"}**`
+      );
+      return;
+    }
+    const prompt = String((JSON.parse(action.payloadJson) as { prompt?: unknown }).prompt ?? "");
+    await this.askForInput(
+      chatId,
+      "codex_prompt",
+      action.id,
+      `Send me the prompt for ${agentOf(action)}: copy the one below, change it and send it. The work starts with it right away.`,
+      prompt,
+      `Prompt for ${agentOf(action)}`,
+      threadId,
+      actionVersion(action)
+    );
+  }
+
+  private async sendReplyCallback({ ctx, chatId, threadId, arg2 }: CallbackTap, actionId: string): Promise<void> {
+    await ctx.answerCallbackQuery({ text: "📤 Sending…" });
+    await this.sendChatReply(chatId, actionId, threadId, ctx, arg2);
+  }
+
+  private async chatgptCallback({ ctx, chatId, threadId }: CallbackTap, actionId: string): Promise<void> {
+    if (!this.deps.chatgptRequests) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    try {
+      const { url } = this.deps.chatgptRequests.create("decision", actionId);
+      await ctx.answerCallbackQuery();
+      await this.sendMarkdown(
+        chatId,
+        "**Ask ChatGPT**\nIt reads the message from Toro and saves the reply you confirm as this draft. Nothing is sent until you approve it.",
+        new InlineKeyboard().url("Open ChatGPT ↗️", url),
+        threadId
+      );
+    } catch (err) {
+      if (!(err instanceof ChatgptRequestError)) throw err;
+      await ctx.answerCallbackQuery({ text: "Already handled" });
+    }
+  }
+
+  private async editReplyCallback({ ctx, chatId, threadId }: CallbackTap, actionId: string): Promise<void> {
+    const action = this.deps.approvalService.getAction(actionId);
+    await ctx.answerCallbackQuery();
+    if (!action || action.status !== "pending") {
+      await this.updateCallbackMessageStatus(
+        ctx,
+        `ℹ️ **Already ${action?.status ?? "handled"}**`
+      );
+      return;
+    }
+    await this.askForInput(
+      chatId,
+      "reply",
+      action.id,
+      "Send me the reply as it should go out (copy the draft below and change it). It is sent right away.",
+      replyTextOf(action),
+      "Your reply",
+      threadId,
+      actionVersion(action)
+    );
+  }
+
+  private async changeDraftCallback(
+    { ctx, chatId, threadId, cardMessageId, prefix }: CallbackTap,
+    actionId: string
+  ): Promise<void> {
+    const action = this.deps.approvalService.getAction(actionId);
+    if (!action || action.status !== "pending") {
+      await ctx.answerCallbackQuery({ text: `Already ${action?.status ?? "handled"}` });
+      await this.updateCallbackMessageStatus(
+        ctx,
+        `ℹ️ **Already ${action?.status ?? "handled"}**`
+      );
+      return;
+    }
+    const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
+    const currentText = typeof payload.text === "string" ? payload.text : "";
+    const originalText = typeof payload.originalText === "string" ? payload.originalText : currentText;
+    let nextText = currentText;
+    let nextPayload: Record<string, unknown> = { ...payload };
+
+    if (prefix === "rp_orig") {
+      const showingOrig = Boolean(payload.showingOriginal);
+      if (showingOrig && typeof payload.styledText === "string" && payload.styledText.trim()) {
+        nextText = payload.styledText;
+        nextPayload = { ...payload, text: nextText, showingOriginal: false, ...stillGenerated(payload, nextText) };
+        await ctx.answerCallbackQuery({ text: "✨ Showing humanized draft" });
+      } else {
+        nextText = originalText;
+        nextPayload = {
+          ...payload,
+          text: nextText,
+          styledText: currentText,
+          originalText,
+          showingOriginal: true,
+          ...stillGenerated(payload, nextText),
+        };
+        await ctx.answerCallbackQuery({ text: "📄 Showing original draft" });
+      }
+    } else {
+      if (!this.deps.messageHumanizer) {
+        await ctx.answerCallbackQuery({ text: "Style humanizer is not configured" });
+        return;
+      }
+      await ctx.answerCallbackQuery({ text: "🔄 Restyling in your voice…" });
+      const styled = await restyleDraft(this.deps, action, payload);
+      nextPayload = styled;
+      nextText = styled.text;
+    }
+
+    const nextPreview = outgoingPreview(action, nextPayload, nextText);
+    const updated = this.deps.approvalService.updatePendingAction(action.id, nextPayload, nextPreview, actionVersion(action));
+    // Refused when the draft changed meanwhile: then the card shows the one that waits now
+    const current = updated ?? this.deps.approvalService.getAction(action.id);
+    if (cardMessageId !== undefined && current?.status === "pending") {
+      const { text, keyboard } = this.buildActionPrompt(current);
+      const sentIds: number[] = [];
+      await this.editMarkdown(chatId, cardMessageId, text, keyboard, threadId, { sentIds });
+      if (sentIds.length) this.deps.approvalService.untrackCard(String(chatId), cardMessageId);
+      this.trackCard(chatId, sentIds, [current.id], "delete");
+    }
+  }
+
+  private async sessionCallback({ ctx, chatId, threadId, prefix, arg2 }: CallbackTap, sessionId: string): Promise<void> {
+    if (!this.sessionInScope(chatId, threadId, sessionId)) {
+      await ctx.answerCallbackQuery({ text: "Codex session not found in this project." });
+      return;
+    }
+    if (prefix === "cx_more") {
+      await ctx.answerCallbackQuery();
+      await this.askForInput(
+        chatId,
+        "codex_followup",
+        sessionId,
+        `What should Codex do next in session \`${sessionId}\`?`,
+        null,
+        "Next instruction for Codex",
+        threadId
+      );
+    } else if (prefix === "cx_show") {
+      await ctx.answerCallbackQuery();
+      const view = await this.buildSessionView(sessionId);
+      if (!view) await ctx.reply(`Codex session not found: ${sessionId}`);
+      else await this.sendMarkdown(chatId, view.text, view.keyboard, threadId);
+    } else {
+      // Legacy buttons with no turn ID must not stop a newer run.
+      const stopped = arg2 && await this.deps.codexService.cancelSession(sessionId, arg2);
+      await ctx.answerCallbackQuery({ text: stopped ? "Stopping Codex" : "Turn ended or changed, refresh the session." });
+    }
+  }
+
+  private async contextCallback({ ctx, chatId, threadId, prefix }: CallbackTap, conversationId: string): Promise<void> {
+    if (prefix === "ctx_refresh") {
+      await ctx.answerCallbackQuery({ text: "Refreshing context…" });
+      await this.showChatContext(chatId, conversationId, { force: true, threadId });
+    } else {
+      await ctx.answerCallbackQuery({ text: "Updating context…" });
+      await this.showChatContext(chatId, conversationId, { threadId });
+    }
+  }
+
+  private async ignoreCallback({ ctx, chatId, threadId }: CallbackTap, conversationId: string): Promise<void> {
+    await ctx.answerCallbackQuery({ text: "Not tracking it anymore" });
+    await this.ignoreChat(chatId, conversationId, threadId);
+  }
+
+  private async includeCallback({ ctx }: CallbackTap, exclusionId: string): Promise<void> {
+    const entry = this.deps.conversationService.includeChat(exclusionId);
+    await ctx.answerCallbackQuery({ text: entry ? "Tracking it again" : "Already tracked" });
+    if (entry) await ctx.reply(`Tracking "${entry.title}" again from now on.`);
+  }
+
+  private async dismissAlertCallback({ ctx }: CallbackTap, itemId: string): Promise<void> {
+    const stopped = this.deps.attentionService?.dismiss(itemId) ?? false;
+    await ctx.answerCallbackQuery({
+      text: stopped ? "✅ Done — no more alerts for this" : "Already answered or finished",
+    });
+    await this.updateCallbackMessageStatus(
+      ctx,
+      stopped ? "✅ **Done**" : "ℹ️ **Already handled**"
+    );
+  }
+
+  private async completeReminderCallback({ ctx }: CallbackTap, reminderId: string): Promise<void> {
+    const res = this.deps.memoryService.reminders.get(reminderId)
+      ? this.deps.memoryService.reminders.complete(reminderId)
+      : null;
+    await ctx.answerCallbackQuery({ text: res ? "✅ Marked done" : "Already handled" });
+    if (res?.nextReminder) {
+      await this.updateCallbackMessageStatus(
+        ctx,
+        `✅ **Done** · Next recurring reminder: \`${res.nextReminder.dueAt}\``
+      );
+    } else if (res) {
+      await this.updateCallbackMessageStatus(ctx, "✅ **Done**");
+    } else {
+      await this.updateCallbackMessageStatus(ctx, "ℹ️ **Already completed**");
+    }
+  }
+
+  private async snoozeReminderCallback({ ctx, arg2 }: CallbackTap, reminderId: string): Promise<void> {
+    if (!arg2) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    const mins = Number(arg2) || 60;
+    const updated = this.deps.memoryService.reminders.get(reminderId)
+      ? this.deps.memoryService.reminders.snooze(reminderId, mins)
+      : null;
+    await ctx.answerCallbackQuery({ text: updated ? `⏰ Snoozed ${mins}m` : "Already handled" });
+    if (updated) {
+      await this.updateCallbackMessageStatus(ctx, `⏰ **Snoozed** until \`${updated.dueAt}\``);
+    } else {
+      await this.updateCallbackMessageStatus(ctx, "ℹ️ **Already handled**");
+    }
   }
 
   // ===================== PROJECT MODE & SUBTOPICS =====================
