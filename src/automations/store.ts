@@ -202,7 +202,7 @@ export class AutomationStore implements RunStore {
     return this.write(() => {
       const { status, result } = this.run(runId);
       if (status === "waiting_for_approval" && this.transmissionStarted(runId)) return this.run(runId);
-      if ((ACTIVE.includes(status) || status === "review") && this.stopTaskEffect(runId)) return this.run(runId);
+      if ((ACTIVE.includes(status) || status === "review") && this.stopWorkflowEffect(runId)) return this.run(runId);
       if (ACTIVE.includes(status)) this.settle(runId, "cancelled", "cancelled");
       else if (status === "review") this.settle(runId, "cancelled", result);
       return this.run(runId);
@@ -408,7 +408,7 @@ export class AutomationStore implements RunStore {
       SELECT id FROM automation_runs WHERE automation_id = ? AND status IN (SELECT value FROM json_each(?))
     `).pluck().all(id, JSON.stringify(ACTIVE)) as string[];
     for (const runId of active) {
-      if (!this.transmissionStarted(runId) && !this.stopTaskEffect(runId)) this.settle(runId, "cancelled", reason, { attempt: reason });
+      if (!this.transmissionStarted(runId) && !this.stopWorkflowEffect(runId)) this.settle(runId, "cancelled", reason, { attempt: reason });
     }
   }
 
@@ -420,19 +420,6 @@ export class AutomationStore implements RunStore {
       WHERE run_id=? AND external_effect=1 AND status='running'`).run(this.iso(), runId);
     if (!interrupted.changes) return false;
     this.settle(runId, "uncertain", "delivery_uncertain");
-    return true;
-  }
-
-  private stopTaskEffect(runId: string): boolean {
-    if (this.stopWorkflowEffect(runId)) return true;
-    if (!this.hasTable("automation_task_effects")) return false;
-    const ts = this.iso();
-    this.prepare(`UPDATE automation_task_effects SET state='superseded', settled_at=?
-      WHERE run_id=? AND state IN ('proposed','approved')`).run(ts,runId);
-    this.prepare(`UPDATE automation_task_effects SET state='uncertain', settled_at=?
-      WHERE run_id=? AND state='claimed'`).run(ts,runId);
-    if (!this.prepare("SELECT 1 FROM automation_task_effects WHERE run_id=? AND state='uncertain'").get(runId)) return false;
-    this.settle(runId, "uncertain", "outcome_unverified");
     return true;
   }
 
@@ -454,12 +441,6 @@ export class AutomationStore implements RunStore {
         WHERE l.run_id = ? AND l.outcome IS NULL AND (a.id IS NULL OR a.status IN ('approved', 'executed', 'failed'))
       `).get(runId);
       if (legacy) return true;
-    }
-    if (this.hasTable("automation_task_effects")) {
-      const taskEffect = this.prepare(`
-        SELECT 1 FROM automation_task_effects WHERE run_id = ? AND state = 'uncertain'
-      `).get(runId);
-      if (taskEffect) return true;
     }
     return false;
   }

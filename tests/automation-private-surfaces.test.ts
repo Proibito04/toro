@@ -204,31 +204,6 @@ it.each(["cancel", "retire"] as const)(
   },
 );
 
-it.each(["cancel", "retire"] as const)(
-  "preserves an in-flight legacy effect on %s and blocks retries",
-  async (reason) => {
-    const { runtime, database } = await setup({});
-    const store = new AutomationStore(database);
-    const { id, revision } = store.create({
-      name: "Legacy request", handler: "browser_task", version: 1, mode: "live",
-      trigger: { kind: "manual" }, parameters: {},
-    }, null);
-    store.setState(id, revision, "resume");
-    const { id: runId } = store.admit(id, revision, "manual:legacy-effect");
-    // Only upgraded databases have this table. Seed the columns used by the cancellation guards.
-    const db = database.sqlite;
-    db.exec("CREATE TABLE automation_task_effects (run_id TEXT, state TEXT, settled_at TEXT)");
-    db.prepare("INSERT INTO automation_task_effects (run_id, state) VALUES (?, 'claimed')").run(runId);
-    const controls = runtime.controls;
-    if (reason === "cancel") controls.cancel(runId);
-    else controls.change(id, revision, "retire");
-    expect(controls.inspectRun(runId).run).toMatchObject({ status: "uncertain", result: "outcome_unverified" });
-    expect(db.prepare("SELECT state FROM automation_task_effects WHERE run_id=?").pluck().get(runId)).toBe("uncertain");
-    expect(db.prepare("SELECT count(*) FROM automation_dispatches WHERE run_id=?").pluck().get(runId)).toBe(0);
-    expect(() => controls.retry(runId)).toThrow();
-  },
-);
-
 it("ignores legacy task settings while keeping the dashboard, logins, supervision and heartbeat available", async () => {
   const workflow = { repair: { models: 3 } };
   const { app, runtime, config, database } = await setup({
