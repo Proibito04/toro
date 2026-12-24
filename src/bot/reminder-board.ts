@@ -15,6 +15,7 @@ import {
   type ReminderService,
 } from "../services/reminder.service.js";
 import type { Logger } from "../utils/logger.js";
+import type { BoardPort } from "./board-port.js";
 import {
   categoryToken,
   formatCategories,
@@ -43,18 +44,9 @@ import {
  */
 
 /** What the bot lends the board: sending, editing, pinning, the Reminders topic. */
-export interface ReminderBoardPort {
-  ownerChatId(): string | null;
+export interface ReminderBoardPort extends BoardPort {
   /** Sends rich HTML into the Reminders topic (creating it if needed) */
   sendToReminders(html: string, keyboard?: InlineKeyboard): Promise<{ messageId: number | null; threadId?: number }>;
-  sendHtml(chatId: number | string, html: string, keyboard?: InlineKeyboard, threadId?: number): Promise<number | null>;
-  editHtml(chatId: number | string, messageId: number, html: string, keyboard?: InlineKeyboard): Promise<boolean>;
-  deleteMessage(chatId: number | string, messageId: number): Promise<void>;
-  pin(chatId: number | string, messageId: number, previousId?: number): Promise<boolean>;
-  getPinnedBoardId(chatId: number | string): number | null;
-  setPinnedBoardId(chatId: number | string, messageId: number): void;
-  /** Opens Telegram's reply box with a prompt; returns the prompt's message id */
-  askText(chatId: number | string, threadId: number | undefined, prompt: string, placeholder: string): Promise<number | null>;
   projectOfThread(chatId: number | string, threadId: number | undefined): ProjectRow | null;
 }
 

@@ -5,7 +5,8 @@ import type { PendingActionRow } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
 import type { AiProvider } from "../src/providers/ai-provider.js";
-import { ApprovalService } from "../src/services/approval.service.js";
+import { actionVersion, ApprovalService } from "../src/services/approval.service.js";
+import { ChatgptRequestError } from "../src/services/chatgpt-request.service.js";
 import { AttentionService } from "../src/services/attention.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
@@ -98,6 +99,7 @@ async function setup(deps: Partial<TelegramBotDeps> = {}, env: Record<string, st
     ?? c.payload.text?.html ?? c.payload.text?.markdown ?? c.payload.text ?? "";
   const shown = () => calls.filter((c) => /^(send(Rich)?Message|editMessageText)$/.test(c.method));
   const screen = () => shown().map(textOf).join("\n");
+  const answers = () => calls.filter(c => c.method === "answerCallbackQuery").map(c => c.payload.text);
   const buttons = (): Button[] => shown().flatMap((c) => c.payload.reply_markup?.inline_keyboard?.flat() ?? []);
   const draft = (text = "Ciao Ada") => approvals.createPendingAction({
     actionType: "send_whatsapp_message", payload: { jid: ADA, text }, previewText: `Reply on WhatsApp "Ada":\n"${text}"`,
@@ -112,7 +114,7 @@ async function setup(deps: Partial<TelegramBotDeps> = {}, env: Record<string, st
   };
   return {
     service, bot, approvals, conversations, memory, attention, clock, send, remember, brain, calls, refuse,
-    say, tap, shown, screen, buttons, textOf, draft, note, cards, inner,
+    say, tap, shown, screen, buttons, textOf, draft, note, cards, inner, answers,
   };
 }
 
@@ -131,6 +133,22 @@ describe("questions waiting for a text", () => {
     await t.attention.tick();
     return { ...t, alertId: t.attention.listBoardEntries().waiting[0].item.id };
   }
+
+  it("ab:ref opens the waiting list, ai:o shows the item and att_done retires the alert once", async () => {
+    const t = await withAlert();
+    await t.tap("ab:ref");
+    expect(t.answers()).toEqual(["Refreshed"]);
+    expect(t.shown()[0]).toMatchObject({ method: "editMessageText", payload: { message_id: 500 } });
+    expect(t.buttons().map(b => b.callback_data)).toContain(`ai:o:${t.alertId}`);
+    await t.tap(`ai:o:${t.alertId}`);
+    expect(t.screen()).toContain("Ci sei domani?");
+    expect(t.buttons().map(b => b.callback_data)).toContain(`ai:rp:${t.alertId}`);
+    await t.tap(`att_done:${t.alertId}`);
+    expect(t.answers()).toEqual(["✅ Done — no more alerts for this"]);
+    expect(t.attention.listBoardEntries().waiting).toEqual([]);
+    await t.tap(`att_done:${t.alertId}`);
+    expect(t.answers()).toEqual(["Already answered or finished"]);
+  });
 
   it("/cancel clears an immediate-send edit only in the current topic, even with no running job", async () => {
     const t = await setup();
@@ -417,4 +435,220 @@ it("opens the full proposal before deciding from an abbreviated Jobs preview", a
   expect(approve).toBeDefined();
   await t.tap(approve!.callback_data);
   expect(t.send).toHaveBeenCalledOnce();
+});
+
+describe("older Telegram cards", () => {
+  it("st:refresh answers immediately and edits its card when the service check finishes", async () => {
+    let finish!: (checks: []) => void;
+    const pending = new Promise<[]>(resolve => { finish = resolve; });
+    const check = vi.fn(() => pending);
+    const t = await setup({ serviceStatus: { check } as never });
+    await t.tap("st:refresh");
+    expect(t.answers()).toEqual(["Checking…"]);
+    expect(check).toHaveBeenCalledOnce();
+    expect(t.shown()).toEqual([]);
+    finish([]);
+    await vi.waitFor(() => expect(t.screen()).toContain("Everything works"));
+    expect(t.shown()[0]).toMatchObject({ method: "editMessageText", payload: { message_id: 500 } });
+  });
+
+  it("rb:new asks for a TODO in that topic, ri:e renames it and rp:no rejects only the proposal", async () => {
+    const t = await setup();
+    const topic = { is_topic_message: true, message_thread_id: 7 };
+    await t.tap("rb:new", 50, topic);
+    expect(t.calls[0].method).toBe("answerCallbackQuery");
+    expect(t.shown()[0].payload).toMatchObject({ message_thread_id: 7, reply_markup: { force_reply: true } });
+    await t.say("Buy bread", 7);
+    const [todo] = t.memory.reminders.list();
+    expect(todo.title).toBe("Buy bread");
+    await t.tap(`ri:e:${todo.id}`, 51, topic);
+    await t.say("Buy milk", 7);
+    const proposal = t.approvals.createPendingAction({
+      actionType: "create_reminder", payload: { title: "Coffee" }, previewText: "Coffee",
+    });
+    await t.tap(`rp:no:${proposal.id}`, 52, topic);
+    expect(t.answers()).toEqual(["❌ Dismissed"]);
+    expect(t.approvals.getAction(proposal.id)?.status).toBe("rejected");
+    expect(t.memory.reminders.list().map(r => r.title)).toEqual(["Buy milk"]);
+    expect(t.brain).not.toHaveBeenCalled();
+  });
+
+  it("rem_snz keeps custom minutes and the 60 minute fallback, rem_done completes the old ping", async () => {
+    const t = await setup();
+    const { id } = t.memory.reminders.create({ title: "Buy bread", dueAt: "2099-01-01T10:00:00.000Z" });
+    await t.tap(`rem_snz:${id}:15`);
+    expect(t.answers()).toEqual(["⏰ Snoozed 15m"]);
+    expect(t.memory.reminders.get(id)?.dueAt).toBe("2099-01-01T10:15:00.000Z");
+    await t.tap(`rem_snz:${id}:invalid`);
+    expect(t.answers()).toEqual(["⏰ Snoozed 60m"]);
+    expect(t.screen()).toContain("2099-01-01T11:15:00.000Z");
+    await t.tap(`rem_done:${id}`);
+    expect(t.answers()).toEqual(["✅ Marked done"]);
+    expect(t.memory.reminders.get(id)?.status).toBe("done");
+    expect(t.shown()[0]).toMatchObject({ method: "editMessageText", payload: { message_id: 500 } });
+    expect(t.buttons()).toEqual([]);
+  });
+
+  it("lk passes the full choice, then reports a refused link on its original card", async () => {
+    const resolveRequest = vi.fn().mockRejectedValue(new Error("Choice expired"));
+    const t = await setup({ linkService: { resolveRequest } as never });
+    await t.tap("lk:request:c:3");
+    expect(resolveRequest).toHaveBeenCalledExactlyOnceWith("request", { chat: "3" });
+    expect(t.answers()).toEqual(["Choice expired"]);
+    expect(t.shown()[0]).toMatchObject({ method: "editMessageText", payload: { message_id: 500 } });
+    expect(t.screen()).toContain("Link request not applied: Choice expired");
+  });
+
+  it("ctx_view and ctx_refresh differ on force, ign blocks refresh and unign reopens tracking", async () => {
+    const refreshChat = vi.fn().mockResolvedValue(null);
+    const t = await setup({ chatContextService: { refreshChat } as never });
+    const chat = t.conversations.getOrCreateConversation({ source: "whatsapp", externalId: ADA, chatType: "dm", title: "Ada" });
+    for (const [prefix, force] of [["ctx_view", false], ["ctx_refresh", true]] as const) {
+      await t.tap(`${prefix}:${chat.id}`, 501, { is_topic_message: true, message_thread_id: 7 });
+      expect(t.calls[0].method).toBe("answerCallbackQuery");
+      expect(refreshChat).toHaveBeenLastCalledWith(chat.id, { syncLatest: true, force });
+      expect(t.shown()[0].payload.message_thread_id).toBe(7);
+      expect(t.screen()).toContain("Context · Ada");
+    }
+    await t.tap(`ign:${chat.id}`);
+    expect(t.conversations.isExcluded(chat.source, ADA)).toBe(true);
+    const undo = t.buttons().find(b => b.callback_data.startsWith("unign:"))!;
+    await t.tap(`ctx_refresh:${chat.id}`);
+    expect(t.screen()).toContain("blacklisted");
+    expect(refreshChat).toHaveBeenCalledTimes(2);
+    await t.tap(undo.callback_data);
+    expect(t.answers()).toEqual(["Tracking it again"]);
+    expect(t.conversations.isExcluded(chat.source, ADA)).toBe(false);
+  });
+
+  it("gpt opens a decision link in the topic, distinguishing a settled request from a provider failure", async () => {
+    const create = vi.fn().mockReturnValueOnce({ url: "https://example.test/decision" })
+      .mockImplementationOnce(() => { throw new ChatgptRequestError(409, "Expired"); })
+      .mockImplementationOnce(() => { throw new Error("Offline"); });
+    const t = await setup({ chatgptRequests: { create } as never });
+    await t.tap("gpt:draft", 501, { is_topic_message: true, message_thread_id: 7 });
+    expect(create).toHaveBeenCalledExactlyOnceWith("decision", "draft");
+    expect(t.answers()).toEqual([undefined]);
+    expect(t.buttons()[0]).toMatchObject({ url: "https://example.test/decision" });
+    expect(t.shown()[0].payload.message_thread_id).toBe(7);
+    await t.tap("gpt:draft");
+    expect(t.answers()).toEqual(["Already handled"]);
+    expect(t.shown()).toEqual([]);
+    await t.tap("gpt:draft");
+    expect(t.answers()).toEqual(["Error handling action"]);
+    expect(t.screen()).toBe("Action error: Offline");
+    expect(t.send).not.toHaveBeenCalled();
+  });
+
+  it("silently acknowledges unknown, incomplete and disabled buttons exactly once", async () => {
+    const t = await setup({ attentionService: undefined });
+    for (const data of ["unknown:abc", "constructor", "__proto__", "act_ok:", "rem_snz:id", "top_del", "prj", "gpt:id", "ai:o:id", "ab:ref"]) {
+      await t.tap(data);
+      expect(t.calls.map(c => c.method), data).toEqual(["answerCallbackQuery"]);
+      expect(t.answers(), data).toEqual([undefined]);
+    }
+  });
+});
+
+it("ab:post replaces just the alerts pin and removes the digest, leaving the reminders pin intact", async () => {
+  const t = await setup();
+  await t.say("/reminders");
+  await t.say("/alerts");
+  const reminder = database.getSetting("telegram_reminder_board:42");
+  const alerts = database.getSetting("telegram_alerts_board:42");
+  expect(Number(reminder)).toBeGreaterThan(0);
+  expect(Number(alerts)).toBeGreaterThan(0);
+  expect(alerts).not.toBe(reminder);
+  database.setSetting("telegram_alerts_digest:42", "600");
+  await t.tap("ab:post", 600);
+  expect(t.calls.filter(c => c.method === "deleteMessage").map(c => c.payload.message_id)).toEqual([Number(alerts), 600]);
+  expect(database.getSetting("telegram_alerts_digest:42")).toBe("");
+  expect(database.getSetting("telegram_reminder_board:42")).toBe(reminder);
+  expect(database.getSetting("telegram_alerts_board:42")).not.toBe(alerts);
+});
+
+describe("coding and sending decisions on Telegram cards", () => {
+  function coding(t: Awaited<ReturnType<typeof setup>>) {
+    const start = vi.fn(async () => ({ sessionId: "session", projectSlug: "shop" }));
+    t.approvals.registerHandler("start_codex_session", start);
+    const action = t.approvals.createPendingAction({
+      actionType: "start_codex_session", payload: { prompt: "Check tests" }, previewText: "Check tests",
+    });
+    return { start, action };
+  }
+
+  it.each(["grp_codex", "grp_no"])("%s preserves mixed-group decisions and rejects the other proposals", async (prefix) => {
+    const t = await setup();
+    const { action, start } = coding(t);
+    const note = t.note("A note");
+    const id = t.approvals.assignGroupToActions([action.id, note.id]);
+    await t.tap(`${prefix}:${id}`);
+    expect(t.approvals.getAction(note.id)?.status).toBe("rejected");
+    expect(t.remember).not.toHaveBeenCalled();
+    const approve = prefix === "grp_codex";
+    expect(t.approvals.getAction(action.id)?.status).toBe(approve ? "executed" : "rejected");
+    expect(t.answers()).toEqual([approve ? "🚀 Started" : "❌ Dismissed"]);
+    expect(t.buttons().map(b => b.callback_data)).toEqual(approve ? ["cx_jobs"] : []);
+    await t.tap(`${prefix}:${id}`);
+    expect(t.answers()).toEqual(["Already handled"]);
+    expect(start).toHaveBeenCalledTimes(approve ? 1 : 0);
+  });
+
+  it.each(["cx_go", "rp_send"])("%s answers before execution, respects the draft version and never resends", async (prefix) => {
+    const t = await setup();
+    const { action, start } = prefix === "cx_go" ? coding(t) : { action: t.draft(), start: t.send };
+    const seen: unknown[] = [];
+    start.mockImplementationOnce(async () => {
+      seen.push(...t.answers());
+      return { sessionId: "session", projectSlug: "shop" };
+    });
+    await t.tap(`${prefix}:${action.id}:stale`);
+    expect(start).not.toHaveBeenCalled();
+    expect(t.approvals.getAction(action.id)?.status).toBe("pending");
+    await t.tap(`${prefix}:${action.id}:${actionVersion(action).slice(0, 20)}`);
+    expect(seen).toEqual([prefix === "cx_go" ? "🚀 Starting…" : "📤 Sending…"]);
+    expect(t.screen()).toContain(prefix === "cx_go" ? "Codex started" : "Sent");
+    if (prefix === "cx_go") expect(t.buttons().map(b => b.callback_data)).toEqual(["cx_jobs", "cx_show:session"]);
+    await t.tap(`${prefix}:${action.id}`);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  it("cx_edit consumes the replacement prompt only in its topic, in_cancel disarms a separate rp_edit", async () => {
+    const t = await setup();
+    const { action, start } = coding(t);
+    await t.tap(`rp_edit:${t.draft().id}`);
+    await t.tap(`cx_edit:${action.id}`, 501, { is_topic_message: true, message_thread_id: 7 });
+    expect(t.shown().at(-1)?.payload).toMatchObject({
+      text: "Check tests", message_thread_id: 7, reply_markup: { force_reply: true },
+    });
+    await t.tap("in_cancel");
+    expect(t.answers()).toEqual(["Cancelled"]);
+    await t.say("New instructions", 7);
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: "New instructions" }), expect.anything());
+    await t.say("Normal question");
+    await vi.waitFor(() => expect(t.brain).toHaveBeenCalledOnce());
+    expect(t.brain.mock.calls[0][0].text).toBe("Normal question");
+    expect(t.send).not.toHaveBeenCalled();
+  });
+
+  it("cx_show displays a session, cx_more sends one follow-up and cx_jobs opens the jobs view", async () => {
+    const getSessionWithRuns = vi.fn().mockResolvedValue({
+      session: { id: "s1", title: "Check tests", status: "done" }, runs: [], turns: [],
+    });
+    const t = await setup({ codexService: { getSessionWithRuns } as never });
+    const resume = vi.fn(async () => ({}));
+    t.approvals.registerHandler("continue_codex_session", resume);
+    await t.tap("cx_show:s1");
+    expect(getSessionWithRuns).toHaveBeenCalledExactlyOnceWith("s1");
+    expect(t.screen()).toContain("Check tests");
+    expect(t.buttons().map(b => b.callback_data)).toEqual(["cx_more:s1", "cx_show:s1"]);
+    await t.tap("cx_more:s1");
+    expect(t.shown().at(-1)?.payload.reply_markup.force_reply).toBe(true);
+    await t.say("Run again");
+    expect(resume).toHaveBeenCalledExactlyOnceWith({ sessionId: "s1", prompt: "Run again" }, expect.anything());
+    await t.tap("cx_jobs", 502, { is_topic_message: true, message_thread_id: 8 });
+    expect(t.buttons().map(b => b.callback_data)).toContain("jobs:refresh");
+    expect(t.shown()[0].payload.message_thread_id).toBe(8);
+    expect(t.brain).not.toHaveBeenCalled();
+  });
 });
