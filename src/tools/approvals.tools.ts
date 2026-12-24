@@ -1,7 +1,47 @@
 import { z } from "zod";
+import type { PendingActionRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
+import type { DraftStyle } from "../services/chat-reply.js";
+import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import type { HumanizeInput } from "../services/style/types.js";
 import { isAutomationAction, withoutAutomationDetails } from "./automations.js";
-import { defineTool, type ToolDefinition } from "./define.js";
+import { defineTool, type ToolDefinition, type ToolExecutionContext } from "./define.js";
+
+export interface SendDraft {
+  text: string;
+  humanize?: boolean;
+  tone_hint?: string;
+}
+
+/** Each channel queues its own payload and preview. The turn tracks only drafts still awaiting approval. */
+export async function proposeSend(
+  args: SendDraft,
+  ctx: ToolExecutionContext,
+  messageHumanizer: MessageHumanizerService | undefined,
+  target: Omit<HumanizeInput, "text" | "toneHint">,
+  queue: (text: string, style: DraftStyle) => { action: PendingActionRow; replaced?: string[] }
+) {
+  const humanized = messageHumanizer && args.humanize !== false
+    ? await messageHumanizer.humanize({ text: args.text, ...target, toneHint: args.tone_hint })
+    : null;
+  const text = humanized ? humanized.text : args.text;
+  const style = humanized ? { humanized: humanized.changed, register: humanized.register } : {};
+  // Keep the original in the payload even when the humanizer left it unchanged.
+  const { action, replaced } = queue(text, humanized ? { originalText: args.text, ...style } : {});
+  if (replaced) {
+    ctx.createdPendingActions = ctx.createdPendingActions.filter((row) => !replaced.includes(row.id));
+  }
+  ctx.createdPendingActions.push(action);
+  return {
+    status: "pending_confirmation",
+    actionId: action.id,
+    ...(replaced?.length ? { replacedActionIds: replaced } : {}),
+    preview: action.previewText,
+    ...style,
+    ...(humanized?.changed ? { originalText: args.text } : {}),
+    ...(humanized?.warning ? { styleWarning: humanized.warning } : {}),
+  };
+}
 
 export function buildApprovalTools(approvalService: ApprovalService): ToolDefinition[] {
   /** A model must not decide on an automation's effects, even when told that Edoardo agreed. */

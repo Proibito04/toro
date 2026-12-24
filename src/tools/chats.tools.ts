@@ -9,8 +9,9 @@ import type { MessageHumanizerService } from "../services/style/message-humanize
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import { whatsAppAttachmentSummary, withoutMediaKeys } from "../services/whatsapp-media.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
+import { proposeSend, type SendDraft } from "./approvals.tools.js";
 import { pickChat } from "./chat-match.js";
-import { defineTool, type ToolDefinition } from "./define.js";
+import { defineTool, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
 export interface ChatToolServices {
   conversationService: ConversationService;
@@ -28,6 +29,36 @@ function recipientLabel(chat: ConversationRow | null, address: string, claimed?:
 
 export function buildChatTools(services: ChatToolServices): ToolDefinition[] {
   const { conversationService, approvalService, telegramUserService, whatsappService, messageHumanizer } = services;
+
+  function proposeChatMessage(
+    platform: "telegram" | "whatsapp",
+    address: string,
+    args: SendDraft & { chat_title?: string; reply_to_msg_id?: string },
+    ctx: ToolExecutionContext
+  ) {
+    const telegram = platform === "telegram";
+    const conv = conversationService.getConversationByExternalId(telegram ? "telegram_user" : "whatsapp", address);
+    const label = recipientLabel(conv, address, args.chat_title);
+    return proposeSend(args, ctx, messageHumanizer, {
+      platform,
+      conversationId: conv?.id ?? null,
+      externalChatId: address,
+      chatTitle: label,
+      chatType: conv?.chatType ?? null,
+    }, (text, style) => {
+      const action = approvalService.createPendingAction({
+        actionType: telegram ? "send_telegram_message" : "send_whatsapp_message",
+        sourceConversationId: conv?.id ?? ctx.conversationId ?? null,
+        payload: telegram
+          ? { externalChatId: address, text, ...style, replyToMsgId: args.reply_to_msg_id }
+          : { jid: address, text, ...style },
+        previewText: `Reply ${telegram ? "in Telegram" : "on WhatsApp"} "${label}":\n"${text}"`,
+        requestedBy: ctx.source,
+        ttlMinutes: 120,
+      });
+      return { action };
+    });
+  }
 
   return [
     defineTool({
@@ -134,54 +165,7 @@ export function buildChatTools(services: ChatToolServices): ToolDefinition[] {
           .describe("Rewrite in Edoardo's personal style before queueing approval (default true)"),
         tone_hint: z.string().optional().describe("Optional tone tweak for the style humanizer"),
       },
-      execute: async (args, ctx) => {
-        const conv = conversationService.getConversationByExternalId(
-          "telegram_user",
-          args.external_chat_id
-        );
-        const label = recipientLabel(conv, args.external_chat_id, args.chat_title);
-        const humanized =
-          messageHumanizer && args.humanize !== false
-            ? await messageHumanizer.humanize({
-                text: args.text,
-                platform: "telegram",
-                conversationId: conv?.id ?? null,
-                externalChatId: args.external_chat_id,
-                chatTitle: label,
-                chatType: conv?.chatType ?? null,
-                toneHint: args.tone_hint,
-              })
-            : null;
-        const finalText = humanized ? humanized.text : args.text;
-        const action = approvalService.createPendingAction({
-          actionType: "send_telegram_message",
-          sourceConversationId: conv?.id ?? ctx.conversationId ?? null,
-          payload: {
-            externalChatId: args.external_chat_id,
-            text: finalText,
-            ...(humanized
-              ? {
-                  originalText: args.text,
-                  humanized: humanized.changed,
-                  register: humanized.register,
-                }
-              : {}),
-            replyToMsgId: args.reply_to_msg_id,
-          },
-          previewText: `Reply in Telegram "${label}":\n"${finalText}"`,
-          requestedBy: ctx.source,
-          ttlMinutes: 120,
-        });
-        ctx.createdPendingActions.push(action);
-        return {
-          status: "pending_confirmation",
-          actionId: action.id,
-          preview: action.previewText,
-          ...(humanized ? { humanized: humanized.changed, register: humanized.register } : {}),
-          ...(humanized?.changed ? { originalText: args.text } : {}),
-          ...(humanized?.warning ? { styleWarning: humanized.warning } : {}),
-        };
-      },
+      execute: async (args, ctx) => proposeChatMessage("telegram", args.external_chat_id, args, ctx),
     }),
 
     defineTool({
@@ -337,50 +321,7 @@ export function buildChatTools(services: ChatToolServices): ToolDefinition[] {
           .describe("Rewrite in Edoardo's personal style before queueing approval (default true)"),
         tone_hint: z.string().optional().describe("Optional tone tweak for the style humanizer"),
       },
-      execute: async (args, ctx) => {
-        const conv = conversationService.getConversationByExternalId("whatsapp", args.jid);
-        const label = recipientLabel(conv, args.jid, args.chat_title);
-        const humanized =
-          messageHumanizer && args.humanize !== false
-            ? await messageHumanizer.humanize({
-                text: args.text,
-                platform: "whatsapp",
-                conversationId: conv?.id ?? null,
-                externalChatId: args.jid,
-                chatTitle: label,
-                chatType: conv?.chatType ?? null,
-                toneHint: args.tone_hint,
-              })
-            : null;
-        const finalText = humanized ? humanized.text : args.text;
-        const action = approvalService.createPendingAction({
-          actionType: "send_whatsapp_message",
-          sourceConversationId: conv?.id ?? ctx.conversationId ?? null,
-          payload: {
-            jid: args.jid,
-            text: finalText,
-            ...(humanized
-              ? {
-                  originalText: args.text,
-                  humanized: humanized.changed,
-                  register: humanized.register,
-                }
-              : {}),
-          },
-          previewText: `Reply on WhatsApp "${label}":\n"${finalText}"`,
-          requestedBy: ctx.source,
-          ttlMinutes: 120,
-        });
-        ctx.createdPendingActions.push(action);
-        return {
-          status: "pending_confirmation",
-          actionId: action.id,
-          preview: action.previewText,
-          ...(humanized ? { humanized: humanized.changed, register: humanized.register } : {}),
-          ...(humanized?.changed ? { originalText: args.text } : {}),
-          ...(humanized?.warning ? { styleWarning: humanized.warning } : {}),
-        };
-      },
+      execute: async (args, ctx) => proposeChatMessage("whatsapp", args.jid, args, ctx),
     }),
   ];
 }

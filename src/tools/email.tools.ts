@@ -6,6 +6,7 @@ import { emailToolAttachmentsSchema } from "../services/email-attachments.js";
 import type { EmailListenerService } from "../services/email-listener.service.js";
 import type { EmailService, SendEmailInput } from "../services/email.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import { proposeSend } from "./approvals.tools.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
 export interface EmailToolServices {
@@ -154,24 +155,17 @@ export function buildEmailTools(services: EmailToolServices): ToolDefinition[] {
           .describe("Rewrite in Edoardo's personal email style before queueing approval (default true). false only for words he dictated"),
         tone_hint: z.string().optional().describe("Optional tone tweak (e.g. 'formale', 'informale')"),
       },
-      execute: async (args, ctx) => {
-        const humanized =
-          messageHumanizer && args.humanize !== false
-            ? await messageHumanizer.humanize({
-                text: args.text,
-                platform: "email",
-                recipient: args.to,
-                subject: args.subject,
-                toneHint: args.tone_hint,
-              })
-            : null;
-        const finalText = humanized ? humanized.text : args.text;
+      execute: async (args, ctx) => proposeSend(args, ctx, messageHumanizer, {
+        platform: "email",
+        recipient: args.to,
+        subject: args.subject,
+      }, (text, style) => {
         const input: SendEmailInput = {
           accountSlug: args.account_slug,
           to: args.to,
           cc: args.cc,
           subject: args.subject,
-          text: finalText,
+          text,
           inReplyTo: args.in_reply_to,
           attachments: args.attachments?.map((file) => {
             if (typeof file === "string") return file;
@@ -180,30 +174,13 @@ export function buildEmailTools(services: EmailToolServices): ToolDefinition[] {
               ? { path: file.path, filename: file.filename, contentType }
               : { filename: file.filename, contentBase64: file.content_base64, contentType };
           }),
-          ...(humanized
-            ? {
-                originalText: args.text,
-                humanized: humanized.changed,
-                register: humanized.register,
-              }
-            : {}),
+          ...style,
         };
         // Words he dictated, and what other clients propose, are never replaced
-        const { action, replaced } = ctx.source === "brain" && args.in_reply_to?.trim() && args.humanize !== false
+        return ctx.source === "brain" && args.in_reply_to?.trim() && args.humanize !== false
           ? proposeChatEmailReply({ approvalService, conversationService, emailService }, input, ctx.createdPendingActions)
           : { action: emailService.proposeSendEmail(input, ctx.source), replaced: [] };
-        ctx.createdPendingActions = ctx.createdPendingActions.filter((row) => !replaced.includes(row.id));
-        ctx.createdPendingActions.push(action);
-        return {
-          status: "pending_confirmation",
-          actionId: action.id,
-          ...(replaced.length > 0 ? { replacedActionIds: replaced } : {}),
-          preview: action.previewText,
-          ...(humanized ? { humanized: humanized.changed, register: humanized.register } : {}),
-          ...(humanized?.changed ? { originalText: args.text } : {}),
-          ...(humanized?.warning ? { styleWarning: humanized.warning } : {}),
-        };
-      },
+      }),
     }),
   ];
 }
