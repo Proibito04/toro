@@ -87,14 +87,6 @@ export class ActionCatalog {
     return [...this.actions.values()];
   }
 
-  byCategory(): Record<string, ActionDefinition[]> {
-    const grouped: Record<string, ActionDefinition[]> = {};
-    for (const def of this.actions.values()) {
-      (grouped[def.category] ??= []).push(def);
-    }
-    return grouped;
-  }
-
   private availabilityFor(
     def: ActionDefinition,
     capabilities?: WorkflowCapabilities,

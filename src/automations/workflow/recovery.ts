@@ -529,32 +529,6 @@ export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
     };
   }
 
-  listSnapshots(automationId: string): WorkflowSnapshotRecord[] {
-    const rows = this.sqlite
-      .prepare(
-        `SELECT automation_id AS automationId, step_id AS stepId, run_id AS runId,
-                output_hash AS outputHash, output_json AS outputJson, updated_at AS updatedAt
-         FROM automation_workflow_snapshots
-         WHERE automation_id = ?`,
-      )
-      .all(automationId) as Array<{
-      automationId: string;
-      stepId: string;
-      runId: string;
-      outputHash: string;
-      outputJson: string;
-      updatedAt: string;
-    }>;
-    return rows.map((row) => ({
-      automationId: row.automationId,
-      stepId: row.stepId,
-      runId: row.runId,
-      outputHash: row.outputHash,
-      output: safeJsonParse<unknown>(row.outputJson, null),
-      updatedAt: row.updatedAt,
-    }));
-  }
-
   /** Fixes what a new run compares with. Drops the copies of runs that can no longer continue. */
   pinBaseline(automationId: string, runId: string): void {
     this.atomic(() => {
@@ -692,22 +666,6 @@ export class WorkflowRecoveryStore implements WorkflowRecoveryReader {
       )
       .get(runId, stepId) as RawInputRow | undefined;
     return row ? toInputRecord(row) : null;
-  }
-
-  listInputsForRun(runId: string): WorkflowRunInputRecord[] {
-    return (
-      this.sqlite
-        .prepare(`${INPUT_SELECT} WHERE run_id = ? ORDER BY rowid ASC`)
-        .all(runId) as RawInputRow[]
-    ).map(toInputRecord);
-  }
-
-  cancelPendingInputs(runId: string): number {
-    return this.sqlite
-      .prepare(
-        `UPDATE automation_run_inputs SET status = 'cancelled' WHERE run_id = ? AND status = 'pending'`,
-      )
-      .run(runId).changes;
   }
 
   // ---- Step approval tracking ----
