@@ -2,6 +2,7 @@ import { registerDashboard } from "./dashboard.js";
 import { extractRequestApiKey, hasOwnerKey } from "./api-key.js";
 import { timingSafeEqualStr } from "../utils/secrets.js";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import { ZodError } from "zod";
 import type { Controls } from "../automations/contracts.js";
 import type { AppConfig } from "../config/env.js";
 import type { NoteOperations } from "../operations/notes.js";
@@ -187,7 +188,8 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
         ? (err as { statusCode: number }).statusCode
         : undefined;
     const statusCode = declared ?? 400;
-    if (err instanceof AppError || (declared !== undefined && declared < 500)) {
+    // Routes that are not operations yet throw the ZodError itself, which has no status
+    if (err instanceof AppError || err instanceof ZodError || (declared !== undefined && declared < 500)) {
       // The caller made this failure: its message, issues and URL can repeat private text or a secret (E5)
       deps.logger.error({ err: errorDetails(err), statusCode, route: req.routeOptions.url }, "HTTP API error");
     } else {

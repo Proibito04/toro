@@ -6,8 +6,10 @@ import { z } from "zod";
 import { registerOperations } from "../src/api/operations.adapter.js";
 import { createApiServer, type ApiServerDeps } from "../src/api/server.js";
 import { loadConfig } from "../src/config/env.js";
+import { createDatabase } from "../src/db/client.js";
 import { createToroMcpServer, type McpServerDeps } from "../src/mcp/server.js";
 import { defineOperation, execute } from "../src/operations/define.js";
+import { T3_THREAD_STATUSES } from "../src/services/t3/t3.service.js";
 import { buildAutomationTools } from "../src/tools/automations.js";
 import { buildEmailTools } from "../src/tools/email.tools.js";
 import { toTools } from "../src/tools/operations.adapter.js";
@@ -153,6 +155,42 @@ it("logs an expected failure without its message, and an unexpected one as befor
   expect(lines).toHaveLength(2);
   expect(lines.join("")).not.toContain("hunter2");
   await app.close();
+});
+
+it("logs input that an older route refuses without repeating it, and answers as before (E5)", async () => {
+  const lines: string[] = [];
+  const database = createDatabase(":memory:");
+  const app = createApiServer(withOperations({
+    config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }), database,
+    logger: createLogger("info", { write: (line: string) => { lines.push(line); } }),
+    memoryService: {}, approvalService: {}, conversationService: {}, emailService: {}, t3Service: {},
+    codexService: {}, toolRegistry: {}, aiProvider: {}, brainService: {},
+  } as unknown as ApiServerDeps));
+  const issue = (value: object) => JSON.stringify([value], null, 2);
+  // The body of the answer is pinned with its text: the clients show it
+  for (const [method, url, payload, route, error] of [
+    ["POST", "/api/mobile/chatgpt-requests", { kind: "hunter2", id: "1" }, "/api/mobile/chatgpt-requests", issue({
+      received: "hunter2", code: "invalid_enum_value", options: ["alert", "decision", "email"], path: ["kind"],
+      message: "Invalid enum value. Expected 'alert' | 'decision' | 'email', received 'hunter2'",
+    })],
+    ["POST", "/api/email/accounts/hunter2/listening", { enabled: true, hunter2: 1 }, "/api/email/accounts/:slug/listening", issue({
+      code: "unrecognized_keys", keys: ["hunter2"], path: [], message: "Unrecognized key(s) in object: 'hunter2'",
+    })],
+    ["GET", "/api/t3/threads?status=hunter2", undefined, "/api/t3/threads", issue({
+      received: "hunter2", code: "invalid_enum_value", options: [...T3_THREAD_STATUSES], path: ["status", 0],
+      message: `Invalid enum value. Expected ${T3_THREAD_STATUSES.map((s) => `'${s}'`).join(" | ")}, received 'hunter2'`,
+    })],
+  ] as [method: "GET" | "POST", url: string, payload: object | undefined, route: string, error: string][]) {
+    const res = await app.inject({ method, url, payload });
+    expect([res.statusCode, res.body]).toEqual([400, JSON.stringify({ error })]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain("hunter2");
+    expect(JSON.parse(lines.splice(0)[0])).toMatchObject({
+      level: 50, msg: "HTTP API error", statusCode: 400, route, err: { type: "ZodError", stack: expect.stringContaining(" at ") },
+    });
+  }
+  await app.close();
+  database.close();
 });
 
 it("keeps rejected values and unknown keys out of tool errors and logs, and still says what fits (E5)", async () => {
