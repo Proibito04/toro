@@ -64,8 +64,10 @@ it("keeps the date of a proposal when the chosen option is no longer offered", a
 it("says so when it cannot read the date typed for a proposal", async () => {
   const { board, tap, sent, id, due } = proposal();
   await tap(`rp:k:${id}`);
-  expect(await board.consumeInput(42, 7, "boh")).toBe(true);
-  expect(sent.at(-1)).toContain("I could not read a date in “boh”");
+  expect(await board.consumeInput(42, 7, "boh, il PIN è 4821")).toBe(true);
+  // How to answer, without repeating what he typed (E5)
+  expect(sent.at(-1)).toBe("<p>I could not read a date in your answer. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.</p>");
+  expect(sent.join()).not.toMatch(/boh|PIN|4821/);
   expect(due()).toBe(DUE);
 });
 

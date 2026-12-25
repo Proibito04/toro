@@ -497,7 +497,7 @@ export class ReminderBoardController {
       }
     } catch (err) {
       const problem = err instanceof UnreadableDate
-        ? `I could not read a date in “${escapeText(text)}”. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.`
+        ? "I could not read a date in your answer. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>."
         : `⚠️ ${escapeText(ownerErrorMessage(err, this.deps.logger))}`;
       await this.deps.port.sendHtml(chatId, `<p>${problem}</p>`, undefined, threadId);
       return true;

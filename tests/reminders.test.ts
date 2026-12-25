@@ -581,7 +581,9 @@ describe("Reminders board (Telegram, no AI)", () => {
       update.mockRestore();
       log.mockClear();
 
-      expect(await type("k", "boh")).toContain("I could not read a date in “boh”");
+      const unreadable = await type("k", "boh, il PIN è 4821");
+      expect(unreadable).toBe("<p>I could not read a date in your answer. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.</p>");
+      expect(unreadable).not.toMatch(/boh|PIN|4821/);
       await t.tap(5, `ri:e:${id}`);
       database!.sqlite.prepare("DELETE FROM reminders").run();
       await t.board.consumeInput(42, 7, "Pay the rent");
