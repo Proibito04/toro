@@ -1,5 +1,3 @@
-import type { ReminderRecurrence } from '../../../../src/contracts/reminder.js';
-
 export type Project = { id: string; slug: string; name: string };
 export type PlannerSection = 'reminders' | 'notes' | 'goals' | 'memories';
 export type RecordItem = {
@@ -17,7 +15,7 @@ export type RecordItem = {
 	targetDate?: string;
 	priority?: string;
 	progressNotes?: string;
-	recurrence?: ReminderRecurrence;
+	recurrence?: string;
 	categories?: string[];
 	tags?: string[];
 	category?: string;

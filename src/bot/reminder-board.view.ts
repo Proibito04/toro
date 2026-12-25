@@ -246,7 +246,7 @@ export function renderDoneView(rows: ReminderRow[], now: Date): { html: string; 
 function reminderDetails(r: ReminderRow, data: Pick<BoardData, "now">): string[] {
   const lines: string[] = [];
   lines.push(r.dueAt ? `📅 ${esc(formatDue(r.dueAt, data.now))}` : "📅 <i>no date</i>");
-  if (r.recurrence !== "none") lines.push(`🔁 ${RECURRENCE_LABEL[r.recurrence as ReminderRecurrence]}`);
+  if (r.recurrence !== "none") lines.push(`🔁 ${RECURRENCE_LABEL[r.recurrence as ReminderRecurrence] ?? esc(r.recurrence)}`);
   lines.push(r.categories?.length ? esc(formatCategories(r.categories)) : "🏷 <i>Senza categoria</i>");
   if (r.sourceLabel && (r.source !== "me" || r.contactId)) lines.push(`🔗 ${esc(r.sourceLabel)}`);
   return lines;

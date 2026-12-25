@@ -58,6 +58,7 @@ export const listRemindersInput = z
   .strict();
 
 export type ReminderRecurrence = z.infer<typeof reminderRecurrence>;
+export type ReminderIdInput = z.infer<typeof reminderIdInput>;
 export type CreateReminderInput = z.infer<typeof createReminderInput>;
 export type UpdateReminderInput = z.infer<typeof updateReminderInput>;
 export type SnoozeReminderInput = z.infer<typeof snoozeReminderInput>;

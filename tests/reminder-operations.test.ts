@@ -211,6 +211,16 @@ describe("an update changes only what was sent (V2)", () => {
     expect(t.reminders.require(id)).toMatchObject({ projectId: shop.id, listSlug: "project-shop" });
   });
 
+  it("an older recurrence that Toro no longer offers stays until another one is chosen", async () => {
+    database.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(before.id);
+    const patch = (change: object) => t.send("PATCH", `/api/reminders/${before.id}`, change);
+    expect(await patch({ notes: "online" })).toMatchObject({ status: 200, body: { notes: "online", recurrence: "yearly" } });
+    await t.tool("update_reminder", { id: before.id, title: "Car tax", dueAt: "2030-02-01T09:00:00Z" });
+    expect(t.reminders.require(before.id)).toMatchObject({ title: "Car tax", recurrence: "yearly" });
+    expect(await patch({ recurrence: "yearly" })).toMatchObject({ status: 400 });
+    expect(await patch({ recurrence: "monthly" })).toMatchObject({ status: 200, body: { recurrence: "monthly" } });
+  });
+
   it("a new reminder has no project to clear, so its category can still name one", async () => {
     const input = { title: "Domain", categories: ["Demo"], projectSlug: null };
     expect((await t.send("POST", "/api/reminders", input)).body).toMatchObject({ projectId: t.project.id, categories: ["Demo"] });

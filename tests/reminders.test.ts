@@ -406,6 +406,17 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(t.memory.reminders.list()).toEqual([]);
   });
 
+  it("shows and keeps an older recurrence when another field changes", async () => {
+    const t = setup();
+    const [r] = await t.board.quickAdd(42, 7, "bollo auto domani alle 9");
+    database.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(r.id);
+    const cardId = t.sent.at(-1)!.messageId;
+    await t.tap(cardId, `ri:e:${r.id}`);
+    await t.board.consumeInput(42, 7, "bollo moto");
+    expect(t.memory.reminders.require(r.id)).toMatchObject({ title: "bollo moto", recurrence: "yearly" });
+    expect(t.edits.get(cardId)!.html).toContain("🔁 yearly");
+  });
+
   it("renames, notes and re-dates through typed answers, and undoes a delete", async () => {
     const t = setup();
     const [r] = await t.board.quickAdd(42, 7, "comprare latte");

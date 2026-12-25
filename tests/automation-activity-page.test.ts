@@ -173,6 +173,44 @@ describeLive("the built Svelte dashboard", () => {
     expect(problems).toEqual([]);
   });
 
+  test("keeps an older recurrence and a cleared project until he changes them", async () => {
+    const { page, button, login, memoryService, database, origin, problems } = await dashboard();
+    const { reminders } = memoryService;
+    const { id } = reminders.create({ title: "Car tax", dueAt: "2030-02-01T09:00:00Z", categories: ["Demo"] });
+    database.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(id);
+    database.sqlite.exec("INSERT INTO projects (id, slug, name, root_path, created_at, updated_at) VALUES ('demo', 'demo', 'Demo', '/x', '', '')");
+    const sent: Record<string, unknown>[] = [];
+    page.on("request", r => { if (r.method() === "PATCH") sent.push(r.postDataJSON()); });
+    await page.goto(origin + "/#/reminders");
+    await login();
+    const edit = async (change: () => Promise<unknown>) => {
+      await page.getByRole("button", { name: /^Car tax/ }).click();
+      await change();
+      await button("Save reminder").click();
+      await page.getByRole("dialog").waitFor({ state: "detached" });
+      return sent.splice(0);
+    };
+    const repeat = page.getByLabel("Repeat");
+    const fields = { title: "Car tax", dueAt: "2030-02-01T09:00:00.000Z", categories: ["Demo"], projectSlug: null };
+    expect(await edit(async () => {
+      expect(await repeat.locator("option:checked").textContent()).toBe("Keep yearly");
+      await page.getByLabel("Notes", { exact: true }).fill("online");
+    })).toEqual([{ ...fields, notes: "online" }]);
+    expect(reminders.require(id)).toMatchObject({ notes: "online", recurrence: "yearly", projectId: null, categories: ["Demo"] });
+
+    expect(await edit(() => repeat.selectOption("monthly"))).toEqual([{ ...fields, notes: "online", recurrence: "monthly" }]);
+    expect(reminders.require(id)).toMatchObject({ recurrence: "monthly", projectId: null });
+
+    // Without a project to clear, changed categories still choose one
+    const { projectSlug: _, ...open } = fields;
+    expect(await edit(async () => {
+      expect(await repeat.locator("option").allTextContents()).toEqual(["None", "Daily", "Weekly", "Monthly"]);
+      await page.getByLabel("Categories", { exact: true }).fill("Demo, Home");
+    })).toEqual([{ ...open, notes: "online", recurrence: "monthly", categories: ["Demo", "Home"] }]);
+    expect(reminders.require(id).projectId).toBe("demo");
+    expect(problems).toEqual([]);
+  });
+
   test("opens legacy activity links, controls a run, and revokes its session", async () => {
     const { page, button, login, controls, configRow, origin, problems } = await dashboard();
     const run = controls.submit(configRow.id, 1, false);
