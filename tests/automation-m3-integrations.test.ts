@@ -25,6 +25,7 @@ import type { TriageService } from "../src/services/triage.service.js";
 import { WhatsAppService } from "../src/services/whatsapp.service.js";
 import { createLogger } from "../src/utils/logger.js";
 import { emailFixture } from "./email-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 const PDF = Buffer.from("%PDF-1.7 synthetic invoice");
@@ -367,13 +368,13 @@ describe("TelegramBotService.sendOwnerDocument", () => {
       return { ok: true, result: method.startsWith("send") ? { message_id: ++messageId } : true } as never;
     });
     const topicsService = new TelegramTopicsService(database, logger);
-    service = new TelegramBotService({
+    service = new TelegramBotService(withOperations({
       config: loadConfig({ TORO_DB_PATH: ":memory:", TELEGRAM_BOT_TOKEN: "123456:TEST", TELEGRAM_OWNER_CHAT_ID: owner }),
       database, logger, topicsService,
       approvalService: new ApprovalService(database), conversationService: new ConversationService(database),
       memoryService: new MemoryService(database), brainService: {}, codexService: { getProjectBySlug: () => null },
       emailService: {}, telegramUserService: { setIgnoredBotUserId: () => undefined }, createBot: () => bot,
-    } as unknown as TelegramBotDeps);
+    } as unknown as TelegramBotDeps));
     // Only what this method needs: start() would also open and fill every topic
     Object.assign(service, { bot, topicsEnabled: topics });
     const documents = () => calls.filter(({ method }) => method === "sendDocument").map(({ payload }) => payload);

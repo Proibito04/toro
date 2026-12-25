@@ -17,6 +17,7 @@ import {
 import { ToolRegistry } from "../src/tools/registry.js";
 import { EmailService } from "../src/services/email.service.js";
 import type { AiProvider } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("WhatsAppService (ingestion, fuzzy search, triage & permission-gated replies)", () => {
   let database: ToroDatabase;
@@ -162,14 +163,14 @@ describe("WhatsAppService (ingestion, fuzzy search, triage & permission-gated re
     expect(notifications[0].project.slug).toBe("billing-app");
 
     // Fuzzy search via read_whatsapp_chat tool
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
       whatsappService: waSvc,
-    });
+    }));
 
     const ctx = {
       source: "brain" as const,

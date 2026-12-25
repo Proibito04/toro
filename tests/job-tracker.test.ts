@@ -20,6 +20,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService, type BrainStatusEvent } from "../src/services/brain.service.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("JobTrackerService & /jobs formatting", () => {
   it("keeps step handles stable as milestones roll old entries out of history", () => {
@@ -307,13 +308,13 @@ describe("BrainService lifecycle events, job tracking, and cancellation", () => 
     const approvalSvc = new ApprovalService(database);
     const emailSvc = new EmailService(database, approvalSvc, logger);
     const codexSvc = new CodexService(database, convSvc, config, logger, jobTracker);
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
-    });
+    }));
 
     let stepNum = 0;
     let phaseDuringStep2 = "";
@@ -397,13 +398,13 @@ describe("BrainService lifecycle events, job tracking, and cancellation", () => 
     const approvalSvc = new ApprovalService(database);
     const emailSvc = new EmailService(database, approvalSvc, logger);
     const codexSvc = new CodexService(database, convSvc, config, logger, jobTracker);
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
-    });
+    }));
 
     const aiMock: AiProvider = {
       name: "mock-hanging",

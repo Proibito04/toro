@@ -33,6 +33,7 @@ import {
   parseTelegramJsonExport,
   parseWhatsAppExport,
 } from "../src/services/style/style-importers.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("Personal Style Learning & Outgoing Message Humanizer", () => {
   let database: ToroDatabase;
@@ -437,14 +438,14 @@ describe("Personal Style Learning & Outgoing Message Humanizer", () => {
     expect(pref).toContain("under 10 words");
 
     // Wire into ToolRegistry & MCP
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
       messageHumanizer: humanizer,
-    });
+    }));
 
     // 1. propose_send_whatsapp_message runs humanizer before creating PendingAction
     const propCtx = { source: "brain" as const, createdPendingActions: [] as never[], spawnedCodexTasks: [] };

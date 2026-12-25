@@ -39,6 +39,7 @@ import { TriageService } from "../../src/services/triage.service.js";
 import { ToolRegistry } from "../../src/tools/registry.js";
 import { newId, nowIso } from "../../src/utils/ids.js";
 import { createLogger } from "../../src/utils/logger.js";
+import { withOperations } from "../../tests/operations-fixture.js";
 
 function initGitRepo(dir: string, files: Record<string, string>, dirtyFile?: [string, string]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -957,7 +958,7 @@ async function main() {
     "Segnala sempre: bug bloccanti sui rilasci, messaggi di Elena e del team Studio Dev, scadenze universitarie PoliTO e fatture in scadenza. Ignora newsletter e gruppi promo."
   );
 
-  const toolRegistry = new ToolRegistry({
+  const toolRegistry = new ToolRegistry(withOperations({
     conversationService,
     memoryService,
     emailService,
@@ -972,7 +973,7 @@ async function main() {
     noteService,
     notebooks,
     messageHumanizer,
-  });
+  }));
 
   const brainService = new BrainService(
     config,
@@ -988,7 +989,7 @@ async function main() {
     jobTracker
   );
 
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     config,
     database,
     logger,
@@ -1012,7 +1013,7 @@ async function main() {
     triageService,
     importanceRules,
     linkService,
-  });
+  }));
 
   await app.listen({ host, port });
   console.log(`TORO_FIXTURE_READY url=http://${host}:${port} key=${apiKey} root=${root}`);

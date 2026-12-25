@@ -61,7 +61,7 @@ import {
   type PendingTriageWindowSummary,
 } from "../services/job-tracker.service.js";
 import type { McpHubService } from "../mcp/hub.service.js";
-import { createReminderOperations } from "../operations/reminders.js";
+import type { ReminderOperations } from "../operations/reminders.js";
 import { pickChat } from "../tools/chat-match.js";
 import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { Logger } from "../utils/logger.js";
@@ -172,6 +172,7 @@ export interface TelegramBotDeps {
   chatContextService?: ChatContextService;
   /** Manages Telegram private-chat subtopics (fixed Reminders + one per followed project) */
   topicsService?: TelegramTopicsService;
+  reminderOperations: ReminderOperations;
   /** Reminder categories for the board */
   reminderLists?: ReminderListCatalog;
   /** Outgoing personal-style humanizer middleware */
@@ -447,6 +448,7 @@ export class TelegramBotService {
     const { port, sendToTopic } = this.createBoardPort("reminders");
     return new ReminderBoardController({
       reminderService,
+      reminderOperations: this.deps.reminderOperations,
       conversationService: this.deps.conversationService,
       reminderLists,
       approvalService: this.deps.approvalService,
@@ -3393,17 +3395,9 @@ export class TelegramBotService {
     );
   }
 
-  /** For the buttons of older pings. The board has its own. */
-  private reminderOperations() {
-    const { memoryService, approvalService, codexService, reminderLists, conversationService } = this.deps;
-    return createReminderOperations({
-      reminderService: memoryService.reminders, approvalService, codexService, reminderLists, conversationService,
-    });
-  }
-
   private async completeReminderCallback({ ctx }: CallbackTap, reminderId: string): Promise<void> {
     const res = this.deps.memoryService.reminders.get(reminderId)
-      ? await runOperation(this.reminderOperations().complete, { id: reminderId })
+      ? await runOperation(this.deps.reminderOperations.complete, { id: reminderId })
       : null;
     await ctx.answerCallbackQuery({ text: res ? "✅ Marked done" : "Already handled" });
     if (res?.nextReminder) {
@@ -3425,7 +3419,7 @@ export class TelegramBotService {
     }
     const mins = Number(arg2) || 60;
     const updated = this.deps.memoryService.reminders.get(reminderId)
-      ? await runOperation(this.reminderOperations().snooze, { id: reminderId, minutes: mins })
+      ? await runOperation(this.deps.reminderOperations.snooze, { id: reminderId, minutes: mins })
       : null;
     await ctx.answerCallbackQuery({ text: updated ? `⏰ Snoozed ${mins}m` : "Already handled" });
     if (updated) {

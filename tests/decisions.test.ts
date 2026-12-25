@@ -18,6 +18,7 @@ import { TriageQueueStore } from "../src/services/triage-queue.js";
 import { TriageService } from "../src/services/triage.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const token = "test-only-device";
 const auth = { authorization: `Bearer ${token}` };
@@ -57,14 +58,14 @@ function fixture() {
     const approvalService = new ApprovalService(database);
     const codexService = new CodexService(database, conversationService, config, logger);
     const emailService = new EmailService(database, approvalService, logger);
-    const toolRegistry = new ToolRegistry({ conversationService, memoryService, approvalService, codexService, emailService });
+    const toolRegistry = new ToolRegistry(withOperations({ conversationService, memoryService, approvalService, codexService, emailService }));
     const brainService = new BrainService(config, aiProvider, toolRegistry, conversationService, memoryService, emailService,
       codexService, approvalService, logger);
     const triageService = new TriageService(config, aiProvider, conversationService, memoryService, codexService,
       approvalService, logger, new TriageQueueStore(database, config.TRIAGE_WINDOW_MS));
     const deps = { config, logger, database, aiProvider, conversationService, memoryService, approvalService, codexService,
       emailService, toolRegistry, brainService, triageService };
-    const app = createApiServer(deps);
+    const app = createApiServer(withOperations(deps));
     if (!app.hasRoute({ method: "GET", url: base })) registerDecisionRoutes(app, deps);
     let stopped = false;
     const close = async () => {

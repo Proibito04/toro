@@ -8,7 +8,7 @@ import { defineTool, type ToolDefinition } from "./define.js";
 
 /**
  * Calendar and contact tools (Edoardo's Radicale CalDAV/CardDAV server). TODOs are reminders
- * (reminder.tools.ts): ReminderTaskSyncService syncs tasks and categories on the same calendar.
+ * (src/operations/reminders.ts): ReminderTaskSyncService syncs tasks and categories on the same calendar.
  * Exposed to the Telegram brain and over MCP like every other registry tool.
  */
 

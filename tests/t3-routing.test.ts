@@ -17,6 +17,7 @@ import { TriageQueueStore } from "../src/services/triage-queue.js";
 import { TriageService, type TriageNotification } from "../src/services/triage.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 let database: ToroDatabase;
 afterEach(() => database?.close());
@@ -64,9 +65,9 @@ function setup(inUse = true) {
   triage.setT3(t3);
   const notifications: TriageNotification[] = [];
   triage.setNotifier(async (n) => { notifications.push(n); });
-  const registry = new ToolRegistry({
+  const registry = new ToolRegistry(withOperations({
     conversationService: conversations, memoryService: memory, emailService: email, codexService: codex, approvalService: approvals, t3Service: t3,
-  });
+  }));
   const brain = new BrainService(config, ai, registry, conversations, memory, email, codex, approvals, logger);
 
   async function propose(next = false) {

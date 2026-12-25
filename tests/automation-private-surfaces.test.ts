@@ -18,6 +18,7 @@ import { MemoryService } from "../src/services/memory.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { JobTrackerService } from "../src/services/job-tracker.service.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 import { API_KEY, cleanUp, HEADERS, later, PRIVATE_URL, PROXY } from "./private-page-fixture.js";
 
 const origin = "https://toro.test";
@@ -43,7 +44,7 @@ async function setup(extra: Record<string, string>) {
   const jobTracker = new JobTrackerService();
   const deps = { database, config, approvalService, emailService, logger, whatsAppReady: () => false };
   const runtime = await createAutomationRuntime(deps, jobTracker);
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     ...deps,
     memoryService: new MemoryService(database),
     conversationService: new ConversationService(database),
@@ -53,7 +54,7 @@ async function setup(extra: Record<string, string>) {
     jobTracker,
     automations: runtime.controls,
     logins: runtime.logins,
-  } as unknown as ApiServerDeps);
+  } as unknown as ApiServerDeps));
   later(() => rmSync(root, { recursive: true, force: true }));
   later(() => database.close());
   later(() => app.close());

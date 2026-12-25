@@ -13,6 +13,7 @@ import { NoteService } from "../src/services/note.service.js";
 import { NotebookCatalog } from "../src/services/notebooks.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 /**
  * The exact note requests of the dashboard and the Android app, with full responses (V4).
@@ -37,9 +38,9 @@ function setup() {
   const noteService = new NoteService(database);
   const notebooks = new NotebookCatalog(noteService);
   const services = { conversationService, memoryService, emailService, codexService, approvalService, noteService, notebooks };
-  const app = createApiServer({
-    ...services, config, logger, toolRegistry: new ToolRegistry(services), aiProvider: {} as never, brainService: {} as never,
-  });
+  const app = createApiServer(withOperations({
+    ...services, config, logger, toolRegistry: new ToolRegistry(withOperations(services)), aiProvider: {} as never, brainService: {} as never,
+  }));
   const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
   const send = async (method: InjectOptions["method"], url: string, payload?: object | string) => {
     const res = await app.inject({

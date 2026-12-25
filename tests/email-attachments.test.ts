@@ -18,6 +18,7 @@ import { formatJobsReport } from "../src/services/job-tracker.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const draft = { accountSlug: "work", to: "alice@example.test", subject: "Report", text: "See attached." };
 const bytes = Buffer.from([0, 1, 255, 254, 128, 13, 10]);
@@ -39,12 +40,12 @@ function setup() {
   const memoryService = new MemoryService(db);
   const codexService = new CodexService(db, conversationService, config, logger);
   const services = { emailService, approvalService, conversationService, memoryService, codexService };
-  const toolRegistry = new ToolRegistry(services);
+  const toolRegistry = new ToolRegistry(withOperations(services));
   const aiProvider: AiProvider = { name: "test", healthCheck: vi.fn(), completeStructured: vi.fn() };
   const brainService = new BrainService(
     config, aiProvider, toolRegistry, conversationService, memoryService, emailService, codexService, approvalService, logger
   );
-  const app = createApiServer({ config, logger, aiProvider, brainService, toolRegistry, ...services });
+  const app = createApiServer(withOperations({ config, logger, aiProvider, brainService, toolRegistry, ...services }));
 
   // Exercise the real transport adapter and MIME encoder entirely offline.
   const stream = nodemailer.createTransport({ streamTransport: true, buffer: true });

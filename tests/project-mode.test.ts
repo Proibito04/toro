@@ -24,6 +24,7 @@ import {
   parseProjectModeShortcut,
 } from "../src/bot/project-mode.helpers.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 function setup(tmpDir: string) {
   const projectsDir = path.join(tmpDir, "projects");
@@ -79,13 +80,13 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
     attachmentService,
     logger,
   });
-  const toolRegistry = new ToolRegistry({
+  const toolRegistry = new ToolRegistry(withOperations({
     conversationService,
     memoryService,
     emailService,
     codexService,
     approvalService,
-  });
+  }));
 
   return {
     database,

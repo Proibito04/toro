@@ -5,7 +5,6 @@ import { createApiServer } from "../src/api/server.js";
 import { loadConfig } from "../src/config/env.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { execute, type AnyOperation, type OperationContext } from "../src/operations/define.js";
-import { createNoteOperations } from "../src/operations/notes.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { CodexService } from "../src/services/codex.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
@@ -16,6 +15,7 @@ import { NotebookCatalog } from "../src/services/notebooks.js";
 import type { ToolExecutionContext } from "../src/tools/define.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 let database: ToroDatabase;
 let t: ReturnType<typeof setup>;
@@ -32,12 +32,14 @@ function setup() {
   const codexService = new CodexService(database, conversationService, config, logger);
   const notes = new NoteService(database);
   const notebooks = new NotebookCatalog(notes);
-  const services = { conversationService, memoryService, emailService, codexService, approvalService, noteService: notes, notebooks };
+  const services = withOperations({
+    conversationService, memoryService, emailService, codexService, approvalService, noteService: notes, notebooks,
+  });
   const toolRegistry = new ToolRegistry(services);
   const app = createApiServer({
     ...services, config, logger, toolRegistry, aiProvider: {} as never, brainService: {} as never,
   });
-  const operations = createNoteOperations({ noteService: notes, notebooks, codexService });
+  const operations = services.noteOperations!;
   const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
   const chat = conversationService.getOrCreateConversation({ source: "telegram", externalId: "1", title: "Toro" });
 

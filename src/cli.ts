@@ -7,7 +7,9 @@ import { StringSession } from "telegram/sessions/index.js";
 import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js";
 import qrcode from "qrcode-terminal";
 import { loadConfig, type AppConfig } from "./config/env.js";
-import { createCoreServices, createStyleServices } from "./services/core.js";
+import { createCore, type Core } from "./core.js";
+import { createDatabase } from "./db/client.js";
+import { createStyleServices } from "./services/core.js";
 import { shutdownServices } from "./utils/shutdown.js";
 import { registerApprovalHandlers } from "./services/approval-handlers.js";
 import type { CodexSandboxMode } from "./services/codex.service.js";
@@ -29,7 +31,6 @@ import { T3Error } from "./services/t3/client.js";
 import { createPersonalDataServices, type PersonalDataServices } from "./services/personal-data.js";
 import { collectionSlug } from "./services/calendar.service.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
-import { NoteService } from "./services/note.service.js";
 import { NoteSyncService } from "./services/note-sync.service.js";
 import {
   ensureStyleImportFolders,
@@ -79,7 +80,7 @@ async function ask(prompt: string, hidden = false): Promise<string> {
 
 interface CliContext {
   config: AppConfig;
-  core: ReturnType<typeof createCoreServices>;
+  core: Core;
   telegramUserService: TelegramUserService;
   whatsappService: WhatsAppService;
   cmd?: string;
@@ -118,8 +119,9 @@ async function main() {
   const [group, cmd, ...rest] = args;
 
   const config = loadConfig();
-  const core = createCoreServices(config);
-  const { database, logger, conversationService } = core;
+  const database = createDatabase(config.resolvedDbPath);
+  const core = createCore(config, database);
+  const { logger, conversationService } = core;
   const triageQueue = new TriageQueueStore(database, config.TRIAGE_WINDOW_MS);
   registerApprovalHandlers(core);
 
@@ -415,8 +417,8 @@ async function syncTasks({ core: { database, memoryService, logger }, calendarSe
   console.log(JSON.stringify(report, null, 2));
 }
 
-async function syncNotes({ core: { database, logger }, calendarService }: DavContext) {
-  const sync = new NoteSyncService(database, new NoteService(database), calendarService, logger, {
+async function syncNotes({ core: { database, logger, noteService }, calendarService }: DavContext) {
+  const sync = new NoteSyncService(database, noteService, calendarService, logger, {
     intervalMs: 60_000,
   });
   const report = await sync.syncNow({ force: true });

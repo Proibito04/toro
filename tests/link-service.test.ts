@@ -17,6 +17,7 @@ import type { TriageService } from "../src/services/triage.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService } from "../src/services/brain.service.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("LinkService (natural-language chat <-> project links)", () => {
   let database: ToroDatabase;
@@ -241,14 +242,14 @@ describe("LinkService (natural-language chat <-> project links)", () => {
     const memSvc = new MemoryService(database);
     const approvalSvc = new ApprovalService(database);
     const emailSvc = new EmailService(database, approvalSvc, logger);
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
       linkService: linkSvc,
-    });
+    }));
 
     const prompts: StructuredCompletionParams[] = [];
     let requestId = "";

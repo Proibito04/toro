@@ -13,11 +13,14 @@ export interface NoteOperationDeps {
   codexService: Pick<CodexService, "getProjectBySlug" | "getProjectById">;
 }
 
+export type NoteOperations = ReturnType<typeof createNoteOperations>;
+
 type NamedNote = Note & { notebookName: string };
 
 const EXCERPT_CHARS = 400;
 const noInput = z.object({}).strict();
 
+/** Called once, by createCore. */
 export function createNoteOperations(deps: NoteOperationDeps) {
   const { noteService, notebooks, codexService } = deps;
   const category = "notes" as const;

@@ -13,6 +13,7 @@ import { EmailService } from "../src/services/email.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("Codex, project and approval tools", () => {
   let database: ToroDatabase;
@@ -36,10 +37,10 @@ describe("Codex, project and approval tools", () => {
       getTool: (fullName: string) => ({ fullName, serverName: "x", originalName: "t", description: "", inputSchema: {}, requireApproval: true }),
       listAggregatedTools: () => [],
     } as unknown as McpHubService;
-    registry = new ToolRegistry({
+    registry = new ToolRegistry(withOperations({
       conversationService, memoryService, codexService, approvalService, mcpHub,
       emailService: new EmailService(database, approvalService, logger),
-    });
+    }));
     ctx = { source: "brain", createdPendingActions: [], spawnedCodexTasks: [] };
   });
   afterEach(() => {

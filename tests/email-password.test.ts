@@ -8,6 +8,7 @@ import { EmailPasswordLinks } from "../src/services/email-password-links.js";
 import { EMAIL_SECRET_FILE } from "../src/services/email-secret.js";
 import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const GOOD = "s3cret & <new> pass+word%";
 
@@ -34,11 +35,11 @@ describe("setting a new email password", () => {
     });
     links = new EmailPasswordLinks(emails, "https://toro.test/", () => clock);
     links.setOnSaved(saved);
-    app = createApiServer({
+    app = createApiServer(withOperations({
       config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "key" }),
       logger: createLogger("silent"), emailService: emails, emailPasswordLinks: links, memoryService: new MemoryService(db),
       toolRegistry: { listTools: () => [], listExternalTools: () => [] },
-    } as unknown as ApiServerDeps);
+    } as unknown as ApiServerDeps));
   });
   afterEach(async () => {
     await app.close();

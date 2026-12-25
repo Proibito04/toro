@@ -14,6 +14,7 @@ import { ImportanceRulesStore } from "../src/services/importance-rules.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("Toro MCP Server (Tools & Resources)", () => {
   let database: ToroDatabase;
@@ -32,13 +33,13 @@ describe("Toro MCP Server (Tools & Resources)", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
 
     const conv = conversationService.getOrCreateConversation({
       source: "telegram_user",
@@ -164,7 +165,7 @@ describe("Toro MCP Server (Tools & Resources)", () => {
       rules,
       logger
     );
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -172,7 +173,7 @@ describe("Toro MCP Server (Tools & Resources)", () => {
       approvalService,
       chatContextService,
       importanceRules: rules,
-    });
+    }));
 
     const conv = conversationService.getOrCreateConversation({
       source: "telegram_user",
@@ -311,7 +312,7 @@ describe("Toro MCP Server (Tools & Resources)", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({ conversationService, memoryService, emailService, codexService, approvalService });
+    const toolRegistry = new ToolRegistry(withOperations({ conversationService, memoryService, emailService, codexService, approvalService }));
     const sent: unknown[] = [];
     approvalService.registerHandler("send_telegram_message", async (payload) => {
       sent.push(payload);

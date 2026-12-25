@@ -1,4 +1,5 @@
 import { makeCalendar } from "./dav-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,7 +30,7 @@ import {
 } from "../src/services/note.service.js";
 import { NotebookCatalog } from "../src/services/notebooks.js";
 import { createPersonalDataServices } from "../src/services/personal-data.js";
-import { buildNoteTools } from "../src/tools/note.tools.js";
+import { toTools } from "../src/tools/operations.adapter.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
 
@@ -243,7 +244,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
     const codexService = new CodexService(database, conversationService, config, logger);
     const noteService = new NoteService(database);
     const notebooks = new NotebookCatalog(noteService);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -251,14 +252,15 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       approvalService,
       noteService,
       notebooks,
-    });
+    }));
     return { config, conversationService, memoryService, approvalService, emailService, codexService, noteService, notebooks, toolRegistry };
   }
 
   it("create, list, search, read, append, update, delete and restore notes on the same service", async () => {
-    const { codexService, noteService, notebooks } = setup();
+    const services = setup();
+    const { codexService, noteService } = services;
     codexService.registerProject({ slug: "toro", rootPath: os.tmpdir() });
-    const tools = new Map(buildNoteTools({ noteService, notebooks, codexService }).map((t) => [t.name, t]));
+    const tools = new Map(toTools(withOperations(services).noteOperations!).map((t) => [t.name, t]));
     const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
     const call = (name: string, args: Record<string, unknown>) => tools.get(name)!.execute(tools.get(name)!.schema.parse(args), ctx);
 
@@ -323,7 +325,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       s.approvalService,
       logger
     );
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config: s.config,
       logger,
       aiProvider,
@@ -336,7 +338,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       toolRegistry: s.toolRegistry,
       noteService: s.noteService,
       notebooks: s.notebooks,
-    });
+    }));
 
     const created = await app.inject({
       method: "POST",
@@ -373,7 +375,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
 
   it("exposes the note tools and the recent-notes resource over MCP", async () => {
     const s = setup();
-    expect(new ToolRegistry({ ...s, noteService: undefined }).getTool("create_note")).toBeUndefined();
+    expect(new ToolRegistry(withOperations({ ...s, noteService: undefined })).getTool("create_note")).toBeUndefined();
     const mcpServer = createToroMcpServer({
       toolRegistry: s.toolRegistry,
       conversationService: s.conversationService,

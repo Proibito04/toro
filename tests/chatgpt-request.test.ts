@@ -11,6 +11,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { emailFixture } from "./email-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -26,7 +27,7 @@ async function setup(env: Record<string, string> = {}) {
     conversationService: t.conversations, memoryService, emailService: t.emails, codexService,
     approvalService: t.approvals, chatgptRequests: requests,
   };
-  const toolRegistry = new ToolRegistry(services);
+  const toolRegistry = new ToolRegistry(withOperations(services));
   const server = createToroMcpServer({ ...services, toolRegistry });
   const client = new Client({ name: "chatgpt", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();

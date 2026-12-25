@@ -11,6 +11,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { BRAIN_STEP_JSON_SCHEMA, BrainService } from "../src/services/brain.service.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("BrainService (LLM tool selection, multi-step loop & self-correction)", () => {
   let database: ToroDatabase;
@@ -119,13 +120,13 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
       }) as unknown as AiProvider["completeStructured"],
     };
 
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
-    });
+    }));
     const brain = new BrainService(
       config,
       aiMock,
@@ -303,13 +304,13 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
       }) as unknown as AiProvider["completeStructured"],
     };
 
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
-    });
+    }));
     const brain = new BrainService(
       config,
       aiMock,
@@ -362,7 +363,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
     const emailSvc = new EmailService(database, approvalSvc, logger);
     const codexSvc = new CodexService(database, convSvc, config, logger);
     const listSessionsSpy = vi.spyOn(codexSvc, "listSessions");
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
@@ -372,7 +373,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
         inUse: true,
         describeThreads: async () => "- (none yet)",
       } as never,
-    });
+    }));
     vi.spyOn(registry, "invoke").mockResolvedValueOnce({ ok: true, data: undefined });
 
     let call = 0;

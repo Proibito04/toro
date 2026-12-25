@@ -15,6 +15,7 @@ import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService } from "../src/services/brain.service.js";
 import { createApiServer } from "../src/api/server.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("Local Fastify REST API", () => {
   let database: ToroDatabase;
@@ -44,13 +45,13 @@ describe("Local Fastify REST API", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -63,7 +64,7 @@ describe("Local Fastify REST API", () => {
       logger
     );
 
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -74,7 +75,7 @@ describe("Local Fastify REST API", () => {
       codexService,
       brainService,
       toolRegistry,
-    });
+    }));
 
     const health = await app.inject({ method: "GET", url: "/health" });
     expect(health.statusCode).toBe(200);
@@ -216,13 +217,13 @@ describe("Local Fastify REST API", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -234,7 +235,7 @@ describe("Local Fastify REST API", () => {
       approvalService,
       logger
     );
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -245,7 +246,7 @@ describe("Local Fastify REST API", () => {
       codexService,
       brainService,
       toolRegistry,
-    });
+    }));
 
     // /health and /openapi.json stay accessible
     expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
@@ -388,7 +389,7 @@ describe("Local Fastify REST API", () => {
     } as unknown as TelegramUserService;
     chatContextService.setTelegramUserService(fakeTelegramUser);
 
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -397,7 +398,7 @@ describe("Local Fastify REST API", () => {
       telegramUserService: fakeTelegramUser,
       chatContextService,
       importanceRules: rules,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -409,7 +410,7 @@ describe("Local Fastify REST API", () => {
       approvalService,
       logger
     );
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -422,7 +423,7 @@ describe("Local Fastify REST API", () => {
       toolRegistry,
       telegramUserService: fakeTelegramUser,
       chatContextService,
-    });
+    }));
 
     // 1) Read Telegram chat context directly by Telegram externalId (syncs + AI-updates automatically)
     const tgCtxRes = await app.inject({

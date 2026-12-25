@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 const files = (dir: string, exts = [".ts"]): string[] =>
   fs.existsSync(dir)
@@ -34,14 +34,16 @@ const LEGACY = new Set([
 ]);
 
 interface Rule { forbidden: RegExp; /** Allowed with `import type`. */ typeOnly?: RegExp }
-const RULES: Record<"contracts" | "operations" | "services", Rule> = {
+const RULES: Record<"contracts" | "operations" | "services" | "core.ts", Rule> = {
   contracts: { forbidden: /^(?!zod$|contracts\/)/ },
   operations: {
     // Everything in src/db is Drizzle or SQLite. Operations may only name its row types
-    forbidden: /^(api|bot|tools|mcp|automations|db)\/|^(fastify|grammy|@modelcontextprotocol|drizzle-orm|better-sqlite3|(node:)?sqlite)/,
+    forbidden: /^(api|bot|tools|mcp|automations|db)\/|^core\.(js|ts)$|^(fastify|grammy|@modelcontextprotocol|drizzle-orm|better-sqlite3|(node:)?sqlite)/,
     typeOnly: /^db\/schema(\.js)?$/,
   },
-  services: { forbidden: /^(api|bot|tools|operations)\/|^(fastify|grammy)/ },
+  services: { forbidden: /^(api|bot|tools|operations)\/|^core\.(js|ts)$|^(fastify|grammy)/ },
+  // The surfaces get the core from an entry point. It knows none of them
+  "core.ts": { forbidden: /^(api|bot|tools|mcp|automations)\/|^(fastify|grammy|@modelcontextprotocol)/ },
 };
 type Layer = keyof typeof RULES;
 
@@ -53,7 +55,8 @@ const violations = (layer: Layer, file: string, code?: string) => {
 };
 
 it.each(Object.keys(RULES) as Layer[])("src/%s imports only the layers below it", (layer) => {
-  const found = files(path.join("src", layer)).flatMap((file) => violations(layer, file));
+  const source = path.join("src", layer);
+  const found = (layer.endsWith(".ts") ? [source] : files(source)).flatMap((file) => violations(layer, file));
   expect(found.filter((line) => !LEGACY.has(line))).toEqual([]);
 });
 
@@ -81,6 +84,30 @@ it.each([
   'const range = z.enum(["from", "to"]);',
 ])("an operation may contain: %s", (code) => {
   expect(violations("operations", "src/operations/sample.ts", code)).toEqual([]);
+});
+
+describe("createCore builds the shared services and operations once (O2, M1)", () => {
+  const sources = files("src").map((file) => ({ file: norm(path.relative("src", file)), code: stripComments(fs.readFileSync(file, "utf8")) }));
+  const mentions = (name: string) => sources.filter(({ code }) => new RegExp(`\\b${name}\\b`).test(code)).map(({ file }) => file).sort();
+  const calls = (name: string) => sources.flatMap(({ file, code }) =>
+    [...code.matchAll(new RegExp(`(?<!function )\\b${name}\\(`, "g"))].map(() => file));
+  const factories = sources.filter(({ file }) => file.startsWith("operations/")).flatMap(({ file, code }) =>
+    [...code.matchAll(/\b(?:function|const) (create\w*Operations)\b/g)].map((match) => ({ file, factory: match[1] })));
+
+  it("finds the factories", () => {
+    expect(factories.map(({ factory }) => factory).sort()).toEqual(["createNoteOperations", "createReminderOperations"]);
+  });
+
+  it.each(factories)("only src/core.ts calls $factory, once", ({ file, factory }) => {
+    expect(mentions(factory)).toEqual(["core.ts", file]);
+    expect(calls(factory)).toEqual(["core.ts"]);
+  });
+
+  it("only the three entry points call createCore, and nothing else builds the services", () => {
+    expect(calls("createCore").sort()).toEqual(["cli.ts", "index.ts", "mcp-stdio.ts"]);
+    expect(mentions("createCoreServices")).toEqual(["core.ts", "services/core.ts"]);
+    expect(calls("createCoreServices")).toEqual(["core.ts"]);
+  });
 });
 
 it("web/src imports only types from src/contracts (W1)", () => {

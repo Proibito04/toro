@@ -2,7 +2,8 @@ import { Bot } from "grammy";
 import { createAutomationRuntime } from "./automations/runtime.js";
 import { targetsTelegramOwner } from "./automations/workflow/policy.js";
 import { loadConfig } from "./config/env.js";
-import { createCoreServices, createStyleServices } from "./services/core.js";
+import { createCore } from "./core.js";
+import { createStyleServices } from "./services/core.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
 import { shutdownServices } from "./utils/shutdown.js";
@@ -36,9 +37,6 @@ import { FirebaseClient, loadFirebaseSetup } from "./services/firebase.js";
 import { PushDeviceStore, PushService } from "./services/push.service.js";
 import { SchedulerService } from "./services/scheduler.service.js";
 import { ReminderTaskSyncService } from "./services/reminder-task-sync.service.js";
-import { ReminderListCatalog } from "./services/reminder-lists.js";
-import { NoteService } from "./services/note.service.js";
-import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
 import { T3EventWatcher } from "./services/t3/events.js";
 import { createT3Reporter } from "./services/t3/reports.js";
@@ -53,16 +51,13 @@ async function main() {
   const database = createDatabase(config.resolvedDbPath);
 
   const jobTracker = new JobTrackerService();
-  const core = createCoreServices(config, {
-    database,
-    logger,
-    jobTracker,
-    startSenderContacts: (contacts) => contacts.start(),
-  });
+  const core = createCore(config, database, { logger, jobTracker });
   const {
     aiProvider, approvalService, calendarService, contactService, senderContacts,
     conversationService, memoryService, emailService, codexService,
+    reminderLists, noteService, reminderOperations, noteOperations,
   } = core;
+  senderContacts?.start();
   const triageService = new TriageService(
     config,
     aiProvider,
@@ -198,7 +193,6 @@ async function main() {
   const privateAutomationOwner = /^[1-9]\d*$/.test(config.TELEGRAM_OWNER_CHAT_ID ?? "");
 
   const reminderService = memoryService.reminders;
-  const reminderLists = new ReminderListCatalog(reminderService);
   // One watch on Radicale's storage folder makes phone changes (tasks and notes) arrive within seconds
   const davWatcher = calendarService && config.CALDAV_WATCH_DIR ? new DavStorageWatcher(config.CALDAV_WATCH_DIR, logger) : undefined;
   const reminderTaskSync = calendarService
@@ -209,8 +203,6 @@ async function main() {
     : undefined;
 
   // Edoardo's notes, synced as VJOURNAL entries on the same calendar
-  const noteService = new NoteService(database);
-  const notebooks = new NotebookCatalog(noteService);
   const noteSync = calendarService
     ? new NoteSyncService(database, noteService, calendarService, logger, {
         intervalMs: config.CALDAV_SYNC_INTERVAL_MS,
@@ -289,9 +281,8 @@ async function main() {
     projectModeService,
     calendarService,
     contactService,
-    reminderLists,
-    noteService,
-    notebooks,
+    reminderOperations,
+    noteOperations,
     messageHumanizer,
     garminService,
     t3Service,
@@ -342,6 +333,7 @@ async function main() {
     importanceRules,
     chatContextService,
     topicsService,
+    reminderOperations,
     reminderLists,
     messageHumanizer,
     chatgptRequests,
@@ -460,9 +452,9 @@ async function main() {
     mcpHub,
     oauthService,
     jobTracker,
-    reminderLists,
+    reminderOperations,
+    noteOperations,
     noteService,
-    notebooks,
     messageHumanizer,
     t3Service,
     projectModeService,

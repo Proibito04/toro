@@ -1,7 +1,8 @@
 import { automationClient } from "./automations/client.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config/env.js";
-import { createCoreServices, createStyleServices } from "./services/core.js";
+import { createCore } from "./core.js";
+import { createStyleServices } from "./services/core.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
 import { shutdownServices } from "./utils/shutdown.js";
@@ -12,10 +13,7 @@ import { ChatContextService } from "./services/chat-context.service.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { McpHubService } from "./mcp/hub.service.js";
 import { createToroMcpServer } from "./mcp/server.js";
-import { NoteService } from "./services/note.service.js";
 import { ChatgptRequestService } from "./services/chatgpt-request.service.js";
-import { ReminderListCatalog } from "./services/reminder-lists.js";
-import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
 import { createT3Service } from "./services/t3/t3.service.js";
 import { attachmentDirectory, AttachmentService } from "./services/attachment.service.js";
@@ -27,15 +25,14 @@ async function main() {
   const logger = createLogger(config.LOG_LEVEL, process.stderr);
   const database = createDatabase(config.resolvedDbPath);
 
-  const core = createCoreServices(config, {
-    database,
-    logger,
-    startSenderContacts: (contacts) => contacts.start(),
-  });
+  const core = createCore(config, database, { logger });
   const {
     aiProvider, approvalService, calendarService, contactService, senderContacts,
     conversationService, memoryService, emailService, codexService,
+    // Notes are written to the shared database; the daemon's sync notices them and pushes them to the phone
+    noteService, reminderOperations, noteOperations,
   } = core;
+  senderContacts?.start();
   const importanceRules = new ImportanceRulesStore(database);
   const chatContextService = new ChatContextService(
     config,
@@ -53,10 +50,6 @@ async function main() {
   const linkService = new LinkService(database, conversationService, codexService, {
     projectsDirs: config.resolvedProjectsDirs,
   });
-
-  // Notes are written to the shared database; the daemon's sync notices them and pushes them to the phone
-  const noteService = new NoteService(database);
-  const notebooks = new NotebookCatalog(noteService);
 
   const { messageHumanizer } = createStyleServices(config, core);
 
@@ -82,9 +75,8 @@ async function main() {
     chatContextService,
     calendarService,
     contactService,
-    reminderLists: new ReminderListCatalog(memoryService.reminders),
-    noteService,
-    notebooks,
+    reminderOperations,
+    noteOperations,
     messageHumanizer,
     // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
     garminService: createGarminService(config, logger),

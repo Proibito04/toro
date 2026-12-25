@@ -51,6 +51,7 @@ import {
   zipOf,
   type Route,
 } from "./garmin-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 const TZ = "Europe/Rome";
@@ -702,7 +703,7 @@ describe("Garmin integration with Toro", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({ conversationService, memoryService, emailService, codexService, approvalService, garminService });
+    const toolRegistry = new ToolRegistry(withOperations({ conversationService, memoryService, emailService, codexService, approvalService, garminService }));
     return { toolRegistry, conversationService, memoryService, emailService, codexService };
   }
 

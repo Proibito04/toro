@@ -12,6 +12,7 @@ import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { TelegramBotService, type TelegramBotDeps } from "../src/bot/telegram.bot.js";
 import { TOPIC_BUTTONS } from "../src/bot/topic-keyboards.js";
+import { withOperations } from "./operations-fixture.js";
 
 /** What Telegram's buttons and questions may do with a draft that goes out to someone. */
 
@@ -65,7 +66,7 @@ async function setup(deps: Partial<TelegramBotDeps> = {}, env: Record<string, st
     conversationId: "c", reply: "ok", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
     spawnedCodexTasks: [], linkRequests: [],
   }));
-  service = new TelegramBotService({
+  service = new TelegramBotService(withOperations({
     config, database, logger,
     approvalService: approvals, conversationService: conversations, memoryService: memory, attentionService: attention,
     brainService: { handleMessage: brain },
@@ -74,7 +75,7 @@ async function setup(deps: Partial<TelegramBotDeps> = {}, env: Record<string, st
     telegramUserService: { setIgnoredBotUserId: () => undefined },
     createBot: () => bot,
     ...deps,
-  } as unknown as TelegramBotDeps);
+  } as unknown as TelegramBotDeps));
   await service.start();
 
   let update = 0;

@@ -14,6 +14,7 @@ import { ReminderListCatalog } from "../src/services/reminder-lists.js";
 import { SenderContactService } from "../src/services/sender-contact.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 /**
  * The exact reminder requests of the dashboard and the Android app, with full responses (V4).
@@ -40,9 +41,9 @@ async function setup() {
   const codexService = new CodexService(database, conversationService, config, logger);
   const reminderLists = new ReminderListCatalog(memoryService.reminders);
   const services = { conversationService, memoryService, emailService, codexService, approvalService, reminderLists };
-  const app = createApiServer({
-    ...services, config, logger, toolRegistry: new ToolRegistry(services), aiProvider: {} as never, brainService: {} as never,
-  });
+  const app = createApiServer(withOperations({
+    ...services, config, logger, toolRegistry: new ToolRegistry(withOperations(services)), aiProvider: {} as never, brainService: {} as never,
+  }));
   const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
   const goal = memoryService.createGoal({ title: "Move house" });
   const send = async (method: InjectOptions["method"], url: string, payload?: object | string) => {

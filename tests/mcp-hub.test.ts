@@ -26,6 +26,7 @@ import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
 import { createApiServer } from "../src/api/server.js";
 import type { AiProvider } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("McpHubService Aggregator + Unified MCP + OpenAPI 3.1", () => {
   let database: ToroDatabase;
@@ -110,14 +111,14 @@ describe("McpHubService Aggregator + Unified MCP + OpenAPI 3.1", () => {
     expect(servers[0].status).toBe("connected");
     expect(servers[0].tools).toEqual(["extcal__list_events", "extcal__delete_event"]);
 
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
       mcpHub,
-    });
+    }));
 
     // Verify Brain prompt catalog includes aggregated external tools
     const catalog = toolRegistry.renderToolCatalogForPrompt();
@@ -191,7 +192,7 @@ describe("McpHubService Aggregator + Unified MCP + OpenAPI 3.1", () => {
       approvalService,
       logger
     );
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -203,7 +204,7 @@ describe("McpHubService Aggregator + Unified MCP + OpenAPI 3.1", () => {
       brainService,
       toolRegistry,
       mcpHub,
-    });
+    }));
 
     const specRes = await app.inject({
       method: "GET",
@@ -378,7 +379,7 @@ it("describes a parameter with an extra check by its own type", () => {
     shape: { settings, id: z.string().refine(() => true) },
     execute: async () => ({}),
   });
-  const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+  const registry = new ToolRegistry(withOperations({ memoryService: {} } as unknown as ToolServices));
   vi.spyOn(registry, "listTools").mockReturnValue([fixture]);
   const spec = registry.buildOpenApiSpec("http://127.0.0.1:3456") as {
     paths: Record<string, { post: { requestBody: { content: { "application/json": { schema: unknown } } } } }>;

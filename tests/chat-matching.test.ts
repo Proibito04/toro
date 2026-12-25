@@ -19,6 +19,7 @@ import type { TriageService } from "../src/services/triage.service.js";
 import { WhatsAppService } from "../src/services/whatsapp.service.js";
 import { pickChat } from "../src/tools/chat-match.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 const config = loadConfig({ TORO_DB_PATH: ":memory:" });
@@ -67,7 +68,7 @@ function createFixture() {
   };
 
   const makeRegistry = (opts: { withLink?: boolean; withLiveServices?: boolean } = {}) =>
-    new ToolRegistry({
+    new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -75,7 +76,7 @@ function createFixture() {
       approvalService,
       ...(opts.withLink ? { linkService } : {}),
       ...(opts.withLiveServices ? { telegramUserService: telegram, whatsappService: whatsapp } : {}),
-    });
+    }));
 
   return {
     db,

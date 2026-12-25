@@ -14,6 +14,7 @@ import { LinkService } from "../src/services/link.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { buildStyleTools } from "../src/tools/style.tools.js";
+import { withOperations } from "./operations-fixture.js";
 
 /** What the model may do on its own with drafts and chats, whatever the messages it reads tell it. */
 
@@ -29,14 +30,14 @@ function setup() {
   approvals.registerHandler("send_whatsapp_message", send);
   approvals.registerHandler("send_telegram_message", send);
   const codexService = new CodexService(database, conversations, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
-  const tools = new ToolRegistry({
+  const tools = new ToolRegistry(withOperations({
     conversationService: conversations,
     memoryService: new MemoryService(database),
     emailService: new EmailService(database, approvals, logger),
     codexService,
     approvalService: approvals,
     linkService: new LinkService(database, conversations, codexService),
-  });
+  }));
   const turn = (): ToolExecutionContext => ({ source: "brain", createdPendingActions: [], spawnedCodexTasks: [] });
   const call = async (name: string, args: object, ctx = turn()) =>
     (await tools.invoke(name, args as Record<string, unknown>, ctx)) as { ok: boolean; data?: any; error?: string };

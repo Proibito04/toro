@@ -6,7 +6,6 @@ import { loadConfig } from "../src/config/env.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import type { ReminderRow } from "../src/db/schema.js";
 import { execute, type AnyOperation, type OperationContext } from "../src/operations/define.js";
-import { createReminderOperations } from "../src/operations/reminders.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { CodexService } from "../src/services/codex.service.js";
 import type { ContactItem } from "../src/services/contact.service.js";
@@ -19,6 +18,7 @@ import { SenderContactService } from "../src/services/sender-contact.service.js"
 import type { ToolExecutionContext } from "../src/tools/define.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const ANNA = { id: "/book/anna.vcf", fullName: "Anna Bianchi", organization: "", phones: [{ value: "+39 347 1112233", types: [] }] };
 const annaJid = "393471112233@s.whatsapp.net";
@@ -40,7 +40,7 @@ async function setup() {
   const emailService = new EmailService(database, approvalService, logger);
   const codexService = new CodexService(database, conversationService, config, logger);
   const reminderLists = new ReminderListCatalog(memoryService.reminders);
-  const services = { conversationService, memoryService, emailService, codexService, approvalService, reminderLists };
+  const services = withOperations({ conversationService, memoryService, emailService, codexService, approvalService, reminderLists });
   const toolRegistry = new ToolRegistry(services);
   const app = createApiServer({
     ...services, config, logger, toolRegistry, aiProvider: {} as never, brainService: {} as never,
@@ -48,9 +48,7 @@ async function setup() {
   const reminders = memoryService.reminders;
   // The same as in approval-handlers.ts
   approvalService.registerHandler("create_reminder", async (payload) => reminders.create(reminderInputFromPayload(payload)));
-  const operations = createReminderOperations({
-    reminderService: reminders, approvalService, codexService, reminderLists, conversationService,
-  });
+  const operations = services.reminderOperations;
   const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
   const goal = memoryService.createGoal({ title: "Move house" });
   const chat = conversationService.getOrCreateConversation({ source: "whatsapp", externalId: annaJid, title: "Anna" });

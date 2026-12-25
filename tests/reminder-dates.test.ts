@@ -8,8 +8,9 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ReminderListCatalog } from "../src/services/reminder-lists.js";
-import { buildReminderTools } from "../src/tools/reminder.tools.js";
+import { toTools } from "../src/tools/operations.adapter.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const DUE = "2030-01-11T09:00:00.000Z";
 let database: ToroDatabase;
@@ -36,10 +37,10 @@ function proposal() {
     sendHtml: async (_chat: unknown, html: string) => sent.push(html),
     editHtml: async () => true, deleteMessage: async () => undefined, askText: async () => 9,
   } as unknown as ReminderBoardPort;
-  const board = new ReminderBoardController({
+  const board = new ReminderBoardController(withOperations({
     reminderService: memory.reminders, reminderLists, approvalService, codexService, port,
     logger: createLogger("silent"), now: () => new Date(2030, 0, 5, 12),
-  });
+  }));
   const action = approvalService.createPendingAction({
     actionType: "create_reminder", previewText: "TODO: Exam", payload: { title: "Exam", dueAt: DUE },
   });
@@ -74,7 +75,7 @@ it("says so when it cannot read the date typed for a proposal", async () => {
 it("keeps the project of a reminder when the new one does not exist", async () => {
   const project = codexService.registerProject({ slug: "shop", rootPath: process.cwd() });
   const reminder = memory.reminders.create({ title: "Exam", projectId: project.id });
-  const update = buildReminderTools({ reminderService: memory.reminders, reminderLists, approvalService, codexService })
+  const update = toTools(withOperations({ memoryService: memory, reminderLists, approvalService, codexService }).reminderOperations)
     .find((tool) => tool.name === "update_reminder")!;
   const run = (args: object) => update.execute(
     update.schema.parse({ id: reminder.id, ...args }), { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] }

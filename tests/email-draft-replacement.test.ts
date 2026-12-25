@@ -9,6 +9,7 @@ import type { CodexService } from "../src/services/codex.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { emailFixture, ME } from "./email-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).forEach((fn) => fn()));
@@ -240,10 +241,10 @@ describe("the Telegram alert", () => {
 describe("a reply asked for in the bot chat", () => {
   async function chat(env: Record<string, string> = { EMAIL_AUTO_DRAFT: "false" }) {
     const t = await setup(env);
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: t.conversations, memoryService: new MemoryService(t.database), emailService: t.emails,
       codexService: {} as CodexService, approvalService: t.approvals,
-    });
+    }));
     const turn = (source: ToolExecutionContext["source"] = "brain"): ToolExecutionContext =>
       ({ source, createdPendingActions: [], spawnedCodexTasks: [] });
     const write = async (text: string, over: Record<string, unknown> = {}, ctx = turn()) => {

@@ -7,6 +7,7 @@ import { ApprovalService } from "../src/services/approval.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const registrationOrder = [
   "project", "exit", "start", "model", "help", "clear", "jobs", "automations", "status", "password",
@@ -58,13 +59,13 @@ describe("Telegram command menu", () => {
     });
     const database = createDatabase(":memory:");
     const exit = vi.fn(() => null);
-    const service = new TelegramBotService({
+    const service = new TelegramBotService(withOperations({
       config: loadConfig({ TORO_DB_PATH: ":memory:", TELEGRAM_BOT_TOKEN: "123456:TEST", TELEGRAM_OWNER_CHAT_ID: owner }),
       database, logger: createLogger("silent"), createBot: () => bot,
       conversationService: new ConversationService(database), memoryService: new MemoryService(database),
       approvalService: new ApprovalService(database), telegramUserService: { setIgnoredBotUserId: vi.fn() },
       projectModeService: { getActiveProject: () => null, exit },
-    } as unknown as TelegramBotDeps);
+    } as unknown as TelegramBotDeps));
     try {
       await service.start();
       expect(register.mock.calls).toEqual(registrationOrder.map(name => [name, expect.any(Function)]));

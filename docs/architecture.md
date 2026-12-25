@@ -23,6 +23,7 @@ Sync, scheduler, triage, automations ──────> src/services
 | `src/contracts` | Input schemas and the types inferred from them | Anything except `zod` and other contracts |
 | `src/operations` | One object per action: name, permissions, route, input, `run` | `api`, `bot`, `tools`, `mcp`, `automations`, `db/client`, Fastify, grammY, the MCP SDK, Drizzle, SQLite (`import type` from `src/db/schema` is allowed) |
 | `src/services` | Business rules, storage, connections, sync | `api`, `bot`, `tools`, `operations`, Fastify, grammY |
+| `src/core.ts` | `createCore`: the shared services and operations, built once for all entry points | `api`, `bot`, `tools`, `mcp`, `automations`, Fastify, grammY, the MCP SDK. Services and operations MUST NOT import it |
 | `src/api` | HTTP only: authentication, routes, cookies, limits, streams | |
 | `src/tools`, `src/mcp` | Turning operations into tools, tool policy | |
 | `src/bot` | Telegram messages, buttons and conversation state | |
@@ -75,7 +76,7 @@ One file per resource: `src/contracts/<resource>.ts`.
 One factory per resource: `create<Resource>Operations(deps)` in `src/operations/<resource>.ts`. It returns an object of operations.
 
 - **O1.** Create every operation with `defineOperation`. `name` is `<verb>_<resource>` in snake_case and MUST be unique.
-- **O2.** The factory MUST have no side effects and keep no state. Until `createCore` exists (section 11), REST and the tool registry may each call it.
+- **O2.** The factory MUST have no side effects and keep no state. Only `createCore` calls it. REST, the tool registry and the bot receive the same objects.
 - **O3.** `run` does three things: resolve references such as slugs, set the origin from `ctx`, and call a service. If it grows other logic, move that logic to a service.
 - **O4.** `run` returns the full domain result. Use `tool.present` for a smaller version for models. `present` MUST NOT change data. Write the type of its parameter, because TypeScript cannot infer it when `tool` comes before `run`.
 - **O5.** `http` and `tool` are opt-in, and an operation may have only one of them. Without `http` there is no route. Without `tool`, neither MCP, the brain nor `/api/tools` can call it.
@@ -192,7 +193,7 @@ These status codes apply to REST routes registered with `registerOperations`. `P
 2. Write or extend the contract.
 3. Add the rule to the service, with its tests.
 4. Add the operation. Choose `kind`, `http` and `tool` deliberately.
-5. Connect it with `registerOperations` and `toTools`.
+5. For a new resource, create its operations in `createCore` and connect them with `registerOperations` and `toTools`.
 6. Add the Telegram, web or Android interface that was requested. Do not add others.
 7. Add the tests in section 9 and update `README.md` or any relevant file in `docs/`.
 

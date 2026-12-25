@@ -17,6 +17,7 @@ import { TriageService, type TriageNotification } from "../src/services/triage.s
 import { describeMonitoredChats, TriageQueueStore } from "../src/services/triage-queue.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 const WINDOW_MS = 1000;
 
@@ -1632,7 +1633,7 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
     });
     const approvalSvc = t.approvalSvc;
     const linkSvc = new LinkService(database, t.convSvc, t.codexSvc);
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: t.convSvc,
       memoryService: t.memSvc,
       emailService: new EmailService(database, approvalSvc, createLogger("silent")),
@@ -1640,7 +1641,7 @@ describe("Chat monitoring (5-minute Smart Triage windows)", () => {
       approvalService: approvalSvc,
       linkService: linkSvc,
       triageService: t.triageSvc,
-    });
+    }));
     const ctx = (): ToolExecutionContext => ({
       source: "brain",
       createdPendingActions: [],

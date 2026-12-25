@@ -34,6 +34,7 @@ import { TOPIC_BUTTONS } from "../src/bot/topic-keyboards.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import type { BrainService } from "../src/services/brain.service.js";
 import type { TelegramUserService } from "../src/services/telegram-user.service.js";
+import { withOperations } from "./operations-fixture.js";
 
 interface ApiCall {
   method: string;
@@ -354,7 +355,7 @@ describe("TelegramBotService subtopics integration", () => {
     } as unknown as TelegramUserService;
 
     const { bot, calls } = createMockBot(opts);
-    const botService = new TelegramBotService({
+    const botService = new TelegramBotService(withOperations({
       config,
       database,
       logger,
@@ -369,7 +370,7 @@ describe("TelegramBotService subtopics integration", () => {
       attachmentService,
       topicsService,
       createBot: () => bot,
-    });
+    }));
 
     conversationService.setOnProjectLinked((projectId) => {
       void botService.ensureProjectTopicById(projectId);
@@ -1109,7 +1110,7 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.conversationService.getMessages(projConv.id)).toHaveLength(0);
 
     // 12. Brain tool `open_project_topic` opens a project's subtopic directly from natural language
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: s.conversationService,
       memoryService: s.memoryService,
       emailService: new EmailService(s.database, new ApprovalService(s.database), createLogger("silent")),
@@ -1117,7 +1118,7 @@ describe("TelegramBotService subtopics integration", () => {
       approvalService: new ApprovalService(s.database),
       projectModeService: s.projectModeService,
       openProjectTopic: (project) => s.botService.openProjectTopicForOwner(project),
-    });
+    }));
     const opened = (await registry.invoke(
       "open_project_topic",
       { project: "shop-app" },

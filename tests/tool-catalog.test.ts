@@ -2,14 +2,15 @@ import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { defineTool } from "../src/tools/define.js";
 import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
+import { withOperations } from "./operations-fixture.js";
 
 // Register the optional tool families without connecting to any of their services.
 function registry() {
-  return new ToolRegistry({
+  return new ToolRegistry(withOperations({
     memoryService: {}, calendarService: {}, contactService: {}, noteService: {},
     t3Service: {}, automations: {}, learning: {}, whatsappMedia: {},
     messageHumanizer: {}, chatgptRequests: {}, garminService: {},
-  } as unknown as ToolServices);
+  } as unknown as ToolServices));
 }
 
 it("describes the brain's native tool parameters, keeping the quoted platform value \"any\"", () => {

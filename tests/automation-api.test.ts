@@ -16,6 +16,7 @@ import { MemoryService } from "../src/services/memory.service.js";
 import type { OAuthService } from "../src/services/oauth.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const KEY = "owner-key";
 const owner = { "x-api-key": KEY };
@@ -99,7 +100,7 @@ function setup(options: { key?: string; oauthService?: OAuthService; sessionDays
   const codexService = new CodexService(database, conversationService, config, logger);
   const automations = new FakeControls();
   const services = { conversationService, memoryService, emailService, codexService, approvalService };
-  const toolRegistry = new ToolRegistry({ ...services, automations });
+  const toolRegistry = new ToolRegistry(withOperations({ ...services, automations }));
   const aiProvider = { name: "mock", healthCheck: async () => ({ ok: true, details: "" }) } as unknown as AiProvider;
   const brainService = new BrainService(
     config, aiProvider, toolRegistry, conversationService, memoryService, emailService, codexService, approvalService, logger
@@ -107,7 +108,7 @@ function setup(options: { key?: string; oauthService?: OAuthService; sessionDays
   const deps: ApiServerDeps = {
     ...services, database, config, logger, aiProvider, brainService, toolRegistry, automations, oauthService: options.oauthService,
   };
-  const app = createApiServer(deps);
+  const app = createApiServer(withOperations(deps));
   cleanup.push(() => database.close(), () => app.close());
   const get = (path: string, headers: Record<string, string> = owner) =>
     app.inject({ method: "GET", url: `/api/automations${path}`, headers });
@@ -397,7 +398,7 @@ describe("automation tools for AI clients", () => {
     expect(kinds.sort()).toEqual(["cron", "mail", "manual"]);
     expect(schema.properties.mode.enum).toEqual(["preview"]);
     // Without the service there are no tools
-    expect(new ToolRegistry({ ...s, automations: undefined }).listTools().some((tool) => tool.name.includes("automation"))).toBe(false);
+    expect(new ToolRegistry(withOperations({ ...s, automations: undefined })).listTools().some((tool) => tool.name.includes("automation"))).toBe(false);
   });
 
   it("reads without parameter values, account names, event keys or free text results", async () => {

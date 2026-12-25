@@ -22,6 +22,7 @@ import { WhatsAppMediaService, type WhatsAppMediaFetcher } from "../src/services
 import { RetentionService } from "../src/services/retention.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
+import { withOperations } from "./operations-fixture.js";
 
 const GROUP = "120363000000000001@g.us";
 const MEDIA_KEY = Buffer.alloc(32, 7);
@@ -85,7 +86,7 @@ describe("WhatsApp attachments", () => {
       fetchMedia,
       maxBytes: opts.maxBytes,
     });
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -93,7 +94,7 @@ describe("WhatsApp attachments", () => {
       approvalService,
       whatsappService: whatsapp,
       whatsappMedia,
-    });
+    }));
     return {
       dbPath,
       config,

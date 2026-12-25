@@ -16,6 +16,7 @@ import { ImportanceRulesStore } from "../src/services/importance-rules.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("A failed chat context refresh", () => {
   let database: ToroDatabase;
@@ -39,7 +40,7 @@ describe("A failed chat context refresh", () => {
       config, database, conversationService, aiProvider, approvalService, new ImportanceRulesStore(database), logger
     );
     const services = { conversationService, memoryService, approvalService, emailService, codexService, chatContextService };
-    const toolRegistry = new ToolRegistry(services);
+    const toolRegistry = new ToolRegistry(withOperations(services));
     const { id } = conversationService.getOrCreateConversation({
       source: "telegram_user", externalId: "555", title: "Test", chatType: "dm",
     });
@@ -81,7 +82,7 @@ describe("A failed chat context refresh", () => {
     const t = setup();
     const brainService = new BrainService(t.config, t.aiProvider, t.toolRegistry, t.conversationService,
       t.memoryService, t.emailService, t.codexService, t.approvalService, t.logger);
-    const app = createApiServer({ ...t, brainService });
+    const app = createApiServer(withOperations({ ...t, brainService }));
     onTestFinished(() => app.close());
     for (const url of [`/api/conversations/${t.id}/context`, "/api/telegram/dialogs/555/context"]) {
       for (const method of ["GET", "POST", "PATCH"] as const) {

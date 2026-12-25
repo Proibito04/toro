@@ -23,6 +23,7 @@ import { ApprovalService } from "../src/services/approval.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 export const OWNER = 42;
 export const JID = "393330000001@s.whatsapp.net";
@@ -277,7 +278,7 @@ export async function workflowBot(options: Options = {}) {
     bot.api.config.use(async (_next, method, payload) => telegram.answer(method, payload as Call["payload"]) as never);
     const { TelegramTopicsService } = await import("../src/services/telegram-topics.service.js");
     const logger = createLogger("silent");
-    const service = new TelegramBotService({
+    const service = new TelegramBotService(withOperations({
       config: loadConfig({
         TORO_DB_PATH: ":memory:", TELEGRAM_BOT_TOKEN: "123456:TEST", TELEGRAM_OWNER_CHAT_ID: configuredOwner, TORO_PRIVATE_URL: privateUrl, TZ: "Europe/Rome",
       }),
@@ -289,7 +290,7 @@ export async function workflowBot(options: Options = {}) {
       automations: controls,
       ...(workflows && { workflowStudio: studio, workflowMonitor: monitor }),
       createBot: () => bot,
-    } as unknown as TelegramBotDeps);
+    } as unknown as TelegramBotDeps));
     await service.start();
     return { store, approvals, recovery, coordinator, services, engine, monitor, studio, controls, bot, service };
   }

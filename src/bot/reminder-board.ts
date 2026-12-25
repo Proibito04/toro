@@ -1,6 +1,6 @@
 import type { Context, InlineKeyboard } from "grammy";
 import type { PendingActionRow, ProjectRow, ReminderRow } from "../db/schema.js";
-import { createReminderOperations } from "../operations/reminders.js";
+import type { ReminderOperations } from "../operations/reminders.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
@@ -96,11 +96,12 @@ export class ReminderBoardController {
   private syncDueAt = 0;
   private tickTimer: NodeJS.Timeout | null = null;
   private unsubscribers: Array<() => void> = [];
-  private readonly ops: ReturnType<typeof createReminderOperations>;
+  private readonly ops: ReminderOperations;
 
   constructor(
     private readonly deps: {
       reminderService: ReminderService;
+      reminderOperations: ReminderOperations;
       conversationService?: ConversationService;
       reminderLists: ReminderListCatalog;
       approvalService: ApprovalService;
@@ -110,7 +111,7 @@ export class ReminderBoardController {
       now?: () => Date;
     }
   ) {
-    this.ops = createReminderOperations(deps);
+    this.ops = deps.reminderOperations;
   }
 
   private now(): Date {

@@ -23,6 +23,7 @@ import { TriageQueueStore } from "../src/services/triage-queue.js";
 import { WhatsAppService } from "../src/services/whatsapp.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 const START = Date.parse("2026-12-16T10:00:00.000Z");
 const MIN = 60_000;
@@ -449,7 +450,7 @@ describe("Tools: blacklist, contexts, importance rule", () => {
     // list_chat_contexts checks the last 24 hours against Date.now().
     const clock = vi.spyOn(Date, "now").mockImplementation(t.now);
     onTestFinished(() => clock.mockRestore());
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: t.convSvc,
       memoryService: t.memSvc,
       emailService: new EmailService(database, t.approvalSvc, createLogger("silent")),
@@ -458,7 +459,7 @@ describe("Tools: blacklist, contexts, importance rule", () => {
       linkService: new LinkService(database, t.convSvc, t.codexSvc),
       importanceRules: t.rules,
       chatContextService: t.context,
-    });
+    }));
     const ctx: ToolExecutionContext = { source: "brain", createdPendingActions: [], spawnedCodexTasks: [] };
     const r6 = t.chat("whatsapp", "group", "GAMES CLUB");
     t.chat("telegram_user", "group", "Calcetto Martedì");

@@ -14,6 +14,7 @@ import { toTools } from "../src/tools/operations.adapter.js";
 import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
 import { AppError } from "../src/utils/errors.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const fields = {
   limit: z.number().int().max(5).optional(),
@@ -64,12 +65,12 @@ it("reads a JSON object from the body and keeps null apart from absent", async (
 });
 
 it("includes Zod issues on REST validation errors (E3)", async () => {
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
     logger: createLogger("silent"),
     memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
     codexService: {}, toolRegistry: {}, aiProvider: {}, brainService: {},
-  } as unknown as ApiServerDeps);
+  } as unknown as ApiServerDeps));
   registerOperations(app, operations);
   const res = await app.inject("/samples/1?limit=9");
   expect(res.statusCode).toBe(400);
@@ -84,12 +85,12 @@ it("keeps rejected values and unknown keys out of REST responses and logs (E5)",
     range: z.union([z.enum(["day"]), z.object({ unit: z.enum(["week"]) }).strict()]).optional(),
   }).strict();
   const lines: string[] = [];
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
     logger: createLogger("info", { write: (line: string) => { lines.push(line); } }),
     memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
     codexService: {}, toolRegistry: {}, aiProvider: {}, brainService: {},
-  } as unknown as ApiServerDeps);
+  } as unknown as ApiServerDeps));
   registerOperations(app, {
     create: defineOperation({
       name: "create_private_sample", kind: "safe_write", description: "Create.", input: strict,
@@ -119,12 +120,12 @@ it("keeps rejected values and unknown keys out of REST responses and logs (E5)",
 
 it("logs an expected failure without its message, and an unexpected one as before (E4, E5)", async () => {
   const lines: string[] = [];
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
     logger: createLogger("info", { write: (line: string) => { lines.push(line); } }),
     memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
     codexService: { getProjectBySlug: () => null }, toolRegistry: {}, aiProvider: {}, brainService: {},
-  } as unknown as ApiServerDeps);
+  } as unknown as ApiServerDeps));
   const failures: Record<string, [Error, status: number]> = {
     unavailable: [new AppError("hunter2", 503), 503],
     older: [Object.assign(new Error("hunter2"), { statusCode: 404 }), 404],
@@ -172,15 +173,15 @@ it("keeps rejected values and unknown keys out of tool errors and logs, and stil
       name: "list_private_samples", kind: "read", description: "List.", input: z.object({}).strict(), tool: { category: "notes" }, run,
     }),
   }));
-  const toolRegistry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+  const toolRegistry = new ToolRegistry(withOperations({ memoryService: {} } as unknown as ToolServices));
   build.mockRestore();
   const lines: string[] = [];
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
     logger: createLogger("trace", { write: (line: string) => { lines.push(line); } }),
     memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
     codexService: {}, toolRegistry, aiProvider: {}, brainService: {},
-  } as unknown as ApiServerDeps);
+  } as unknown as ApiServerDeps));
 
   const args = { mode: secret, kind: secret, worktree: { [secret]: 1 }, params: { [secret]: "x" }, [secret]: 1, [`${secret} too`]: 1 };
   const error = 'Invalid arguments for "create_private_sample": ' + [
@@ -213,7 +214,7 @@ it("names the accepted fields inside lists and alternatives, for attachments and
   build.mockReturnValueOnce([
     ...buildEmailTools({} as Parameters<typeof buildEmailTools>[0]), ...buildAutomationTools({} as Parameters<typeof buildAutomationTools>[0]),
   ]);
-  const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+  const registry = new ToolRegistry(withOperations({ memoryService: {} } as unknown as ToolServices));
   build.mockRestore();
   const errorOf = async (name: string, args: object) => {
     const result = await registry.invoke(name, args, { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] });
@@ -249,10 +250,10 @@ it("rejects duplicate tool names on startup (T3) and preserves constraints in Op
   const spy = vi.spyOn(ToolRegistry.prototype as unknown as { buildAllTools(): unknown }, "buildAllTools");
   try {
     spy.mockReturnValueOnce([tools[0], tools[0]]);
-    expect(() => new ToolRegistry({ memoryService: {} } as unknown as ToolServices)).toThrow(/Duplicate tool/);
+    expect(() => new ToolRegistry(withOperations({ memoryService: {} } as unknown as ToolServices))).toThrow(/Duplicate tool/);
 
     spy.mockReturnValueOnce(tools);
-    const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+    const registry = new ToolRegistry(withOperations({ memoryService: {} } as unknown as ToolServices));
     const spec = registry.buildOpenApiSpec("http://127.0.0.1:3456") as {
       paths: Record<string, { post: { requestBody: { content: { "application/json": { schema: Record<string, unknown> } } } } }>;
     };
@@ -275,7 +276,7 @@ it("rejects unknown parameters in the registry itself, before the operation runs
   const run = vi.spyOn(operations.update, "run");
   try {
     build.mockReturnValueOnce(toTools(operations));
-    const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+    const registry = new ToolRegistry(withOperations({ memoryService: {} } as unknown as ToolServices));
     for (const source of ["mcp", "api", "brain"] as const) {
       const invoke = (args: object) =>
         registry.invoke("update_sample", args, { source, createdPendingActions: [], spawnedCodexTasks: [] });

@@ -26,6 +26,7 @@ import {
   sitePdf,
   startSiteFixture,
 } from "./automation-site-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 
 export async function dashboard(
   integrations?: Parameters<typeof createAutomationRuntime>[0]["integrations"],
@@ -60,15 +61,15 @@ export async function dashboard(
   const codexService = new CodexService(database, conversationService, config, logger);
   const noteService = new NoteService(database);
   const notebooks = new NotebookCatalog(noteService);
-  const toolRegistry = new ToolRegistry({
+  const toolRegistry = new ToolRegistry(withOperations({
     conversationService, memoryService, emailService, codexService, approvalService, noteService, notebooks,
     automations: runtime.controls
-  });
-  const app = createApiServer({
+  }));
+  const app = createApiServer(withOperations({
     ...deps, jobTracker, memoryService, conversationService, codexService, toolRegistry, noteService, notebooks,
     workflowStudio: runtime.workflowStudio, workflowMonitor: runtime.workflowMonitor,
     supervision: runtime.supervision, automations: runtime.controls, logins: runtime.logins,
-  } as unknown as ApiServerDeps);
+  } as unknown as ApiServerDeps));
   closers.push(async () => { await runtime.stop(); await siteServer.close(); await app.close(); database.close(); });
   runtime.register(app, { notifyApproval: vi.fn(async () => {}) });
   await app.listen({ host: "127.0.0.1", port: 0 });

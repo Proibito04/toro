@@ -22,9 +22,12 @@ export interface ReminderOperationDeps {
   conversationService?: ConversationService;
 }
 
+export type ReminderOperations = ReturnType<typeof createReminderOperations>;
+
 const PROPOSAL_TTL_MINUTES = 7 * 24 * 60;
 const noInput = z.object({}).strict();
 
+/** Called once, by createCore. */
 export function createReminderOperations(deps: ReminderOperationDeps) {
   const { reminderService, approvalService, codexService, reminderLists } = deps;
   const category = "second_brain" as const;

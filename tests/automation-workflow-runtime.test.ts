@@ -13,6 +13,7 @@ import { ApprovalService } from "../src/services/approval.service.js";
 import { CalendarService } from "../src/services/calendar.service.js";
 import { DavClient } from "../src/services/dav/dav-client.js";
 import { makeCalendar } from "./dav-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { JobTrackerService } from "../src/services/job-tracker.service.js";
@@ -43,10 +44,10 @@ async function fixture(services: WorkflowServices = {}) {
     integrations: { telegram: { isConfigured: () => true, sendOwnerMessage: sent }, ...services },
   }, jobTracker);
   const { controls, workflowMonitor, workflowStudio } = runtime;
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     ...deps, automations: controls, workflowMonitor, workflowStudio,
     memoryService: new MemoryService(database), conversationService: new ConversationService(database),
-  } as unknown as ApiServerDeps);
+  } as unknown as ApiServerDeps));
   cleanup.push(async () => {
     await runtime.stop();
     await app.close();

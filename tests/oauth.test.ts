@@ -13,6 +13,7 @@ import { OAuthService } from "../src/services/oauth.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createApiServer } from "../src/api/server.js";
 import type { AiProvider } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 function makePkce() {
   const verifier = crypto.randomBytes(32).toString("base64url");
@@ -58,13 +59,13 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
     const oauthService = new OAuthService(database, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -77,7 +78,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       logger
     );
 
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -89,7 +90,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       brainService,
       toolRegistry,
       oauthService,
-    });
+    }));
 
     return { app, oauthService };
   }

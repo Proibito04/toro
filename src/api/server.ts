@@ -4,6 +4,8 @@ import { timingSafeEqualStr } from "../utils/secrets.js";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { Controls } from "../automations/contracts.js";
 import type { AppConfig } from "../config/env.js";
+import type { NoteOperations } from "../operations/notes.js";
+import type { ReminderOperations } from "../operations/reminders.js";
 import type { AiProvider } from "../providers/ai-provider.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { BrainService } from "../services/brain.service.js";
@@ -15,9 +17,7 @@ import type { ChatgptRequestService } from "../services/chatgpt-request.service.
 import type { EmailListenerService } from "../services/email-listener.service.js";
 import type { EmailPasswordLinks } from "../services/email-password-links.js";
 import type { MemoryService } from "../services/memory.service.js";
-import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { NoteService } from "../services/note.service.js";
-import type { NotebookCatalog } from "../services/notebooks.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import type { T3Service } from "../services/t3/t3.service.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
@@ -35,9 +35,8 @@ import { registerEmailPasswordRoutes } from "./email-password.routes.js";
 import { registerStatusRoutes } from "./status.routes.js";
 import { registerFallbackChatRoute, registerConversationRoutes } from "./conversations.routes.js";
 import { registerMemoryRoutes } from "./memories.routes.js";
-import { registerReminderRoutes } from "./reminders.routes.js";
-import { registerNoteRoutes } from "./notes.routes.js";
 import { registerGoalRoutes } from "./goals.routes.js";
+import { registerOperations } from "./operations.adapter.js";
 import { registerProjectRoutes } from "./projects.routes.js";
 import { registerEmailRoutes } from "./email.routes.js";
 import { registerCodexRoutes } from "./codex.routes.js";
@@ -72,10 +71,11 @@ export interface ApiServerDeps {
   mcpHub?: McpHubService;
   oauthService?: OAuthService;
   jobTracker?: JobTrackerService;
-  reminderLists?: ReminderListCatalog;
-  /** Edoardo's notes; absent = no /api/notes routes */
+  reminderOperations: ReminderOperations;
+  /** Absent = no /api/notes routes */
+  noteOperations?: NoteOperations;
+  /** For the recent notes that /mcp shows */
   noteService?: NoteService;
-  notebooks?: NotebookCatalog;
   messageHumanizer?: MessageHumanizerService;
   /** Absent = no /api/t3 routes */
   t3Service?: T3Service;
@@ -201,11 +201,8 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
   if (!deps.database) registerFallbackChatRoute(app, deps);
 
   registerMemoryRoutes(app, deps);
-  registerReminderRoutes(app, deps);
-  // ---- Notes: the same NoteService the tools and the phone sync use ----
-  if (deps.noteService) {
-    registerNoteRoutes(app, { noteService: deps.noteService, notebooks: deps.notebooks, codexService: deps.codexService });
-  }
+  registerOperations(app, deps.reminderOperations);
+  if (deps.noteOperations) registerOperations(app, deps.noteOperations);
   registerGoalRoutes(app, deps);
 
   registerConversationRoutes(app, deps);

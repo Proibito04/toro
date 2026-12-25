@@ -19,6 +19,7 @@ import { TriageService } from "../src/services/triage.service.js";
 import { WhatsAppService } from "../src/services/whatsapp.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 const alice = {
@@ -64,10 +65,10 @@ async function setup(vip = "") {
   const wa = new WhatsAppService(config, conversations, triage, logger, attention);
   const tg = new TelegramUserService(config, db, conversations, triage, logger, attention);
   const context = new ChatContextService(config, db, conversations, ai, approval, new ImportanceRulesStore(db), logger, attention, () => clock);
-  const registry = new ToolRegistry({
+  const registry = new ToolRegistry(withOperations({
     conversationService: conversations, approvalService: approval, memoryService: memory,
     codexService: codex, emailService: new EmailService(db, approval, logger),
-  });
+  }));
   const call = (name: string, args: Record<string, unknown>) => registry.invoke(name, args,
     { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] });
   const tick = async (ms: number) => { clock = start + ms; await attention.tick(); };

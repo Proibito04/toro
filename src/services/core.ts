@@ -1,5 +1,5 @@
 import type { AppConfig } from "../config/env.js";
-import { createDatabase, type ToroDatabase } from "../db/client.js";
+import type { ToroDatabase } from "../db/client.js";
 import { CodexCliProvider } from "../providers/codex-cli-provider.js";
 import { resolveStyleAiProvider } from "../providers/openai-compatible-provider.js";
 import { createLogger, type Logger } from "../utils/logger.js";
@@ -15,17 +15,15 @@ import { MessageHumanizerService } from "./style/message-humanizer.service.js";
 import { StyleAnalyzerService } from "./style/style-analyzer.service.js";
 import { StyleStoreService } from "./style/style-store.service.js";
 
-interface ServerOptions {
-  database: ToroDatabase;
+/** For the processes that stay open: the daemon and the stdio MCP server. */
+export interface ServerOptions {
   logger: Logger;
   jobTracker?: JobTrackerService;
-  startSenderContacts: (contacts: SenderContactService) => void;
 }
 
-/** The CLI opens DAV only for explicit commands and uses the default email retention. */
-export function createCoreServices(config: AppConfig, server?: ServerOptions) {
+/** Used by createCore only. The CLI opens DAV only for explicit commands and uses the default email retention. */
+export function createCoreServices(config: AppConfig, database: ToroDatabase, server?: ServerOptions) {
   const logger = server?.logger ?? createLogger("warn");
-  const database = server?.database ?? createDatabase(config.resolvedDbPath);
 
   const createAiProvider = () => new CodexCliProvider(config, logger);
   function createStores(senders?: SenderContactService) {
@@ -41,7 +39,6 @@ export function createCoreServices(config: AppConfig, server?: ServerOptions) {
   const approvalService = new ApprovalService(database);
   const { calendarService, contactService } = server ? createPersonalDataServices(config, approvalService) : {};
   const senderContacts = contactService && new SenderContactService(database, contactService, logger);
-  if (senderContacts) server?.startSenderContacts(senderContacts);
 
   const { conversationService, memoryService } = cliStores ?? createStores(senderContacts);
   const emailOptions = server ? { retentionDays: config.RETENTION_DAYS } : undefined;

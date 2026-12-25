@@ -20,8 +20,9 @@ import {
   reminderInputFromPayload,
   type ReminderChange,
 } from "../src/services/reminder.service.js";
-import { buildReminderTools } from "../src/tools/reminder.tools.js";
+import { toTools } from "../src/tools/operations.adapter.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 
@@ -265,7 +266,7 @@ describe("Reminders board (Telegram, no AI)", () => {
       askText: vi.fn(async () => ++nextId),
       projectOfThread: () => null,
     };
-    const board = new ReminderBoardController({
+    const board = new ReminderBoardController(withOperations({
       reminderService: memory.reminders,
       conversationService: conv,
       reminderLists: lists,
@@ -273,7 +274,7 @@ describe("Reminders board (Telegram, no AI)", () => {
       codexService: codex,
       logger: log,
       port,
-    });
+    }));
 
     const tap = async (messageId: number, data: string) => {
       const answer = vi.fn(async () => true);
@@ -721,7 +722,7 @@ describe("reminder tools (MCP and brain)", () => {
     const approvalService = new ApprovalService(database);
     const reminderLists = new ReminderListCatalog(memory.reminders);
     const tools = new Map(
-      buildReminderTools({ reminderService: memory.reminders, reminderLists, approvalService, codexService }).map((t) => [t.name, t])
+      toTools(withOperations({ memoryService: memory, reminderLists, approvalService, codexService }).reminderOperations).map((t) => [t.name, t])
     );
     expect(tools.has("create_task")).toBe(false);
     const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };

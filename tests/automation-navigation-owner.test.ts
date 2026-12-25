@@ -23,6 +23,7 @@ import { MemoryService } from "../src/services/memory.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
 import { SITE_ID, siteDescriptor } from "./automation-site-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 
 function createPortalWorkflow() {
   const definition = workflowDefinitionSchema.parse({
@@ -165,14 +166,14 @@ it("offers workflow tools without exposing raw browser operations through the ge
   const logger = createLogger("silent");
   const conversationService = new ConversationService(database);
   const approvalService = new ApprovalService(database);
-  const registry = new ToolRegistry({
+  const registry = new ToolRegistry(withOperations({
     learning: { command },
     conversationService,
     approvalService,
     memoryService: new MemoryService(database),
     emailService: new EmailService(database, approvalService, logger),
     codexService: new CodexService(database, conversationService, loadConfig({ TORO_DB_PATH: ":memory:" }), logger),
-  });
+  }));
   const names = registry.listTools().map(tool => tool.name);
   const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
   for (const name of ["browser_download", "browser_approve", "browser_click", "browser_snapshot", "browser_navigate"]) {

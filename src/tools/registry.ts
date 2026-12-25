@@ -8,7 +8,6 @@ import type { EmailService } from "../services/email.service.js";
 import type { ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { EmailListenerService } from "../services/email-listener.service.js";
 import type { MemoryService } from "../services/memory.service.js";
-import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { TelegramUserService } from "../services/telegram-user.service.js";
 import type { WhatsAppService } from "../services/whatsapp.service.js";
 import type { WhatsAppMediaService } from "../services/whatsapp-media.service.js";
@@ -22,13 +21,13 @@ import { summarizeJsonSchemaParams } from "../mcp/json-schema-to-zod.js";
 import type { Controls } from "../automations/contracts.js";
 import type { CalendarService } from "../services/calendar.service.js";
 import type { ContactService } from "../services/contact.service.js";
-import type { NoteService } from "../services/note.service.js";
-import type { NotebookCatalog } from "../services/notebooks.js";
 import type { GarminService } from "../services/garmin/garmin.service.js";
 import type { T3Service } from "../services/t3/t3.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
 import { InvalidInputError } from "../utils/errors.js";
 import { errorMessage } from "../utils/text.js";
+import type { NoteOperations } from "../operations/notes.js";
+import type { ReminderOperations } from "../operations/reminders.js";
 import type { ToolDefinition, ToolExecutionContext } from "./define.js";
 import { buildApprovalTools } from "./approvals.tools.js";
 import { buildAutomationTools } from "./automations.js";
@@ -40,9 +39,8 @@ import { buildGarminTools } from "./garmin.tools.js";
 import { buildLinkTools } from "./links.tools.js";
 import { buildMemoryTools, buildGoalTools } from "./memory.tools.js";
 import { buildMessageTools } from "./messages.tools.js";
-import { buildNoteTools } from "./note.tools.js";
+import { toTools } from "./operations.adapter.js";
 import { buildPersonalDataTools } from "./personal-data.tools.js";
-import { buildReminderTools } from "./reminder.tools.js";
 import { buildStyleTools } from "./style.tools.js";
 import { buildT3Tools } from "./t3.tools.js";
 import { buildWhatsAppMediaTools } from "./whatsapp-media.tools.js";
@@ -80,12 +78,9 @@ export interface ToolServices {
   calendarService?: CalendarService;
   /** Address books on the CardDAV server; absent = not configured */
   contactService?: ContactService;
-  /** Reminder category names and counts */
-  reminderLists?: ReminderListCatalog;
-  /** Edoardo's notes (synced with the shared calendar); absent = no note tools */
-  noteService?: NoteService;
-  /** Legacy notebook aliases for note categories */
-  notebooks?: NotebookCatalog;
+  reminderOperations: ReminderOperations;
+  /** Absent = no note tools */
+  noteOperations?: NoteOperations;
   /** Garmin Connect Personal API; absent = GARMIN_PERSONAL_API_KEY not set (no garmin_ tools) */
   garminService?: GarminService;
   /** T3 Code, which runs the coding agents; absent = T3_URL is off */
@@ -422,7 +417,6 @@ export class ToolRegistry {
   private buildAllTools(): ToolDefinition[] {
     const {
       conversationService,
-      memoryService,
       emailService,
       codexService,
       approvalService,
@@ -440,20 +434,8 @@ export class ToolRegistry {
       ...buildChatContextTools(this.services),
 
       ...buildMemoryTools(this.services),
-      ...buildReminderTools({
-        reminderService: memoryService.reminders,
-        conversationService,
-        reminderLists: this.services.reminderLists,
-        approvalService,
-        codexService,
-      }),
-      ...(this.services.noteService
-        ? buildNoteTools({
-            noteService: this.services.noteService,
-            notebooks: this.services.notebooks,
-            codexService,
-          })
-        : []),
+      ...toTools(this.services.reminderOperations),
+      ...(this.services.noteOperations ? toTools(this.services.noteOperations) : []),
       ...(this.services.chatgptRequests ? buildChatgptTools(this.services.chatgptRequests) : []),
       ...(this.services.garminService ? buildGarminTools({ garminService: this.services.garminService }) : []),
       ...buildGoalTools(this.services),

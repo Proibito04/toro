@@ -10,6 +10,7 @@ import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { newId } from "../src/utils/ids.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 type Call = { method: string; payload: Record<string, any> };
 type Button = { text: string; callback_data: string };
@@ -109,7 +110,7 @@ async function setup(options: { owner?: string; automations?: boolean } = {}) {
     conversationId: "c", reply: "ok", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
     spawnedCodexTasks: [], linkRequests: [],
   }));
-  service = new TelegramBotService({
+  service = new TelegramBotService(withOperations({
     config: loadConfig({ TORO_DB_PATH: ":memory:", TELEGRAM_BOT_TOKEN: "123456:TEST", TELEGRAM_OWNER_CHAT_ID: owner }),
     database,
     logger: createLogger("silent"),
@@ -122,7 +123,7 @@ async function setup(options: { owner?: string; automations?: boolean } = {}) {
     telegramUserService: { setIgnoredBotUserId: () => undefined },
     automations: automations ? controls : undefined,
     createBot: () => bot,
-  } as unknown as TelegramBotDeps);
+  } as unknown as TelegramBotDeps));
   await service.start();
 
   let update = 0;
