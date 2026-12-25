@@ -61,7 +61,7 @@ A Custom GPT that uses these tools must import `/openapi.json` again.
 
 ## Internal callers
 
-The CalDAV sync, the CLI and the MCP resource `toro://notes/recent` call `NoteService` directly (L2). Telegram has no buttons or commands for notes.
+The CalDAV sync, the CLI and the MCP resource `toro://notes/recent` call `NoteService` directly (L2). None of them passes a project ID, so the project check of the service never runs for them. Telegram has no buttons or commands for notes, and no approval handler or `/api/mobile` route uses them.
 
 ## Differences and decisions
 
@@ -70,7 +70,7 @@ The CalDAV sync, the CLI and the MCP resource `toro://notes/recent` call `NoteSe
 | Any unknown field | Ignored | Ignored | Reject (C3) |
 | Unknown `projectSlug` | 400 | Rejected | Reject |
 | `projectSlug: null` on creation | No project | Rejected | No project. In project mode, reject it (P4). Absent still means the active project |
-| `projectSlug: null` in an update | Another tag that names a project takes its place | Same | No project, see [clearing a project](#clearing-a-project) |
+| `projectSlug: null` in an update | A tag that names a project takes its place | Same | Keep. Open owner decision, see [clearing a project](#clearing-a-project) |
 | Active project removed meanwhile | No project mode | The new note loses its project without a word, and the list is empty | Reject with "Unknown project. It may have been removed." The service checks it (D2) |
 | `projectSlug: ""` | No project, or no filter | Active project, or no filter. An update rejects it | Reject. `null` clears |
 | `notebook: null` | No notebook | Rejected | No notebook |
@@ -99,12 +99,26 @@ As before, a new note and a list belong to the active project, or to another one
 
 ### Clearing a project
 
-`selectCategories` links a note to the project that one of its tags names. Reminders had the same problem in phase 1, and notes follow the same decision:
+**Open decision for the owner.** This phase did not change the behaviour below. Commit `cc7a337` changes it and was reverted, because the owner has not approved it.
 
-- In an update, `null` means no project, whatever the tags say.
-- A new note has no project to clear, so its tags can still choose one. The planner always sends `projectSlug: null` for "No project".
-- The app and the phone sync send all tags with every edit. The same tags do not link a note without a project, so a new title does not undo the clearing. Different tags still choose the project.
+What notes do today: when an edit contains tags, `notebook` or `projectSlug`, `selectCategories` chooses the project again from the tags. A named project always wins.
+
+- `projectSlug: null` alone removes the project and its tag. If exactly one other tag names a project, the note moves to that project. If several do, it has none.
+- `projectSlug: null` with tags: the tags decide. The tag of the current project keeps the note in it.
+- Unchanged tags link a note that has no project, if exactly one of them names one. For example, the project was registered after the note was written. The app and the phone sync send all tags with every edit, and the planner sends them with `projectSlug: null`. So any edit there links the note, even a new title or "No project".
+- An edit with only a title, a text or a date does not touch the project.
+
+How [reminders](reminders-migration.md#clearing-a-project) differ since phase 1: in an update, `null` always means no project. The same categories from the phone sync do not link a project again. In an update from any other caller they still do.
+
+What `cc7a337` would change for notes:
+
+- In an update, `null` always means no project, whatever the tags say.
+- Unchanged tags no longer link a note that has no project, for every caller. That goes further than reminders, because Android sends all tags with every edit of a note.
+- **Edits from the phone sync give another result.** A note tagged with a project that was registered later stays without it until its tags change or the project is chosen. Today the next edit on the phone links it. The sync code, the synced fields and the stored hash stay the same.
 - The planner leaves `projectSlug` out when a note without a project gets other tags, so they can still choose one.
+- New notes and different tags still choose the project, as today.
+
+To apply it: `git cherry-pick cc7a337`, which includes its tests and the line in the reminders record. Then update this section and the `projectSlug: null` row above.
 
 ## What must not change
 
