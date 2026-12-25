@@ -87,7 +87,19 @@ The CalDAV sync, the CLI and the MCP resource `toro://notes/recent` call `NoteSe
 | Name of the search text | `q` | `query` | `q` (C11) |
 | Neither title nor body | 400 | Rejected | Reject. The service decides, because it depends on two fields (C10) |
 | Unknown note | 404 | Rejected | Same |
+| Empty note ID, such as `/api/notes/` | 404 | Rejected | Same. Tools now say "Note not found", and `/openapi.json` no longer asks for one character |
+| `null` as the body of an update or a restore | Read as `{}` | Not possible | Reject, see [stricter input](#stricter-input) |
+| A list, a text or a number as the body of a restore | Ignored | Not possible | Reject |
 | Hashtags in the title | Kept as text | Kept as text, also for the brain | Same |
+
+### Stricter input
+
+**Open decision for the owner.** These REST requests used to succeed and now get a 400. No known caller sends them:
+
+- unknown fields
+- `projectSlug: ""`, and `notebook: ""` in a create or an update
+- a date that is empty, other text, without an offset or for a day that does not exist
+- `null` as the body of an update or a restore, and any other JSON that is not an object as the body of a restore
 
 ### Notebooks
 

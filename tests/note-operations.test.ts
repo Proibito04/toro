@@ -142,6 +142,14 @@ describe("bad input is refused by REST, tools and direct calls, and changes noth
       await expect(direct(operation, { id: "note_missing", ...rest })).rejects.toMatchObject({ statusCode: 404 });
       await expect(direct(operation, rest)).rejects.toMatchObject({ statusCode: 400 });
       expect(await t.invoke(operation.name, { note_id: before.id, ...rest })).toMatchObject({ ok: false });
+      // An empty ID is unknown too, as before the migration
+      const { method, path } = operation.http!;
+      expect(await t.send(method, path.replace(":id", ""), method === "GET" || method === "DELETE" ? undefined : rest))
+        .toEqual({ status: 404, body: { error: "Note not found: " } });
+      for (const source of ["mcp", "brain", "api"] as const) {
+        expect(await t.invoke(operation.name, { id: "", ...rest }, { source })).toEqual({ ok: false, error: "Note not found: " });
+      }
+      await expect(direct(operation, { id: "", ...rest })).rejects.toMatchObject({ statusCode: 404 });
     }
     expect(saved()).toEqual([before]);
   });

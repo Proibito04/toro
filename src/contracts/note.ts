@@ -21,7 +21,8 @@ export const noteFields = z.object({
   ),
 });
 
-export const noteIdInput = z.object({ id: z.string().min(1) }).strict();
+/** An empty ID is one that does not exist: `/api/notes/` has one, and NoteService answers with a 404. */
+export const noteIdInput = z.object({ id: z.string() }).strict();
 
 export const createNoteInput = noteFields.partial().strict();
 
