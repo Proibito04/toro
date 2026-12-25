@@ -301,7 +301,7 @@ export class ReminderService {
    * A project can be removed while a chat, the board or a waiting proposal still holds its id. The reminder
    * would then lose its project without anyone noticing.
    */
-  requireProject(id: string): void {
+  private requireProject(id: string): void {
     if (!this.database.db.select({ id: projects.id }).from(projects).where(eq(projects.id, id)).get()) {
       throw new ReminderInputError("Unknown project. It may have been removed.");
     }

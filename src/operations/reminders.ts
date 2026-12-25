@@ -11,8 +11,8 @@ import type { ReminderListCatalog } from "../services/reminder-lists.js";
 import {
   isOpenReminder, normalizeDueAt, reminderProposalPreview, reminderSourceOfMessage, type ReminderService,
 } from "../services/reminder.service.js";
-import { InvalidInputError } from "../utils/errors.js";
 import { defineOperation, type OperationContext } from "./define.js";
+import { projectReferences } from "./projects.js";
 
 export interface ReminderOperationDeps {
   reminderService: ReminderService;
@@ -30,28 +30,7 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
   const category = "second_brain" as const;
 
   // ---- References: absent stays absent, null clears, unknown is an error (O7) ----
-  const projectId = (slug: string | null | undefined) => {
-    if (slug == null) return slug;
-    const project = codexService.getProjectBySlug(slug);
-    if (!project) throw new InvalidInputError(`Unknown project: ${slug}`);
-    return project.id;
-  };
-  /** In project mode, new and listed reminders belong to the active project unless another is given. */
-  const scopedProjectId = (slug: string | null | undefined, ctx: OperationContext) => {
-    if (slug !== undefined || !ctx.projectScope) return projectId(slug);
-    // The project can be removed while the turn runs
-    reminderService.requireProject(ctx.projectScope.id);
-    return ctx.projectScope.id;
-  };
-  /** Project mode never creates or proposes a reminder outside a project (P4). */
-  const newProjectId = (slug: string | null | undefined, ctx: OperationContext) => {
-    if (slug === null && ctx.projectScope) {
-      throw new InvalidInputError(
-        `This chat works on the project ${ctx.projectScope.slug}. Leave projectSlug out, or name another project.`
-      );
-    }
-    return scopedProjectId(slug, ctx);
-  };
+  const { projectId, scopedProjectId, newProjectId } = projectReferences(codexService);
   const listSlug = async (list: string | null | undefined) => {
     if (list === undefined) return undefined;
     if (!list?.trim()) return null;
