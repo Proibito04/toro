@@ -491,6 +491,32 @@ describe("older Telegram cards", () => {
     expect(t.buttons()).toEqual([]);
   });
 
+  it("the buttons of an old ping show an expected problem, and keep an unexpected one private (B3)", async () => {
+    const lines: string[] = [];
+    const t = await setup({ logger: createLogger("error", { write: (line) => void lines.push(line) }) });
+    const { id } = t.memory.reminders.create({ title: "Buy bread", dueAt: "2099-01-01T10:00:00.000Z" });
+    const replies = () => t.shown().map(t.textOf);
+    await t.tap(`rem_snz:${id}:999999`);
+    expect(replies()).toEqual([expect.stringMatching(/^Action error: minutes: .*525600/)]);
+    expect(lines).toEqual([]);
+
+    const fail = () => { throw new Error("SQLITE_BUSY: Buy bread in /home/me/toro.db"); };
+    vi.spyOn(t.memory.reminders, "complete").mockImplementation(fail);
+    vi.spyOn(t.memory.reminders, "snooze").mockImplementation(fail);
+    for (const data of [`rem_done:${id}`, `rem_snz:${id}:60`]) {
+      await t.tap(data);
+      expect(t.answers()).toEqual(["Error handling action"]);
+      expect(replies()).toEqual(["Action error: Something went wrong. Please try again."]);
+    }
+    // The answer of Telegram is an unexpected problem too
+    t.refuse.when = ({ method, payload }) => method === "answerCallbackQuery" && payload.text !== "Error handling action"
+      ? "Bad Request: query is too old" : null;
+    await t.tap("rem_done:rem_missing");
+    expect(replies()).toEqual(["Action error: Something went wrong. Please try again."]);
+    expect(lines.map((line) => JSON.parse(line).err.type)).toEqual(["Error", "Error", "GrammyError"]);
+    expect(lines.join("")).not.toMatch(/bread|toro\.db/);
+  });
+
   it("lk passes the full choice, then reports a refused link on its original card", async () => {
     const resolveRequest = vi.fn().mockRejectedValue(new Error("Choice expired"));
     const t = await setup({ linkService: { resolveRequest } as never });

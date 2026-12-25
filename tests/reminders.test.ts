@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { Context, InlineKeyboard } from "grammy";
+import { GrammyError, type Context, type InlineKeyboard } from "grammy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ReminderBoardController, splitTodoLines, type ReminderBoardPort } from "../src/bot/reminder-board.js";
 import { datePresets, formatDue, renderBoard } from "../src/bot/reminder-board.view.js";
@@ -212,7 +212,7 @@ describe("Reminders board (Telegram, no AI)", () => {
   let database: ToroDatabase | undefined;
   afterEach(() => database?.close());
 
-  function setup() {
+  function setup(log = logger) {
     database = createDatabase(":memory:");
     const conv = new ConversationService(database);
     const codex = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
@@ -256,7 +256,7 @@ describe("Reminders board (Telegram, no AI)", () => {
       reminderLists: lists,
       approvalService: approvals,
       codexService: codex,
-      logger,
+      logger: log,
       port,
     });
 
@@ -472,6 +472,27 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(now()).toEqual(same);
   });
 
+  it("keeps the original message out of the log when Telegram refuses its preview (E5)", async () => {
+    const lines: string[] = [];
+    const t = setup(createLogger("debug", { write: (line) => void lines.push(line) }));
+    const chat = t.conv.getOrCreateConversation({ source: "telegram_user", externalId: "123" });
+    const { message } = t.conv.appendMessage({ conversationId: chat.id, role: "member", senderName: "Vale", content: "The PIN is 4821" });
+    const reminder = t.memory.reminders.create({ title: "Call", sourceConversationId: chat.id, sourceMessageId: message.id });
+    const answer = vi.fn(async (other: { text: string; show_alert?: boolean }) => {
+      if (!other.show_alert) return true;
+      const refused = { ok: false as const, error_code: 400, description: `Bad Request: cannot show "${message.content}"` };
+      throw new GrammyError("Call to 'answerCallbackQuery' failed!", refused, "answerCallbackQuery", other);
+    });
+    await t.board.handleCallback({
+      callbackQuery: { data: `ri:msg:${reminder.id}`, message: { message_id: 5 } }, chat: { id: 42 }, answerCallbackQuery: answer,
+    } as unknown as Context, 7);
+    expect(answer.mock.calls[0][0].text).toContain("4821");
+    expect(answer).toHaveBeenLastCalledWith({ text: "⚠️ Something went wrong. Please try again." });
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]).err).toMatchObject({ type: "GrammyError", method: "answerCallbackQuery", error_code: 400 });
+    expect(lines[0]).not.toMatch(/4821|PIN|Vale/);
+  });
+
   it("shows an expected problem, but logs an unexpected one and keeps it private (B3)", async () => {
     const t = setup();
     const log = vi.spyOn(logger, "error");
@@ -487,7 +508,9 @@ describe("Reminders board (Telegram, no AI)", () => {
       const general = "⚠️ Something went wrong. Please try again.";
       expect(await type("e", "Pay the rent")).toBe(`<p>${general}</p>`);
       expect(await t.tap(5, `ri:p:${id}`)).toHaveBeenCalledExactlyOnceWith({ text: general });
-      expect(log.mock.calls.map(([fields]) => fields)).toEqual([{ err: failure }, { err: failure }]);
+      const logged = { err: { type: "Error", stack: expect.stringMatching(/^ +at .*reminders\.test/) } };
+      expect(log.mock.calls.map(([fields]) => fields)).toEqual([logged, logged]);
+      expect(JSON.stringify(log.mock.calls)).not.toContain("toro.db");
       update.mockRestore();
       log.mockClear();
 

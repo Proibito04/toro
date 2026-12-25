@@ -52,3 +52,26 @@ export class NotFoundError extends AppError {
 export class ConflictError extends AppError {
   constructor(message: string) { super(message, 409); }
 }
+
+/** A name or a code, never a sentence. */
+const token = (value: unknown) =>
+  typeof value === "number" || (typeof value === "string" && /^[\w-]{1,60}$/.test(value)) ? value : undefined;
+
+/**
+ * What a log may keep of an error that can quote private text (E5): its kind and where it happened, not its
+ * message. A Telegram error also carries the whole request, and a network error the address with the bot token.
+ */
+export function errorDetails(err: unknown): Record<string, unknown> {
+  if (!(err instanceof Error)) return { type: typeof err };
+  const { name, message, stack, code, method, error_code, cause, error } = err as Error & Record<string, unknown>;
+  const inner = cause ?? error;
+  const frames = (stack ?? "").replace(message, "").split("\n").filter((line) => /^ +at .*:\d+:\d+\)?$/.test(line));
+  return {
+    type: token(name),
+    code: token(code),
+    method: token(method),
+    error_code: token(error_code),
+    ...(inner instanceof Error && { cause: { type: token(inner.name), code: token((inner as { code?: unknown }).code) } }),
+    stack: frames.slice(0, 8).join("\n"),
+  };
+}

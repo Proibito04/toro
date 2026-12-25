@@ -88,7 +88,7 @@ import {
 import { formatCategories } from "./reminder-board.view.js";
 import { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { BoardPort } from "./board-port.js";
-import { runOperation } from "./operations.js";
+import { ownerErrorMessage, runOperation } from "./operations.js";
 import { ReminderBoardController } from "./reminder-board.js";
 import { AlertsBoardController } from "./alerts-board.js";
 import type { Controls } from "../automations/contracts.js";
@@ -2986,9 +2986,12 @@ export class TelegramBotService {
         if (action) await action;
         else await ctx.answerCallbackQuery();
       } catch (err) {
-        this.deps.logger.error({ err, data }, "Callback query handler failed");
+        // The buttons of older reminder pings run operations, so they follow B3
+        const migrated = prefix === "rem_done" || prefix === "rem_snz";
+        if (!migrated) this.deps.logger.error({ err, data }, "Callback query handler failed");
+        const problem = migrated ? ownerErrorMessage(err, this.deps.logger) : errorMessage(err);
         await ctx.answerCallbackQuery({ text: "Error handling action" }).catch(() => undefined);
-        await ctx.reply(`Action error: ${errorMessage(err)}`);
+        await ctx.reply(`Action error: ${problem}`);
       }
     });
   }
