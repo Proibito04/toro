@@ -12,6 +12,7 @@ import { Dispatcher } from "../../src/automations/dispatcher.js";
 import { TelegramBotService } from "../../src/bot/telegram.bot.js";
 import { McpHubService } from "../../src/mcp/hub.service.js";
 import { CodexCliProvider } from "../../src/providers/codex-cli-provider.js";
+import { ApprovalService } from "../../src/services/approval.service.js";
 import { AttentionService } from "../../src/services/attention.service.js";
 import { ChatContextService } from "../../src/services/chat-context.service.js";
 import { DavStorageWatcher } from "../../src/services/dav/storage-watcher.js";
@@ -81,6 +82,13 @@ standIn("chatContext", ChatContextService, atOnce);
 standIn("email", EmailListenerService, atOnce);
 standIn("retention", RetentionService, atOnce);
 standIn("humanizer", MessageHumanizerService, atOnce);
+
+// The hub does this in its constructor
+const { registerHandler } = ApprovalService.prototype;
+ApprovalService.prototype.registerHandler = function (type, handler) {
+  if (type === "external_mcp_tool") record("build mcp");
+  registerHandler.call(this, type, handler);
+};
 
 // Only the automations ask for this during startup, right before they are built
 CodexCliProvider.prototype.healthCheck = async () => {

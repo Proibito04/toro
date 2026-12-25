@@ -59,7 +59,7 @@ function settings(root: string, port: string): Record<string, string> {
   };
 }
 
-interface Options { args?: string[]; fail?: string[]; hang?: string[]; port?: string }
+interface Options { args?: string[]; env?: Record<string, string>; fail?: string[]; hang?: string[]; port?: string }
 
 async function launch(entry: "index" | "mcp-stdio" | "cli", options: Options = {}) {
   const root = mkdtempSync(join(tmpdir(), "toro-entry-"));
@@ -73,6 +73,7 @@ async function launch(entry: "index" | "mcp-stdio" | "cli", options: Options = {
       CODEX_APP_SERVER_SOCKET: "off", TORO_DB_PATH: join(root, "toro.db"),
       ...settings(root, port), TORO_API_KEY: "test", TORO_OAUTH_ENABLED: "false",
       TEST_ENTRY: entry, TEST_EVENTS: eventsFile, TEST_FAIL: options.fail?.join() ?? "", TEST_HANG: options.hang?.join() ?? "",
+      ...options.env,
     },
   });
   const exited = once(child, "exit") as Promise<[code: number | null, signal: string | null]>;
@@ -88,7 +89,7 @@ async function launch(entry: "index" | "mcp-stdio" | "cli", options: Options = {
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   const events = () => (existsSync(eventsFile) ? readFileSync(eventsFile, "utf8").trim().split("\n") : []);
   return {
-    child, port, events,
+    child, port, root, events,
     output: () => stdout + stderr,
     reaches: async (event: string) => {
       await Promise.race([
@@ -112,7 +113,7 @@ const TIMEOUT = 60_000;
 
 describe("src/index.ts", () => {
   const starts = [
-    "start senderContacts", "start mcp", "turn ends", "start mcp: done",
+    "start senderContacts", "build mcp", "start mcp", "turn ends", "start mcp: done",
     "build automations",
     "start api", "start api: done",
     "start telegramBot", "start telegramBot: done",
@@ -166,6 +167,21 @@ describe("src/index.ts", () => {
     expect(logged).toEqual(failed);
   }, TIMEOUT);
 
+  it("starts the sender names before it builds anything of its own", async () => {
+    const [broken, failed] = await Promise.all([
+      // A folder below a file cannot be created
+      launch("index", { env: { STYLE_IMPORTS_DIR: "firebase/account.json/styles" } }),
+      launch("index", { fail: ["start senderContacts"] }),
+    ]);
+    expect(await broken.ends(), broken.output()).toEqual({ code: 1, signal: null });
+    expect(broken.output()).toContain("ENOTDIR");
+    expect(broken.events()).toEqual(["start senderContacts"]);
+    expect(await failed.ends(), failed.output()).toEqual({ code: 1, signal: null });
+    expect(failed.output()).toContain("start senderContacts: failed on purpose");
+    expect(failed.events()).toEqual(["start senderContacts"]);
+    expect(existsSync(join(failed.root, "data"))).toBe(false);
+  }, TIMEOUT);
+
   it.each(["start mcp", "start triage"])("ends without stopping anything when this fails: %s", async (event) => {
     const toro = await launch("index", { fail: [event] });
     expect(await toro.ends(), toro.output()).toEqual({ code: 1, signal: null });
@@ -206,7 +222,7 @@ describe("src/index.ts", () => {
 
 describe("src/mcp-stdio.ts", () => {
   const starts = [
-    "start senderContacts", "start mcp", "turn ends", "start mcp: done", "start server", "start server: done",
+    "start senderContacts", "build mcp", "start mcp", "turn ends", "start mcp: done", "start server", "start server: done",
   ];
   const stopOrder = ["senderContacts", "server", "mcp"];
 
@@ -248,6 +264,13 @@ describe("src/mcp-stdio.ts", () => {
     expect(toro.stops()).toEqual([...stopOrder.map((name) => `stop ${name}`), "stop database"]);
     const logged = toro.output().split("\n").filter((line) => line.includes("Shutdown failed")).map((line) => JSON.parse(line).service);
     expect(logged).toEqual(["senderContacts", "server", "hub"]);
+  }, TIMEOUT);
+
+  it("starts the sender names before it builds anything of its own", async () => {
+    const failed = await launch("mcp-stdio", { fail: ["start senderContacts"] });
+    expect(await failed.ends(), failed.output()).toEqual({ code: 1, signal: null });
+    expect(failed.output()).toContain("Fatal MCP stdio error: Error: start senderContacts: failed on purpose");
+    expect(failed.events()).toEqual(["start senderContacts"]);
   }, TIMEOUT);
 
   it("ends without stopping anything when the hub cannot start, or on a signal before the server is ready", async () => {

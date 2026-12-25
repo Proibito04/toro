@@ -105,6 +105,8 @@ async function main() {
     { name: "retention", start: () => retentionService.start(), stop: () => retentionService.stop() },
     { name: "humanizer", start: () => messageHumanizer.start(), stop: () => messageHumanizer.stop() },
   ];
+  // Before anything else is built
+  await startServices(services, { until: "mcp" });
 
   const triageService = new TriageService(
     config,
@@ -211,7 +213,7 @@ async function main() {
   });
 
   // The hub connects before the automations and the tools are built
-  await startServices(services, { until: "api" });
+  await startServices(services, { from: "mcp", until: "api" });
 
   // Telegram "/project <name>" mode + files sent to the bot (stored next to the DB)
   const attachmentService = new AttachmentService(attachmentDirectory(config.resolvedDbPath));

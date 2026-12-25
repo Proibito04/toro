@@ -43,6 +43,8 @@ async function main() {
     { name: "hub", start: () => mcpHub.start(), stop: () => mcpHub.stop() },
     { name: "server", start: () => mcpServer.connect(transport), stop: () => mcpServer.close() },
   ];
+  // Before anything else is built
+  await startServices(services, { until: "hub" });
 
   const importanceRules = new ImportanceRulesStore(database);
   const chatContextService = new ChatContextService(
@@ -56,7 +58,7 @@ async function main() {
   );
 
   const mcpHub = new McpHubService(config.resolvedMcpServersPath, logger, approvalService);
-  await startServices(services, { until: "server" });
+  await startServices(services, { from: "hub", until: "server" });
 
   const linkService = new LinkService(database, conversationService, codexService, {
     projectsDirs: config.resolvedProjectsDirs,
