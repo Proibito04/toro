@@ -1,5 +1,6 @@
 import { z, type ZodObject, type ZodRawShape } from "zod";
 import type { PendingActionRow } from "../db/schema.js";
+import type { OperationKind, ToolCategory } from "../operations/define.js";
 import type { CodexExecutionResult } from "../services/codex.service.js";
 
 export interface SpawnedCodexTask {
@@ -49,8 +50,8 @@ export type McpExtraContent =
 
 export interface ToolDefinition {
   name: string;
-  category: "conversations" | "second_brain" | "notes" | "email" | "codex" | "t3" | "calendar" | "contacts" | "garmin";
-  kind: "read" | "safe_write" | "permission_required" | "async_task";
+  category: ToolCategory;
+  kind: OperationKind | "async_task";
   description: string;
   shape: ZodRawShape;
   schema: ZodObject<ZodRawShape>;

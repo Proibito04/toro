@@ -47,6 +47,7 @@ import { registerToolRoutes } from "./tools.routes.js";
 import { registerDecisionRoutes } from "./decisions.routes.js";
 import { registerMobileRoutes } from "./mobile.routes.js";
 import type { Logger } from "../utils/logger.js";
+import { InvalidInputError } from "../utils/errors.js";
 import { errorMessage } from "../utils/text.js";
 
 export interface ApiServerDeps {
@@ -186,7 +187,8 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
       typeof (err as { statusCode: unknown }).statusCode === "number"
         ? (err as { statusCode: number }).statusCode
         : 400;
-    void reply.code(statusCode).send({ error: message });
+    const issues = err instanceof InvalidInputError && err.issues.length ? err.issues : undefined;
+    void reply.code(statusCode).send({ error: message, ...(issues && { issues }) });
   });
 
   registerStatusRoutes(app, deps);

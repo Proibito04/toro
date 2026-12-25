@@ -38,7 +38,8 @@ export function createToroMcpServer(deps: McpServerDeps): McpServer {
       readOnlyHint: tool.kind === "read",
       ...(tool.kind === "permission_required" ? { destructiveHint: false } : {}),
     };
-    server.tool(tool.name, tool.description, tool.shape, annotations, async (args) => {
+    // The full schema: one rebuilt from the shape would silently drop misspelled fields
+    server.registerTool(tool.name, { description: tool.description, inputSchema: tool.schema, annotations }, async (args) => {
       const ctx: ToolExecutionContext = {
         source: "mcp",
         createdPendingActions: [],
