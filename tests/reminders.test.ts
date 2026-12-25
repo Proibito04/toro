@@ -13,6 +13,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ReminderListCatalog } from "../src/services/reminder-lists.js";
+import { fieldsOfReminder, hashFields } from "../src/services/reminder-task-sync.service.js";
 import { SchedulerService } from "../src/services/scheduler.service.js";
 import {
   ReminderInputError,
@@ -33,7 +34,7 @@ describe("ReminderService (TODOs)", () => {
     const conv = new ConversationService(database);
     const codex = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
     const memory = new MemoryService(database);
-    return { reminders: memory.reminders, codex };
+    return { reminders: memory.reminders, codex, goals: (title: string) => memory.createGoal({ title }) };
   }
 
   it("keeps TODOs with and without a date, ordered dated first", () => {
@@ -49,6 +50,25 @@ describe("ReminderService (TODOs)", () => {
     expect(() => reminders.create({ title: "  " })).toThrow(ReminderInputError);
     expect(() => reminders.create({ title: "x", dueAt: "not a date" })).toThrow(ReminderInputError);
     expect(() => reminders.list({ dueBefore: "not-a-date" })).toThrow(ReminderInputError);
+  });
+
+  it("saves, changes and clears the goal, and refuses an unknown one without changing anything", () => {
+    const { reminders, goals } = setup();
+    const goal = goals("Move house");
+    const other = goals("Save money");
+    expect(() => reminders.create({ title: "x", goalId: "goal_missing" })).toThrow(ReminderInputError);
+    expect(reminders.list()).toEqual([]);
+
+    const r = reminders.create({ title: "Pack boxes", goalId: goal.id });
+    const phoneFields = hashFields(fieldsOfReminder(r));
+    expect(() => reminders.update(r.id, { title: "Changed", goalId: "goal_missing" }))
+      .toThrow("Unknown goal. Use an id from list_goals.");
+    expect(reminders.require(r.id)).toEqual(r);
+    expect(reminders.update(r.id, { title: "Pack all boxes" }).goalId).toBe(goal.id);
+    expect(reminders.update(r.id, { title: "Pack boxes", goalId: other.id }).goalId).toBe(other.id);
+    expect(reminders.update(r.id, { goalId: null }).goalId).toBeNull();
+    // The phone has no goals: changing one must not look like a change to send
+    expect(hashFields(fieldsOfReminder(reminders.require(r.id)))).toBe(phoneFields);
   });
 
   it("puts a project's TODOs in its list and announces every change", () => {

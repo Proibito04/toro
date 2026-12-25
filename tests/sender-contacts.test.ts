@@ -346,6 +346,41 @@ describe("contact context in alerts and reminders", () => {
     });
   });
 
+  it("knows a contact from the address book, a new card or a saved reminder, and refuses any other id", async () => {
+    const { memory, senders, cards } = await setup();
+    const carol = { ...alice, id: "/book/c.vcf", uid: "c", fullName: "Carol", phones: [] };
+    const { reminders } = memory;
+    await reminders.requireContact(alice.id);
+    expect(cards).toHaveBeenCalledTimes(1);
+
+    // Added a moment ago: the cached address book does not have it yet
+    cards.mockResolvedValue([alice, bob, carol]);
+    await reminders.requireContact(carol.id);
+    await expect(reminders.requireContact("/book/typo.vcf"))
+      .rejects.toMatchObject({ statusCode: 400, message: "Unknown contact. Use an id from search_contacts." });
+
+    // Deleted from the address book, but a reminder still carries it
+    reminders.create({ title: "Call Bob", contactId: bob.id });
+    cards.mockResolvedValue([alice]);
+    await senders.refresh();
+    await reminders.requireContact(bob.id);
+    await expect(reminders.requireContact(carol.id)).rejects.toMatchObject({ statusCode: 400 });
+
+    // Offline: the last successful lookup still decides
+    cards.mockRejectedValue(new Error("offline"));
+    await reminders.requireContact(alice.id);
+    await expect(reminders.requireContact(carol.id)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it("does not refuse a contact while the address book has never answered", async () => {
+    const cards = vi.fn(async (): Promise<ContactItem[]> => { throw new Error("offline"); });
+    const senders = new SenderContactService(db, { allContacts: cards }, logger);
+    await new MemoryService(db, senders).reminders.requireContact(alice.id);
+    expect(cards).toHaveBeenCalledTimes(1);
+    // Without an address book, only saved reminders know contacts
+    await expect(new MemoryService(db).reminders.requireContact(alice.id)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
   it("uses validated source IDs for user-requested tasks and proposals and carries them across recurrences", async () => {
     const { conversations, call, memory, approval } = await setup();
     const chat = conversations.getOrCreateConversation({ source: "whatsapp", externalId: phoneJid, title: "Ali" });

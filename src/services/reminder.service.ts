@@ -1,7 +1,9 @@
 import { and, asc, desc, eq, inArray, isNotNull, lte, sql, type SQL } from "drizzle-orm";
+import { reminderRecurrence, type ReminderRecurrence } from "../contracts/reminder.js";
 import type { ToroDatabase } from "../db/client.js";
-import { chatExclusions, conversations, messages, reminders, type ReminderRow } from "../db/schema.js";
+import { chatExclusions, conversations, goals, messages, reminders, type ReminderRow } from "../db/schema.js";
 import { categoryKey, selectCategories } from "./categories.js";
+import { InvalidInputError, NotFoundError } from "../utils/errors.js";
 import { newId, nowIso } from "../utils/ids.js";
 import { senderLabel, type ChatMessage, type SenderContactService } from "./sender-contact.service.js";
 import type { ConversationService } from "./conversation.service.js";
@@ -14,13 +16,13 @@ import type { ConversationService } from "./conversation.service.js";
  */
 
 type ReminderStatus = "pending" | "notified" | "done" | "cancelled";
-export type ReminderRecurrence = "none" | "daily" | "weekly" | "monthly";
+export type { ReminderRecurrence };
 /** me = Edoardo in a Telegram chat with Toro · app = his phone's task app · toro = proposed by Toro */
 export type ReminderSource = "me" | "app" | "toro" | "whatsapp" | "telegram" | "email" | "api" | "mcp";
 /** "open" = pending or notified (not done, not deleted) */
 export type ReminderStatusFilter = ReminderStatus | "open" | "all";
 
-export const REMINDER_RECURRENCES: readonly ReminderRecurrence[] = ["none", "daily", "weekly", "monthly"];
+export const REMINDER_RECURRENCES: readonly ReminderRecurrence[] = reminderRecurrence.options;
 const OPEN_STATUSES: ReminderStatus[] = ["pending", "notified"];
 
 interface ReminderInput {
@@ -50,6 +52,7 @@ interface ReminderPatch {
   categories?: string[];
   listSlug?: string | null;
   projectId?: string | null;
+  goalId?: string | null;
 }
 
 interface ReminderFilter {
@@ -76,13 +79,10 @@ export interface ReminderChange {
   origin: "local" | "sync";
 }
 
-/** Bad input (empty title, unreadable date): a 400 over the API */
-export class ReminderInputError extends Error {
-  readonly statusCode = 400;
-}
+/** Bad input (empty title, unreadable date, unknown goal): a 400 over the API */
+export class ReminderInputError extends InvalidInputError {}
 
-class ReminderNotFoundError extends Error {
-  readonly statusCode = 404;
+class ReminderNotFoundError extends NotFoundError {
   constructor(id: string) {
     super(`Reminder not found: ${id}`);
   }
@@ -284,9 +284,32 @@ export class ReminderService {
     return row;
   }
 
+  /** Without this check SQLite answers "FOREIGN KEY constraint failed". */
+  private checkGoal(id: string | null | undefined): void {
+    if (id == null) return;
+    if (!this.database.db.select({ id: goals.id }).from(goals).where(eq(goals.id, id)).get()) {
+      throw new ReminderInputError("Unknown goal. Use an id from list_goals.");
+    }
+  }
+
+  /**
+   * Refuses a contact id that nobody knows. Contacts live in the address book, not in this database, and its
+   * cached copy can miss a new one: it is read again before refusing. A deleted contact stays valid while a
+   * reminder carries it. If the address book never answered, a wrong id looks like any other, so it passes.
+   */
+  async requireContact(id: string): Promise<void> {
+    const known = () => this.senders?.has(id) ||
+      this.database.db.select({ id: reminders.id }).from(reminders).where(eq(reminders.contactId, id)).get() !== undefined;
+    if (known()) return;
+    await this.senders?.refresh();
+    if (known() || this.senders?.ready === false) return;
+    throw new ReminderInputError("Unknown contact. Use an id from search_contacts.");
+  }
+
   create(input: ReminderInput, origin: ReminderChange["origin"] = "local"): ReminderRow {
     const title = input.title.trim();
     if (!title) throw new ReminderInputError("A reminder needs a title");
+    this.checkGoal(input.goalId);
     const ts = nowIso();
     // A proposal can outlive its message (retention or ignoring a chat).
     const source = input.sourceMessageId && input.sourceConversationId
@@ -388,6 +411,10 @@ export class ReminderService {
     }
     if (patch.notes !== undefined) set.notes = patch.notes.trim();
     if (patch.recurrence !== undefined) set.recurrence = patch.recurrence;
+    if (patch.goalId !== undefined) {
+      this.checkGoal(patch.goalId);
+      set.goalId = patch.goalId;
+    }
     if (patch.categories !== undefined || patch.listSlug !== undefined || patch.projectId !== undefined) {
       Object.assign(set, this.classification(patch, existing));
     }

@@ -130,6 +130,11 @@ export class SenderContactService {
     return this.loaded;
   }
 
+  /** Whether the last successful lookup has this contact. */
+  has(contactId: string): boolean {
+    return this.byId.has(contactId);
+  }
+
   /** Record only numbers supplied by the messaging client, never names or text from a message. */
   observePhone(source: string, sender: Sender, phone: string): void {
     const id = senderKey(source, sender);
@@ -165,7 +170,7 @@ export class SenderContactService {
   setLink(source: string, sender: Sender, mode: Identity["mode"], contactId?: string): SenderContact | undefined {
     const id = senderKey(source, sender);
     if (!id) throw new Error("Choose an incoming WhatsApp or Telegram message with an identifiable sender.");
-    if (mode === "manual" && (!contactId || !this.byId.has(contactId))) {
+    if (mode === "manual" && (!contactId || !this.has(contactId))) {
       throw new Error("Choose an existing contact_id from search_contacts.");
     }
     this.database.sqlite.prepare(`
