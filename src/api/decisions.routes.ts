@@ -92,7 +92,8 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
   let previewText = row.previewText;
   if (field === "prompt") previewText = title || "Istruzione per l'agente";
   if (channel && !locked) previewText = channel === "email" ? String(payload.subject ?? "") : text ?? row.previewText;
-  if (field === "title") previewText = [title, repeats(payload), payload.notes].filter(Boolean).join("\n");
+  // The repetition comes first: a list shows two or three lines, and a long title must not hide it
+  if (field === "title") previewText = [repeats(payload), title, payload.notes].filter(Boolean).join("\n");
   if (row.actionType === "save_memory") previewText = [title, payload.content].filter(Boolean).join("\n");
   if (row.actionType === "create_goal") previewText = [title, payload.description].filter(Boolean).join("\n");
   if (row.actionType === "external_mcp_tool") {

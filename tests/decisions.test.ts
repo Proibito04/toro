@@ -213,9 +213,9 @@ describe("Android decisions", () => {
     const shown = async (id: string) => (await t.get(base + "/" + id)).json();
     const { id } = propose({ recurrence: "monthly" });
     const first = await shown(id);
-    expect(first).toMatchObject({ text: "Affitto", previewText: "Affitto\n🔁 Ogni mese\nBonifico" });
+    expect(first).toMatchObject({ text: "Affitto", previewText: "🔁 Ogni mese\nAffitto\nBonifico" });
     const saved = (await t.submit(base + "/" + id, { version: first.version, text: "Affitto casa" }, "PATCH")).json();
-    expect(saved).toMatchObject({ text: "Affitto casa", previewText: "Affitto casa\n🔁 Ogni mese\nBonifico" });
+    expect(saved).toMatchObject({ text: "Affitto casa", previewText: "🔁 Ogni mese\nAffitto casa\nBonifico" });
     expect(t.approvalService.getAction(id)!.previewText).toBe("Affitto casa · 🔁 Ogni mese");
     // The same fields and the same text as before when it does not repeat
     const once = await shown(propose({ recurrence: "none" }).id);
