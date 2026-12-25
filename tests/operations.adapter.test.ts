@@ -157,6 +157,12 @@ it("keeps rejected values and unknown keys out of tool errors and logs, and stil
   }
   const res = await app.inject({ method: "POST", url: "/api/tools/create_private_sample", payload: args });
   expect([res.statusCode, res.json()]).toEqual([400, { error }]);
+  // Here the MCP SDK refuses the input before invoke(), in its own words. Only the client that sent it may see them
+  const mcp = await app.inject({
+    method: "POST", url: "/mcp", headers: { accept: "application/json, text/event-stream" },
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_private_sample", arguments: args } },
+  });
+  expect(mcp.body).toContain('"isError":true');
   expect(run).not.toHaveBeenCalled();
   expect(lines.join("")).not.toContain(secret);
   await app.close();

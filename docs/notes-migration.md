@@ -97,6 +97,12 @@ This also holds for `notes-project-<slug>`. A note keeps that value after its pr
 
 As before, a new note and a list belong to the active project, or to another one named with `projectSlug`. The tools that take an ID work on every note, and an update can take a note out of its project.
 
+### Rejected input in errors
+
+Errors do not repeat what was refused, because it can be private text (E5). REST and `ToolRegistry.invoke` give the path, what was expected and the allowed fields. An unknown `projectSlug` is repeated only when it looks like one: up to 32 letters, digits, `_` or `-`.
+
+One text still repeats it. The MCP SDK checks the input before `invoke` and names unknown keys and rejected enum values. Only the client that sent them gets that text, and Toro does not log it. The SDK has no option for it. Changing it needs a schema other than `tool.schema`, which T2 forbids, our own handler in place of the one in the SDK, or other messages for every schema in the process. So it stays.
+
 ### Clearing a project
 
 **Open decision for the owner.** This phase did not change the behaviour below. Commit `cc7a337` changes it and was reverted, because the owner has not approved it.
