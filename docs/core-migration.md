@@ -10,7 +10,7 @@ Phase 2 changes who builds the services, not what runs. Where today's behaviour 
 
 In this order: configuration, logger, database, job tracker, the services of `createCoreServices`, then the services that only the daemon has (triage, attention, chat contexts, email listener, retention, Telegram account, WhatsApp, links, OAuth, MCP hub). After the hub has connected it builds the rest: attachments, T3, project mode, reminder categories, both phone syncs, notes, Garmin, status, automations, tool registry, brain, Telegram bot, push, scheduler and API server.
 
-Reminder operations are built four times or more: by the REST routes, by the tool registry, by each reminder board of the bot, and for every tap on a button of an older reminder ping. Note operations are built twice, for REST and for the tool registry.
+Reminder operations are built twice without Telegram, by the REST routes and by the tool registry. The reminder board that the bot creates when it starts builds them a third time, and every tap on a button of an older reminder ping once more. Note operations are built twice, for REST and for the tool registry.
 
 ### Start order
 
@@ -81,6 +81,8 @@ After a crash or a signal during startup, SQLite recovers the database from its 
 | A failing stop is logged and prevents neither the next one nor `database.close()` | Yes | Yes | Yes |
 | The database closes last | Yes | Yes | Yes |
 
+`davWatcher` has a place in the list but no fixed moment. It opens when the first phone sync subscribes to it, during the start of `reminderTasks` or `notes`, and closes by itself when the last one unsubscribes, during their stop. Its explicit stop comes right after both syncs, as M2 asks, and then finds nothing left to close. It still comes before the stops of `triage`, `attention`, `chatContext`, `email`, `retention` and `humanizer`, which start later. That is part of decision 1.
+
 `shutdownServices` waits for each stop. Only inside one service do several things stop together: the connections of the hub, and the dispatcher and approvals of the automations.
 
 ## What phase 2 changed
@@ -89,7 +91,7 @@ After a crash or a signal during startup, SQLite recovers the database from its 
 
 Each entry point has one list of `{ name, start, stop }` in start order. `waits: true` marks the starts that the next service waits for, the ones with "Yes" above. A start that returns a promise without that mark does not compile. `startServices` and `stopServices` run the list, and `stopServices` hands the stops to `shutdownServices`. The daemon and stdio also have a `STOP_ORDER`, which keeps the order recorded above and is the only place that departs from M2. The daemon and stdio start their list in parts, because the automations and the tools are built after the hub has connected. The CLI never starts its list as a whole: `telegram chats` and `telegram sync` run the start of `telegram` themselves, after they have checked their arguments, and use its result.
 
-Nothing changes for the owner or for a client: the tests of the orders above pass unchanged. Two details are different inside:
+Nothing changes for the owner or for a client: the same tests of the orders above pass on the code before and after it. Two details are different inside:
 
 - `createCoreServices` no longer starts `senderContacts` (M1). The daemon and stdio start it as the first part of their list, right after `createCore` and before they build anything of their own. So it still runs when a later step of the startup fails, and when it fails itself, nothing else has been created. The one difference is that the services of `createCore` now exist before it starts. Their constructors start nothing and write nothing.
 - The CLI also builds the note service and the operations, which neither start nor write anything.
@@ -98,7 +100,7 @@ Nothing changes for the owner or for a client: the tests of the orders above pas
 
 1. **Stop order.** M2 asks for the reverse of the start order. The daemon differs in three ways, stdio only in the first one:
    - `senderContacts` starts first and also stops first.
-   - `push`, `scheduler`, `reminderTasks`, `notes`, `triage`, `attention`, `chatContext`, `email`, `retention` and `humanizer` stop in the order in which they started. `push` and `scheduler` also stop before `automations`, which started after them.
+   - `push`, `scheduler`, `reminderTasks`, `notes`, `triage`, `attention`, `chatContext`, `email`, `retention` and `humanizer` stop in the order in which they started. `davWatcher` stops after the two syncs, but before the six that follow them. `push` and `scheduler` also stop before `automations`, which started after them.
    - `mcp` stops before `whatsapp`, `telegramUser`, `telegramBot` and `api`, although it started before them. For a moment the bot and the API still accept requests that can no longer reach the tools of the hub.
 
    The reverse order would fix the last point and looks safe for the others, because most of these stops only clear a timer. It changes behaviour, so this phase keeps today's order. To change it, stop passing `STOP_ORDER` to `stopServices`.
