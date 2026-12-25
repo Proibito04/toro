@@ -129,6 +129,50 @@ describeLive("the built Svelte dashboard", () => {
     expect(problems).toEqual([]);
   });
 
+  test("creates, edits and snoozes a reminder in the planner with the documented requests", async () => {
+    const { page, button, login, memoryService, origin, problems } = await dashboard();
+    const { reminders } = memoryService;
+    const goal = memoryService.createGoal({ title: "Move house" });
+    const sent: unknown[] = [];
+    page.on("request", r => {
+      if (r.method() !== "GET" && r.url().includes("/api/reminders")) sent.push([r.method(), r.url().split("/").at(-1), r.postDataJSON()]);
+    });
+    const saved = () => page.getByRole("dialog").waitFor({ state: "detached" });
+    const iso = (local: string) => page.evaluate(value => new Date(value).toISOString(), local);
+    await page.goto(origin + "/#/reminders/new");
+    await login();
+    await page.getByLabel("Title", { exact: true }).fill("Pay rent");
+    await page.getByLabel("Notes", { exact: true }).fill("bank");
+    await page.getByLabel("Due date and time").fill("2030-02-01T10:00");
+    await page.getByLabel("Categories", { exact: true }).fill("Home, Money");
+    await page.getByLabel("Repeat").selectOption("monthly");
+    await page.getByLabel("Goal", { exact: true }).selectOption(goal.id);
+    await button("Save reminder").click();
+    await saved();
+    const fields = { title: "Pay rent", notes: "bank", recurrence: "monthly", categories: ["Home", "Money"], projectSlug: null };
+    const dueAt = await iso("2030-02-01T10:00");
+    expect(sent.splice(0)).toEqual([["POST", "reminders", { ...fields, dueAt, goalId: goal.id }]]);
+    const [row] = reminders.list();
+    expect(row).toMatchObject({ title: "Pay rent", dueAt, recurrence: "monthly", categories: ["Home", "Money"], goalId: goal.id });
+
+    await page.getByRole("button", { name: /^Pay rent/ }).click();
+    await page.getByLabel("Repeat").selectOption("none");
+    await page.getByLabel("Due date and time").fill("");
+    await button("Save reminder").click();
+    await saved();
+    expect(sent.splice(0)).toEqual([["PATCH", row.id, { ...fields, recurrence: "none", dueAt: null }]]);
+    expect(reminders.require(row.id)).toMatchObject({ dueAt: null, recurrence: "none", notes: "bank", goalId: goal.id });
+
+    await button("Snooze").click();
+    await page.getByLabel("Remind me at").fill("2030-03-01T09:30");
+    await page.getByRole("dialog").getByRole("button", { name: "Snooze", exact: true }).click();
+    await saved();
+    const until = await iso("2030-03-01T09:30");
+    expect(sent).toEqual([["POST", "snooze", { until }]]);
+    expect(reminders.require(row.id).dueAt).toBe(until);
+    expect(problems).toEqual([]);
+  });
+
   test("opens legacy activity links, controls a run, and revokes its session", async () => {
     const { page, button, login, controls, configRow, origin, problems } = await dashboard();
     const run = controls.submit(configRow.id, 1, false);

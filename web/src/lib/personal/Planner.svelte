@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Check, Clock, ListPlus, Pin, Plus, Search, Undo2 } from '@lucide/svelte';
+	import type {
+		CreateReminderInput, ReminderRecurrence, SnoozeReminderInput, UpdateReminderInput
+	} from '../../../../src/contracts/reminder.js';
 	import { api, href } from '#lib/api.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -40,7 +43,7 @@
 	let selected = $state<RecordItem>();
 	let mode = $state<'edit' | 'quick' | 'snooze' | 'append' | 'delete'>();
 	let projectSlug = $state('');
-	let recurrence = $state('none');
+	let recurrence = $state<ReminderRecurrence>('none');
 	let undo = $state<{ path: string; updatedAt: string; nextReminderId?: string }>();
 	let pageTitle = $derived(mode === 'quick' ? 'Quick add reminders' : mode === 'snooze' ? 'Snooze reminder'
 		: mode === 'append' ? 'Append to note' : mode === 'delete' ? 'Delete ' + name + '?'
@@ -125,8 +128,8 @@
 				return caption(name) + ' deleted.';
 			}
 			if (mode === 'snooze' || mode === 'append') {
-				await api(path + '/' + mode, 'POST', mode === 'append'
-					? { text: get('text') } : { until: new Date(get('until')).toISOString() });
+				await api(path + '/' + mode, 'POST', mode === 'append' ? { text: get('text') }
+					: { until: new Date(get('until')).toISOString() } satisfies Omit<SnoozeReminderInput, 'id'>);
 				return mode === 'append' ? 'Note extended.' : 'Reminder snoozed.';
 			}
 			if (mode === 'quick') {
@@ -140,10 +143,17 @@
 			const oldProject = projects.find(p => p.id === selected?.projectId)?.slug;
 			const tags = get('tags').split(',').map(t => t.trim()).filter(t => t &&
 				(!oldProject || oldProject === projectSlug || t.toLowerCase() !== oldProject.toLowerCase()));
-			const payload = reminder ? {
-				notes: body, recurrence, categories: tags, goalId: get('goalId') || undefined,
-				dueAt: get('date') ? new Date(get('date')).toISOString() : null
-			} : note ? {
+			if (reminder) {
+				const fields = {
+					title, notes: body, recurrence, categories: tags, projectSlug: projectSlug || null,
+					dueAt: get('date') ? new Date(get('date')).toISOString() : null
+				} satisfies Omit<UpdateReminderInput, 'id'>;
+				// Only the form of a new reminder has a goal
+				await api(path, selected ? 'PATCH' : 'POST', selected ? fields
+					: { ...fields, goalId: get('goalId') || undefined } satisfies CreateReminderInput);
+				return 'Reminder saved.';
+			}
+			const payload = note ? {
 				body, tags, date: get('date') === selected?.date?.slice(0, 10) ? selected.date : get('date') || null
 			} : goal ? {
 				description: body, priority: get('priority'), targetDate: get('date') || null,
