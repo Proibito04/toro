@@ -8,7 +8,7 @@ import { assertCalendarLinks, type CalendarService } from "./calendar.service.js
 import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
 import { buildTask, objectFileName, parseTask, type TaskData } from "./dav/icalendar.js";
 import { PhoneSyncLoop, type PhoneSyncOptions } from "./phone-sync-loop.js";
-import { isOpenReminder, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
+import { isOpenReminder, REMINDER_RECURRENCES, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
 
 /** Two-way VTODO sync. Categories are fields on the task, including its project. */
 interface SyncedFields {
@@ -272,7 +272,9 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
         title: task.title || r.title,
         notes: task.notes,
         dueAt: task.due,
-        recurrence: task.recurrence,
+        // An older value that Toro no longer offers, such as "yearly", reads as "none" here. Keep it
+        recurrence: task.recurrence === "none" && !REMINDER_RECURRENCES.includes(r.recurrence as ReminderRecurrence)
+          ? undefined : task.recurrence,
         categories: task.categories,
       },
       "sync"

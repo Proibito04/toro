@@ -1,8 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, desc, eq, inArray, isNotNull, lte, sql, type SQL } from "drizzle-orm";
 import { reminderRecurrence, type ReminderRecurrence } from "../contracts/reminder.js";
 import type { ToroDatabase } from "../db/client.js";
 import { chatExclusions, conversations, goals, messages, projects, reminders, type ReminderRow } from "../db/schema.js";
-import { categoryKey, selectCategories } from "./categories.js";
+import { categoryKey, normalizeCategories, selectCategories } from "./categories.js";
 import { AppError, InvalidInputError, NotFoundError } from "../utils/errors.js";
 import { newId, nowIso } from "../utils/ids.js";
 import { senderLabel, type ChatMessage, type SenderContactService } from "./sender-contact.service.js";
@@ -233,6 +234,11 @@ export class ReminderService {
       { categories: input.categories, slug: input.listSlug, projectId: input.projectId },
       current && { categories: current.categories, slug: current.listSlug, projectId: current.projectId }
     );
+    // Clearing the project of a saved reminder means no project. A category that is also the name of another
+    // project stays a category. A new reminder has nothing to clear, so its categories can still choose one.
+    if (current && input.projectId === null) {
+      return { categories, listSlug: categories[0] ? categoryKey(categories[0]) : null, projectId: null };
+    }
     return { categories, listSlug: slug, projectId };
   }
 
@@ -428,7 +434,10 @@ export class ReminderService {
       this.checkGoal(patch.goalId);
       set.goalId = patch.goalId;
     }
-    if (patch.categories !== undefined || patch.listSlug !== undefined || patch.projectId !== undefined) {
+    // The sync sends the categories with every edit. The same ones must not link a project that was cleared.
+    const sameCategories = origin === "sync" && patch.categories !== undefined &&
+      isDeepStrictEqual(normalizeCategories(patch.categories), existing.categories);
+    if ((patch.categories !== undefined && !sameCategories) || patch.listSlug !== undefined || patch.projectId !== undefined) {
       Object.assign(set, this.classification(patch, existing));
     }
     if (patch.dueAt !== undefined) {

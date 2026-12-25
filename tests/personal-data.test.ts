@@ -547,6 +547,41 @@ describe("phone sync without a server", () => {
     expect(parseTask(t.objects.get(href)!.data)).toMatchObject({ title: "Chiamare Bianchi", notes: "cellulare", status: "completed" });
   });
 
+  it("does not link a cleared project again when he changes something else on the phone", async () => {
+    const t = phone();
+    for (const slug of ["demo", "shop"]) {
+      db.sqlite.prepare("INSERT INTO projects (id, slug, name, root_path, created_at, updated_at) VALUES (?, ?, ?, '/x', '', '')").run(slug, slug, slug);
+    }
+    const { id } = t.reminders.create({ title: "Dominio", projectId: "demo", categories: ["Shop"] });
+    t.reminders.update(id, { projectId: null });
+    await t.tasks.syncNow({ force: true });
+    const href = t.reminders.require(id).taskHref!;
+    const edit = (changes: Parameters<typeof buildTask>[2]) =>
+      t.edit(href, buildTask(t.objects.get(href)!.data, id, changes)).then(() => t.tasks.syncNow());
+    await edit({ title: "Rinnovare il dominio" });
+    expect(t.reminders.require(id)).toMatchObject({ title: "Rinnovare il dominio", projectId: null, categories: ["Shop"] });
+    // New categories from the phone still choose the project
+    await edit({ categories: ["Demo"] });
+    expect(t.reminders.require(id)).toMatchObject({ projectId: "demo", categories: ["Demo"] });
+  });
+
+  it("keeps an older recurrence that the phone cannot tell apart from none", async () => {
+    const t = phone();
+    const { id } = t.reminders.create({ title: "Bollo", dueAt: "2027-01-10T09:00:00Z" });
+    db.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(id);
+    await t.tasks.syncNow({ force: true });
+    const href = t.reminders.require(id).taskHref!;
+    expect(t.objects.get(href)!.data).toContain("RRULE:FREQ=YEARLY");
+    await t.edit(href, buildTask(t.objects.get(href)!.data, id, { title: "Bollo auto" }));
+    await t.tasks.syncNow();
+    expect(t.reminders.require(id)).toMatchObject({ title: "Bollo auto", recurrence: "yearly" });
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 0 });
+    // A repetition chosen on the phone replaces it
+    await t.edit(href, buildTask(t.objects.get(href)!.data, id, { recurrence: "weekly" }));
+    await t.tasks.syncNow();
+    expect(t.reminders.require(id).recurrence).toBe("weekly");
+  });
+
   it("reads again only the items that changed", async () => {
     const t = phone();
     for (let i = 0; i < 5; i++) {

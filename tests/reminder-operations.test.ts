@@ -192,6 +192,31 @@ describe("an update changes only what was sent (V2)", () => {
       .toEqual({ ...before, dueAt: null, updatedAt });
   });
 
+  it.each([
+    ["REST", (id: string, change: object) => t.send("PATCH", `/api/reminders/${id}`, change)],
+    ["a tool", (id: string, change: object) => t.tool("update_reminder", { id, ...change })],
+    ["Telegram", (id: string, change: object) => direct(t.operations.update, { id, ...change })],
+  ] as const)("a cleared project is not replaced by another category that names one (%s)", async (_, change) => {
+    const shop = t.codexService.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const { id } = t.reminders.create({ title: "Domain", categories: ["Demo", "Shop"], projectId: t.project.id });
+    await change(id, { projectSlug: null });
+    const cleared = { projectId: null, listSlug: "shop", categories: ["Shop"] };
+    expect(t.reminders.require(id)).toMatchObject(cleared);
+    await change(id, { title: "Renew the domain" });
+    expect(t.reminders.require(id)).toMatchObject({ ...cleared, title: "Renew the domain" });
+    await change(id, { projectSlug: null, categories: ["Shop", "Home"] });
+    expect(t.reminders.require(id)).toMatchObject({ ...cleared, categories: ["Shop", "Home"] });
+    // Without the project field, the categories still choose it
+    await change(id, { categories: ["Shop"] });
+    expect(t.reminders.require(id)).toMatchObject({ projectId: shop.id, listSlug: "project-shop" });
+  });
+
+  it("a new reminder has no project to clear, so its category can still name one", async () => {
+    const input = { title: "Domain", categories: ["Demo"], projectSlug: null };
+    expect((await t.send("POST", "/api/reminders", input)).body).toMatchObject({ projectId: t.project.id, categories: ["Demo"] });
+    expect(await t.tool("create_reminder", input)).toMatchObject({ project: "demo" });
+  });
+
   it("the same through a tool, and an empty change changes nothing", async () => {
     await t.tool("update_reminder", { id: before.id });
     expect(t.reminders.require(before.id)).toEqual({ ...before, updatedAt: expect.any(String) });
