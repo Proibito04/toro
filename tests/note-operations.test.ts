@@ -234,6 +234,20 @@ describe("who creates it", () => {
     expect(await t.tool("create_note", { title: "c", notebook: "Senza categoria" })).not.toHaveProperty("tags");
   });
 
+  it("a tag that names a project chooses it for a new note and in an update, and so does projectSlug", async () => {
+    const input = { title: "Domain", tags: ["Demo"], projectSlug: null };
+    expect((await t.send("POST", "/api/notes", input)).body).toMatchObject({ projectId: t.project.id, tags: ["Demo"] });
+    expect(await t.tool("create_note", input)).toMatchObject({ project: "demo" });
+    const { id } = t.notes.create({ title: "Checkout", tags: ["Shop"] });
+    const shop = t.codexService.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    await t.tool("update_note", { id, title: "Checkout page" });
+    expect(t.notes.require(id)).toMatchObject({ projectId: null, notebookSlug: "shop" });
+    await t.tool("update_note", { id, projectSlug: "shop" });
+    expect(t.notes.require(id)).toMatchObject({ projectId: shop.id, notebookSlug: "notes-project-shop", tags: ["Shop"] });
+    await t.send("PATCH", `/api/notes/${id}`, { tags: ["Home", "Demo"] });
+    expect(t.notes.require(id)).toMatchObject({ projectId: t.project.id, tags: ["Home", "Demo"] });
+  });
+
   it("uses the active project only when none is given", async () => {
     const ctx = { source: "brain" as const, projectScope: t.scope };
     t.codexService.registerProject({ slug: "shop", rootPath: os.tmpdir() });

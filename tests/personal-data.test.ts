@@ -537,6 +537,25 @@ describe("phone sync without a server", () => {
     expect(t.notes.require(n.id).date).toBeNull();
   });
 
+  it("links a note to a project without touching the phone, and follows new categories from there", async () => {
+    const t = phone();
+    const { id } = t.notes.create({ title: "Dominio", tags: ["Shop"] });
+    for (const slug of ["demo", "shop"]) {
+      db.sqlite.prepare("INSERT INTO projects (id, slug, name, root_path, created_at, updated_at) VALUES (?, ?, ?, '/x', '', '')").run(slug, slug, slug);
+    }
+    await t.journals.syncNow({ force: true });
+    const { davHref, davSyncedHash } = t.notes.require(id);
+    const synced = t.objects.get(davHref!)!;
+    // The project is not a synced field
+    t.notes.update(id, { projectId: "shop" });
+    expect(await t.journals.syncNow()).toMatchObject({ pulled: 0, pushed: 0, errors: [] });
+    expect(t.notes.require(id)).toMatchObject({ projectId: "shop", davSyncedHash });
+    expect(t.objects.get(davHref!)).toEqual(synced);
+    await t.edit(davHref!, buildJournal(synced.data, id, { categories: ["Demo"] }));
+    expect(await t.journals.syncNow()).toMatchObject({ pulled: 1, pushed: 0, errors: [] });
+    expect(t.notes.require(id)).toMatchObject({ projectId: "demo", tags: ["Demo"] });
+  });
+
   it("keeps what he changed on the phone when he also completed the task there", async () => {
     const t = phone();
     const r = t.reminders.create({ title: "Chiamare Rossi", notes: "ufficio", dueAt: "2027-01-10T09:00:00Z" });

@@ -244,6 +244,13 @@ describeLive("the built Svelte dashboard", () => {
     await saved();
     expect(sent.splice(0)).toEqual([["PATCH", note.id, { ...edited, tags: ["Home", "Money"], date: null, projectSlug: null }]]);
     expect(noteService.require(note.id)).toMatchObject({ tags: ["Home", "Money"], date: null, projectId: null });
+    // A new tag that names a project chooses it
+    await open();
+    await page.getByLabel("Tags", { exact: true }).fill("Demo, Home");
+    await button("Save note").click();
+    await saved();
+    expect(sent.splice(0)).toHaveLength(1);
+    expect(noteService.require(note.id)).toMatchObject({ tags: ["Demo", "Home"], projectId: "demo" });
 
     await open();
     await button("Append text").click();
