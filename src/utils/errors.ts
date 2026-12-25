@@ -31,11 +31,21 @@ function withoutInput(original: ZodIssue): ZodIssue {
   }
 }
 
-/** The fields of the object at `path`. They help to find a typo, because the unknown name is not repeated. */
-function fieldsAt(schema: ZodTypeAny | undefined, [key, ...rest]: ZodIssue["path"]): string[] | undefined {
-  while (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) schema = schema.unwrap() as ZodTypeAny;
-  if (!(schema instanceof z.ZodObject)) return undefined;
-  return key === undefined ? Object.keys(schema.shape) : fieldsAt(schema.shape[key], rest);
+/**
+ * The fields of the object at `path`, one list for each alternative of a union. They help to find a typo, because
+ * the unknown name is not repeated. Empty when there is no object.
+ */
+function fieldsAt(schema: ZodTypeAny | undefined, path: ZodIssue["path"]): string[][] {
+  if (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) return fieldsAt(schema.unwrap(), path);
+  if (schema instanceof z.ZodDefault) return fieldsAt(schema.removeDefault(), path);
+  if (schema instanceof z.ZodEffects) return fieldsAt(schema.innerType(), path);
+  if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) {
+    return (schema.options as ZodTypeAny[]).flatMap((option) => fieldsAt(option, path));
+  }
+  const [key, ...rest] = path;
+  if (schema instanceof z.ZodArray && key !== undefined) return fieldsAt(schema.element, rest);
+  if (!(schema instanceof z.ZodObject)) return [];
+  return key === undefined ? [Object.keys(schema.shape)] : fieldsAt(schema.shape[key], rest);
 }
 
 export class InvalidInputError extends AppError {
@@ -50,8 +60,9 @@ export class InvalidInputError extends AppError {
   static fromIssues(issues: ZodIssue[], schema: ZodTypeAny) {
     const safe = issues.map(withoutInput);
     const message = safe.map((i) => {
-      const fields = i.code === "unrecognized_keys" ? fieldsAt(schema, i.path) : undefined;
-      const allowed = fields ? `. Allowed fields: ${fields.join(", ") || "none"}` : "";
+      // A misspelled field that is required makes a whole union invalid
+      const objects = i.code === "unrecognized_keys" || i.code === "invalid_union" ? fieldsAt(schema, i.path) : [];
+      const allowed = objects.length ? `. Allowed fields: ${objects.map((f) => f.join(", ") || "none").join(" | ")}` : "";
       return `${i.path.join(".") || "input"}: ${i.message}${allowed}`;
     }).join("; ");
     return new InvalidInputError(message, safe);

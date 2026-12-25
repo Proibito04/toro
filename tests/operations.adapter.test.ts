@@ -8,6 +8,8 @@ import { createApiServer, type ApiServerDeps } from "../src/api/server.js";
 import { loadConfig } from "../src/config/env.js";
 import { createToroMcpServer, type McpServerDeps } from "../src/mcp/server.js";
 import { defineOperation, execute } from "../src/operations/define.js";
+import { buildAutomationTools } from "../src/tools/automations.js";
+import { buildEmailTools } from "../src/tools/email.tools.js";
 import { toTools } from "../src/tools/operations.adapter.js";
 import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
 import { AppError } from "../src/utils/errors.js";
@@ -204,6 +206,42 @@ it("keeps rejected values and unknown keys out of tool errors and logs, and stil
   expect(run).not.toHaveBeenCalled();
   expect(lines.join("")).not.toContain(secret);
   await app.close();
+});
+
+it("names the accepted fields inside lists and alternatives, for attachments and automation triggers (T5)", async () => {
+  const build = vi.spyOn(ToolRegistry.prototype as unknown as { buildAllTools(): unknown }, "buildAllTools");
+  build.mockReturnValueOnce([
+    ...buildEmailTools({} as Parameters<typeof buildEmailTools>[0]), ...buildAutomationTools({} as Parameters<typeof buildAutomationTools>[0]),
+  ]);
+  const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+  build.mockRestore();
+  const errorOf = async (name: string, args: object) => {
+    const result = await registry.invoke(name, args, { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] });
+    const error = (result as { error: string }).error;
+    expect(error).not.toMatch(/hunter2|filname|expresion|acount|filtr\b|vale\b/);
+    return error.replace(`Invalid arguments for "${name}": `, "");
+  };
+  const file = "path, filename, content_type | filename, content_base64, content_type";
+  const mail = { account_slug: "me", to: "a@b.it", subject: "s", text: "t" };
+  const unknown = "Unrecognized key(s) in object";
+  for (const [attachment, problem] of [
+    [{ path: "/a", filname: "hunter2" }, unknown], [{ filname: "hunter2", content_base64: "" }, "Invalid input"], [5, "Invalid input"],
+  ]) {
+    expect(await errorOf("propose_send_email", { ...mail, attachments: ["/ok", attachment] }))
+      .toBe(`attachments.1: ${problem}. Allowed fields: ${file}`);
+  }
+  const triggers = "kind | kind, expression, timezone, misfire | kind, account, filter";
+  const filter = "field, op, value | and | or";
+  const is = { field: "subject", op: "is", value: "x" };
+  for (const [trigger, error] of [
+    [{ kind: "manual", hunter2: 1 }, `trigger: ${unknown}. Allowed fields: ${triggers}`],
+    [{ kind: "cron", expresion: "0 9 * * 1", timezone: "Europe/Rome" }, `trigger: Invalid input. Allowed fields: ${triggers}`],
+    [{ kind: "mail", account: "me", filtr: is }, `trigger: ${unknown}. Allowed fields: ${triggers}`],
+    [{ kind: "mail", account: "me", filter: { ...is, vale: "hunter2" } }, `trigger.filter: ${unknown}. Allowed fields: ${filter}`],
+    [{ kind: "mail", account: "me", filter: { and: [{ or: [{ ...is, vale: 1 }] }] } }, `trigger.filter.and.0.or.0: ${unknown}. Allowed fields: field, op, value`],
+  ] as [object, string][]) {
+    expect(await errorOf("propose_automation", { name: "Backup", handler: "h", version: 1, parameters: {}, trigger })).toBe(error);
+  }
 });
 
 it("rejects duplicate tool names on startup (T3) and preserves constraints in OpenAPI (T4)", () => {
