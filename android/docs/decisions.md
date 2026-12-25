@@ -19,6 +19,8 @@ Mostra il motivo in `summary` e `reason`, il mittente in `sender`, il canale in 
 
 Per le richieste Codex usa `projectSlug`, `previewText` e il prompt completo in `text`. Dopo l’avvio conserva il riferimento a `sessionId`. `ackActionId` apre la bozza del primo riscontro. Quando il lavoro termina, rileggi la proposta per ottenere `replyActionId`. Su ogni bozza `phase` vale `ack` oppure `reply`. Entrambe hanno un proprio consenso e riportano `proposalId` e `sessionId`.
 
+Per un promemoria `text` è il solo titolo, che si può modificare. Prima della conferma mostra anche `previewText` così com’è, se è diverso dal titolo: contiene la ripetizione, sulla prima riga, e le note.
+
 Prima di ogni invio mostra `recipient`, `channel`, il testo integrale, tutti i nomi e le dimensioni disponibili in `attachments`. Per le email aggiungi `accountSlug` e `subject`. Nell’anteprima del destinatario della posta sono incluse le copie conoscenza.
 
 Una bozza che risponde a un avviso compare nell’avviso come `draftActionId` e resta anche nell’elenco delle decisioni. Mostrala una volta sola, dall’avviso.

@@ -155,10 +155,14 @@ A proposal could not repeat before the migration, so nothing showed it. The exis
 | --- | --- |
 | Stored `previewText` and the tool's `preview` | `TODO (<date>, repeats monthly): <title>` |
 | Telegram card and "To approve" list | `🔁 every month` |
-| `previewText` of `/api/mobile/decisions`, and the stored preview after an edit there | `🔁 Ogni mese`, the words of the app |
+| `previewText` of `/api/mobile/decisions` | `🔁 Ogni mese`, the words of the app. It is the first line, because lists cut the text after two or three |
+| The stored preview after an edit there | The same words, after the title and the date |
 | Dashboard | The list already shows `previewText`. The page of one approval now shows it too |
+| Android | Notifications, the review of a group and the project page already show `previewText`. The Today card and the detail sheet now show it too |
 
-**Not covered: the Android detail sheet and the Today card.** For a reminder they show `text`, which is the editable title, and not `previewText`. Notifications and the review of a group do show it. This needs a change in the app, when approvals are migrated or earlier.
+The Android card and sheet show `previewText` as the server sends it, when it differs from the title. They do not read the repetition out of it, so the notes appear too. The field that the owner edits still holds only the title, and the original message stays where it was: the card shows the proposed reminder below it. The app sends the same requests as before.
+
+The app that is already installed keeps working. It shows the repetition in notifications and groups, but not on the card and the sheet until it is updated.
 
 ### Errors and logs
 

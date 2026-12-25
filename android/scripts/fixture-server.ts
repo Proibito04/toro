@@ -714,6 +714,27 @@ async function main() {
     },
   ]);
 
+  // Reminders that repeat: one from a message, one with a title of several lines
+  approvalService.createPendingAction({
+    actionType: "create_reminder",
+    sourceConversationId: commDm.id,
+    payload: {
+      title: "Inviare l'estratto trimestrale allo Studio Conti", recurrence: "monthly",
+      dueAt: new Date(Date.now() + 48 * 3600_000).toISOString(), notes: "Lo chiede ogni mese per la contabilità",
+      source: "telegram", sourceLabel: "Telegram · Studio Conti", sourceConversationId: commDm.id, sourceMessageId: commMsg.id,
+    },
+    previewText: "TODO (repeats monthly): Inviare l'estratto trimestrale allo Studio Conti · Telegram · Studio Conti",
+  });
+  approvalService.createPendingAction({
+    actionType: "create_reminder",
+    projectId: toroCore.id,
+    payload: {
+      title: "Controllare i log del nodo di staging, i certificati in scadenza, lo spazio libero sul disco e le copie di sicurezza prima di chiudere la settimana",
+      recurrence: "weekly",
+    },
+    previewText: "TODO (repeats weekly): Controllare i log del nodo di staging",
+  });
+
   // Pre-existing idle Codex session with 2 turns
   const existingSessionId = "cdx_fixture_history";
   database.db.insert(codexSessions).values({

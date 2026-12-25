@@ -619,31 +619,11 @@ private fun DecisionPreviewCard(
             )
         }
 
-        // Preview snippet: outgoing drafts show the proposed reply; Codex/other show original message or preview
-        val rawSnippet = if (decision.isOutgoing) {
-            decision.text ?: decision.previewText
-        } else {
-            decision.originalMessage ?: decision.text ?: decision.previewText
-        }
-        val snippet = remember(rawSnippet) {
-            rawSnippet.trim().replace(Regex("\\n{2,}"), "\n")
-        }
-        if (snippet.isNotBlank()) {
+        CardSnippet(decision.cardSnippet)
+        decision.cardReminder?.let {
             Spacer(Modifier.height(10.dp))
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.background,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    snippet,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(12.dp),
-                )
-            }
+            ToroCaption("Promemoria proposto")
+            CardSnippet(it, gap = 4.dp)
         }
 
         if (decision.attachments.isNotEmpty()) {
@@ -707,6 +687,27 @@ private fun DecisionPreviewCard(
                 Icon(Icons.Rounded.Close, contentDescription = "Scarta ${decision.typeLabel}")
             }
         }
+    }
+}
+
+@Composable
+private fun CardSnippet(text: String, gap: Dp = 10.dp) {
+    val snippet = remember(text) { text.trim().replace(Regex("\\n{2,}"), "\n") }
+    if (snippet.isEmpty()) return
+    Spacer(Modifier.height(gap))
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.background,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            snippet,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(12.dp),
+        )
     }
 }
 

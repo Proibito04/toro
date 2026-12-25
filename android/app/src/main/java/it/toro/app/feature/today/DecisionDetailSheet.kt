@@ -255,6 +255,15 @@ fun DecisionDetailSheet(
                     }
                 }
 
+                // The title below is all he can edit, but not all that he approves
+                decision.reminderPreview?.let {
+                    ToroCard(contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth().testTag("reminderPreview")) {
+                        ToroCaption("Promemoria proposto")
+                        Spacer(Modifier.height(4.dp))
+                        Text(it, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+
                 // Editable prompt / reply / email / reminder body
                 if (decision.isEditableText) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

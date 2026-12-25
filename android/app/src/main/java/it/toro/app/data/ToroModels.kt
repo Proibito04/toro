@@ -160,6 +160,21 @@ data class DecisionItem(
 
     val typeLabel: String get() = decisionLabel(actionType, phase)
 
+    /**
+     * What he approves with a reminder, in the words of the server: also the repetition and the notes, which
+     * the title in [text] does not show. Null when there is nothing but the title. A locked proposal has no title
+     * to edit and is always shown whole.
+     */
+    val reminderPreview: String?
+        get() = previewText.trim().takeIf { isReminder && !locked && it.isNotEmpty() && it != text?.trim() }
+
+    /** The text on the card: the reply for an outgoing draft, else the message it comes from or the proposal */
+    val cardSnippet: String
+        get() = if (isOutgoing) text ?: previewText else originalMessage ?: reminderPreview ?: text ?: previewText
+
+    /** The reminder on the card when [cardSnippet] is the message it comes from. He can approve from there */
+    val cardReminder: String? get() = reminderPreview.takeIf { originalMessage != null }
+
     companion object {
         fun read(o: JSONObject) = DecisionItem(
             id = o.str("id"),
