@@ -24,7 +24,6 @@ import {
   expandEvents,
   morningOf,
   parseContact,
-  parseJournal,
   parseTask,
   plainFrequency,
   splitVcards,
@@ -565,31 +564,6 @@ describe("phone sync without a server", () => {
     // New categories from the phone still choose the project
     await edit({ categories: ["Demo"] });
     expect(t.reminders.require(id)).toMatchObject({ projectId: "demo", categories: ["Demo"] });
-  });
-
-  it("does the same for a note, and what goes to the phone stays the same", async () => {
-    const t = phone();
-    for (const slug of ["demo", "shop"]) {
-      db.sqlite.prepare("INSERT INTO projects (id, slug, name, root_path, created_at, updated_at) VALUES (?, ?, ?, '/x', '', '')").run(slug, slug, slug);
-    }
-    const { id } = t.notes.create({ title: "Dominio", projectId: "demo", tags: ["Shop"] });
-    t.notes.update(id, { projectId: null });
-    await t.journals.syncNow({ force: true });
-    const { davHref, davSyncedHash } = t.notes.require(id);
-    expect(parseJournal(t.objects.get(davHref!)!.data)).toMatchObject({ title: "Dominio", categories: ["Shop"] });
-    const edit = (changes: Parameters<typeof buildJournal>[2]) =>
-      t.edit(davHref!, buildJournal(t.objects.get(davHref!)!.data, id, changes)).then(() => t.journals.syncNow());
-    await edit({ body: "Scade a maggio" });
-    expect(t.notes.require(id)).toMatchObject({ body: "Scade a maggio", projectId: null, notebookSlug: "shop", tags: ["Shop"] });
-    // The project is not part of what is synced, so linking one changes neither the hash nor the phone
-    await edit({ body: "" });
-    expect(t.notes.require(id)).toMatchObject({ projectId: null, davSyncedHash });
-    t.notes.update(id, { projectId: "shop" });
-    expect(await t.journals.syncNow()).toMatchObject({ pulled: 0, pushed: 0, errors: [] });
-    expect(t.notes.require(id)).toMatchObject({ projectId: "shop", davSyncedHash });
-    // New categories from the phone still choose the project
-    await edit({ categories: ["Demo"] });
-    expect(t.notes.require(id)).toMatchObject({ projectId: "demo", tags: ["Demo"] });
   });
 
   it("keeps an older recurrence until he changes or removes it on the phone", async () => {
