@@ -9,6 +9,7 @@ import http from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import Database from "better-sqlite3";
+import { TelegramClient } from "telegram";
 import { Dispatcher } from "../../src/automations/dispatcher.js";
 import { TelegramBotService } from "../../src/bot/telegram.bot.js";
 import { McpHubService } from "../../src/mcp/hub.service.js";
@@ -78,6 +79,15 @@ TelegramUserService.prototype.start = async function () {
 TelegramUserService.prototype.listDialogs = async () => [
   { externalId: "7", conversationId: "c7", title: "Anna", chatType: "private", username: null, linkedProjects: [] },
 ];
+TelegramUserService.prototype.syncChatHistory = async (chatId, limit) => {
+  record(`sync ${JSON.stringify([chatId, limit])}`);
+  return { conversationId: "c7", title: "Anna", syncedCount: 3 };
+};
+// Nothing may get this far
+TelegramClient.prototype.connect = async () => {
+  record("connect to Telegram");
+  throw new Error("A test must never connect to Telegram");
+};
 standIn("whatsapp", WhatsAppService, slowly);
 standIn("t3Watcher", T3EventWatcher, atOnce);
 standIn("push", PushService, atOnce);
