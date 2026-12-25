@@ -262,7 +262,12 @@ describe("who creates it", () => {
     expect(await t.tool("create_note", { title: "a", notebook: "notes-project-demo" })).toMatchObject({ project: "demo", tags: ["Demo"] });
     expect(await t.tool("create_note", { title: "b", notebook: "notes-project-gone" })).toEqual(
       { id: expect.any(String), title: "b", body: "", tags: ["Gone"], notebook: "Gone", source: "mcp", updatedAt: expect.any(String) });
-    expect(await t.tool("create_note", { title: "c", notebook: "Senza categoria" })).not.toHaveProperty("tags");
+    // Names for no notebook, before and after the migration
+    for (const notebook of ["Senza categoria", "Toro Notes", "toro notes"]) {
+      const { id } = await t.tool("create_note", { title: "c", notebook, date: null });
+      expect(t.notes.require(id)).toMatchObject({ tags: [], notebookSlug: null, date: null });
+      expect((await t.tool("list_notes", { notebook })).map((n: { id: string }) => n.id)).toContain(id);
+    }
   });
 
   it("a tag that names a project chooses it for a new note and in an update, and so does projectSlug", async () => {

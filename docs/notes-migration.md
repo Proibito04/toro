@@ -76,8 +76,10 @@ The CalDAV sync, the CLI and the MCP resource `toro://notes/recent` call `NoteSe
 | `notebook: null` | No notebook | Rejected | No notebook |
 | `notebook: ""` in a create or an update | No notebook | No notebook | Reject. `null` clears |
 | `notebook: ""` as a filter | Uncategorized | Uncategorized | Uncategorized |
+| `notebook: "Toro Notes"` or `"Senza categoria"`, in any case, also as a filter | Uncategorized | Uncategorized | Same: the catalog reads both as no notebook |
 | Any other `notebook` | A tag | A tag | A tag, see [notebooks](#notebooks) |
 | Date as other text (`10 January 2030`), without an offset, or `""` | Accepted, in the time zone of the server. `""` clears | Same | Reject. `null` clears a date (C5) |
+| `date: null` on creation | No date | Rejected | No date |
 | Day that does not exist, such as `2030-02-31` | Saved | Saved | Reject |
 | Impossible offset such as `+25:00` | 400 | Rejected | Reject |
 | `limit` above 200 | Accepted up to 500, then 400 | Rejected | Accept up to 500. Models get at most 200 rows (C13) |
