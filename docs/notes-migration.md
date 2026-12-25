@@ -126,7 +126,7 @@ What `cc7a337` would change for notes:
 - The planner leaves `projectSlug` out when a note without a project gets other tags, so they can still choose one.
 - New notes and different tags still choose the project, as today.
 
-To apply it: `git cherry-pick cc7a337`, which includes its tests and the line in the reminders record. Then update this section and the `projectSlug: null` row above.
+To apply it: `git cherry-pick cc7a337`, which includes its tests and the line in the reminders record. Then update this section, the `projectSlug: null` row above, the descriptions of `projectSlug` and `update_note`, and one test in `tests/personal-data.test.ts`: "links a note to a project registered after it when only its text changes on the phone" must then expect no project.
 
 ## What must not change
 

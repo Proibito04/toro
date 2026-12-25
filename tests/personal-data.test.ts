@@ -556,6 +556,25 @@ describe("phone sync without a server", () => {
     expect(t.notes.require(id)).toMatchObject({ projectId: "demo", tags: ["Demo"] });
   });
 
+  // The owner has not decided this yet: projectId stays null here if commit cc7a337 is applied, see docs/notes-migration.md
+  it("links a note to a project registered after it when only its text changes on the phone", async () => {
+    const t = phone();
+    const { id } = t.notes.create({ title: "Dominio", body: "Scade", tags: ["Shop"], date: "2027-05-10" });
+    await t.journals.syncNow({ force: true });
+    db.sqlite.exec("INSERT INTO projects (id, slug, name, root_path, created_at, updated_at) VALUES ('shop', 'shop', 'Shop', '/x', '', '')");
+    const { davHref } = t.notes.require(id);
+    const origins: string[] = [];
+    t.notes.onChange((change) => origins.push(change.origin));
+    await t.edit(davHref!, buildJournal(t.objects.get(davHref!)!.data, id, { body: "Scade a maggio" }));
+    expect(await t.journals.syncNow()).toMatchObject({ pulled: 1, pushed: 0, errors: [] });
+    expect(t.notes.require(id)).toMatchObject({
+      title: "Dominio", body: "Scade a maggio", tags: ["Shop"], date: "2027-05-10", projectId: "shop", notebookSlug: "notes-project-shop",
+    });
+    // It came from the phone, so it is not sent back (D6)
+    expect(new Set(origins)).toEqual(new Set(["sync"]));
+    expect(await t.journals.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 0 });
+  });
+
   it("keeps what he changed on the phone when he also completed the task there", async () => {
     const t = phone();
     const r = t.reminders.create({ title: "Chiamare Rossi", notes: "ufficio", dueAt: "2027-01-10T09:00:00Z" });
