@@ -364,14 +364,23 @@ describe("permissions and exposure stay as they were (V5)", () => {
     ]);
   });
 
-  it("every caller may use every tool, also in project mode", async () => {
+  it("every caller may use all eight tools, also in project mode", async () => {
+    const names = t.toolRegistry.listTools().filter(({ category }) => category === "notes").map(({ name }) => name);
+    expect(names).toHaveLength(8);
     for (const source of ["mcp", "brain", "api"] as const) {
       for (const projectScope of source === "brain" ? [undefined, t.scope] : [undefined]) {
         const ctx = { source, projectScope };
         const { id } = await t.tool("create_note", { title: "x" }, ctx);
-        await t.tool("list_notebooks", {}, ctx);
-        await t.tool("delete_note", { id }, ctx);
-        expect(await t.tool("restore_note", { id }, ctx)).toMatchObject({ id });
+        expect((await t.tool("list_notes", {}, ctx)).map((n: { id: string }) => n.id)).toContain(id);
+        expect(await t.tool("list_notebooks", {}, ctx)).toContainEqual(expect.objectContaining({ name: "Demo" }));
+        const byId = {
+          get_note: {}, update_note: { body: "one" }, append_to_note: { text: "two" }, delete_note: {}, restore_note: {},
+        };
+        for (const [name, args] of Object.entries(byId)) {
+          expect([name, await t.tool(name, { id, ...args }, ctx)]).toEqual([name, expect.objectContaining({ id, title: "x" })]);
+        }
+        expect(t.notes.require(id)).toMatchObject({ body: "one\ntwo", status: "active", projectId: projectScope?.id ?? null });
+        expect(["create_note", "list_notes", "list_notebooks", ...Object.keys(byId)].sort()).toEqual([...names].sort());
       }
     }
   });
