@@ -45,6 +45,20 @@ it("renders literals, typed records and the input to effects, reserving any for 
   );
 });
 
+it("names a type once when a field accepts two kinds of the same type", () => {
+  const tools = registry();
+  const date = z.union([z.string().datetime({ offset: true }), z.string().date()]);
+  const fixture = defineTool({
+    name: "dated", category: "notes", kind: "read", description: "Test union",
+    shape: { day: date, until: date.nullable().optional(), days: z.array(date), mixed: z.union([date, z.number()]) },
+    execute: async () => ({}),
+  });
+  vi.spyOn(tools, "listTools").mockReturnValue([fixture]);
+  expect(tools.renderToolCatalogForPrompt()).toContain(
+    "dated(day: string, until?: string | null, days: string[], mixed: string | number)"
+  );
+});
+
 it("describes a native refinement over any without running the predicate", () => {
   const tools = registry();
   const isText = vi.fn((v: unknown) => typeof v === "string");

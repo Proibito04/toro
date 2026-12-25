@@ -24,11 +24,16 @@
 		const types = [schema?.type ?? []].flat().filter(type => type !== 'null');
 		return types.length === 1 ? types[0] : undefined;
 	}
-	/** A nullable field with a constraint (a date-time, a minimum length) is an anyOf of its type and "null". */
+	/**
+	 * A nullable field with a constraint (a date-time, a minimum length) is an anyOf of its type and "null".
+	 * A field that takes a day or a date-time is an anyOf of two texts.
+	 */
 	function withoutNull(schema:Schema):Schema {
 		const { anyOf, ...rest } = schema;
-		const others = anyOf?.filter(option => option.type !== 'null');
-		return others?.length === 1 && others.length < anyOf!.length ? { ...others[0], ...rest } : schema;
+		const options = anyOf?.flatMap(option => option.anyOf ?? option) ?? [];
+		const others = options.filter(option => option.type !== 'null');
+		if (others.length > 1 && others.every(option => option.type === 'string' && !option.enum)) return { type:'string', ...rest };
+		return others.length === 1 && others.length < options.length ? { ...others[0], ...rest } : schema;
 	}
 	let tools = $state.raw<{id:string;description:string;schema:Schema;group:string}[]>([]);
 	let servers = $state.raw<Server[]>([]);

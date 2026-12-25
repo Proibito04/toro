@@ -138,7 +138,8 @@ function describeZodType(schema: ZodTypeAny): string {
     return schema.options.map((value: string) => JSON.stringify(value)).join(" | ");
   }
   if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) {
-    return schema.options.map(describeZodType).join(" | ");
+    // Two kinds of text, such as a day or a date-time, are one type here
+    return [...new Set((schema.options as ZodTypeAny[]).map(describeZodType))].join(" | ");
   }
   if (schema instanceof z.ZodArray) {
     const item = describeZodType(schema.element);
