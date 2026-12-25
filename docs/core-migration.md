@@ -8,7 +8,7 @@ Phase 2 changes who builds the services, not what runs. Where today's behaviour 
 
 ### What it creates
 
-In this order: configuration, logger, database, job tracker, the services of `createCoreServices`, then the services that only the daemon has (triage, attention, chat contexts, email listener, retention, Telegram account, WhatsApp, links, OAuth, MCP hub). After the hub has connected it builds the rest: attachments, T3, project mode, reminder categories, both phone syncs, notes, Garmin, status, automations, tool registry, brain, Telegram bot, push, scheduler and API server.
+In this order: configuration, logger, database, job tracker, the services of `createCoreServices`, then triage, attention, importance rules, style services, chat contexts, email listener, retention, Telegram account, WhatsApp, links, OAuth and MCP hub. Importance rules, style services, chat contexts, links and the hub also exist in stdio, see below. After the hub has connected it builds the rest: attachments, T3, project mode, reminder categories, the reminder sync, `NoteService` and `NotebookCatalog`, the note sync, Garmin, status, automations, tool registry, brain, Telegram bot, push, scheduler and API server.
 
 Reminder operations are built twice without Telegram, by the REST routes and by the tool registry. The reminder board that the bot creates when it starts builds them a third time, and every tap on a button of an older reminder ping once more. Note operations are built twice, for REST and for the tool registry.
 
@@ -93,7 +93,7 @@ Each entry point has one list of `{ name, start, stop }` in start order. `waits:
 
 Nothing changes for the owner or for a client: the same tests of the orders above pass on the code before and after it. Two details are different inside:
 
-- `createCoreServices` no longer starts `senderContacts` (M1). The daemon and stdio start it as the first part of their list, right after `createCore` and before they build anything of their own. So it still runs when a later step of the startup fails, and when it fails itself, nothing else has been created. The one difference is that the services of `createCore` now exist before it starts. Their constructors start nothing and write nothing.
+- `createCoreServices` no longer starts `senderContacts` (M1). The daemon and stdio start it as the first part of their list, right after `createCore` and before they build anything of their own. So it still runs when a later step of the startup fails, and when it fails itself, nothing else has been created. The one difference is that the services of `createCore` now exist before it starts. Their constructors start nothing. Only the one of `ApprovalService` writes: it creates its tables and indexes when they are missing, as on a fresh database. It did that before this start already.
 - The CLI also builds the note service and the operations, which neither start nor write anything.
 
 ## Open decisions for the owner
