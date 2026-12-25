@@ -21,6 +21,7 @@ export interface BoardProposal {
   id: string;
   title: string;
   dueAt: string | null;
+  recurrence?: ReminderRecurrence;
   sourceLabel: string | null;
   sourceMessageId?: string | null;
   categories?: string[];
@@ -98,6 +99,10 @@ const RECURRENCE_LABEL: Record<ReminderRecurrence, string> = {
   monthly: "every month",
 };
 
+/** Rows from before the contract can hold another value, shown as it is. */
+const repeatLabel = (recurrence = "none") =>
+  recurrence === "none" ? null : `🔁 ${RECURRENCE_LABEL[recurrence as ReminderRecurrence] ?? recurrence}`;
+
 /** Short stable callbacks even for long, non-ASCII names and labels containing colons. */
 export function categoryToken(slug: string | null): string {
   return slug === null ? "-" : createHash("sha256").update(categoryKey(slug)).digest("base64url").slice(0, 16);
@@ -163,7 +168,7 @@ export function renderBoard(data: BoardData): { html: string; keyboard: InlineKe
 
   if (proposals.length > 0) {
     const lines = proposals.map((p, i) => {
-      const meta = [p.dueAt ? formatDue(p.dueAt, data.now) : null, formatCategories(p.categories, 45), p.sourceLabel && clip(p.sourceLabel, 28, BOARD_TEXT)].filter(Boolean).join(" · ");
+      const meta = [p.dueAt ? formatDue(p.dueAt, data.now) : null, repeatLabel(p.recurrence), formatCategories(p.categories, 45), p.sourceLabel && clip(p.sourceLabel, 28, BOARD_TEXT)].filter(Boolean).join(" · ");
       return `<b>${proposalLetter(i)}.</b> ${esc(clip(p.title, 80, BOARD_TEXT))}${meta ? ` · <i>${esc(meta)}</i>` : ""}`;
     });
     blocks.push(`<h4>💡 To approve · ${data.proposals.length}</h4><p>${lines.join("<br>")}</p>`);
@@ -246,7 +251,8 @@ export function renderDoneView(rows: ReminderRow[], now: Date): { html: string; 
 function reminderDetails(r: ReminderRow, data: Pick<BoardData, "now">): string[] {
   const lines: string[] = [];
   lines.push(r.dueAt ? `📅 ${esc(formatDue(r.dueAt, data.now))}` : "📅 <i>no date</i>");
-  if (r.recurrence !== "none") lines.push(`🔁 ${RECURRENCE_LABEL[r.recurrence as ReminderRecurrence] ?? esc(r.recurrence)}`);
+  const repeats = repeatLabel(r.recurrence);
+  if (repeats) lines.push(esc(repeats));
   lines.push(r.categories?.length ? esc(formatCategories(r.categories)) : "🏷 <i>Senza categoria</i>");
   if (r.sourceLabel && (r.source !== "me" || r.contactId)) lines.push(`🔗 ${esc(r.sourceLabel)}`);
   return lines;
@@ -379,7 +385,7 @@ export function renderProposal(
   p: BoardProposal & { status: string; resultReminder?: ReminderRow | null },
   now: Date
 ): { html: string; keyboard?: InlineKeyboard } {
-  const meta = [p.dueAt ? `📅 ${formatDue(p.dueAt, now)}` : "📅 no date", formatCategories(p.categories), p.sourceLabel ? `🔗 ${p.sourceLabel}` : null]
+  const meta = [p.dueAt ? `📅 ${formatDue(p.dueAt, now)}` : "📅 no date", repeatLabel(p.recurrence), formatCategories(p.categories), p.sourceLabel ? `🔗 ${p.sourceLabel}` : null]
     .filter(Boolean)
     .join(" · ");
   if (p.status === "approved" || p.status === "executed") {

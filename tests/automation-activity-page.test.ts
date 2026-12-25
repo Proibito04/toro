@@ -63,6 +63,9 @@ describeLive("the built Svelte dashboard", () => {
     const decision = approvalService.createPendingAction({
       actionType:"create_reminder", payload:{ title:"Call the plumber" }, previewText:"Call the plumber"
     });
+    const repeating = approvalService.createPendingAction({
+      actionType:"create_reminder", payload:{ title:"Pay rent", recurrence:"monthly" }, previewText:"Pay rent"
+    });
     await page.goto(origin + "/#/approvals/" + decision.id);
     await login();
     const draft = page.getByLabel("Proposed text");
@@ -72,6 +75,9 @@ describeLive("the built Svelte dashboard", () => {
     await refreshed;
     await button("Save changes").click();
     await expect.poll(() => JSON.parse(approvalService.getAction(decision.id)!.payloadJson).title).toBe("Call on Monday");
+    await page.goto(origin + "/#/approvals/" + repeating.id);
+    await page.locator("p.notice", { hasText: "🔁 Ogni mese" }).waitFor();
+    expect(await draft.inputValue()).toBe("Pay rent");
     await button("Toggle theme").click();
     expect(await page.locator("html").getAttribute("class")).toContain("dark");
     await page.getByRole("link",{name:"Tool library"}).click();

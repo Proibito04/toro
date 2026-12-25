@@ -28,6 +28,10 @@ const stop = z.object({ turnId: z.string().trim().min(1).max(256) }).strict();
 type Item = { Params: { id: string } };
 type Payload = Record<string, unknown>;
 
+/** He must see that a proposed reminder repeats before he approves it. The same words as in the app. */
+const REPEATS: Record<string, string> = { daily: "🔁 Ogni giorno", weekly: "🔁 Ogni settimana", monthly: "🔁 Ogni mese" };
+const repeats = (payload: Payload) => REPEATS[String(payload.recurrence)];
+
 function parse<T>(schema: z.ZodType<T>, body: unknown) {
   const result = schema.safeParse(body);
   if (!result.success) mobileError(400, "Verifica i campi della richiesta.");
@@ -88,7 +92,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
   let previewText = row.previewText;
   if (field === "prompt") previewText = title || "Istruzione per l'agente";
   if (channel && !locked) previewText = channel === "email" ? String(payload.subject ?? "") : text ?? row.previewText;
-  if (field === "title") previewText = [title, payload.notes].filter(Boolean).join("\n");
+  if (field === "title") previewText = [title, repeats(payload), payload.notes].filter(Boolean).join("\n");
   if (row.actionType === "save_memory") previewText = [title, payload.content].filter(Boolean).join("\n");
   if (row.actionType === "create_goal") previewText = [title, payload.description].filter(Boolean).join("\n");
   if (row.actionType === "external_mcp_tool") {
@@ -144,7 +148,7 @@ async function prepareEdit(
   }
   if (field === "title") {
     if (input.dueAt !== undefined) updated.dueAt = normalizeDueAt(input.dueAt);
-    return { payload: updated, previewText: [text, updated.dueAt, payload.sourceLabel].filter(Boolean).join(" · ") };
+    return { payload: updated, previewText: [text, updated.dueAt, repeats(payload), payload.sourceLabel].filter(Boolean).join(" · ") };
   }
   const agent = action.actionType.endsWith("_t3_thread") ? "T3" : "Codex";
   const target = payload.sessionId ?? payload.projectSlug ?? "host";

@@ -511,6 +511,32 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(t.sent.at(-1)!.html).toContain("Added 3 TODOs");
   });
 
+  it("shows that a proposal repeats on its card, on the board and after every edit", async () => {
+    const t = setup();
+    const propose = (title: string, recurrence?: string) => t.approvals.createPendingAction({
+      actionType: "create_reminder", payload: { title, dueAt: null, recurrence, source: "toro" }, previewText: `TODO: ${title}`,
+    });
+    const action = propose("Pagare affitto", "monthly");
+    propose("Comprare latte");
+    await t.board.sendProposalCard(action);
+    const card = t.sent.at(-1)!;
+    expect(card.html).toContain("🔁 every month");
+    await t.board.syncBoards();
+    const board = t.sent.at(-1)!.html;
+    expect(board).toMatch(/Pagare affitto · <i>🔁 every month/);
+    expect(board.match(/🔁/g)).toHaveLength(1);
+
+    const preview = () => t.approvals.getAction(action.id)!.previewText;
+    await t.tap(card.messageId, `rp:T:${action.id}:mon`);
+    expect(preview()).toMatch(/^TODO \(.+Z, repeats monthly\): Pagare affitto$/);
+    await t.tap(card.messageId, `rp:e:${action.id}`);
+    await t.board.consumeInput(42, 7, "Pagare affitto casa");
+    expect(preview()).toMatch(/^TODO \(.+Z, repeats monthly\): Pagare affitto casa$/);
+    expect(t.edits.get(card.messageId)!.html).toContain("🔁 every month");
+    await t.tap(card.messageId, `rp:T:${action.id}:none`);
+    expect(preview()).toBe("TODO (repeats monthly): Pagare affitto casa");
+  });
+
   it("shows TODO proposals to approve, with their date adjustable before adding", async () => {
     const t = setup();
     const action = t.approvals.createPendingAction({

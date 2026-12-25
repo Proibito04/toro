@@ -8,7 +8,9 @@ import { taggedTitle } from "../services/categories.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
-import { isOpenReminder, reminderSourceOfMessage, type ReminderService } from "../services/reminder.service.js";
+import {
+  isOpenReminder, normalizeDueAt, reminderProposalPreview, reminderSourceOfMessage, type ReminderService,
+} from "../services/reminder.service.js";
 import { InvalidInputError } from "../utils/errors.js";
 import { defineOperation, type OperationContext } from "./define.js";
 
@@ -159,6 +161,9 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
       input: proposeReminderInput,
       tool: { category },
       run: async ({ projectSlug, list, sourceMessageId, ...fields }, ctx) => {
+        // A wrong date must fail here, not when he approves. The payload keeps the text as it was sent
+        normalizeDueAt(fields.dueAt);
+        const listed = (await listSlug(list)) ?? null;
         const project = newProjectId(projectSlug, ctx) ?? null;
         const origin = sourceMessageId
           ? reminderSourceOfMessage(deps.conversationService, sourceMessageId)
@@ -173,11 +178,11 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
             ...titleFields(fields, ctx),
             dueAt: fields.dueAt ?? null,
             notes: fields.notes ?? "",
-            listSlug: (await listSlug(list)) ?? null,
+            listSlug: listed,
             projectId: project,
             ...origin,
           },
-          previewText: `TODO${fields.dueAt ? ` (${fields.dueAt})` : ""}: ${fields.title}${sourceMessageId ? ` · ${origin.sourceLabel}` : ""}`,
+          previewText: reminderProposalPreview(fields) + (sourceMessageId ? ` · ${origin.sourceLabel}` : ""),
           requestedBy: ctx.source === "mcp" || ctx.source === "api" ? ctx.source : "brain",
           ttlMinutes: PROPOSAL_TTL_MINUTES,
         });

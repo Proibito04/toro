@@ -92,6 +92,7 @@
 					</div>
 					<p class="muted text-sm">An automation prepared this. Review it exactly as shown, or reject it.</p>
 				{:else if item.text !== undefined}
+					{#if item.actionType === 'create_reminder' && item.previewText !== item.text}<p class="notice whitespace-pre-wrap">{item.previewText}</p>{/if}
 					<Field.Group>
 						<Field.Field><Field.Label for="edit">Proposed text</Field.Label><Textarea id="edit" rows={6} bind:value={draft} /></Field.Field>
 						{#if item.actionType === 'create_reminder'}<Field.Field><Field.Label for="due">Due</Field.Label><Input id="due" type="datetime-local" bind:value={due}/></Field.Field>{/if}

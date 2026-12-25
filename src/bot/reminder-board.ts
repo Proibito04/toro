@@ -12,6 +12,7 @@ import {
   isOpenReminder,
   reminderInputFromPayload,
   REMINDER_RECURRENCES,
+  reminderProposalPreview,
   type ReminderRecurrence,
   type ReminderService,
 } from "../services/reminder.service.js";
@@ -186,6 +187,7 @@ export class ReminderBoardController {
       id: action.id,
       title: String(p.title ?? "TODO"),
       dueAt: typeof p.dueAt === "string" && p.dueAt ? p.dueAt : null,
+      recurrence: input.recurrence,
       sourceLabel: typeof p.sourceLabel === "string" ? p.sourceLabel : null,
       sourceMessageId: input.sourceMessageId,
       notes: typeof p.notes === "string" ? p.notes : "",
@@ -486,8 +488,7 @@ export class ReminderBoardController {
           } else {
             payload.dueAt = this.typedDate(text);
           }
-          const due = typeof payload.dueAt === "string" && payload.dueAt ? ` (${payload.dueAt})` : "";
-          this.deps.approvalService.updatePendingAction(action.id, payload, `TODO${due}: ${String(payload.title)}`);
+          this.deps.approvalService.updatePendingAction(action.id, payload, reminderProposalPreview(payload));
         }
       }
     } catch (err) {
@@ -787,7 +788,7 @@ export class ReminderBoardController {
           break;
         }
         payload.dueAt = preset.iso;
-        approvals.updatePendingAction(actionId, payload, `TODO${preset.iso ? ` (${preset.iso})` : ""}: ${String(payload.title)}`);
+        approvals.updatePendingAction(actionId, payload, reminderProposalPreview(payload));
         await toast(preset.iso ? `📅 ${formatDue(preset.iso, this.now())}` : "📅 No date");
         if (state.type === "proposal") state.mode = "card";
         break;

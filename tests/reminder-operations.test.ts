@@ -169,6 +169,28 @@ describe("bad input is refused by REST, tools and direct calls, and changes noth
   });
 });
 
+// The format allows any two digits, so only reading the date tells
+describe.each(["2030-05-01T09:00:00+25:00", "2030-05-01T09:00:00+02:99"])("a date with the impossible offset of %s", (date) => {
+  it("is refused before anything is saved or proposed", async () => {
+    const error = `Invalid date-time: ${date}`;
+    const { id } = before;
+    for (const [name, args] of [
+      ["propose_reminder", { title: "x", dueAt: date }], ["create_reminder", { title: "x", dueAt: date }],
+      ["update_reminder", { id, dueAt: date }], ["snooze_reminder", { id, until: date }], ["list_reminders", { dueBefore: date }],
+    ] as const) {
+      expect([name, await t.invoke(name, args)]).toEqual([name, { ok: false, error }]);
+    }
+    await expect(direct(t.operations.propose, { title: "x", dueAt: date })).rejects.toMatchObject({ statusCode: 400 });
+    const answer = { status: 400, body: { error } };
+    expect(await t.send("POST", "/api/reminders", { title: "x", dueAt: date })).toMatchObject(answer);
+    expect(await t.send("PATCH", `/api/reminders/${id}`, { dueAt: date })).toMatchObject(answer);
+    expect(await t.send("POST", `/api/reminders/${id}/snooze`, { until: date })).toMatchObject(answer);
+    expect(await t.send("GET", `/api/reminders?dueBefore=${encodeURIComponent(date)}`)).toMatchObject(answer);
+    expect(t.reminders.list()).toEqual([before]);
+    expect(t.approvalService.listPendingActions()).toEqual([]);
+  });
+});
+
 describe("an update changes only what was sent (V2)", () => {
   const other = {
     title: "Phone", notes: "", dueAt: "2031-02-03T04:05:06.000Z", recurrence: "none", categories: ["Demo", "Home"],
@@ -386,7 +408,7 @@ describe("proposals", () => {
     const answer = await t.tool("propose_reminder", input, { createdPendingActions });
     expect(answer).toEqual({
       status: "pending_confirmation", actionId: createdPendingActions[0].id,
-      preview: "TODO (2030-05-01T09:00:00+02:00): Send the report · WhatsApp · Anna Bianchi",
+      preview: "TODO (2030-05-01T09:00:00+02:00, repeats monthly): Send the report · WhatsApp · Anna Bianchi",
     });
     const action = t.approvalService.getAction(answer.actionId)!;
     expect(action).toMatchObject({
@@ -407,6 +429,17 @@ describe("proposals", () => {
       title: "Send the report", dueAt: "2030-05-01T07:00:00.000Z", notes: "Anna asked", recurrence: "monthly", categories: ["Demo", "Work"],
       projectId: t.project.id, source: "whatsapp", contactId: ANNA.id, sourceMessageId: t.message.id, sourceConversationId: t.chat.id,
     }]);
+  });
+
+  it("say how often they repeat, and nothing more when they do not", async () => {
+    const dueAt = "2030-05-01T09:00:00Z";
+    const previews = [];
+    for (const input of [{}, { dueAt }, { recurrence: "none", dueAt }, { recurrence: "daily", dueAt }, { recurrence: "weekly" }]) {
+      previews.push((await t.tool("propose_reminder", { title: "Water", ...input })).preview);
+    }
+    expect(previews).toEqual([
+      "TODO: Water", `TODO (${dueAt}): Water`, `TODO (${dueAt}): Water`, `TODO (${dueAt}, repeats daily): Water`, "TODO (repeats weekly): Water",
+    ]);
   });
 
   it("record who asked, and take the active project and hashtags like a new reminder", async () => {

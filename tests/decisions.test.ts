@@ -205,6 +205,24 @@ describe("Android decisions", () => {
     expect(send).toHaveBeenCalledOnce();
   });
 
+  it("shows that a proposed reminder repeats, also after an edit", async () => {
+    const t = fixture();
+    const propose = (payload: object) => t.approvalService.createPendingAction({
+      actionType: "create_reminder", payload: { title: "Affitto", notes: "Bonifico", ...payload }, previewText: "TODO: Affitto",
+    });
+    const shown = async (id: string) => (await t.get(base + "/" + id)).json();
+    const { id } = propose({ recurrence: "monthly" });
+    const first = await shown(id);
+    expect(first).toMatchObject({ text: "Affitto", previewText: "Affitto\n🔁 Ogni mese\nBonifico" });
+    const saved = (await t.submit(base + "/" + id, { version: first.version, text: "Affitto casa" }, "PATCH")).json();
+    expect(saved).toMatchObject({ text: "Affitto casa", previewText: "Affitto casa\n🔁 Ogni mese\nBonifico" });
+    expect(t.approvalService.getAction(id)!.previewText).toBe("Affitto casa · 🔁 Ogni mese");
+    // The same fields and the same text as before when it does not repeat
+    const once = await shown(propose({ recurrence: "none" }).id);
+    expect(once.previewText).toBe("Affitto\nBonifico");
+    expect(Object.keys(once).sort()).toEqual(Object.keys(first).sort());
+  });
+
   it("rolls back the entire reviewed group on a stale item and claims only selected actions", async () => {
     const t = fixture();
     const { groupId, actions } = t.approvalService.createActionBatch(["Uno", "Due", "Tre"].map((title) => ({

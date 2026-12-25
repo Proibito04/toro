@@ -205,6 +205,13 @@ export function reminderInputFromPayload(payload: Record<string, unknown>): Remi
   };
 }
 
+/** What the owner reads before he approves a proposed reminder. */
+export function reminderProposalPreview(payload: Record<string, unknown>): string {
+  const { dueAt, recurrence } = reminderInputFromPayload(payload);
+  const when = [dueAt, recurrence !== "none" && `repeats ${recurrence}`].filter(Boolean).join(", ");
+  return `TODO${when ? ` (${when})` : ""}: ${String(payload.title)}`;
+}
+
 export class ReminderService {
   private readonly listeners = new Set<(change: ReminderChange) => void>();
 
