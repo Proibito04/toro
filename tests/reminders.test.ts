@@ -423,6 +423,63 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(await t.board.consumeInput(42, 7, "ciao")).toBe(false);
   });
 
+  it("changes only what a button or a typed answer is about, with the limits of the shared contract", async () => {
+    const t = setup();
+    const project = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const before = t.memory.reminders.create({
+      title: "Stock", notes: "old", dueAt: "2030-01-10T10:00:00Z", projectId: project.id, sourceLabel: "Me",
+    });
+    const now = () => t.memory.reminders.require(before.id);
+    const updatedAt = expect.any(String);
+    await t.tap(5, `ri:p:${before.id}`);
+    expect(now()).toEqual({ ...before, recurrence: "daily", updatedAt });
+    await t.tap(5, `ri:z:${before.id}:30`);
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: "2030-01-10T10:30:00.000Z", updatedAt });
+    await t.tap(5, `ri:T:${before.id}:none`);
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: null, updatedAt });
+    await t.tap(5, `ri:n:${before.id}`);
+    await t.board.consumeInput(42, 7, "two boxes");
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: null, notes: "two boxes", updatedAt });
+    await t.tap(5, `ri:n:${before.id}`);
+    await t.board.consumeInput(42, 7, "-");
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: null, notes: "", updatedAt });
+
+    const same = now();
+    const refused = await t.tap(5, `ri:z:${before.id}:999999`);
+    expect(refused).toHaveBeenCalledExactlyOnceWith({ text: expect.stringMatching(/^⚠️ minutes: .*525600/) });
+    expect(now()).toEqual(same);
+  });
+
+  it("shows an expected problem, but logs an unexpected one and keeps it private (B3)", async () => {
+    const t = setup();
+    const log = vi.spyOn(logger, "error");
+    const { id } = t.memory.reminders.create({ title: "Pay rent", dueAt: "2030-01-10T10:00:00Z" });
+    const type = async (button: string, text: string) => {
+      await t.tap(5, `ri:${button}:${id}`);
+      await t.board.consumeInput(42, 7, text);
+      return t.sent.at(-1)!.html;
+    };
+    try {
+      const failure = new Error("SQLITE_BUSY in /home/me/toro.db");
+      const update = vi.spyOn(t.memory.reminders, "update").mockImplementation(() => { throw failure; });
+      const general = "⚠️ Something went wrong. Please try again.";
+      expect(await type("e", "Pay the rent")).toBe(`<p>${general}</p>`);
+      expect(await t.tap(5, `ri:p:${id}`)).toHaveBeenCalledExactlyOnceWith({ text: general });
+      expect(log.mock.calls.map(([fields]) => fields)).toEqual([{ err: failure }, { err: failure }]);
+      update.mockRestore();
+      log.mockClear();
+
+      expect(await type("k", "boh")).toContain("I could not read a date in “boh”");
+      await t.tap(5, `ri:e:${id}`);
+      database!.sqlite.prepare("DELETE FROM reminders").run();
+      await t.board.consumeInput(42, 7, "Pay the rent");
+      expect(t.sent.at(-1)!.html).toBe(`<p>⚠️ Reminder not found: ${id}</p>`);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("adds one TODO per line of a pasted list", async () => {
     const t = setup();
     expect(splitTodoLines("- latte\n* pane\n1. uova\n[ ] caffè\n\n")).toEqual(["latte", "pane", "uova", "caffè"]);

@@ -482,6 +482,8 @@ describe("older Telegram cards", () => {
     await t.tap(`rem_snz:${id}:invalid`);
     expect(t.answers()).toEqual(["⏰ Snoozed 60m"]);
     expect(t.screen()).toContain("2099-01-01T11:15:00.000Z");
+    await t.tap("rem_done:rem_missing");
+    expect(t.answers()).toEqual(["Already handled"]);
     await t.tap(`rem_done:${id}`);
     expect(t.answers()).toEqual(["✅ Marked done"]);
     expect(t.memory.reminders.get(id)?.status).toBe("done");

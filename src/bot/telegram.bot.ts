@@ -61,6 +61,7 @@ import {
   type PendingTriageWindowSummary,
 } from "../services/job-tracker.service.js";
 import type { McpHubService } from "../mcp/hub.service.js";
+import { createReminderOperations } from "../operations/reminders.js";
 import { pickChat } from "../tools/chat-match.js";
 import { ChatgptRequestError, type ChatgptRequestService } from "../services/chatgpt-request.service.js";
 import type { Logger } from "../utils/logger.js";
@@ -87,6 +88,7 @@ import {
 import { formatCategories } from "./reminder-board.view.js";
 import { ReminderListCatalog } from "../services/reminder-lists.js";
 import type { BoardPort } from "./board-port.js";
+import { runOperation } from "./operations.js";
 import { ReminderBoardController } from "./reminder-board.js";
 import { AlertsBoardController } from "./alerts-board.js";
 import type { Controls } from "../automations/contracts.js";
@@ -3388,9 +3390,17 @@ export class TelegramBotService {
     );
   }
 
+  /** For the buttons of older pings. The board has its own. */
+  private reminderOperations() {
+    const { memoryService, approvalService, codexService, reminderLists, conversationService } = this.deps;
+    return createReminderOperations({
+      reminderService: memoryService.reminders, approvalService, codexService, reminderLists, conversationService,
+    });
+  }
+
   private async completeReminderCallback({ ctx }: CallbackTap, reminderId: string): Promise<void> {
     const res = this.deps.memoryService.reminders.get(reminderId)
-      ? this.deps.memoryService.reminders.complete(reminderId)
+      ? await runOperation(this.reminderOperations().complete, { id: reminderId })
       : null;
     await ctx.answerCallbackQuery({ text: res ? "✅ Marked done" : "Already handled" });
     if (res?.nextReminder) {
@@ -3412,7 +3422,7 @@ export class TelegramBotService {
     }
     const mins = Number(arg2) || 60;
     const updated = this.deps.memoryService.reminders.get(reminderId)
-      ? this.deps.memoryService.reminders.snooze(reminderId, mins)
+      ? await runOperation(this.reminderOperations().snooze, { id: reminderId, minutes: mins })
       : null;
     await ctx.answerCallbackQuery({ text: updated ? `⏰ Snoozed ${mins}m` : "Already handled" });
     if (updated) {
