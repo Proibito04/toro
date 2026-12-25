@@ -11,7 +11,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
-import { NoteService, type Note } from "../src/services/note.service.js";
+import { NoteInputError, NoteService, type Note } from "../src/services/note.service.js";
 import { NotebookCatalog } from "../src/services/notebooks.js";
 import type { ToolExecutionContext } from "../src/tools/define.js";
 import { ToolRegistry } from "../src/tools/registry.js";
@@ -321,6 +321,12 @@ describe("who creates it", () => {
     for (const [name, args] of [["list_notes", {}], ["create_note", { title: "x", tags: ["Demo"] }]] as const) {
       expect(await t.invoke(name, args, { source: "brain", projectScope: t.scope }))
         .toEqual({ ok: false, error: "Unknown project. It may have been removed." });
+    }
+    // A direct caller gets the error class of the service (E2)
+    for (const [operation, input] of [[t.operations.list, {}], [t.operations.create, { title: "x" }]] as [AnyOperation, object][]) {
+      const failure = await direct(operation, input, { projectScope: t.scope }).catch((err) => err);
+      expect(failure).toBeInstanceOf(NoteInputError);
+      expect(failure).toMatchObject({ name: "NoteInputError", statusCode: 400 });
     }
     expect(saved()).toEqual(unlinked);
   });

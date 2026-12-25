@@ -8,8 +8,14 @@ type Slug = string | null | undefined;
 const unknownProject = (slug: string) =>
   new InvalidInputError(/^[\w-]{1,32}$/.test(slug) ? `Unknown project: ${slug}` : "Unknown project.");
 
-/** How every operation reads `projectSlug`: absent stays absent, null clears, unknown is an error (O7). */
-export function projectReferences(projects: Pick<CodexService, "getProjectBySlug" | "getProjectById">) {
+/**
+ * How every operation reads `projectSlug`: absent stays absent, null clears, unknown is an error (O7).
+ * `items` is the service that owns the notes or reminders: its own check throws its own error class (E2).
+ */
+export function projectReferences(
+  projects: Pick<CodexService, "getProjectBySlug">,
+  items: { requireProject(id: string): void }
+) {
   const projectId = (slug: Slug) => {
     if (slug == null) return slug;
     const project = projects.getProjectBySlug(slug);
@@ -20,9 +26,7 @@ export function projectReferences(projects: Pick<CodexService, "getProjectBySlug
   const scopedProjectId = (slug: Slug, ctx: OperationContext) => {
     if (slug !== undefined || !ctx.projectScope) return projectId(slug);
     // The project can be removed while the turn runs
-    if (!projects.getProjectById(ctx.projectScope.id)) {
-      throw new InvalidInputError("Unknown project. It may have been removed.");
-    }
+    items.requireProject(ctx.projectScope.id);
     return ctx.projectScope.id;
   };
   /** Project mode never creates or proposes an item outside a project (P4). */

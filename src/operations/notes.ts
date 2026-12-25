@@ -23,7 +23,7 @@ export function createNoteOperations(deps: NoteOperationDeps) {
   const category = "notes" as const;
 
   // ---- References: absent stays absent, null clears, unknown is an error (O7) ----
-  const { projectId, scopedProjectId, newProjectId } = projectReferences(codexService);
+  const { projectId, scopedProjectId, newProjectId } = projectReferences(codexService, noteService);
   /** A notebook is an older name for a tag. Any name is valid: there is nothing that it must match. */
   const notebookSlug = async (notebook: string | null | undefined) => {
     if (notebook === undefined) return undefined;

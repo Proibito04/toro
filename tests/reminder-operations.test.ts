@@ -14,7 +14,7 @@ import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ReminderListCatalog } from "../src/services/reminder-lists.js";
-import { reminderInputFromPayload } from "../src/services/reminder.service.js";
+import { ReminderInputError, reminderInputFromPayload } from "../src/services/reminder.service.js";
 import { SenderContactService } from "../src/services/sender-contact.service.js";
 import type { ToolExecutionContext } from "../src/tools/define.js";
 import { ToolRegistry } from "../src/tools/registry.js";
@@ -433,6 +433,14 @@ describe("who creates it", () => {
     }
     expect(t.reminders.list()).toEqual(unlinked);
     expect(t.approvalService.listPendingActions()).toEqual([]);
+    // A direct caller gets the error class of the service (E2)
+    for (const [operation, input] of [
+      [t.operations.list, {}], [t.operations.create, { title: "x" }], [t.operations.propose, { title: "x" }],
+    ] as [AnyOperation, object][]) {
+      const failure = await direct(operation, input, { projectScope: t.scope }).catch((err) => err);
+      expect(failure).toBeInstanceOf(ReminderInputError);
+      expect(failure).toMatchObject({ name: "ReminderInputError", statusCode: 400 });
+    }
     // The service gives every caller the same answer (D2)
     expect(() => t.reminders.create({ title: "x", projectId: t.project.id })).toThrow(error);
     expect(() => t.reminders.update(before.id, { title: "x", projectId: t.project.id })).toThrow(error);

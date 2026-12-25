@@ -30,7 +30,7 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
   const category = "second_brain" as const;
 
   // ---- References: absent stays absent, null clears, unknown is an error (O7) ----
-  const { projectId, scopedProjectId, newProjectId } = projectReferences(codexService);
+  const { projectId, scopedProjectId, newProjectId } = projectReferences(codexService, reminderService);
   const listSlug = async (list: string | null | undefined) => {
     if (list === undefined) return undefined;
     if (!list?.trim()) return null;

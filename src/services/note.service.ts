@@ -196,7 +196,7 @@ export class NoteService {
   }
 
   /** The project can be removed while a chat works on it. The note would then lose it without anyone noticing. */
-  private requireProject(id: string): void {
+  requireProject(id: string): void {
     if (!this.database.db.select({ id: projects.id }).from(projects).where(eq(projects.id, id)).get()) {
       throw new NoteInputError("Unknown project. It may have been removed.");
     }
