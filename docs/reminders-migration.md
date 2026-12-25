@@ -13,7 +13,7 @@ Record for phase 1 of the [architecture rules](architecture.md#11-migration-plan
 | `web/src/lib/personal/Planner.svelte` | `GET /api/reminders` | `status`, `limit=500`, and `q`, `projectSlug`, `category` when filled in. Empty values are not sent |
 | | `GET /api/reminders/:id` | None |
 | | `POST /api/reminders` | `title`, `notes`, `recurrence`, `categories`, `dueAt` (UTC date-time or `null`), `projectSlug` (or `null`), `goalId` when chosen |
-| | `PATCH /api/reminders/:id` | The same fields without `goalId`, which the form shows only for a new reminder |
+| | `PATCH /api/reminders/:id` | The same fields without `goalId`, which the form shows only for a new reminder. Since the migration, `recurrence` and `projectSlug` can be left out, see [older recurrences](#older-recurrences) and [clearing a project](#clearing-a-project) |
 | | `POST /api/reminders/:id/snooze` | `until` (UTC date-time) |
 | | `POST /api/reminders/:id/reopen` | `{}`, only for a deleted reminder |
 | | `DELETE /api/reminders/:id` | None |
@@ -40,15 +40,15 @@ Completing, quick add and undo use `/api/mobile/reminders/...`. Those routes are
 
 `android/scripts/fixture-server.ts` calls `ReminderService` directly and serves the real routes. No caller uses `GET /api/reminder-lists`, `list`, `dueBefore` or `dated` over REST.
 
-**No current caller sends a field that the server ignores, an empty string to clear, or a date without a time.** Strict input therefore breaks none of them.
+**No current caller sends a field that the server ignores, an empty string to clear, or a date without a time.** Strict input breaks one case only: the planner sent back an older `recurrence` that the contract refuses, see [older recurrences](#older-recurrences).
 
 ## Tool callers
 
 | Caller | Tools | Parameters |
 | --- | --- | --- |
-| Brain (`src/services/brain.service.ts`) | All eight | Reads them from the generated catalog. The system prompt also names `source_message_id` |
-| MCP clients | All eight | Read them from the tool list |
-| Custom GPT, dashboard tool form | All eight, through `/api/tools/<name>` with source `api` | Read them from `/openapi.json` |
+| Brain (`src/services/brain.service.ts`) | All nine | Reads them from the generated catalog. The system prompt also names `source_message_id` |
+| MCP clients | All nine | Read them from the tool list |
+| Custom GPT, dashboard tool form | All nine, through `/api/tools/<name>` with source `api` | Read them from `/openapi.json` |
 | `get_contact_messages` in `src/tools/personal-data.tools.ts` | Points to `list_reminders` | Names `contact_id` |
 | `TARGET_KEYS` in `src/bot/tool-status.ts` | Progress text | Reads `project_slug`, `query`, `title` |
 | Tests | `reminders`, `reminder-dates`, `sender-contacts`, `brain-tool-loop` | Old snake_case names |
@@ -78,7 +78,7 @@ A nullable field with a constraint, such as `dueAt`, is now an `anyOf` in `/open
 | --- | --- | --- |
 | Board and cards: `d`, `u`, `x`, `z`, `T`, `L`, `p` | Reminder ID, plus minutes, a preset time, categories or a recurrence | `execute` |
 | Typed answers: `rename`, `notes`, `due`, `newlist` | Title and categories, notes, a parsed time, categories | `execute` |
-| Older pings in `telegram.bot.ts`: `rem_done`, `rem_snz` | Reminder ID and minutes | `execute` (B1) |
+| Older pings in `telegram.bot.ts`: `rem_done`, `rem_snz` | Reminder ID and minutes | `execute` (B1). Errors follow B3 |
 | Quick add and `new` | Internal project ID and category key | Stays on the service (B1) |
 | Drawing the board, `/reminders` | Internal project ID and category key | Stays on the service (B1) |
 | Proposal buttons and answers (`rp:`, `prop_title`, `prop_due`) | A pending action, not a reminder | Stays on `ApprovalService` |
@@ -90,11 +90,13 @@ Sync, scheduler, triage, chat context, email listener, approval handlers, automa
 
 | Input | REST today | Tool today | Decision |
 | --- | --- | --- | --- |
-| `recurrence: "yearly"` | Saved, then treated as monthly | Rejected | Reject |
+| `recurrence: "yearly"` | Saved, then repeated every day | Rejected | Reject. Saved rows keep it, see below |
 | Unknown `goalId` on creation | 400 "FOREIGN KEY constraint failed" | Same | Reject with "Unknown goal". The service checks it (D2) |
 | `goalId` in an update | Ignored, 200 | Ignored | Save it, `null` clears it (K2) |
 | Unknown `projectSlug` | 400 | Rejected | Reject |
-| `projectSlug: null` on creation | No project | Rejected | No project, also in project mode. Absent still means the active project |
+| `projectSlug: null` on creation | No project | Rejected | No project. In project mode, create and propose reject it (P4). Absent still means the active project |
+| `projectSlug: null` in an update | Another category that names a project takes its place | Same | No project, see below |
+| Active project or proposed project removed meanwhile | No project mode | The reminder loses its project without a word, or "FOREIGN KEY constraint failed" | Reject with "Unknown project. It may have been removed." The service checks it (D2) |
 | `projectSlug: ""` | No project, or no filter | Active project, or no project. An update rejects it | Reject. `null` clears |
 | Unknown `contactId` in the list | 200 with `[]` | `[]` | Reject (O7). See below |
 | `contactId` on creation | Ignored, 201 | Ignored | Reject. The contact comes from the source message |
@@ -106,15 +108,71 @@ Sync, scheduler, triage, chat context, email listener, approval handlers, automa
 | `limit` of `0` or not a number | `0` returns nothing, text returns everything | Rejected | Reject |
 | `dated` | Ignored | Supported | Supported |
 | Date without a time or offset, `""`, free text | Mostly accepted | Mostly accepted | Reject. `null` clears a date (C5) |
+| Impossible offset such as `+25:00` | 400 | Rejected, but a proposal accepted it and failed when it was approved | Reject everywhere with a 400, and before a proposal is saved |
 | `list: ""` in an update | Clears | Clears | Reject. `null` clears |
 | `minutes` when snoozing | Any number, even negative or text | 1 to 525600 | 1 to 525600 |
 | `until` and `minutes` together | `until` wins | `until` wins | `until` wins |
-| `recurrence` in `propose_reminder` | No route | Ignored | Save it in the proposal, which the approval handler already reads |
+| `recurrence` in `propose_reminder` | No route | Ignored | Save it in the proposal, which the approval handler already reads, and show it before the approval, see below |
 | Hashtags in the title | Kept as text | Categories for the brain only | Keep both (O6) |
 
-**Contacts.** Reminder rows store the contact as text, so no foreign key protects it. An ID is known when the address book has it, or when a saved reminder still carries it, for example after the contact was deleted. The list asks the address book once more before it rejects an ID, because the cached copy is up to a minute old. If the address book has never answered, nobody can tell a wrong ID from a missing answer: the list then filters on the saved contact, as today.
+### Contacts
 
-**Differences from the reference code.** The [reference](architecture-reference.md) decides the shorter list with `ctx.source === "api"`. `/api/tools` has the same source, so a Custom GPT would have received longer lists than today. The tool adapter now sets `forModel` instead. The reference also leaves an unknown `contactId` unchecked.
+Reminder rows store the contact as text, so no foreign key protects it. An ID is known when the address book has it, or when a saved reminder still carries it, for example after the contact was deleted. A saved ID always works, also without the address book. For any other ID the list asks the address book once more, because the cached copy is up to a minute old:
+
+- The address book answers and does not have it: 400.
+- The address book does not answer, or Toro has none: 503, because nobody can tell a wrong ID from a missing answer.
+
+### Project mode
+
+A new or proposed reminder belongs to the active project, or to another project named with `projectSlug`. Only `null` is refused, because it would leave the scope (P4). An update can still take a reminder out of its project, as before.
+
+Approving a proposal whose project was removed in the meantime now fails, and the reason is saved with the action. Older proposals stay valid (D8): without a project, with a date without a time, or with a source message that is no longer stored.
+
+### Clearing a project
+
+`selectCategories` links a reminder to the project that one of its categories names. That stays for every input without the project field, and for a new reminder: it has no project to clear, and the web form always sends `projectSlug: null` for "No project".
+
+In an update, `null` now means no project, whatever the categories say. Three details follow:
+
+- The phone sends the categories with every edit. The same categories no longer link a project, so a new title does not undo the clearing. Different categories still do.
+- The planner leaves `projectSlug` out when a reminder without a project gets other categories, so they can still choose one.
+- Notes use the same function and did not change.
+
+### Older recurrences
+
+A row saved over REST can hold a value such as `yearly`. It repeats every day, as before the migration. No row is converted. The value stays until another one is chosen:
+
+- The planner shows "Keep yearly" and leaves `recurrence` out of the request.
+- The Telegram card shows the value. It showed "undefined".
+- The phone gets `FREQ=YEARLY`, which Toro reads back as `none`. The sync no longer saves that `none` when something else changed on the phone. Another repetition chosen there replaces the value, and removing the repetition there still clears it.
+- Android sends only changed fields, so it was not affected.
+
+### Repetition before an approval
+
+A proposal could not repeat before the migration, so nothing showed it. The existing texts now do, and no field was added. A proposal that does not repeat reads as before.
+
+| Place | Text |
+| --- | --- |
+| Stored `previewText` and the tool's `preview` | `TODO (<date>, repeats monthly): <title>` |
+| Telegram card and "To approve" list | `🔁 every month` |
+| `previewText` of `/api/mobile/decisions`, and the stored preview after an edit there | `🔁 Ogni mese`, the words of the app |
+| Dashboard | The list already shows `previewText`. The page of one approval now shows it too |
+
+**Not covered: the Android detail sheet and the Today card.** For a reminder they show `text`, which is the editable title, and not `previewText`. Notifications and the review of a group do show it. This needs a change in the app, when approvals are migrated or earlier.
+
+### Errors and logs
+
+`ownerErrorMessage` logs only the kind of an unexpected error, its codes and where it happened (E5). The logger does the same for every grammY error, because it holds the whole request, or the address with the bot token. Telegram's explanation stays, without the text that it quotes.
+
+### Differences from the reference code
+
+The [reference](architecture-reference.md) is not followed in these points:
+
+- It decides the shorter list with `ctx.source === "api"`. `/api/tools` has the same source, so a Custom GPT would have received longer lists than today. The tool adapter now sets `forModel` instead.
+- It does not check an unknown `contactId`.
+- It accepts `projectSlug: null` in project mode, which breaks P4, and does not check that the active project still exists.
+- Its preview does not show the repetition.
+- It logs the whole error.
 
 ## What must not change
 
