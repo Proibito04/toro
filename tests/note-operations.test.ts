@@ -385,6 +385,10 @@ it("shows models the constraints of every field", () => {
     },
   });
   expect(schema("create_note")).toMatchObject({ additionalProperties: false });
+  // What null really does (C8): "chooses it for a new note" and "cannot leave the active project" above
+  for (const name of ["create_note", "update_note"]) {
+    expect(schema(name).properties.projectSlug.description).toMatch(/^null = no project, but a tag .* still selects it\. Only for a new note in project mode: .* null is refused\.$/);
+  }
   expect(schema("create_note")).not.toHaveProperty("required");
   const catalog = t.toolRegistry.renderToolCatalogForPrompt().replace(/ \/\*.*?\*\//gs, "");
   expect(catalog).toContain(

@@ -118,7 +118,7 @@ export function createNoteOperations(deps: NoteOperationDeps) {
       name: "update_note",
       kind: "safe_write",
       description:
-        "Change a note. Send only the fields to change: title, body (replaces the whole text: read it with get_note first), tags (replace the list), notebook, projectSlug (null = none) or date (null removes it). To add a line, use append_to_note.",
+        "Change a note. Send only the fields to change: title, body (replaces the whole text: read it with get_note first), tags (replace the list), notebook, projectSlug (null = none, unless a tag is the slug of a project) or date (null removes it). To add a line, use append_to_note.",
       input: updateNoteInput,
       http: { method: "PATCH", path: "/api/notes/:id" },
       tool: { category, present },
