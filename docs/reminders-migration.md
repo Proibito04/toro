@@ -140,7 +140,7 @@ In an update, `null` now means no project, whatever the categories say. An updat
 - A rename on the Telegram board, and a title with a hashtag from the brain, send categories only when a hashtag adds one. They always sent the stored ones, which linked the project again. The same goes for a typed category that the reminder already has.
 - New hashtags, other categories and a list that the brain sends itself still choose the project.
 - The planner leaves `projectSlug` out when a reminder without a project gets other categories, so they can still choose one.
-- Notes use the same function and did not change.
+- Notes use the same function. They follow the same decision since phase 3, see the [notes record](notes-migration.md#clearing-a-project).
 
 ### Older recurrences
 

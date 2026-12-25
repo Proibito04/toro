@@ -147,12 +147,13 @@
 			const oldProject = projects.find(p => p.id === selected?.projectId)?.slug;
 			const tags = get('tags').split(',').map(t => t.trim()).filter(t => t &&
 				(!oldProject || oldProject === projectSlug || t.toLowerCase() !== oldProject.toLowerCase()));
+			// Null keeps the item without a project. New tags can still choose one if it had none
+			const retagged = selected && !oldProject && tags.join('\n') !== (selected.tags ?? selected.categories ?? []).join('\n');
+			const chosen = projectSlug || (retagged ? undefined : null);
 			if (reminder) {
-				// Null keeps the reminder without a project. New categories can still choose one if it had none
-				const retagged = selected && !oldProject && tags.join('\n') !== (selected.categories ?? []).join('\n');
 				const fields = {
 					title, notes: body, recurrence: recurrence || undefined, categories: tags,
-					projectSlug: projectSlug || (retagged ? undefined : null),
+					projectSlug: chosen,
 					dueAt: get('date') ? new Date(get('date')).toISOString() : null
 				} satisfies Omit<UpdateReminderInput, 'id'>;
 				// Only the form of a new reminder has a goal
@@ -162,7 +163,7 @@
 			}
 			if (note) {
 				await api(path, selected ? 'PATCH' : 'POST', {
-					title, body, tags, projectSlug: projectSlug || null,
+					title, body, tags, projectSlug: chosen,
 					// The form shows only the day. The same day keeps the stored time
 					date: get('date') === selected?.date?.slice(0, 10) ? selected.date : get('date') || null
 				} satisfies CreateNoteInput & Omit<UpdateNoteInput, 'id'>);

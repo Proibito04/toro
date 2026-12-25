@@ -301,6 +301,29 @@ describeLive("the built Svelte dashboard", () => {
     expect(problems).toEqual([]);
   });
 
+  test("keeps a note without a project until its tags change", async () => {
+    const { page, button, login, noteService, database, origin, problems } = await dashboard();
+    const { id } = noteService.create({ title: "Domain", tags: ["Demo"] });
+    database.sqlite.exec("INSERT INTO projects (id, slug, name, root_path, created_at, updated_at) VALUES ('demo', 'demo', 'Demo', '/x', '', '')");
+    const sent: Record<string, unknown>[] = [];
+    page.on("request", r => { if (r.method() === "PATCH") sent.push(r.postDataJSON()); });
+    await page.goto(origin + "/#/notes");
+    await login();
+    const edit = async (label: string, text: string) => {
+      await page.getByRole("button", { name: /^Domain/ }).click();
+      await page.getByLabel(label, { exact: true }).fill(text);
+      await button("Save note").click();
+      await page.getByRole("dialog").waitFor({ state: "detached" });
+      return sent.splice(0);
+    };
+    const fields = { title: "Domain", body: "May", date: null };
+    expect(await edit("Note", "May")).toEqual([{ ...fields, tags: ["Demo"], projectSlug: null }]);
+    expect(noteService.require(id)).toMatchObject({ body: "May", tags: ["Demo"], projectId: null });
+    expect(await edit("Tags", "Demo, Home")).toEqual([{ ...fields, tags: ["Demo", "Home"] }]);
+    expect(noteService.require(id)).toMatchObject({ tags: ["Demo", "Home"], projectId: "demo" });
+    expect(problems).toEqual([]);
+  });
+
   test("opens legacy activity links, controls a run, and revokes its session", async () => {
     const { page, button, login, controls, configRow, origin, problems } = await dashboard();
     const run = controls.submit(configRow.id, 1, false);

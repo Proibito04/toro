@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, getTableColumns, sql, type SQL } from "drizzle-orm";
 import type { NoteStatusFilter } from "../contracts/note.js";
 import type { ToroDatabase } from "../db/client.js";
@@ -177,7 +178,17 @@ export class NoteService {
       { categories: input.tags, slug: input.notebookSlug, projectId: input.projectId },
       current && { categories: current.tags, slug: current.notebookSlug, projectId: current.projectId }
     );
-    return { tagsJson: JSON.stringify(categories), notebookSlug: slug, projectId };
+    const tagsJson = JSON.stringify(categories);
+    // Clearing the project of a saved note means no project, also when another tag names one. The app and the phone
+    // sync send every tag with each edit, so tags that did not change do not link it again. A new note has nothing
+    // to clear: its tags can still choose the project.
+    const keysOf = (tags: string[]) => tags.map(categoryKey).sort();
+    const unlinked = current?.projectId === null && input.projectId === undefined &&
+      isDeepStrictEqual(keysOf(categories), keysOf(current.tags));
+    if (unlinked || (current && input.projectId === null)) {
+      return { tagsJson, notebookSlug: categories[0] ? categoryKey(categories[0]) : null, projectId: null };
+    }
+    return { tagsJson, notebookSlug: slug, projectId };
   }
 
   private row(id: string): NoteRow | null {

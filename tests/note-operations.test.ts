@@ -169,6 +169,37 @@ describe("an update changes only what was sent (V2)", () => {
     expect(t.notes.require(before.id)).toMatchObject({ title: "Roof", body: "Call Anna", tags: [], notebookSlug: null });
   });
 
+  it.each([
+    ["REST", (id: string, change: object) => t.send("PATCH", `/api/notes/${id}`, change)],
+    ["a tool", (id: string, change: object) => t.tool("update_note", { id, ...change })],
+    ["a direct call", (id: string, change: object) => direct(t.operations.update, { id, ...change })],
+  ] as const)("a cleared project is not replaced by another tag that names one (%s)", async (_, change) => {
+    const shop = t.codexService.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const { id } = t.notes.create({ title: "Domain", tags: ["Demo", "Shop"], projectId: t.project.id });
+    await change(id, { projectSlug: null });
+    const cleared = { projectId: null, notebookSlug: "shop", tags: ["Shop"] };
+    expect(t.notes.require(id)).toMatchObject(cleared);
+    await change(id, { title: "Renew the domain" });
+    expect(t.notes.require(id)).toMatchObject({ ...cleared, title: "Renew the domain" });
+    // The app sends the stored tags and notebook with every edit
+    await change(id, { title: "Domain", body: "May", tags: ["Shop"], notebook: "shop" });
+    expect(t.notes.require(id)).toMatchObject({ ...cleared, body: "May" });
+    await change(id, { projectSlug: null, tags: ["Shop", "Home"] });
+    expect(t.notes.require(id)).toMatchObject({ ...cleared, tags: ["Shop", "Home"] });
+    // Without the project field, other tags still choose it, and so does its name
+    await change(id, { tags: ["Shop"] });
+    expect(t.notes.require(id)).toMatchObject({ projectId: shop.id, notebookSlug: "notes-project-shop" });
+    await change(id, { projectSlug: null, tags: ["Shop"] });
+    await change(id, { projectSlug: "shop" });
+    expect(t.notes.require(id)).toMatchObject({ projectId: shop.id, tags: ["Shop"] });
+  });
+
+  it("a new note has no project to clear, so its tag can still name one", async () => {
+    const input = { title: "Domain", tags: ["Demo"], projectSlug: null };
+    expect((await t.send("POST", "/api/notes", input)).body).toMatchObject({ projectId: t.project.id, tags: ["Demo"] });
+    expect(await t.tool("create_note", input)).toMatchObject({ project: "demo" });
+  });
+
   it("the id in the path wins over one in the body", async () => {
     const other = t.notes.create({ title: "Other" });
     await t.send("PATCH", `/api/notes/${before.id}`, { id: other.id, title: "Gutter" });
