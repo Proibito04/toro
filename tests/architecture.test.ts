@@ -13,7 +13,7 @@ const norm = (p: string) => p.replace(/\\/g, "/");
 const importsOf = (file: string, code = fs.readFileSync(file, "utf8")) => {
   const src = stripComments(code);
   // A specifier starts like a name or a path. This skips the text between two strings, as in ["from", "to"]
-  return [...src.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)["']([\w.@#/][^"']*)["']/g)].map((match) => {
+  return [...src.matchAll(/(?:\bfrom\s*["']|\bimport\s*(?:["']|\(\s*["'`]))([\w.@#/][^"'`]*)["'`]/g)].map((match) => {
     // The statement starts at the last import or export keyword up to the path
     const before = src.slice(0, match.index + match[0].length);
     const start = [...before.matchAll(/\b(?:import|export)\b/g)].at(-1)?.index ?? 0;
@@ -62,6 +62,8 @@ it.each([
   ['import { type ReminderRow, reminders } from "../db/schema.js";', "db/schema.js"],
   ['export { reminders } from "../db/schema.js";', "db/schema.js"],
   ['const { reminders } = await import("../db/schema.js");', "db/schema.js"],
+  ["const { reminders } = await import(`../db/schema.js`);", "db/schema.js"],
+  ["const table = await import(`../db/${name}.js`);", "db/${name}.js"],
   // The exception ends with its own statement
   ['import type { ReminderRow } from "../db/schema.js";\nimport { reminders } from "../db/schema.js";', "db/schema.js"],
   ['import type { ToroDatabase } from "../db/client.js";', "db/client.js"],
