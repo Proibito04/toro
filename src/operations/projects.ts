@@ -4,7 +4,7 @@ import type { OperationContext } from "./define.js";
 
 type Slug = string | null | undefined;
 
-/** The name of a project helps to find a typo. Anything else can be private text, and errors are logged (E5). */
+/** The name of a project helps to find a typo. Anything else can be private text (E5). */
 const unknownProject = (slug: string) =>
   new InvalidInputError(/^[\w-]{1,32}$/.test(slug) ? `Unknown project: ${slug}` : "Unknown project.");
 

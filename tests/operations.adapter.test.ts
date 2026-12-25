@@ -10,6 +10,7 @@ import { createToroMcpServer, type McpServerDeps } from "../src/mcp/server.js";
 import { defineOperation, execute } from "../src/operations/define.js";
 import { toTools } from "../src/tools/operations.adapter.js";
 import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
+import { AppError } from "../src/utils/errors.js";
 import { createLogger } from "../src/utils/logger.js";
 
 const fields = {
@@ -112,6 +113,43 @@ it("keeps rejected values and unknown keys out of REST responses and logs (E5)",
     ] }] },
     { code: "unrecognized_keys", path: [], keys: ["[redacted]", "[redacted]"], message: "Unrecognized key(s) in object" },
   ]);
+});
+
+it("logs an expected failure without its message, and an unexpected one as before (E4, E5)", async () => {
+  const lines: string[] = [];
+  const app = createApiServer({
+    config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
+    logger: createLogger("info", { write: (line: string) => { lines.push(line); } }),
+    memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
+    codexService: { getProjectBySlug: () => null }, toolRegistry: {}, aiProvider: {}, brainService: {},
+  } as unknown as ApiServerDeps);
+  const failures: Record<string, [Error, status: number]> = {
+    unavailable: [new AppError("hunter2", 503), 503],
+    older: [Object.assign(new Error("hunter2"), { statusCode: 404 }), 404],
+    upstream: [Object.assign(new Error("details"), { statusCode: 502 }), 502],
+    bug: [new Error("details"), 400],
+  };
+  app.get<{ Params: { kind: string } }>("/failures/:kind", async (req) => { throw failures[req.params.kind][0]; });
+  const entry = () => JSON.parse(lines.splice(0).join(""));
+  for (const kind of ["unavailable", "older"]) {
+    const [err, status] = failures[kind];
+    const res = await app.inject(`/failures/${kind}?q=hunter2`);
+    expect([res.statusCode, res.json()]).toEqual([status, { error: "hunter2" }]);
+    expect(lines.join("")).not.toContain("hunter2");
+    expect(entry()).toMatchObject({ level: 50, msg: "HTTP API error", statusCode: status, route: "/failures/:kind", err: { type: err.name } });
+  }
+  for (const kind of ["upstream", "bug"]) {
+    const res = await app.inject(`/failures/${kind}`);
+    expect([res.statusCode, res.json()]).toEqual([failures[kind][1], { error: "details" }]);
+    expect(entry()).toMatchObject({ level: 50, msg: "HTTP API error", err: { type: "Error", message: "details", stack: expect.stringContaining("details") } });
+  }
+  // A route that is not migrated yet, and a body that is not JSON
+  expect((await app.inject("/api/goals?projectSlug=hunter2")).json()).toEqual({ error: "Unknown project: hunter2" });
+  const broken = await app.inject({ method: "POST", url: "/api/goals", headers: { "content-type": "application/json" }, payload: "hunter2" });
+  expect(broken.statusCode).toBe(400);
+  expect(lines).toHaveLength(2);
+  expect(lines.join("")).not.toContain("hunter2");
+  await app.close();
 });
 
 it("keeps rejected values and unknown keys out of tool errors and logs, and still says what fits (E5)", async () => {

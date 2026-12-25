@@ -10,7 +10,7 @@ export class AppError extends Error {
 
 /**
  * Zod copies rejected enum and literal values and unknown keys into the issue. They can be secrets or private
- * text, and issues are returned and logged (E5). The path and what was expected stay. A free-form map puts its own
+ * text, and issues go into the message and the response (E5). The path and what was expected stay. A free-form map puts its own
  * keys in the path, so only what looks like a field name stays there.
  */
 function withoutInput(original: ZodIssue): ZodIssue {

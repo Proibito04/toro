@@ -177,8 +177,32 @@ describe("bad input is refused by REST, tools and direct calls, and changes noth
         await expect(direct(operation, { ...input, projectSlug })).rejects.toMatchObject({ message: error, statusCode: 400 });
       }
     }
-    expect(t.logged()).toContain("Unknown project: sh0p");
-    expect(t.logged()).not.toContain(secret);
+    expect(saved()).toEqual([before]);
+  });
+
+  it("no log keeps what a refused request carried, and the answer still says what was wrong (E5)", async () => {
+    const id = "Anna's private message";
+    const unknown = `/api/notes/${encodeURIComponent(id)}`;
+    const project = { status: 400, body: { error: "Unknown project: hunter2" } };
+    const missing = { status: 404, body: { error: `Note not found: ${id}` } };
+    const requests = [
+      ["GET", "/api/notes?projectSlug=hunter2", undefined, "/api/notes", project],
+      ["POST", "/api/notes", { title: "New", projectSlug: "hunter2" }, "/api/notes", project],
+      ["PATCH", `/api/notes/${before.id}`, { projectSlug: "hunter2" }, "/api/notes/:id", project],
+      ["GET", unknown, undefined, "/api/notes/:id", missing],
+      ["PATCH", unknown, { title: "x" }, "/api/notes/:id", missing],
+      ["DELETE", unknown, undefined, "/api/notes/:id", missing],
+      ["POST", `${unknown}/append`, { text: "x" }, "/api/notes/:id/append", missing],
+      ["POST", `${unknown}/restore`, undefined, "/api/notes/:id/restore", missing],
+      ["PATCH", `/api/notes/${before.id}`, { hunter2: id }, "/api/notes/:id", { status: 400, body: {
+        error: "input: Unrecognized key(s) in object. Allowed fields: title, body, tags, notebook, projectSlug, date, id",
+        issues: [{ code: "unrecognized_keys", keys: ["[redacted]"], path: [], message: "Unrecognized key(s) in object" }],
+      } }],
+    ] as const;
+    for (const [method, url, body, , answer] of requests) expect(await t.send(method, url, body)).toEqual(answer);
+    expect(t.logged()).not.toMatch(/hunter2|Anna|private/);
+    expect(t.logged().trim().split("\n").map((line) => JSON.parse(line))).toEqual(requests.map(([, , , route, { status }]) =>
+      expect.objectContaining({ msg: "HTTP API error", statusCode: status, route, err: { type: expect.any(String), stack: expect.stringContaining(" at ") } })));
     expect(saved()).toEqual([before]);
   });
 });

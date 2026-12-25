@@ -47,7 +47,7 @@ import { registerToolRoutes } from "./tools.routes.js";
 import { registerDecisionRoutes } from "./decisions.routes.js";
 import { registerMobileRoutes } from "./mobile.routes.js";
 import type { Logger } from "../utils/logger.js";
-import { InvalidInputError } from "../utils/errors.js";
+import { AppError, errorDetails, InvalidInputError } from "../utils/errors.js";
 import { errorMessage } from "../utils/text.js";
 
 export interface ApiServerDeps {
@@ -177,16 +177,22 @@ export function createApiServer(deps: ApiServerDeps): FastifyInstance {
     if (rows.some(isAutomationAction)) return requireOwner(req, reply);
   });
 
-  app.setErrorHandler((err: unknown, _req, reply) => {
-    deps.logger.error({ err }, "HTTP API error");
+  app.setErrorHandler((err: unknown, req, reply) => {
     const message = errorMessage(err);
-    const statusCode =
+    const declared =
       typeof err === "object" &&
       err !== null &&
       "statusCode" in err &&
       typeof (err as { statusCode: unknown }).statusCode === "number"
         ? (err as { statusCode: number }).statusCode
-        : 400;
+        : undefined;
+    const statusCode = declared ?? 400;
+    if (err instanceof AppError || (declared !== undefined && declared < 500)) {
+      // The caller made this failure: its message, issues and URL can repeat private text or a secret (E5)
+      deps.logger.error({ err: errorDetails(err), statusCode, route: req.routeOptions.url }, "HTTP API error");
+    } else {
+      deps.logger.error({ err }, "HTTP API error");
+    }
     const issues = err instanceof InvalidInputError && err.issues.length ? err.issues : undefined;
     void reply.code(statusCode).send({ error: message, ...(issues && { issues }) });
   });

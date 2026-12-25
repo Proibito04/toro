@@ -181,8 +181,32 @@ describe("bad input is refused by REST, tools and direct calls, and changes noth
         await expect(direct(operation, { ...input, projectSlug })).rejects.toMatchObject({ message: error, statusCode: 400 });
       }
     }
-    expect(t.logged()).toContain("Unknown project: sh0p");
-    expect(t.logged()).not.toContain(secret);
+    expect(t.reminders.list()).toEqual([before]);
+  });
+
+  it("no log keeps what a refused request carried, and the answer still says what was wrong (E5)", async () => {
+    const id = "Anna's private message";
+    const unknown = `/api/reminders/${encodeURIComponent(id)}`;
+    const project = { status: 400, body: { error: "Unknown project: hunter2" } };
+    const missing = { status: 404, body: { error: `Reminder not found: ${id}` } };
+    const requests = [
+      ["GET", "/api/reminders?projectSlug=hunter2", undefined, "/api/reminders", project],
+      ["POST", "/api/reminders", { title: "New", projectSlug: "hunter2" }, "/api/reminders", project],
+      ["PATCH", `/api/reminders/${before.id}`, { projectSlug: "hunter2" }, "/api/reminders/:id", project],
+      ["GET", unknown, undefined, "/api/reminders/:id", missing],
+      ["PATCH", unknown, { title: "x" }, "/api/reminders/:id", missing],
+      ["DELETE", unknown, undefined, "/api/reminders/:id", missing],
+      ["POST", `${unknown}/complete`, undefined, "/api/reminders/:id/complete", missing],
+      ["POST", `${unknown}/snooze`, undefined, "/api/reminders/:id/snooze", missing],
+      ["PATCH", `/api/reminders/${before.id}`, { hunter2: id }, "/api/reminders/:id", { status: 400, body: {
+        error: "input: Unrecognized key(s) in object. Allowed fields: title, dueAt, notes, recurrence, categories, list, projectSlug, goalId, id",
+        issues: [{ code: "unrecognized_keys", keys: ["[redacted]"], path: [], message: "Unrecognized key(s) in object" }],
+      } }],
+    ] as const;
+    for (const [method, url, body, , answer] of requests) expect(await t.send(method, url, body)).toEqual(answer);
+    expect(t.logged()).not.toMatch(/hunter2|Anna|private/);
+    expect(t.logged().trim().split("\n").map((line) => JSON.parse(line))).toEqual(requests.map(([, , , route, { status }]) =>
+      expect.objectContaining({ msg: "HTTP API error", statusCode: status, route, err: { type: expect.any(String), stack: expect.stringContaining(" at ") } })));
     expect(t.reminders.list()).toEqual([before]);
   });
 
