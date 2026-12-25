@@ -71,6 +71,21 @@ describe("ReminderService (TODOs)", () => {
     expect(hashFields(fieldsOfReminder(reminders.require(r.id)))).toBe(phoneFields);
   });
 
+  it("refuses to list the TODOs of a project that does not exist (D2)", () => {
+    const { reminders, codex } = setup();
+    const project = codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    expect(reminders.list({ projectId: project.id })).toEqual([]);
+    const r = reminders.create({ title: "Fix checkout", projectId: project.id });
+    expect(reminders.list({ projectId: project.id }).map((x) => x.id)).toEqual([r.id]);
+    codex.removeProject("shop");
+    for (const projectId of [project.id, "typo", ""]) {
+      expect(() => reminders.list({ projectId })).toThrow(ReminderInputError);
+      expect(() => reminders.list({ projectId, status: "done" })).toThrow("Unknown project. It may have been removed.");
+    }
+    // Without a project filter, the reminder that lost its project is still there
+    expect(reminders.list().map((x) => [x.id, x.projectId])).toEqual([[r.id, null]]);
+  });
+
   it("puts a project's TODOs in its list and announces every change", () => {
     const { reminders, codex } = setup();
     const project = codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
@@ -404,6 +419,37 @@ describe("Reminders board (Telegram, no AI)", () => {
     await t.board.consumeInput(42, 7, "Test checkout");
     expect(t.sent.at(-1)!.html).toBe("<p>⚠️ Unknown project. It may have been removed.</p>");
     expect(t.memory.reminders.list()).toEqual([]);
+  });
+
+  it("an open board says that its project was removed, and the other boards stay up to date", async () => {
+    const t = setup();
+    const shop = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const demo = t.codex.registerProject({ slug: "demo", rootPath: os.tmpdir() });
+    const todo = t.memory.reminders.create({ title: "Fix checkout", projectId: shop.id });
+    const open = async (project: typeof shop) => {
+      await t.board.sendProjectView(42, project, 7);
+      return t.sent.at(-1)!.messageId;
+    };
+    const [stale, onItem, live] = [await open(shop), await open(shop), await open(demo)];
+    await t.tap(onItem, `ri:o:${todo.id}`);
+    t.codex.removeProject("shop");
+    t.memory.reminders.create({ title: "Write docs", projectId: demo.id });
+
+    await t.board.syncBoards();
+    const notice = "<p>This project was removed.</p>";
+    expect(t.edits.get(stale)!.html).toBe(notice);
+    expect(buttons(t.edits.get(stale)!.keyboard)).toEqual([]);
+    expect(t.edits.get(live)!.html).toContain("Write docs");
+    for (const button of ["rb:r", "rb:done", "rb:b"]) {
+      t.edits.delete(stale);
+      // The button itself is answered as usual, without an error
+      expect(await t.tap(stale, button)).toHaveBeenCalledExactlyOnceWith(undefined);
+      expect(t.edits.get(stale)!.html).toBe(notice);
+    }
+    // The TODO exists without its project: its own buttons still work
+    await t.tap(onItem, `ri:d:${todo.id}`);
+    expect(t.memory.reminders.require(todo.id).status).toBe("done");
+    expect(t.edits.get(onItem)!.html).toBe(notice);
   });
 
   it("a new title or a category that it already has does not bring back a cleared project", async () => {

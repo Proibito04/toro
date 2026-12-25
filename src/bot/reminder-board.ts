@@ -240,6 +240,9 @@ export class ReminderBoardController {
       }
       state.mode = "list";
     }
+    if (state.projectId && !this.deps.codexService.getProjectById(state.projectId)) {
+      return { html: "<p>This project was removed.</p>" };
+    }
     const selection = { category: state.filter, projectId: state.projectId };
     if (state.mode === "done") {
       const done = this.deps.reminderService.list({ status: "done", ...selection, limit: 15 });

@@ -372,6 +372,8 @@ export class ReminderService {
   }
 
   list(filter: ReminderFilter = {}): ReminderRow[] {
+    // An unknown project is an error (D2), not a project without reminders
+    if (filter.projectId !== undefined) this.requireProject(filter.projectId);
     const conditions: SQL[] = [];
     const status = filter.status ?? "all";
     if (status === "open") conditions.push(inArray(reminders.status, OPEN_STATUSES));
@@ -379,7 +381,7 @@ export class ReminderService {
     const category = filter.category !== undefined ? filter.category : projectSlugOfList(filter.listSlug) ?? filter.listSlug;
     if (category === null || category === "") conditions.push(sql`json_array_length(${reminders.categories}) = 0`);
     else if (category) conditions.push(sql`EXISTS (SELECT 1 FROM json_each(${reminders.categories}) WHERE category_key(value) = ${categoryKey(category)})`);
-    if (filter.projectId) conditions.push(eq(reminders.projectId, filter.projectId));
+    if (filter.projectId !== undefined) conditions.push(eq(reminders.projectId, filter.projectId));
     if (filter.contactId) conditions.push(sql`(${reminders.sourceConversationId} IS NOT NULL OR ${reminders.contactId} IS NOT NULL)`);
     if (filter.dueBefore) conditions.push(lte(reminders.dueAt, normalizeDueAt(filter.dueBefore)!));
     if (filter.dated === true) conditions.push(isNotNull(reminders.dueAt));
