@@ -253,6 +253,19 @@ describe("lists", () => {
     expect(await t.send("GET", "/api/reminders?contactId=typo"))
       .toEqual({ status: 400, body: { error: "Unknown contact. Use an id from search_contacts." } });
   });
+
+  it("say that a contact cannot be checked instead of answering with an empty list", async () => {
+    t.reminders.create({ title: "Old", contactId: "/book/deleted.vcf" });
+    t.cards.mockRejectedValue(new Error("connect ECONNREFUSED https://dav.example/private"));
+    const error = "The address book cannot be reached, so this contact cannot be checked.";
+    expect(await t.send("GET", "/api/reminders?contactId=typo")).toEqual({ status: 503, body: { error } });
+    for (const source of ["mcp", "brain", "api"] as const) {
+      expect(await t.invoke("list_reminders", { contactId: "typo" }, { source })).toEqual({ ok: false, error });
+    }
+    await expect(direct(t.operations.list, { contactId: "typo" })).rejects.toMatchObject({ statusCode: 503 });
+    // Saved on a reminder: no address book needed
+    expect(await t.tool("list_reminders", { contactId: "/book/deleted.vcf" })).toMatchObject([{ title: "Old" }]);
+  });
 });
 
 describe("who creates it", () => {

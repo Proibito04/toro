@@ -3,7 +3,7 @@ import { reminderRecurrence, type ReminderRecurrence } from "../contracts/remind
 import type { ToroDatabase } from "../db/client.js";
 import { chatExclusions, conversations, goals, messages, projects, reminders, type ReminderRow } from "../db/schema.js";
 import { categoryKey, selectCategories } from "./categories.js";
-import { InvalidInputError, NotFoundError } from "../utils/errors.js";
+import { AppError, InvalidInputError, NotFoundError } from "../utils/errors.js";
 import { newId, nowIso } from "../utils/ids.js";
 import { senderLabel, type ChatMessage, type SenderContactService } from "./sender-contact.service.js";
 import type { ConversationService } from "./conversation.service.js";
@@ -304,15 +304,16 @@ export class ReminderService {
 
   /**
    * Refuses a contact id that nobody knows. Contacts live in the address book, not in this database, and its
-   * cached copy can miss a new one: it is read again before refusing. A deleted contact stays valid while a
-   * reminder carries it. If the address book never answered, a wrong id looks like any other, so it passes.
+   * cached copy can miss a new one: it is read again before refusing. A contact that a saved reminder carries
+   * needs no address book, so it stays valid after its card is deleted and while the server is offline.
    */
   async requireContact(id: string): Promise<void> {
     const known = () => this.senders?.has(id) ||
       this.database.db.select({ id: reminders.id }).from(reminders).where(eq(reminders.contactId, id)).get() !== undefined;
     if (known()) return;
-    await this.senders?.refresh();
-    if (known() || this.senders?.ready === false) return;
+    const answered = await this.senders?.refresh();
+    if (known()) return;
+    if (!answered) throw new AppError("The address book cannot be reached, so this contact cannot be checked.", 503);
     throw new ReminderInputError("Unknown contact. Use an id from search_contacts.");
   }
 

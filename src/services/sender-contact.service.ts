@@ -75,7 +75,7 @@ export function pruneSenderPhones(database: ToroDatabase): void {
 export class SenderContactService {
   private byId = new Map<string, SenderContact>();
   private byPhone = new Map<string, SenderContact | null>();
-  private refreshing?: Promise<void>;
+  private refreshing?: Promise<boolean>;
   private timer?: NodeJS.Timeout;
   private loaded = false;
 
@@ -97,9 +97,11 @@ export class SenderContactService {
     this.timer = undefined;
   }
 
-  refresh(): Promise<void> {
-    this.refreshing ??= this.load().catch(() => {
+  /** False when the address book did not answer. */
+  refresh(): Promise<boolean> {
+    this.refreshing ??= this.load().then(() => true, () => {
       this.logger.warn("Cannot refresh CardDAV sender names. Keeping the last successful lookup.");
+      return false;
     }).finally(() => { this.refreshing = undefined; });
     return this.refreshing;
   }

@@ -366,19 +366,27 @@ describe("contact context in alerts and reminders", () => {
     await reminders.requireContact(bob.id);
     await expect(reminders.requireContact(carol.id)).rejects.toMatchObject({ statusCode: 400 });
 
-    // Offline: the last successful lookup still decides
+    // Offline: contacts from the last answer still count, but another id could be a card added since
     cards.mockRejectedValue(new Error("offline"));
     await reminders.requireContact(alice.id);
-    await expect(reminders.requireContact(carol.id)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(reminders.requireContact(carol.id)).rejects.toMatchObject({
+      statusCode: 503, message: "The address book cannot be reached, so this contact cannot be checked.",
+    });
   });
 
-  it("does not refuse a contact while the address book has never answered", async () => {
+  it("cannot check a contact before the address book answers, but knows the saved ones", async () => {
     const cards = vi.fn(async (): Promise<ContactItem[]> => { throw new Error("offline"); });
     const senders = new SenderContactService(db, { allContacts: cards }, logger);
-    await new MemoryService(db, senders).reminders.requireContact(alice.id);
+    const { reminders } = new MemoryService(db, senders);
+    reminders.create({ title: "Call Bob", contactId: bob.id });
+    await reminders.requireContact(bob.id);
+    expect(cards).not.toHaveBeenCalled();
+    await expect(reminders.requireContact(alice.id)).rejects.toMatchObject({ statusCode: 503 });
     expect(cards).toHaveBeenCalledTimes(1);
-    // Without an address book, only saved reminders know contacts
-    await expect(new MemoryService(db).reminders.requireContact(alice.id)).rejects.toMatchObject({ statusCode: 400 });
+    // The same without an address book in the settings
+    const { reminders: withoutBook } = new MemoryService(db);
+    await withoutBook.requireContact(bob.id);
+    await expect(withoutBook.requireContact(alice.id)).rejects.toMatchObject({ statusCode: 503 });
   });
 
   it("uses validated source IDs for user-requested tasks and proposals and carries them across recurrences", async () => {
