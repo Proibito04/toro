@@ -1,0 +1,58 @@
+{
+  "name": "Watch the report list",
+  "handler": "workflow",
+  "version": 1,
+  "mode": "preview",
+  "trigger": {
+    "kind": "cron",
+    "expression": "0 9 * * *",
+    "timezone": "Europe/Rome"
+  },
+  "parameters": {
+    "portal": "records",
+    "member": "MEMBER-01"
+  },
+  "checklist": [
+    {
+      "id": "open",
+      "action": "browser.open",
+      "siteId": "{{parameters.portal}}",
+      "account": "{{parameters.member}}"
+    },
+    {
+      "id": "reports",
+      "action": "browser.navigate",
+      "route": "reports"
+    },
+    {
+      "id": "read",
+      "action": "browser.extract",
+      "format": "text",
+      "output": "page"
+    },
+    {
+      "id": "compare",
+      "action": "control.compare",
+      "input": "{{page}}",
+      "output": "comparison"
+    },
+    {
+      "id": "notify",
+      "action": "telegram.send",
+      "recipient": "owner",
+      "when": {
+        "and": [
+          {
+            "field": "comparison.hasPrevious",
+            "op": "truthy"
+          },
+          {
+            "field": "comparison.changed",
+            "op": "truthy"
+          }
+        ]
+      },
+      "text": "The report list on {{parameters.portal}} has changed. Check the portal."
+    }
+  ]
+}

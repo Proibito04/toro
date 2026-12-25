@@ -1,6 +1,6 @@
 # Reference code for phases 0 and 1
 
-This file supports the [architecture rules](architecture.md), which come first if the two ever differ. Copy each file as it is, then make the edits listed for its phase. The code was type-checked and tested against Toro at commit `c775f14`. If the files to edit have changed since then, adapt the edits and keep their effect.
+This file supports the [architecture rules](architecture.md), which come first if the two ever differ. Copy each file as it is, then make the edits listed for its phase. The code was type-checked and tested on `dev` at `b24a772`, with `docs/workflows` restored. If the files to edit have changed since then, adapt the edits and keep their effect.
 
 Delete this file, and the links to it, when phase 1 is merged.
 
@@ -146,8 +146,10 @@ function requestInput(schema: AnyZodObject, method: string, req: FastifyRequest)
     const { api_key: _key, ...query } = req.query as Record<string, unknown>;
     return { ...coerceQuery(schema, query), ...params };
   }
-  const body = req.body ?? {};
-  if (typeof body !== "object" || Array.isArray(body)) throw new InvalidInputError("Send a JSON object.");
+  const body = req.body === undefined ? {} : req.body;
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw new InvalidInputError("Send a JSON object.");
+  }
   return { ...body, ...params };
 }
 
@@ -157,12 +159,20 @@ function coerceQuery(schema: AnyZodObject, query: Record<string, unknown>): Reco
     Object.entries(query).map(([key, value]) => {
       let type = schema.shape[key] as ZodTypeAny | undefined;
       while (type instanceof z.ZodOptional || type instanceof z.ZodNullable) type = type.unwrap() as ZodTypeAny;
-      if (type instanceof z.ZodArray && typeof value === "string") return [key, [value]];
-      if (type instanceof z.ZodNumber && typeof value === "string" && value.trim()) return [key, Number(value)];
-      if (type instanceof z.ZodBoolean && (value === "true" || value === "false")) return [key, value === "true"];
-      return [key, value];
+      if (type instanceof z.ZodArray) {
+        const items = Array.isArray(value) ? value : [value];
+        return [key, items.map((item) => coerceScalar(type.element as ZodTypeAny, item))];
+      }
+      return [key, coerceScalar(type, value)];
     })
   );
+}
+
+function coerceScalar(type: ZodTypeAny | undefined, value: unknown): unknown {
+  while (type instanceof z.ZodOptional || type instanceof z.ZodNullable) type = type.unwrap() as ZodTypeAny;
+  if (type instanceof z.ZodNumber && typeof value === "string" && value.trim()) return Number(value);
+  if (type instanceof z.ZodBoolean && (value === "true" || value === "false")) return value === "true";
+  return value;
 }
 ```
 
@@ -212,16 +222,20 @@ server.registerTool(
   async (args) => { /* unchanged */ }
 );
 
-// src/tools/registry.ts, in the constructor
+// src/tools/registry.ts: import { zodToJsonSchema } from "zod-to-json-schema" and drop zodShapeToJsonSchema.
+// In the constructor (T3):
 if (this.tools.has(tool.name)) throw new Error(`Duplicate tool: ${tool.name}`);
 
-// src/tools/registry.ts, used by buildOpenApiSpec in place of zodShapeToJsonSchema
+// src/tools/registry.ts, used by buildOpenApiSpec in place of zodShapeToJsonSchema (T4)
 function inputJsonSchema(tool: ToolDefinition): Record<string, unknown> {
   const { $schema: _dialect, ...schema } = zodToJsonSchema(tool.schema, { $refStrategy: "none" }) as Record<string, unknown>;
   return schema;
 }
 
-// src/api/server.ts, in setErrorHandler
+// src/mcp/json-schema-to-zod.ts: delete zodShapeToJsonSchema and unwrapZodToJsonProp (T4).
+// tests/mcp-hub.test.ts: migrate the zodShapeToJsonSchema test to ToolRegistry.buildOpenApiSpec instead of deleting it.
+
+// src/api/server.ts: import { InvalidInputError } from "../utils/errors.js". In setErrorHandler (E3):
 const issues = err instanceof InvalidInputError && err.issues.length ? err.issues : undefined;
 void reply.code(statusCode).send({ error: message, ...(issues && { issues }) });
 ```
@@ -232,12 +246,16 @@ void reply.code(statusCode).send({ error: message, ...(issues && { issues }) });
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import Fastify from "fastify";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { registerOperations } from "../src/api/operations.adapter.js";
+import { createApiServer, type ApiServerDeps } from "../src/api/server.js";
+import { loadConfig } from "../src/config/env.js";
 import { createToroMcpServer, type McpServerDeps } from "../src/mcp/server.js";
 import { defineOperation, execute } from "../src/operations/define.js";
 import { toTools } from "../src/tools/operations.adapter.js";
+import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
+import { createLogger } from "../src/utils/logger.js";
 
 const fields = {
   limit: z.number().int().max(5).optional(),
@@ -281,6 +299,49 @@ it("reads a JSON object from the body and keeps null apart from absent", async (
   expect(await patch({ dueAt: null, id: "9" })).toEqual({ id: "1", dueAt: null });
   expect(await patch()).toEqual({ id: "1" });
   expect(await patch(["x"])).toMatchObject({ statusCode: 400 });
+  const nullBody = await api().inject({
+    method: "PATCH", url: "/samples/1", headers: { "content-type": "application/json" }, payload: "null",
+  });
+  expect(nullBody.statusCode).toBe(400);
+});
+
+it("includes Zod issues on REST validation errors (E3)", async () => {
+  const app = createApiServer({
+    config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
+    logger: createLogger("silent"),
+    memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
+    codexService: {}, toolRegistry: {}, aiProvider: {}, brainService: {},
+  } as unknown as ApiServerDeps);
+  registerOperations(app, operations);
+  const res = await app.inject("/samples/1?limit=9");
+  expect(res.statusCode).toBe(400);
+  expect(res.json()).toMatchObject({ error: expect.stringContaining("limit"), issues: [{ path: ["limit"] }] });
+});
+
+it("rejects duplicate tool names on startup (T3) and preserves constraints in OpenAPI (T4)", () => {
+  const tools = toTools(operations);
+  const spy = vi.spyOn(ToolRegistry.prototype as unknown as { buildAllTools(): unknown }, "buildAllTools");
+  try {
+    spy.mockReturnValueOnce([tools[0], tools[0]]);
+    expect(() => new ToolRegistry({ memoryService: {} } as unknown as ToolServices)).toThrow(/Duplicate tool/);
+
+    spy.mockReturnValueOnce(tools);
+    const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+    const spec = registry.buildOpenApiSpec("http://127.0.0.1:3456") as {
+      paths: Record<string, { post: { requestBody: { content: { "application/json": { schema: Record<string, unknown> } } } } }>;
+    };
+    const schema = spec.paths["/api/tools/update_sample"].post.requestBody.content["application/json"].schema;
+    expect(schema).toMatchObject({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        limit: { type: "integer", maximum: 5 },
+        dueAt: { type: ["string", "null"] },
+      },
+    });
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 it("validates every direct call", async () => {
@@ -315,14 +376,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { expect, it } from "vitest";
 
-const files = (dir: string): string[] =>
+const files = (dir: string, exts = [".ts"]): string[] =>
   fs.existsSync(dir)
     ? fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
-        e.isDirectory() ? files(path.join(dir, e.name)) : e.name.endsWith(".ts") ? [path.join(dir, e.name)] : [])
+        e.isDirectory() ? files(path.join(dir, e.name), exts) : exts.some((ext) => e.name.endsWith(ext)) ? [path.join(dir, e.name)] : [])
     : [];
+const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\/|(?<!:)\/\/.*$/gm, "");
+const norm = (p: string) => p.replace(/\\/g, "/");
 const importsOf = (file: string) =>
-  [...fs.readFileSync(file, "utf8").matchAll(/(?:from\s+|import\s*\(?\s*)["']([^"']+)["']/g)].map(([, spec]) =>
-    spec.startsWith(".") ? path.relative("src", path.resolve(path.dirname(file), spec)) : spec);
+  [...stripComments(fs.readFileSync(file, "utf8")).matchAll(/(?:from\s+|import\s*\(?\s*)["']([^"']+)["']/g)].map(([, spec]) =>
+    spec.startsWith(".") ? norm(path.relative("src", path.resolve(path.dirname(file), spec))) : spec);
 
 /** Existing violations. Remove entries, never add one. */
 const LEGACY = new Set([
@@ -333,14 +396,31 @@ const LEGACY = new Set([
 
 const RULES: Array<[layer: string, forbidden: RegExp]> = [
   ["contracts", /^(?!zod$|contracts\/)/],
-  ["operations", /^(api|bot|tools|mcp|automations)\/|^(fastify|grammy|@modelcontextprotocol|drizzle-orm|better-sqlite3)/],
+  ["operations", /^(api|bot|tools|mcp|automations)\/|^(db\/client(\.js)?$|fastify|grammy|@modelcontextprotocol|drizzle-orm|better-sqlite3)/],
   ["services", /^(api|bot|tools|operations)\/|^(fastify|grammy)/],
 ];
 
 it.each(RULES)("src/%s imports only the layers below it", (layer, forbidden) => {
   const found = files(path.join("src", layer)).flatMap((file) =>
-    importsOf(file).filter((spec) => forbidden.test(spec)).map((spec) => `${path.relative("src", file)} -> ${spec}`));
+    importsOf(file).filter((spec) => forbidden.test(spec)).map((spec) => `${norm(path.relative("src", file))} -> ${spec}`));
   expect(found.filter((line) => !LEGACY.has(line))).toEqual([]);
+});
+
+it("web/src imports only types from src/contracts (W1)", () => {
+  const found = files(path.join("web", "src"), [".ts", ".svelte"]).flatMap((file) => {
+    const src = stripComments(fs.readFileSync(file, "utf8"));
+    return [...src.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)["']([^"']+)["']/g)].flatMap((match) => {
+      if (!match[1].startsWith(".")) return [];
+      const target = norm(path.relative("src", path.resolve(path.dirname(file), match[1])));
+      if (target.startsWith("..")) return [];
+      // The statement starts at the last import or export keyword up to the path
+      const before = src.slice(0, match.index + match[0].length);
+      const start = [...before.matchAll(/\b(?:import|export)\b/g)].at(-1)?.index ?? 0;
+      const typeOnly = /^import\s+type\b/.test(before.slice(start));
+      return typeOnly && target.startsWith("contracts/") ? [] : [`${norm(path.relative("web", file))} -> ${target}`];
+    });
+  });
+  expect(found).toEqual([]);
 });
 ```
 
@@ -359,7 +439,7 @@ export const reminderFields = z.object({
   notes: z.string(),
   recurrence: reminderRecurrence,
   categories: z.array(z.string()).describe("Complete list, replaces the current one. [] clears it."),
-  list: z.string().nullable().describe("Legacy category alias."),
+  list: z.string().trim().min(1).nullable().describe("Legacy category alias. null = clear."),
   projectSlug: z.string().min(1).nullable().describe("null = no project."),
   goalId: z.string().min(1).nullable().describe("null = no goal."),
 });
@@ -732,6 +812,45 @@ it("does not apply the limit for models to REST", async () => {
   const listed = await t.toolRegistry.invoke("list_reminders", { limit: 501 }, { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] });
   expect((listed as { data: unknown[] }).data).toHaveLength(200);
 });
+
+// V4: REST status codes and response shapes stay unchanged for web and Android
+it("keeps REST status codes and response shapes across reminder endpoints (V4)", async () => {
+  const created = await t.app.inject({ method: "POST", url: "/api/reminders", payload: { title: "Pay rent", dueAt: "2030-02-01T09:00:00Z" } });
+  expect(created.statusCode).toBe(201);
+  const row = created.json();
+  expect(row).toMatchObject({ title: "Pay rent", status: "pending", source: "api", recurrence: "none", categories: [] });
+
+  expect((await t.app.inject(`/api/reminders/${row.id}`)).statusCode).toBe(200);
+  expect((await t.app.inject("/api/reminders?status=open&limit=100")).statusCode).toBe(200);
+  expect((await t.app.inject("/api/reminder-categories")).statusCode).toBe(200);
+  expect((await t.app.inject("/api/reminder-lists")).statusCode).toBe(200);
+  expect((await t.app.inject({ method: "POST", url: `/api/reminders/${row.id}/snooze`, payload: { minutes: 30 } })).statusCode).toBe(200);
+
+  const done = await t.app.inject({ method: "POST", url: `/api/reminders/${row.id}/complete`, payload: {} });
+  expect(done.statusCode).toBe(200);
+  expect(done.json()).toMatchObject({ completed: { id: row.id, status: "done" }, nextReminder: null });
+
+  expect((await t.app.inject({ method: "POST", url: `/api/reminders/${row.id}/reopen`, payload: {} })).json()).toMatchObject({ status: "pending" });
+  expect((await t.app.inject({ method: "DELETE", url: `/api/reminders/${row.id}` })).json()).toMatchObject({ status: "cancelled" });
+});
+
+// V5: permissions and tool exposure stay unchanged
+it("keeps reminder tool kinds and HTTP-only routes unchanged (V5)", async () => {
+  expect(t.toolRegistry.getTool("list_reminders")?.kind).toBe("read");
+  expect(t.toolRegistry.getTool("list_reminder_lists")?.kind).toBe("read");
+  expect(t.toolRegistry.getTool("propose_reminder")?.kind).toBe("permission_required");
+  for (const name of ["create_reminder", "update_reminder", "complete_reminder", "reopen_reminder", "snooze_reminder", "delete_reminder"]) {
+    expect(t.toolRegistry.getTool(name)?.kind).toBe("safe_write");
+  }
+  expect(t.toolRegistry.getTool("get_reminder")).toBeUndefined();
+  expect(t.toolRegistry.getTool("list_reminder_categories")).toBeUndefined();
+
+  const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
+  const proposed = await t.toolRegistry.invoke("propose_reminder", { title: "Review bill" }, ctx);
+  expect(proposed).toMatchObject({ ok: true, data: { status: "pending_confirmation" } });
+  expect(ctx.createdPendingActions).toHaveLength(1);
+  expect(t.reminders.list({ status: "open" })).toHaveLength(1);
+});
 ```
 
 ## Phase 1 edits to existing files
@@ -743,18 +862,34 @@ import { toTools } from "./operations.adapter.js";
 
 export const buildReminderTools = (deps: ReminderOperationDeps) => toTools(createReminderOperations(deps));
 
-// src/api/server.ts: replaces every /api/reminder* route, ReminderBody, projectIdOf and listSlugOf
-registerOperations(app, createReminderOperations({
-  reminderService: deps.memoryService.reminders,
-  approvalService: deps.approvalService,
-  codexService: deps.codexService,
-  reminderLists: deps.reminderLists,
-  conversationService: deps.conversationService,
-}));
+// src/api/reminders.routes.ts: replaces every /api/reminder* handler, ReminderBody, projectIdOf and listSlugOf
+import type { FastifyInstance } from "fastify";
+import { createReminderOperations } from "../operations/reminders.js";
+import { registerOperations } from "./operations.adapter.js";
+import type { ApiServerDeps } from "./server.js";
+
+export function registerReminderRoutes(app: FastifyInstance, deps: ApiServerDeps): void {
+  registerOperations(app, createReminderOperations({
+    reminderService: deps.memoryService.reminders,
+    approvalService: deps.approvalService,
+    codexService: deps.codexService,
+    reminderLists: deps.reminderLists,
+    conversationService: deps.conversationService,
+  }));
+}
+
+// src/bot/reminder-board.ts:
+// - Create `ops = createReminderOperations(this.deps)` in the constructor body. A field initializer runs before `this.deps` is set.
+// - Route reminder buttons (`d`, `u`, `x`, `z`, `T`, `L`, `p`) and typed-input edits (`rename`, `notes`, `due`, `newlist` in `consumeInput`)
+//   through `execute(ops.<action>, input, { source: "telegram", createdPendingActions: [] })`.
+// - Keep `quickAdd` on `reminderService.create` (it holds internal `projectId` and `listSlug`) and list it in the phase report (B1).
+// - In `consumeInput` and `handleCallback` catch blocks, show `err.message` only for `AppError` or errors with a numeric `statusCode`;
+//   log any other error and show a general message (B3).
 
 // src/services/reminder.service.ts
 export class ReminderInputError extends InvalidInputError {}
 
+// Currently private (`class ReminderNotFoundError`); keep extending `NotFoundError` (export if imported by tests).
 export class ReminderNotFoundError extends NotFoundError {
   constructor(id: string) {
     super(`Reminder not found: ${id}`);
@@ -770,4 +905,10 @@ private checkGoal(id: string | null | undefined): void {
 }
 ```
 
-Existing tests need the new tool parameter names: `id`, `dueAt`, `contactId` and `sourceMessageId`. In `tests/api.test.ts`, remove the made-up `contactId` from the creation request, which is now a 400.
+Also update callers, prompts and tests (K4):
+
+- `src/services/brain.service.ts`: prompt reference `source_message_id` -> `sourceMessageId`.
+- `src/tools/personal-data.tools.ts`: `get_contact_messages` description `contact_id` -> `contactId`.
+- `src/bot/tool-status.ts`: add `projectSlug` and `q` to `TARGET_KEYS` (keep `project_slug` and `query` until the remaining tools migrate).
+- Existing tests (`tests/reminders.test.ts`, `tests/reminder-dates.test.ts`, `tests/sender-contacts.test.ts`, `tests/brain-tool-loop.test.ts`): update tool parameter names (`id`, `dueAt`, `projectSlug`, `contactId`, `sourceMessageId`, `dueBefore`, `q`, `goalId`).
+- `tests/api.test.ts`: remove the made-up `contactId` from the creation request, which is now a 400.

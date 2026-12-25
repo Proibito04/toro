@@ -21,7 +21,7 @@ Sync, scheduler, triage, automations ──────> src/services
 | Folder | Contains | MUST NOT import |
 | --- | --- | --- |
 | `src/contracts` | Input schemas and the types inferred from them | Anything except `zod` and other contracts |
-| `src/operations` | One object per action: name, permissions, route, input, `run` | `api`, `bot`, `tools`, `mcp`, `automations`, Fastify, grammY, the MCP SDK, Drizzle, SQLite |
+| `src/operations` | One object per action: name, permissions, route, input, `run` | `api`, `bot`, `tools`, `mcp`, `automations`, `db/client`, Fastify, grammY, the MCP SDK, Drizzle, SQLite (`import type` from `src/db/schema` is allowed) |
 | `src/services` | Business rules, storage, connections, sync | `api`, `bot`, `tools`, `operations`, Fastify, grammY |
 | `src/api` | HTTP only: authentication, routes, cookies, limits, streams | |
 | `src/tools`, `src/mcp` | Turning operations into tools, tool policy | |
@@ -31,7 +31,7 @@ Sync, scheduler, triage, automations ──────> src/services
 - **L2.** Operations are for requests that enter Toro from outside. Internal callers (sync, scheduler, triage, approval handlers, automations) MUST call services directly.
 - **L3.** An operation MUST NOT call another operation. Move the shared part into a service.
 - **L4.** `tests/architecture.test.ts` enforces the import table. Its `LEGACY` list may only shrink.
-- **L5.** Do not add business logic to `src/api/server.ts`, `src/tools/registry.ts` or `src/bot/telegram.bot.ts`. Put new code in a focused file.
+- **L5.** Do not add business logic to `src/api/server.ts`, `src/api/*.routes.ts`, `src/tools/registry.ts`, `src/tools/*.tools.ts` or `src/bot/telegram.bot.ts`. Put new code in a focused file.
 
 ### Classes or functions
 
@@ -48,12 +48,12 @@ One file per resource: `src/contracts/<resource>.ts`.
 - **C2.** Types MUST come from `z.infer`. Do not write a second interface for the same input in a route, tool, bot file or web page.
 - **C3.** Every input schema MUST end with `.strict()`, so that a misspelled field is an error.
 - **C4.** Parameter names are camelCase. The resource's own ID is `id`. References are `<entity>Id`, or `projectSlug` for a project.
-- **C5.** Date-times use `z.string().datetime({ offset: true })`. Calendar days without a time use `z.string().date()`. A contract never accepts free text such as "tomorrow". The surface converts it first.
+- **C5.** Date-times use `z.string().datetime({ offset: true })`. Calendar days without a time use `z.string().date()`. Fields that legitimately accept either (such as note dates or calendar event bounds) use `z.union([z.string().datetime({ offset: true }), z.string().date()])`. A contract never accepts free text such as "tomorrow". The surface converts it first.
 - **C6.** A closed set of values MUST be a `z.enum`, exported when it is used elsewhere.
 - **C7.** Contracts MUST NOT use `.default()`, `.transform()`, `.preprocess()` or `z.coerce`. Defaults for stored fields belong in the service's `create`. Defaults for filters and options, such as `status` or `minutes`, belong in `run`. Query string conversion belongs in the REST adapter. `.trim()` is allowed.
 - **C8.** Use `.describe()` when the name and type do not say enough for a model to fill the field correctly. Include the meaning of `null` and `[]`.
 - **C9.** Checks that need the database, such as "this project exists", belong in the operation or the service.
-- **C10.** An operation's input MUST stay a plain `z.object`. Do not wrap it in `.refine()`, `.superRefine()`, a union or an intersection, because the adapters and MCP read its fields. When one field depends on another, decide in `run` and throw `InvalidInputError`.
+- **C10.** The top-level input of an operation MUST stay a plain `z.object`. Do not wrap it in `.refine()`, `.superRefine()`, a union or an intersection, because the adapters and MCP read its fields (field-level unions such as `C5` are allowed). When one field depends on another, decide in `run` and throw `InvalidInputError`.
 - **C11.** Where REST and a tool use different names for one field, the REST name wins and the tool changes. Example: `q`, not `query`.
 - **C12.** Where they accept different values, the contract accepts all of them and `run` maps the aliases. Example: `deleted` and `cancelled`.
 - **C13.** A limit in a contract MUST accept what every current client sends. A smaller limit meant for models belongs in `run`.
@@ -134,14 +134,14 @@ await execute(ops.update, { id, dueAt: preset.iso }, { source: "telegram", creat
 
 ### Web
 
-- **W1.** Import input types from `src/contracts` with `import type`. Do not import anything else from the server.
+- **W1.** Import input types from `src/contracts` with `import type` (adjust relative depth for nested folders, e.g. `../../../../src/contracts/...` from `web/src/lib/personal/`). Do not import anything else from the server.
 
 ```ts
 import type { UpdateReminderInput } from '../../../src/contracts/reminder.js';
-const payload = { id, dueAt: null } satisfies UpdateReminderInput;
+const payload = { dueAt: null } satisfies Omit<UpdateReminderInput, 'id'>;
 ```
 
-- **W2.** Type-check every write payload against its contract. `id` goes in the path. It is harmless in the body.
+- **W2.** Type-check every write payload against its contract. For routes where `id` is in the path, prefer `Omit<..., 'id'>` for the body (including `id` in the body is also harmless because path parameters always win).
 
 ### Android
 
@@ -171,6 +171,8 @@ const payload = { id, dueAt: null } satisfies UpdateReminderInput;
 | Integration off or unreachable | `AppError(message, 503)` | 503 |
 | Bug or unexpected failure | Let it propagate | See E4 |
 
+These status codes apply to REST routes registered with `registerOperations`. `POST /api/tools/:toolName` keeps returning `400` with `{ "error": string }` from `ToolRegistry.invoke` for compatibility.
+
 - **E1.** New code MUST NOT use a plain `Error` for a failure the caller can cause.
 - **E2.** When a resource is migrated, its existing error classes MUST extend these, for example `class ReminderInputError extends InvalidInputError {}`. Keep their names, because tests and callers use them.
 - **E3.** The REST body stays `{ "error": string, "issues"?: ZodIssue[] }`. Clients already read `error`.
@@ -192,7 +194,7 @@ const payload = { id, dueAt: null } satisfies UpdateReminderInput;
 4. Add the operation. Choose `kind`, `http` and `tool` deliberately.
 5. Connect it with `registerOperations` and `toTools`.
 6. Add the Telegram, web or Android interface that was requested. Do not add others.
-7. Add the tests in section 9 and update the matching file in `docs/`.
+7. Add the tests in section 9 and update `README.md` or any relevant file in `docs/`.
 
 ### Adding a field
 
@@ -238,9 +240,9 @@ Before changing anything, run `npm run check` and note failures that already exi
 | Stored data and pending action payloads | MUST remain readable |
 
 - **K1.** Before migrating, list every caller and the exact fields it sends. Search `web/src`, `android/app/src/main`, `android/scripts`, `src`, `tests` and `docs`.
-- **K2.** If a caller sends a field that the server ignores today, support it or remove it from the caller. Known case: `Planner.svelte` sends `goalId` when it updates a reminder, and the server drops it. Support it in the contract and in `ReminderPatch`.
+- **K2.** If a caller sends a field that the server ignores today, support it or remove it from the caller. For reminders, also add `goalId` to `ReminderPatch` and save it in `ReminderService.update`, since `reminderFields` exposes `goalId` (`C1`, `C15`).
 - **K3.** Known case: the Android list grows by 100 rows at a time and has no maximum. The tool allows 200. A shared maximum of 200 would break the app (C13).
-- **K4.** When tool parameters are renamed, also update the prompts in `src/services/brain.service.ts`, `TARGET_KEYS` in `src/bot/tool-status.ts` (keep the old and new names during migration), docs and tests.
+- **K4.** When tool parameters are renamed, also update the prompts in `src/services/brain.service.ts`, `TARGET_KEYS` in `src/bot/tool-status.ts` (keep the old and new names during migration), cross-references in other tool descriptions (for example `get_contact_messages` in `src/tools/personal-data.tools.ts`), docs and tests.
 - **K5.** `due_at` in the triage, chat context and email listener schemas is the output format of a model, not a tool parameter. Do not rename it as part of a resource migration.
 - **K6.** Tell the owner when a parameter rename means that a Custom GPT must import `/openapi.json` again.
 - **K7.** Keep legacy fields, such as `list` on reminders, until the owner approves removing them.
@@ -251,12 +253,12 @@ Work on one phase at a time and stop at the end of each for review. Within a res
 
 | Phase | Scope |
 | --- | --- |
-| 0. Foundation | The files marked phase 0 in the [reference code](architecture-reference.md), T2, T3, T4, the `issues` part of E3, architecture test. No endpoint changes |
-| 1. Reminders | All of `reminder.tools.ts` and `/api/reminder*`, then the buttons of `reminder-board.ts`. Its quick add stays on the service, because it holds a project ID and an internal list |
-| 2. Core | `src/core.ts` with `createCore(config, database)`, used by `index.ts`, `mcp-stdio.ts` and `cli.ts` |
-| 3. Notes | `note.tools.ts`, `notes.routes.ts` |
-| 4. Goals and memories | The parts now in `registry.ts` and `server.ts` |
-| 5. Calendar and contacts | `personal-data.tools.ts` |
+| 0. Foundation | The files marked phase 0 in the [reference code](architecture-reference.md), T2, T3, T4 (including migrating the `zodShapeToJsonSchema` test in `tests/mcp-hub.test.ts` to `buildOpenApiSpec`), the `issues` part of E3, architecture test. No endpoint changes |
+| 1. Reminders | All of `src/tools/reminder.tools.ts` and `src/api/reminders.routes.ts`, then the buttons and typed-input edits (`consumeInput`, plus `B3` error handling) of `src/bot/reminder-board.ts`. Its quick add stays on the service, because it holds a project ID and an internal list |
+| 2. Core | `src/core.ts` with `createCore(config, database)`, replacing or wrapping the existing `src/services/core.ts` (since `src/services` cannot import `src/operations`) and building on `src/utils/shutdown.ts`, used by `index.ts`, `mcp-stdio.ts` and `cli.ts` |
+| 3. Notes | `src/tools/note.tools.ts`, `src/api/notes.routes.ts` |
+| 4. Goals and memories | `src/tools/memory.tools.ts`, `src/api/goals.routes.ts` and `src/api/memories.routes.ts` |
+| 5. Calendar and contacts | `src/tools/personal-data.tools.ts` |
 | 6. Unexpected errors | Review plain throws, then apply E4 to REST and tools |
 | 7. Android models | Add output schemas, then generate Kotlin from OpenAPI |
 
@@ -276,7 +278,6 @@ Known reminder differences, with the correct behaviour:
 | Input | REST today | Tool today | Correct |
 | --- | --- | --- | --- |
 | `recurrence: "yearly"` | Saved, then treated as monthly | Rejected | Reject with 400 |
-| Unknown project in an update | 400 | Succeeds and removes the project | Reject with 400 |
 | Unknown goal on creation | "FOREIGN KEY constraint failed" | Same | Reject with 400 and "Unknown goal" |
 | `limit` above 200 | Accepted | Rejected | Accept. Return at most 200 rows to models |
 
