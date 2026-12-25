@@ -208,16 +208,16 @@ function setText(comp: Component, name: string, value: string | undefined): void
   else comp.updatePropertyWithValue(name, value);
 }
 
-function simpleRecurrence(rrule: InstanceType<typeof ICAL.Recur> | null): SimpleRecurrence {
-  if (!rrule) return "none";
-  const interval = rrule.interval ?? 1;
-  const parts = rrule.toString().split(";").map((p) => p.split("=")[0]);
-  const plain = parts.every((p) => ["FREQ", "INTERVAL", "WKST"].includes(p ?? ""));
-  if (interval !== 1 || !plain) return "none";
-  if (rrule.freq === "DAILY") return "daily";
-  if (rrule.freq === "WEEKLY") return "weekly";
-  if (rrule.freq === "MONTHLY") return "monthly";
-  return "none";
+/** The frequency of a rule that says nothing else: "yearly" for FREQ=YEARLY, null for "every 2 weeks". */
+export function plainFrequency(rrule: string | null): string | null {
+  const parts = rrule?.split(";") ?? [];
+  if (!parts.every((p) => /^(FREQ|WKST)=|^INTERVAL=1$/.test(p))) return null;
+  return parts.find((p) => p.startsWith("FREQ="))?.slice("FREQ=".length).toLowerCase() ?? null;
+}
+
+function simpleRecurrence(rrule: string | null): SimpleRecurrence {
+  const frequency = plainFrequency(rrule);
+  return frequency === "daily" || frequency === "weekly" || frequency === "monthly" ? frequency : "none";
 }
 
 function setRecurrence(comp: Component, recurrence: SimpleRecurrence | undefined): void {
@@ -278,7 +278,7 @@ export function parseTask(text: string): TaskData | null {
         ? "cancelled"
         : "open";
   const rruleValue = todo.getFirstPropertyValue("rrule");
-  const rrule = rruleValue instanceof ICAL.Recur ? rruleValue : null;
+  const rrule = rruleValue instanceof ICAL.Recur ? rruleValue.toString() : null;
   const priorityRaw = Number(todo.getFirstPropertyValue("priority") ?? 0);
   const lastModified = timeValue(todo, "last-modified") ?? timeValue(todo, "dtstamp");
 
@@ -294,7 +294,7 @@ export function parseTask(text: string): TaskData | null {
     completedAt: completed ? toIso(completed) : null,
     priority: Number.isFinite(priorityRaw) && priorityRaw > 0 ? priorityRaw : null,
     recurrence: simpleRecurrence(rrule),
-    rrule: rrule ? rrule.toString() : null,
+    rrule,
     categories: todo
       .getAllProperties("categories")
       .flatMap((p) => p.getValues().map(String))

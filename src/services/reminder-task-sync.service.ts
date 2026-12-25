@@ -6,7 +6,7 @@ import type { Logger } from "../utils/logger.js";
 import { errorMessage } from "../utils/text.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
 import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
-import { buildTask, objectFileName, parseTask, type TaskData } from "./dav/icalendar.js";
+import { buildTask, objectFileName, parseTask, plainFrequency, type TaskData } from "./dav/icalendar.js";
 import { PhoneSyncLoop, type PhoneSyncOptions } from "./phone-sync-loop.js";
 import { isOpenReminder, REMINDER_RECURRENCES, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
 
@@ -272,9 +272,8 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
         title: task.title || r.title,
         notes: task.notes,
         dueAt: task.due,
-        // A rule that Toro no longer offers, such as "yearly", reads as "none". Keep it while the task has a rule
-        recurrence: task.rrule && task.recurrence === "none" && !REMINDER_RECURRENCES.includes(r.recurrence as ReminderRecurrence)
-          ? undefined : task.recurrence,
+        // A value that Toro no longer offers, such as "yearly", reads as "none". Keep it while the task says the same
+        recurrence: plainFrequency(task.rrule) === r.recurrence.toLowerCase() ? undefined : task.recurrence,
         categories: task.categories,
       },
       "sync"
@@ -323,6 +322,8 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
 
   private taskChanges(r: ReminderRow, remoteTask: TaskData | null) {
     const local = fieldsOfReminder(r);
+    // Nobody can choose an older value such as "yearly" in Toro now, so another rule on the task comes from the phone
+    const older = !REMINDER_RECURRENCES.includes(local.recurrence);
     return {
       title: local.title === remoteTask?.title ? undefined : local.title,
       notes: local.notes === remoteTask?.notes ? undefined : local.notes,
@@ -331,7 +332,7 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
       status: remoteTask && (remoteTask.status === "completed") === local.done
         ? undefined : local.done ? ("completed" as const) : ("open" as const),
       // Leave a repetition Toro cannot express (e.g. every 2 weeks) alone unless Toro's changed
-      recurrence: remoteTask && remoteTask.recurrence === local.recurrence ? undefined : local.recurrence,
+      recurrence: remoteTask && (older || remoteTask.recurrence === local.recurrence) ? undefined : local.recurrence,
       toroReminderId: r.id,
     };
   }

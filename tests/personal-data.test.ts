@@ -25,6 +25,7 @@ import {
   morningOf,
   parseContact,
   parseTask,
+  plainFrequency,
   splitVcards,
 } from "../src/services/dav/icalendar.js";
 
@@ -582,6 +583,69 @@ describe("phone sync without a server", () => {
       await t.tasks.syncNow();
       expect(t.reminders.require(id).recurrence).toBe(recurrence);
     }
+  });
+
+  it.each([
+    ["every 2 weeks", "FREQ=WEEKLY;INTERVAL=2"],
+    ["every 2 years", "FREQ=YEARLY;INTERVAL=2"],
+    ["every year in May", "FREQ=YEARLY;BYMONTH=5"],
+  ])("a repetition he chose on the phone (%s) replaces an older one and survives edits in Toro", async (_, rule) => {
+    const t = phone();
+    const { id } = t.reminders.create({ title: "Bollo", dueAt: "2027-01-10T09:00:00Z" });
+    db.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(id);
+    await t.tasks.syncNow({ force: true });
+    const href = t.reminders.require(id).taskHref!;
+    const task = () => parseTask(t.objects.get(href)!.data)!;
+    await t.edit(href, t.objects.get(href)!.data.replace("RRULE:FREQ=YEARLY", `RRULE:${rule}`));
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 1, pushed: 0 });
+    // Toro has no word for it, as for every other task with such a rule
+    expect(t.reminders.require(id).recurrence).toBe("none");
+    t.reminders.update(id, { title: "Bollo auto" });
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 1 });
+    expect(task()).toMatchObject({ title: "Bollo auto", rrule: rule });
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 0 });
+    // A repetition chosen in Toro still wins
+    t.reminders.update(id, { recurrence: "monthly" });
+    await t.tasks.syncNow({ force: true });
+    expect(task().rrule).toBe("FREQ=MONTHLY");
+  });
+
+  it("does not write an older recurrence over a rule from the phone that it has not read yet", async () => {
+    const t = phone();
+    const { id } = t.reminders.create({ title: "Bollo", dueAt: "2027-01-10T09:00:00Z" });
+    db.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(id);
+    await t.tasks.syncNow({ force: true });
+    const href = t.reminders.require(id).taskHref!;
+    await t.edit(href, t.objects.get(href)!.data
+      .replace("RRULE:FREQ=YEARLY", "RRULE:FREQ=WEEKLY;INTERVAL=2").replace(/^LAST-MODIFIED.*$/m, "LAST-MODIFIED:20200101T000000Z"));
+    // The newer edit wins, but it did not touch the repetition
+    t.reminders.update(id, { title: "Bollo auto" });
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 1 });
+    expect(parseTask(t.objects.get(href)!.data)).toMatchObject({ title: "Bollo auto", rrule: "FREQ=WEEKLY;INTERVAL=2" });
+  });
+
+  it("an older recurrence stays when the phone writes the same rule in other words", async () => {
+    const t = phone();
+    const { id } = t.reminders.create({ title: "Bollo", dueAt: "2027-01-10T09:00:00Z" });
+    db.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(id);
+    await t.tasks.syncNow({ force: true });
+    const href = t.reminders.require(id).taskHref!;
+    await t.edit(href, t.objects.get(href)!.data.replace("RRULE:FREQ=YEARLY", "RRULE:FREQ=YEARLY;INTERVAL=1;WKST=SU"));
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 1, pushed: 0 });
+    expect(t.reminders.require(id).recurrence).toBe("yearly");
+    const { rrule } = parseTask(t.objects.get(href)!.data)!;
+    t.reminders.update(id, { title: "Bollo auto" });
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 1 });
+    expect(parseTask(t.objects.get(href)!.data)).toMatchObject({ title: "Bollo auto", rrule });
+    expect(t.reminders.require(id).recurrence).toBe("yearly");
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 0 });
+  });
+
+  it("reads the frequency only from a rule that says nothing else", () => {
+    expect([
+      "FREQ=YEARLY", "FREQ=YEARLY;WKST=MO", "INTERVAL=1;FREQ=DAILY", "FREQ=YEARLY;INTERVAL=2", "FREQ=WEEKLY;INTERVAL=10",
+      "FREQ=DAILY;COUNT=10", "FREQ=WEEKLY;BYDAY=MO", "", null,
+    ].map(plainFrequency)).toEqual(["yearly", "yearly", "daily", null, null, null, null, null, null]);
   });
 
   it("reads again only the items that changed", async () => {
