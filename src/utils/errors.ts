@@ -1,4 +1,4 @@
-import { ZodError, type ZodIssue } from "zod";
+import { z, ZodError, type ZodIssue, type ZodTypeAny } from "zod";
 
 /** An expected failure with a message that is safe to show to the caller. */
 export class AppError extends Error {
@@ -10,10 +10,13 @@ export class AppError extends Error {
 
 /**
  * Zod copies rejected enum and literal values and unknown keys into the issue. They can be secrets or private
- * text, and issues are returned and logged (E5). The path and what was expected stay.
+ * text, and issues are returned and logged (E5). The path and what was expected stay. A free-form map puts its own
+ * keys in the path, so only what looks like a field name stays there.
  */
-function withoutInput(issue: ZodIssue): ZodIssue {
+function withoutInput(original: ZodIssue): ZodIssue {
   const received = "[redacted]";
+  const path = original.path.map((part) => (typeof part === "number" || /^\w{1,40}$/.test(part) ? part : received));
+  const issue = { ...original, path };
   switch (issue.code) {
     case "invalid_enum_value":
       return { ...issue, received, message: issue.message.replace(`, received '${issue.received}'`, "") };
@@ -28,6 +31,13 @@ function withoutInput(issue: ZodIssue): ZodIssue {
   }
 }
 
+/** The fields of the object at `path`. They help to find a typo, because the unknown name is not repeated. */
+function fieldsAt(schema: ZodTypeAny | undefined, [key, ...rest]: ZodIssue["path"]): string[] | undefined {
+  while (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) schema = schema.unwrap() as ZodTypeAny;
+  if (!(schema instanceof z.ZodObject)) return undefined;
+  return key === undefined ? Object.keys(schema.shape) : fieldsAt(schema.shape[key], rest);
+}
+
 export class InvalidInputError extends AppError {
   readonly issues: ZodIssue[];
 
@@ -36,12 +46,15 @@ export class InvalidInputError extends AppError {
     this.issues = issues.map(withoutInput);
   }
 
-  /** `fields` are the names the input accepts. They help to find a typo, because the unknown name is not repeated. */
-  static fromIssues(issues: ZodIssue[], fields: string[]) {
+  /** `schema` is the one that refused the input. */
+  static fromIssues(issues: ZodIssue[], schema: ZodTypeAny) {
     const safe = issues.map(withoutInput);
-    const message = safe.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ");
-    const unknown = safe.some((i) => i.code === "unrecognized_keys" && !i.path.length);
-    return new InvalidInputError(unknown ? `${message}. Allowed fields: ${fields.join(", ")}` : message, safe);
+    const message = safe.map((i) => {
+      const fields = i.code === "unrecognized_keys" ? fieldsAt(schema, i.path) : undefined;
+      const allowed = fields ? `. Allowed fields: ${fields.join(", ") || "none"}` : "";
+      return `${i.path.join(".") || "input"}: ${i.message}${allowed}`;
+    }).join("; ");
+    return new InvalidInputError(message, safe);
   }
 }
 

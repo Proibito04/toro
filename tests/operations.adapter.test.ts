@@ -114,6 +114,54 @@ it("keeps rejected values and unknown keys out of REST responses and logs (E5)",
   ]);
 });
 
+it("keeps rejected values and unknown keys out of tool errors and logs, and still says what fits (E5)", async () => {
+  const secret = "a private message";
+  const strict = z.object({
+    mode: z.enum(["preview", "live"]).optional(),
+    kind: z.literal("cron").optional(),
+    worktree: z.object({ branch: z.string().optional(), base_ref: z.string().optional() }).strict().nullable().optional(),
+    params: z.record(z.number()).optional(),
+  }).strict();
+  const run = vi.fn();
+  const build = vi.spyOn(ToolRegistry.prototype as unknown as { buildAllTools(): unknown }, "buildAllTools");
+  build.mockReturnValueOnce(toTools({
+    create: defineOperation({
+      name: "create_private_sample", kind: "safe_write", description: "Create.", input: strict, tool: { category: "notes" }, run,
+    }),
+    empty: defineOperation({
+      name: "list_private_samples", kind: "read", description: "List.", input: z.object({}).strict(), tool: { category: "notes" }, run,
+    }),
+  }));
+  const toolRegistry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+  build.mockRestore();
+  const lines: string[] = [];
+  const app = createApiServer({
+    config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
+    logger: createLogger("trace", { write: (line: string) => { lines.push(line); } }),
+    memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
+    codexService: {}, toolRegistry, aiProvider: {}, brainService: {},
+  } as unknown as ApiServerDeps);
+
+  const args = { mode: secret, kind: secret, worktree: { [secret]: 1 }, params: { [secret]: "x" }, [secret]: 1, [`${secret} too`]: 1 };
+  const error = 'Invalid arguments for "create_private_sample": ' + [
+    "mode: Invalid enum value. Expected 'preview' | 'live'", 'kind: Invalid literal value, expected "cron"',
+    "worktree: Unrecognized key(s) in object. Allowed fields: branch, base_ref", "params.[redacted]: Expected number, received string",
+    "input: Unrecognized key(s) in object. Allowed fields: mode, kind, worktree, params",
+  ].join("; ");
+  for (const source of ["mcp", "api", "brain"] as const) {
+    const ctx = { source, createdPendingActions: [], spawnedCodexTasks: [] };
+    expect(await toolRegistry.invoke("create_private_sample", args, ctx)).toEqual({ ok: false, error });
+    expect(await toolRegistry.invoke("list_private_samples", { [secret]: 1 }, ctx)).toEqual({
+      ok: false, error: 'Invalid arguments for "list_private_samples": input: Unrecognized key(s) in object. Allowed fields: none',
+    });
+  }
+  const res = await app.inject({ method: "POST", url: "/api/tools/create_private_sample", payload: args });
+  expect([res.statusCode, res.json()]).toEqual([400, { error }]);
+  expect(run).not.toHaveBeenCalled();
+  expect(lines.join("")).not.toContain(secret);
+  await app.close();
+});
+
 it("rejects duplicate tool names on startup (T3) and preserves constraints in OpenAPI (T4)", () => {
   const tools = toTools(operations);
   const spy = vi.spyOn(ToolRegistry.prototype as unknown as { buildAllTools(): unknown }, "buildAllTools");
@@ -150,7 +198,10 @@ it("rejects unknown parameters in the registry itself, before the operation runs
       const invoke = (args: object) =>
         registry.invoke("update_sample", args, { source, createdPendingActions: [], spawnedCodexTasks: [] });
       run.mockClear();
-      expect(await invoke({ id: "1", due_at: null })).toEqual({ ok: false, error: expect.stringContaining("due_at") });
+      expect(await invoke({ id: "1", due_at: null })).toEqual({
+        ok: false,
+        error: 'Invalid arguments for "update_sample": input: Unrecognized key(s) in object. Allowed fields: id, limit, dated, tags, dueAt',
+      });
       expect(run).not.toHaveBeenCalled();
       expect(await invoke({ id: "1", dueAt: null })).toEqual({ ok: true, data: { seen: { id: "1", dueAt: null } } });
     }

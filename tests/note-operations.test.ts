@@ -132,6 +132,15 @@ describe("bad input is refused by REST, tools and direct calls, and changes noth
     const { body } = await t.send("PATCH", `/api/notes/${before.id}`, { sk_secret: "hunter2" });
     expect(body.error).toContain("Allowed fields: title, body, tags, notebook, projectSlug, date, id");
     expect(JSON.stringify(body)).not.toMatch(/sk_secret|hunter2/);
+    for (const source of ["mcp", "brain", "api"] as const) {
+      expect(await t.invoke("update_note", { id: before.id, sk_secret: "hunter2" }, { source })).toEqual({
+        ok: false,
+        error: 'Invalid arguments for "update_note": input: Unrecognized key(s) in object. Allowed fields: title, body, tags, notebook, projectSlug, date, id',
+      });
+      expect(await t.invoke("list_notes", { status: "hunter2" }, { source })).toEqual({
+        ok: false, error: `Invalid arguments for "list_notes": status: Invalid enum value. Expected 'active' | 'deleted' | 'all'`,
+      });
+    }
   });
 });
 

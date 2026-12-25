@@ -27,6 +27,7 @@ import type { NotebookCatalog } from "../services/notebooks.js";
 import type { GarminService } from "../services/garmin/garmin.service.js";
 import type { T3Service } from "../services/t3/t3.service.js";
 import type { MessageHumanizerService } from "../services/style/message-humanizer.service.js";
+import { InvalidInputError } from "../utils/errors.js";
 import { errorMessage } from "../utils/text.js";
 import type { ToolDefinition, ToolExecutionContext } from "./define.js";
 import { buildApprovalTools } from "./approvals.tools.js";
@@ -223,13 +224,8 @@ export class ToolRegistry {
     if (tool) {
       const parsed = tool.schema.safeParse(rawArgs ?? {});
       if (!parsed.success) {
-        const issues = parsed.error.issues
-          .map((i) => `${i.path.join(".") || "input"}: ${i.message}`)
-          .join("; ");
-        return {
-          ok: false,
-          error: `Invalid arguments for "${name}": ${issues}`,
-        };
+        const { message } = InvalidInputError.fromIssues(parsed.error.issues, tool.schema);
+        return { ok: false, error: `Invalid arguments for "${name}": ${message}` };
       }
 
       try {
