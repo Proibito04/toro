@@ -1,7 +1,9 @@
 import { and, desc, eq, getTableColumns, sql, type SQL } from "drizzle-orm";
+import type { NoteStatusFilter } from "../contracts/note.js";
 import type { ToroDatabase } from "../db/client.js";
 import { toSafeFtsQuery } from "../db/fts.js";
-import { notes, type NoteRow } from "../db/schema.js";
+import { notes, projects, type NoteRow } from "../db/schema.js";
+import { InvalidInputError, NotFoundError } from "../utils/errors.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 import { clip, errorMessage } from "../utils/text.js";
 import { categoryKey, normalizeCategories, selectCategories } from "./categories.js";
@@ -16,7 +18,6 @@ import { normalizeJournalDate } from "./dav/icalendar.js";
  */
 
 type NoteStatus = "active" | "deleted";
-export type NoteStatusFilter = NoteStatus | "all";
 /** me = Edoardo in a chat with Toro · app = his phone's notes app · toro = written by Toro */
 export type NoteSource = "me" | "app" | "toro" | "telegram" | "whatsapp" | "email" | "api" | "mcp";
 
@@ -89,13 +90,10 @@ export interface NoteChange {
   origin: "local" | "sync";
 }
 
-/** Bad input (empty note, unreadable date): a 400 over the API */
-export class NoteInputError extends Error {
-  readonly statusCode = 400;
-}
+/** Bad input (empty note, unreadable date, unknown project): a 400 over the API */
+export class NoteInputError extends InvalidInputError {}
 
-export class NoteNotFoundError extends Error {
-  readonly statusCode = 404;
+export class NoteNotFoundError extends NotFoundError {
   constructor(id: string) {
     super(`Note not found: ${id}`);
   }
@@ -197,10 +195,18 @@ export class NoteService {
     return note;
   }
 
+  /** The project can be removed while a chat works on it. The note would then lose it without anyone noticing. */
+  private requireProject(id: string): void {
+    if (!this.database.db.select({ id: projects.id }).from(projects).where(eq(projects.id, id)).get()) {
+      throw new NoteInputError("Unknown project. It may have been removed.");
+    }
+  }
+
   create(input: NoteInput, origin: NoteChange["origin"] = "local"): Note {
     const title = input.title?.trim() ?? "";
     const body = input.body?.replace(/\s+$/, "") ?? "";
     if (!title && !body.trim()) throw new NoteInputError("A note needs a title or a body");
+    if (input.projectId != null) this.requireProject(input.projectId);
     const ts = nowIso();
     const row: NoteRow = {
       id: newId("note"),
@@ -226,6 +232,8 @@ export class NoteService {
   }
 
   list(filter: NoteFilter = {}): Note[] {
+    // An unknown project is an error (D2), not a project without notes
+    if (filter.projectId !== undefined) this.requireProject(filter.projectId);
     const conditions: SQL[] = [];
     const status = filter.status ?? "active";
     if (status !== "all") conditions.push(eq(notes.status, status));
@@ -234,7 +242,7 @@ export class NoteService {
       const key = categoryKey(projectSlugOfNotebook(filter.notebookSlug) ?? filter.notebookSlug);
       conditions.push(sql`EXISTS (SELECT 1 FROM json_each(${notes.tagsJson}) WHERE category_key(value) = ${key})`);
     }
-    if (filter.projectId) conditions.push(eq(notes.projectId, filter.projectId));
+    if (filter.projectId !== undefined) conditions.push(eq(notes.projectId, filter.projectId));
     if (filter.dated === true) conditions.push(sql`${notes.noteDate} IS NOT NULL`);
     if (filter.dated === false) conditions.push(sql`${notes.noteDate} IS NULL`);
     const tag = normalizeCategories(filter.tag ? [filter.tag] : [])[0];
@@ -264,6 +272,7 @@ export class NoteService {
 
   update(id: string, patch: NotePatch, origin: NoteChange["origin"] = "local"): Note {
     const existing = this.require(id);
+    if (patch.projectId != null) this.requireProject(patch.projectId);
     const set: Partial<NoteRow> = { updatedAt: nowIso() };
     if (patch.title !== undefined) set.title = patch.title.trim();
     if (patch.body !== undefined) set.body = patch.body.replace(/\s+$/, "");

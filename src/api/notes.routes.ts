@@ -1,9 +1,10 @@
 import { resolveProjectId } from "./project-id.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import type { NoteStatusFilter } from "../contracts/note.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
-import type { Note, NoteService, NoteStatusFilter } from "../services/note.service.js";
+import type { Note, NoteService } from "../services/note.service.js";
 
 /**
  * REST API for Edoardo's notes: the same NoteService the MCP/brain tools and the phone sync use.

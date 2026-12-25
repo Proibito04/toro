@@ -164,6 +164,27 @@ describe("NoteService", () => {
     expect(() => notes.require("note_nope")).toThrow(NoteNotFoundError);
   });
 
+  it("refuses a project that does not exist, instead of losing it or finding nothing (D2)", () => {
+    const { notes, codex } = setup();
+    const { id: projectId } = codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const { id } = notes.create({ title: "Checkout", projectId });
+    codex.removeProject("shop");
+    const before = notes.list();
+    expect(before).toMatchObject([{ id, projectId: null }]);
+    const error = new NoteInputError("Unknown project. It may have been removed.");
+    expect(() => notes.create({ title: "x", projectId })).toThrow(error);
+    expect(() => notes.update(id, { title: "x", projectId })).toThrow(error);
+    expect(() => notes.list({ projectId })).toThrow(error);
+    expect(notes.list()).toEqual(before);
+  });
+
+  it("reports bad input as a 400 and a missing note as a 404 (E2)", () => {
+    const { notes } = setup();
+    const failure = (run: () => unknown) => { try { run(); } catch (err) { return err; } };
+    expect(failure(() => notes.create({}))).toMatchObject({ name: "NoteInputError", statusCode: 400 });
+    expect(failure(() => notes.require("note_nope"))).toMatchObject({ name: "NoteNotFoundError", statusCode: 404 });
+  });
+
   it("searches title, body and tags, filters by tag, notebook and date", () => {
     const { notes } = setup();
     notes.create({ title: "Ricetta carbonara", body: "guanciale, pecorino, uova", tags: ["cucina"], notebookSlug: "ricette" });

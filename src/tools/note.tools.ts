@@ -1,7 +1,8 @@
 import { z } from "zod";
+import type { NoteStatusFilter } from "../contracts/note.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { NotebookCatalog } from "../services/notebooks.js";
-import { noteDisplayTitle, type Note, type NoteService, type NoteSource, type NoteStatusFilter } from "../services/note.service.js";
+import { noteDisplayTitle, type Note, type NoteService, type NoteSource } from "../services/note.service.js";
 import { clip } from "../utils/text.js";
 import { defineTool, projectIdOf, requireProjectId, type ToolDefinition, type ToolExecutionContext } from "./define.js";
 
