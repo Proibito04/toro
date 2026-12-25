@@ -4,12 +4,16 @@ import type { OperationContext } from "./define.js";
 
 type Slug = string | null | undefined;
 
+/** The name of a project helps to find a typo. Anything else can be private text, and errors are logged (E5). */
+const unknownProject = (slug: string) =>
+  new InvalidInputError(/^[\w-]{1,32}$/.test(slug) ? `Unknown project: ${slug}` : "Unknown project.");
+
 /** How every operation reads `projectSlug`: absent stays absent, null clears, unknown is an error (O7). */
 export function projectReferences(projects: Pick<CodexService, "getProjectBySlug" | "getProjectById">) {
   const projectId = (slug: Slug) => {
     if (slug == null) return slug;
     const project = projects.getProjectBySlug(slug);
-    if (!project) throw new InvalidInputError(`Unknown project: ${slug}`);
+    if (!project) throw unknownProject(slug);
     return project.id;
   };
   /** In project mode, new and listed items belong to the active project unless another is given. */

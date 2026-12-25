@@ -23,7 +23,8 @@ let before: Note;
 
 function setup() {
   const config = loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" });
-  const logger = createLogger("silent");
+  const lines: string[] = [];
+  const logger = createLogger("info", { write: (line: string) => { lines.push(line); } });
   const conversationService = new ConversationService(database);
   const memoryService = new MemoryService(database);
   const approvalService = new ApprovalService(database);
@@ -53,7 +54,7 @@ function setup() {
     return (result as { data: any }).data;
   };
   const scope = { id: project.id, slug: project.slug, rootPath: project.rootPath };
-  return { app, send, invoke, tool, toolRegistry, operations, notes, codexService, project, scope, chat };
+  return { app, send, invoke, tool, toolRegistry, operations, notes, codexService, project, scope, chat, logged: () => lines.join("") };
 }
 
 beforeEach(() => {
@@ -141,6 +142,27 @@ describe("bad input is refused by REST, tools and direct calls, and changes noth
         ok: false, error: `Invalid arguments for "list_notes": status: Invalid enum value. Expected 'active' | 'deleted' | 'all'`,
       });
     }
+  });
+
+  it("repeats an unknown project only when it looks like a slug (E5)", async () => {
+    const secret = "Anna's private message";
+    for (const [projectSlug, error] of [
+      ["sh0p", "Unknown project: sh0p"], ["My_app-2", "Unknown project: My_app-2"], [secret, "Unknown project."], ["x".repeat(33), "Unknown project."],
+    ]) {
+      const refused = { status: 400, body: { error } };
+      expect(await t.send("GET", `/api/notes?${new URLSearchParams({ projectSlug })}`)).toEqual(refused);
+      expect(await t.send("POST", "/api/notes", { title: "New", projectSlug })).toEqual(refused);
+      expect(await t.send("PATCH", `/api/notes/${before.id}`, { projectSlug })).toEqual(refused);
+      for (const [operation, input] of [
+        [t.operations.list, {}], [t.operations.create, { title: "New" }], [t.operations.update, { id: before.id }],
+      ] as [AnyOperation, object][]) {
+        expect(await t.invoke(operation.name, { ...input, projectSlug })).toEqual({ ok: false, error });
+        await expect(direct(operation, { ...input, projectSlug })).rejects.toMatchObject({ message: error, statusCode: 400 });
+      }
+    }
+    expect(t.logged()).toContain("Unknown project: sh0p");
+    expect(t.logged()).not.toContain(secret);
+    expect(saved()).toEqual([before]);
   });
 });
 
