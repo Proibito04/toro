@@ -6,6 +6,8 @@ import { createCoreServices, type ServerOptions } from "./services/core.js";
 import { NoteService } from "./services/note.service.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
+import type { Logger } from "./utils/logger.js";
+import { shutdownServices } from "./utils/shutdown.js";
 
 export type Core = ReturnType<typeof createCore>;
 
@@ -30,4 +32,43 @@ export function createCore(config: AppConfig, database: ToroDatabase, server?: S
     }),
     noteOperations: createNoteOperations({ noteService, notebooks, codexService }),
   };
+}
+
+/** Something that runs until the process stops. Without `start`, something else already opens it. */
+export interface RunningService<Name extends string = string> {
+  name: Name;
+  start?: () => unknown;
+  stop: () => void | Promise<void>;
+}
+
+/** Starts the services one after the other. `until` (not included) and `from` name a part of the list. */
+export async function startServices<Name extends string>(
+  services: readonly RunningService<Name>[],
+  { from, until }: { from?: NoInfer<Name>; until?: NoInfer<Name> } = {},
+): Promise<void> {
+  const position = (name: Name) => {
+    const index = services.findIndex((service) => service.name === name);
+    if (index < 0) throw new Error(`Not in the list of services: ${name}`);
+    return index;
+  };
+  for (const { start } of services.slice(from && position(from), until && position(until))) {
+    const started = start?.();
+    // Services that need no wait start together, before anything else can run
+    if (started instanceof Promise) await started;
+  }
+}
+
+/**
+ * Stops the services one after the other, also when one of them fails, and tells whether all of them stopped well.
+ * The order is the reverse of the start order (M2), unless `order` keeps an older one.
+ */
+export function stopServices<Name extends string>(
+  services: readonly RunningService<Name>[],
+  logger: Pick<Logger, "error">,
+  order?: readonly NoInfer<Name>[],
+): Promise<boolean> {
+  const sorted = order
+    ? services.toSorted((a, b) => order.indexOf(a.name) - order.indexOf(b.name))
+    : services.toReversed();
+  return shutdownServices(Object.fromEntries(sorted.map(({ name, stop }) => [name, stop])), logger);
 }

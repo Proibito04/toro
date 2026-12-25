@@ -2,11 +2,10 @@ import { Bot } from "grammy";
 import { createAutomationRuntime } from "./automations/runtime.js";
 import { targetsTelegramOwner } from "./automations/workflow/policy.js";
 import { loadConfig } from "./config/env.js";
-import { createCore } from "./core.js";
+import { createCore, startServices, stopServices, type RunningService } from "./core.js";
 import { createStyleServices } from "./services/core.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
-import { shutdownServices } from "./utils/shutdown.js";
 import { ensureStyleImportFolders } from "./services/style/style-importers.js";
 import type { ApprovalService } from "./services/approval.service.js";
 import { dismissDraftsWhenHandled } from "./services/answered-drafts.js";
@@ -45,6 +44,16 @@ import { NoteSyncService } from "./services/note-sync.service.js";
 import { DavStorageWatcher } from "./services/dav/storage-watcher.js";
 import { createApiServer } from "./api/server.js";
 
+/**
+ * Kept as it was. M2 asks for the reverse of the start order, which would change behaviour: see decision 1 in
+ * docs/core-migration.md. A service that this list lacks does not compile.
+ */
+const STOP_ORDER = [
+  "senderContacts", "push", "scheduler", "reminderTasks", "notes", "davWatcher", "triage", "attention", "chatContext",
+  "email", "retention", "humanizer", "automations", "t3Watcher", "mcp", "whatsapp", "telegramUser", "telegramBot", "api",
+  "database",
+] as const;
+
 async function main() {
   const config = loadConfig();
   const logger = createLogger(config.LOG_LEVEL);
@@ -57,7 +66,46 @@ async function main() {
     conversationService, memoryService, emailService, codexService,
     reminderLists, noteService, reminderOperations, noteOperations,
   } = core;
-  senderContacts?.start();
+
+  /** Everything that runs until Toro stops, in the order in which it starts (M2). Some of it is built further down. */
+  const services: RunningService<(typeof STOP_ORDER)[number]>[] = [
+    // createDatabase opened it
+    { name: "database", stop: () => database.close() },
+    { name: "senderContacts", start: () => senderContacts?.start(), stop: () => senderContacts?.stop() },
+    { name: "mcp", start: () => mcpHub.start(), stop: () => mcpHub.stop() },
+    { name: "api", start: startApi, stop: () => apiServer.close() },
+    { name: "telegramBot", start: startTelegramBot, stop: () => telegramBotService.stop() },
+    {
+      name: "telegramUser",
+      start: () => telegramUserService.start().catch((err) => {
+        logger.error({ err }, "Failed starting Telegram personal account client");
+      }),
+      stop: () => telegramUserService.stop(),
+    },
+    {
+      name: "whatsapp",
+      start: () => whatsappService.start().catch((err) => {
+        logger.error({ err }, "Failed starting WhatsApp client");
+      }),
+      stop: () => whatsappService.stop(),
+    },
+    { name: "t3Watcher", start: () => t3Watcher?.start(), stop: () => t3Watcher?.stop() },
+    { name: "push", start: () => pushService?.start(), stop: () => pushService?.stop() },
+    { name: "scheduler", start: () => scheduler.start(), stop: () => scheduler.stop() },
+    { name: "automations", start: () => automations?.start(), stop: () => automations?.stop() },
+    // The first phone sync starts it
+    { name: "davWatcher", stop: () => davWatcher?.stop() },
+    { name: "reminderTasks", start: () => reminderTaskSync?.start(), stop: () => reminderTaskSync?.stop() },
+    { name: "notes", start: () => noteSync?.start(), stop: () => noteSync?.stop() },
+    // Monitored chats: resume windows left open by a restart, adopt messages queued by other processes
+    { name: "triage", start: () => triageService.start(), stop: () => triageService.stop() },
+    { name: "attention", start: () => attentionService.start(), stop: () => attentionService.stop() },
+    { name: "chatContext", start: () => chatContextService.start(), stop: () => chatContextService.stop() },
+    { name: "email", start: () => emailListener.start(), stop: () => emailListener.stop() },
+    { name: "retention", start: () => retentionService.start(), stop: () => retentionService.stop() },
+    { name: "humanizer", start: () => messageHumanizer.start(), stop: () => messageHumanizer.stop() },
+  ];
+
   const triageService = new TriageService(
     config,
     aiProvider,
@@ -162,7 +210,8 @@ async function main() {
     });
   });
 
-  await mcpHub.start();
+  // The hub connects before the automations and the tools are built
+  await startServices(services, { until: "api" });
 
   // Telegram "/project <name>" mode + files sent to the bot (stored next to the DB)
   const attachmentService = new AttachmentService(attachmentDirectory(config.resolvedDbPath));
@@ -491,29 +540,31 @@ async function main() {
       recoveryError = err;
     }
   };
-  apiServer.server.once("listening", settleInterruptedOnBind);
-  try {
-    await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
-  } finally {
-    apiServer.server.off("listening", settleInterruptedOnBind);
+  async function startApi() {
+    apiServer.server.once("listening", settleInterruptedOnBind);
+    try {
+      await apiServer.listen({ host: config.TORO_HOST, port: config.TORO_PORT });
+    } finally {
+      apiServer.server.off("listening", settleInterruptedOnBind);
+    }
+    if (recoveryError) {
+      await apiServer.close().catch(() => undefined);
+      throw recoveryError;
+    }
+    logger.info(
+      { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
+      "Toro local API + MCP server listening"
+    );
   }
-  if (recoveryError) {
-    await apiServer.close().catch(() => undefined);
-    throw recoveryError;
-  }
-  logger.info(
-    { url: `http://${config.TORO_HOST}:${config.TORO_PORT}`, mcp: `http://${config.TORO_HOST}:${config.TORO_PORT}/mcp` },
-    "Toro local API + MCP server listening"
-  );
-
-  const botStarted = await telegramBotService.start().catch((err) => {
-    logger.error({ err }, "Failed starting Telegram bot");
-    return false;
-  });
 
   let stopping = false;
   let interruptedNoticeTimer: NodeJS.Timeout | null = null;
-  if (botStarted && interruptedApprovals.length > 0) {
+  async function startTelegramBot() {
+    const botStarted = await telegramBotService.start().catch((err) => {
+      logger.error({ err }, "Failed starting Telegram bot");
+      return false;
+    });
+    if (!botStarted || interruptedApprovals.length === 0) return;
     let notified = false;
     const notifyInterruptedOnce = async () => {
       if (notified || stopping || !telegramBotService.isReady()) return;
@@ -555,27 +606,7 @@ async function main() {
     }
   }
 
-  await telegramUserService.start().catch((err) => {
-    logger.error({ err }, "Failed starting Telegram personal account client");
-  });
-
-  await whatsappService.start().catch((err) => {
-    logger.error({ err }, "Failed starting WhatsApp client");
-  });
-
-  t3Watcher?.start();
-  pushService?.start();
-  scheduler.start();
-  automations?.start();
-  reminderTaskSync?.start();
-  noteSync?.start();
-  // Monitored chats: resume windows left open by a restart, adopt messages queued by other processes
-  triageService.start();
-  attentionService.start();
-  chatContextService.start();
-  emailListener.start();
-  retentionService.start();
-  messageHumanizer.start();
+  await startServices(services, { from: "api" });
 
   const shutdown = async () => {
     if (stopping) return;
@@ -585,28 +616,7 @@ async function main() {
       interruptedNoticeTimer = null;
     }
     logger.info("Shutting down Toro...");
-    const clean = await shutdownServices({
-      senderContacts: () => senderContacts?.stop(),
-      push: () => pushService?.stop(),
-      scheduler: () => scheduler.stop(),
-      reminderTasks: () => reminderTaskSync?.stop(),
-      notes: () => noteSync?.stop(),
-      davWatcher: () => davWatcher?.stop(),
-      triage: () => triageService.stop(),
-      attention: () => attentionService.stop(),
-      chatContext: () => chatContextService.stop(),
-      email: () => emailListener.stop(),
-      retention: () => retentionService.stop(),
-      humanizer: () => messageHumanizer.stop(),
-      automations: () => automations?.stop(),
-      t3Watcher: () => t3Watcher?.stop(),
-      mcp: () => mcpHub.stop(),
-      whatsapp: () => whatsappService.stop(),
-      telegramUser: () => telegramUserService.stop(),
-      telegramBot: () => telegramBotService.stop(),
-      api: () => apiServer.close(),
-      database: () => database.close(),
-    }, logger);
+    const clean = await stopServices(services, logger, STOP_ORDER);
     process.exit(clean ? 0 : 1);
   };
 

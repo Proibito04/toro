@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApiServer } from "../src/api/server.js";
 import { TelegramBotService, type TelegramBotDeps } from "../src/bot/telegram.bot.js";
 import { loadConfig } from "../src/config/env.js";
-import { createCore } from "../src/core.js";
+import { createCore, startServices, stopServices, type RunningService } from "../src/core.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { SenderContactService } from "../src/services/sender-contact.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
@@ -82,5 +82,67 @@ describe("createCore", () => {
       await telegram.stop();
       await app.close();
     }
+  });
+});
+
+describe("the list of running services (M2)", () => {
+  const list = (events: string[], failing: string[] = []): RunningService<"database" | "hub" | "api" | "sync">[] => {
+    const event = (text: string) => {
+      events.push(text);
+      if (failing.includes(text)) throw new Error(text);
+    };
+    const later = async (text: string) => { await Promise.resolve(); event(text); };
+    return [
+      { name: "database", stop: () => event("stop database") },
+      { name: "hub", start: () => later("start hub"), stop: () => later("stop hub") },
+      { name: "api", start: () => event("start api"), stop: () => later("stop api") },
+      { name: "sync", start: () => event("start sync"), stop: () => event("stop sync") },
+    ];
+  };
+
+  it("starts in order, in one or in two parts, and stops in reverse", async () => {
+    const events: string[] = [];
+    const services = list(events);
+    await startServices(services, { until: "api" });
+    expect(events).toEqual(["start hub"]);
+    await startServices(services, { from: "api" });
+    expect(events).toEqual(["start hub", "start api", "start sync"]);
+    events.length = 0;
+    await startServices(services);
+    expect(events).toEqual(["start hub", "start api", "start sync"]);
+    events.length = 0;
+    expect(await stopServices(services, logger)).toBe(true);
+    expect(events).toEqual(["stop sync", "stop api", "stop hub", "stop database"]);
+  });
+
+  it("keeps an older stop order", async () => {
+    const events: string[] = [];
+    await stopServices(list(events), logger, ["hub", "sync", "api", "database"]);
+    expect(events).toEqual(["stop hub", "stop sync", "stop api", "stop database"]);
+  });
+
+  it("starts services that need no wait before anything else can run", async () => {
+    const events: string[] = [];
+    void startServices(list(events), { from: "api" });
+    expect(events).toEqual(["start api", "start sync"]);
+  });
+
+  it("does not start the services after one that fails, and stops the others when a stop fails", async () => {
+    const events: string[] = [];
+    const services = list(events, ["start api", "stop sync", "stop hub"]);
+    await expect(startServices(services)).rejects.toThrow("start api");
+    expect(events).toEqual(["start hub", "start api"]);
+    events.length = 0;
+    const error = vi.fn();
+    expect(await stopServices(services, { error })).toBe(false);
+    expect(events).toEqual(["stop sync", "stop api", "stop hub", "stop database"]);
+    expect(error.mock.calls.map(([details]) => details.service)).toEqual(["sync", "hub"]);
+  });
+
+  it("refuses a name that is not in the list", async () => {
+    const events: string[] = [];
+    const services = list(events).filter(({ name }) => name !== "api");
+    await expect(startServices(services, { until: "api" })).rejects.toThrow("Not in the list of services: api");
+    expect(events).toEqual([]);
   });
 });

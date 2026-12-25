@@ -7,10 +7,9 @@ import { StringSession } from "telegram/sessions/index.js";
 import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js";
 import qrcode from "qrcode-terminal";
 import { loadConfig, type AppConfig } from "./config/env.js";
-import { createCore, type Core } from "./core.js";
+import { createCore, stopServices, type Core, type RunningService } from "./core.js";
 import { createDatabase } from "./db/client.js";
 import { createStyleServices } from "./services/core.js";
-import { shutdownServices } from "./utils/shutdown.js";
 import { registerApprovalHandlers } from "./services/approval-handlers.js";
 import type { CodexSandboxMode } from "./services/codex.service.js";
 import type { TriageService } from "./services/triage.service.js";
@@ -145,17 +144,20 @@ async function main() {
     logger
   );
 
+  /** No start: a command starts what it needs. */
+  const services: RunningService[] = [
+    { name: "database", stop: () => database.close() },
+    { name: "whatsapp", stop: () => whatsappService.stop() },
+    { name: "telegram", stop: () => telegramUserService.stop() },
+  ];
+
   try {
     const entry = lookup(commands, group);
     const command = typeof entry === "function" ? entry : entry && lookup(entry, cmd);
     if (!command) return printHelp();
     await command({ config, core, telegramUserService, whatsappService, cmd, rest });
   } finally {
-    const clean = await shutdownServices({
-      telegram: () => telegramUserService.stop(),
-      whatsapp: () => whatsappService.stop(),
-      database: () => database.close(),
-    }, logger);
+    const clean = await stopServices(services, logger);
     if (!clean) process.exitCode = 1;
   }
 }

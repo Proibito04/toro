@@ -1,11 +1,10 @@
 import { automationClient } from "./automations/client.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config/env.js";
-import { createCore } from "./core.js";
+import { createCore, startServices, stopServices, type RunningService } from "./core.js";
 import { createStyleServices } from "./services/core.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
-import { shutdownServices } from "./utils/shutdown.js";
 import { LinkService } from "./services/link.service.js";
 import { TriageQueueStore } from "./services/triage-queue.js";
 import { ImportanceRulesStore } from "./services/importance-rules.js";
@@ -18,6 +17,9 @@ import { createGarminService } from "./services/garmin/garmin.service.js";
 import { createT3Service } from "./services/t3/t3.service.js";
 import { attachmentDirectory, AttachmentService } from "./services/attachment.service.js";
 import { WhatsAppMediaService } from "./services/whatsapp-media.service.js";
+
+/** Kept as it was. M2 asks for the reverse of the start order: see decision 1 in docs/core-migration.md. */
+const STOP_ORDER = ["senderContacts", "server", "hub", "database"] as const;
 
 async function main() {
   const config = loadConfig();
@@ -32,7 +34,16 @@ async function main() {
     // Notes are written to the shared database; the daemon's sync notices them and pushes them to the phone
     noteService, reminderOperations, noteOperations,
   } = core;
-  senderContacts?.start();
+
+  /** Everything that runs until the client disconnects, in the order in which it starts (M2). */
+  const services: RunningService<(typeof STOP_ORDER)[number]>[] = [
+    // createDatabase opened it
+    { name: "database", stop: () => database.close() },
+    { name: "senderContacts", start: () => senderContacts?.start(), stop: () => senderContacts?.stop() },
+    { name: "hub", start: () => mcpHub.start(), stop: () => mcpHub.stop() },
+    { name: "server", start: () => mcpServer.connect(transport), stop: () => mcpServer.close() },
+  ];
+
   const importanceRules = new ImportanceRulesStore(database);
   const chatContextService = new ChatContextService(
     config,
@@ -45,7 +56,7 @@ async function main() {
   );
 
   const mcpHub = new McpHubService(config.resolvedMcpServersPath, logger, approvalService);
-  await mcpHub.start();
+  await startServices(services, { until: "server" });
 
   const linkService = new LinkService(database, conversationService, codexService, {
     projectsDirs: config.resolvedProjectsDirs,
@@ -99,12 +110,7 @@ async function main() {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
-    const clean = await shutdownServices({
-      senderContacts: () => senderContacts?.stop(),
-      server: () => mcpServer.close(),
-      hub: () => mcpHub.stop(),
-      database: () => database.close(),
-    }, logger);
+    const clean = await stopServices(services, logger, STOP_ORDER);
     process.exit(clean ? 0 : 1);
   };
   // A client normally closes its pipe without sending a signal. Upstream
@@ -113,7 +119,7 @@ async function main() {
   process.stdin.once("error", shutdown);
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-  await mcpServer.connect(transport);
+  await startServices(services, { from: "server" });
   logger.info({ db: config.resolvedDbPath }, "Toro MCP stdio server ready");
 }
 

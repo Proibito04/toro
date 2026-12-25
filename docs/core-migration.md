@@ -83,6 +83,17 @@ After a crash or a signal during startup, SQLite recovers the database from its 
 
 `shutdownServices` waits for each stop. Only inside one service do several things stop together: the connections of the hub, and the dispatcher and approvals of the automations.
 
+## What phase 2 changed
+
+`createCore(config, database)` in `src/core.ts` wraps `createCoreServices` and adds `ReminderListCatalog`, `NoteService` and the reminder and note operations. All three entry points call it. REST, the tool registry and the bot receive the operations from it and no longer build their own. `tests/architecture.test.ts` refuses any other caller of the factories.
+
+Each entry point has one list of `{ name, start, stop }` in start order. `startServices` and `stopServices` run it, and `stopServices` hands the stops to `shutdownServices`. The daemon and stdio also have a `STOP_ORDER`, which keeps the order recorded above and is the only place that departs from M2. The daemon starts its list in two parts, because the automations and the tools are built after the hub has connected.
+
+Nothing changes for the owner or for a client: the tests of the orders above pass unchanged. Two details are different inside:
+
+- `createCoreServices` no longer starts `senderContacts` (M1). The entry point starts it right before the hub, still before anything else can run.
+- The CLI also builds the note service and the operations, which neither start nor write anything.
+
 ## Open decisions for the owner
 
 1. **Stop order.** M2 asks for the reverse of the start order. The daemon differs in four ways, stdio only in the first one:
@@ -91,6 +102,6 @@ After a crash or a signal during startup, SQLite recovers the database from its 
    - `automations` and `t3Watcher` stop after services that started later.
    - `mcp` stops before `whatsapp`, `telegramUser`, `telegramBot` and `api`, although it started before them. For a moment the bot and the API still accept requests that can no longer reach the tools of the hub.
 
-   The reverse order would fix the last point and looks safe for the others, because most of these stops only clear a timer. It changes behaviour, so this phase keeps today's order.
+   The reverse order would fix the last point and looks safe for the others, because most of these stops only clear a timer. It changes behaviour, so this phase keeps today's order. To change it, stop passing `STOP_ORDER` to `stopServices`.
 2. **A stop that never ends.** M2 speaks of a stop that fails. One that hangs blocks all later ones, `database.close()` and the exit, and a second signal does not help. A time limit for each stop would solve it.
 3. **Startup that fails or is interrupted.** Nothing that already runs is stopped and the database is not closed. M2 does not cover this case.
