@@ -82,6 +82,9 @@ describeLive("the built Svelte dashboard", () => {
     await page.getByRole("dialog").getByRole("button",{name:"Run tool"}).click();
     await page.getByRole("heading",{name:"Result"}).waitFor();
     expect(await page.locator("pre").last().innerText()).toContain('"ok": true');
+    // Nullable text in the OpenAPI schema is still an ordinary text field
+    await page.goto(origin + "/#/tools/update_goal");
+    expect(await page.getByLabel("target_date").getAttribute("placeholder")).toBe("string");
     expect(problems).toEqual([]);
   });
 

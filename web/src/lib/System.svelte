@@ -17,8 +17,13 @@
 	} = $props();
 	type Server = {name:string; status:string; transport:string; tools:string[]; toolCount:number; error?:string};
 	type Client = {clientId:string; clientName:string; activeTokens:number};
-	type Schema = {type?:string;description?:string;enum?:string[];properties?:Record<string,Schema>;required?:string[];anyOf?:Schema[]};
+	type Schema = {type?:string|string[];description?:string;enum?:string[];properties?:Record<string,Schema>;required?:string[];anyOf?:Schema[]};
 	type Spec = { paths:Record<string,{post:{operationId:string;description:string;requestBody:{content:{'application/json':{schema:Schema}}}}}> };
+	/** A nullable field lists "null" next to its type. An empty input is left out, so the form needs only the other one. */
+	function typeOf(schema?:Schema) {
+		const types = [schema?.type ?? []].flat().filter(type => type !== 'null');
+		return types.length === 1 ? types[0] : undefined;
+	}
 	let tools = $state.raw<{id:string;description:string;schema:Schema;group:string}[]>([]);
 	let servers = $state.raw<Server[]>([]);
 	let clients = $state.raw<Client[]>([]);
@@ -71,7 +76,7 @@
 		for (const [key,value] of Object.entries(inputs)) {
 			if (!value) continue;
 			const schema = tool?.schema.properties?.[key];
-			const type = schema?.type;
+			const type = typeOf(schema);
 			if ((type === 'number' || type === 'integer') && !Number.isFinite(Number(value))) throw new Error('Enter a number for ' + key + '.');
 			args[key] = type === 'boolean' ? value === 'true' : type === 'number' || type === 'integer' ? Number(value)
 				: type === 'object' || type === 'array' || schema?.anyOf ? JSON.parse(value) : value;
@@ -173,15 +178,16 @@ TORO_NAVIGATION_AGENT=local</pre>
 						<Field.Field><Field.Label for="args">JSON arguments</Field.Label><Textarea id="args" rows={6} bind:value={json} oninput={() => advanced = true} /></Field.Field>
 					{:else}
 						{#each Object.entries(tool.schema.properties ?? {}) as [key,schema] (key)}
+							{const type = $derived(typeOf(schema))}
 							<Field.Field>
 								<Field.Label for={'arg-'+key}>{key} {tool.schema.required?.includes(key) ? '*' : ''}</Field.Label>
-								{#if schema.enum || schema.type === 'boolean'}
+								{#if schema.enum || type === 'boolean'}
 									<select id={'arg-'+key} bind:value={inputs[key]}><option value="">Choose…</option>
 										{#each schema.enum ?? ['true','false'] as option (option)}<option value={option}>{option}</option>{/each}
 									</select>
-								{:else if schema.type === 'array' || schema.type === 'object' || schema.anyOf}
-									<Textarea id={'arg-'+key} placeholder={'JSON ' + (schema.type ?? 'value')} bind:value={inputs[key]} />
-								{:else}<Input id={'arg-'+key} placeholder={schema.type || 'Value'} bind:value={inputs[key]} />{/if}
+								{:else if type === 'array' || type === 'object' || schema.anyOf}
+									<Textarea id={'arg-'+key} placeholder={'JSON ' + (type ?? 'value')} bind:value={inputs[key]} />
+								{:else}<Input id={'arg-'+key} placeholder={type || 'Value'} bind:value={inputs[key]} />{/if}
 								{#if schema.description}<Field.Description>{schema.description}</Field.Description>{/if}
 							</Field.Field>
 						{/each}

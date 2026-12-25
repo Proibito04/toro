@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -21,8 +21,8 @@ import { EmailService } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
 import { BrainService } from "../src/services/brain.service.js";
 import { McpHubService } from "../src/mcp/hub.service.js";
-import { zodShapeToJsonSchema } from "../src/mcp/json-schema-to-zod.js";
-import { ToolRegistry } from "../src/tools/registry.js";
+import { defineTool } from "../src/tools/define.js";
+import { ToolRegistry, type ToolServices } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
 import { createApiServer } from "../src/api/server.js";
 import type { AiProvider } from "../src/providers/ai-provider.js";
@@ -373,9 +373,20 @@ describe("McpHubService connections", () => {
 
 it("describes a parameter with an extra check by its own type", () => {
   const settings = z.record(z.unknown()).refine(() => true).describe("Settings").optional();
-  expect(zodShapeToJsonSchema({ settings, id: z.string().refine(() => true) })).toEqual({
+  const fixture = defineTool({
+    name: "fixture", category: "second_brain", kind: "read", description: "Test shape",
+    shape: { settings, id: z.string().refine(() => true) },
+    execute: async () => ({}),
+  });
+  const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+  vi.spyOn(registry, "listTools").mockReturnValue([fixture]);
+  const spec = registry.buildOpenApiSpec("http://127.0.0.1:3456") as {
+    paths: Record<string, { post: { requestBody: { content: { "application/json": { schema: unknown } } } } }>;
+  };
+  expect(spec.paths["/api/tools/fixture"].post.requestBody.content["application/json"].schema).toEqual({
     type: "object",
-    properties: { settings: { type: "object", additionalProperties: true, description: "Settings" }, id: { type: "string" } },
+    properties: { settings: { type: "object", additionalProperties: {}, description: "Settings" }, id: { type: "string" } },
     required: ["id"],
+    additionalProperties: false,
   });
 });

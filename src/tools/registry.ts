@@ -1,4 +1,5 @@
 import { z, type ZodTypeAny } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
 import type { ProjectModeService } from "../services/project-mode.service.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexService } from "../services/codex.service.js";
@@ -17,10 +18,7 @@ import type { ImportanceRulesStore } from "../services/importance-rules.js";
 import type { ChatContextService } from "../services/chat-context.service.js";
 import type { TriageQueueStore } from "../services/triage-queue.js";
 import type { ExternalMcpTool, McpHubService } from "../mcp/hub.service.js";
-import {
-  summarizeJsonSchemaParams,
-  zodShapeToJsonSchema,
-} from "../mcp/json-schema-to-zod.js";
+import { summarizeJsonSchemaParams } from "../mcp/json-schema-to-zod.js";
 import type { Controls } from "../automations/contracts.js";
 import type { CalendarService } from "../services/calendar.service.js";
 import type { ContactService } from "../services/contact.service.js";
@@ -164,11 +162,18 @@ function isOptionalField(schema: ZodTypeAny): boolean {
   return typeName === "ZodOptional" || typeName === "ZodDefault";
 }
 
+/** The input of a tool in the OpenAPI spec, with the same limits that invoke() enforces. */
+function inputJsonSchema(tool: ToolDefinition): Record<string, unknown> {
+  const { $schema: _dialect, ...schema } = zodToJsonSchema(tool.schema, { $refStrategy: "none" }) as Record<string, unknown>;
+  return schema;
+}
+
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>();
 
   constructor(private readonly services: ToolServices) {
     for (const tool of this.buildAllTools()) {
+      if (this.tools.has(tool.name)) throw new Error(`Duplicate tool: ${tool.name}`);
       this.tools.set(tool.name, tool);
     }
   }
@@ -334,7 +339,7 @@ export class ToolRegistry {
             required: false,
             content: {
               "application/json": {
-                schema: zodShapeToJsonSchema(tool.shape),
+                schema: inputJsonSchema(tool),
               },
             },
           },
