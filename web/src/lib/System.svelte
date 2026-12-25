@@ -24,6 +24,12 @@
 		const types = [schema?.type ?? []].flat().filter(type => type !== 'null');
 		return types.length === 1 ? types[0] : undefined;
 	}
+	/** A nullable field with a constraint (a date-time, a minimum length) is an anyOf of its type and "null". */
+	function withoutNull(schema:Schema):Schema {
+		const { anyOf, ...rest } = schema;
+		const others = anyOf?.filter(option => option.type !== 'null');
+		return others?.length === 1 && others.length < anyOf!.length ? { ...others[0], ...rest } : schema;
+	}
 	let tools = $state.raw<{id:string;description:string;schema:Schema;group:string}[]>([]);
 	let servers = $state.raw<Server[]>([]);
 	let clients = $state.raw<Client[]>([]);
@@ -44,6 +50,9 @@
 		return 'Other';
 	}
 	let tool = $derived(tools.find(t => t.id === focusId));
+	let fields = $derived(Object.fromEntries(
+		Object.entries(tool?.schema.properties ?? {}).map(([key,schema]) => [key,withoutNull(schema)])
+	));
 	let results = $derived(tools.filter(t => (!category || category === t.group) &&
 		(t.id.replaceAll('_',' ') + ' ' + t.description).toLowerCase().includes(query.toLowerCase().replaceAll('_',' '))));
 	let busy = $state(false);
@@ -75,7 +84,7 @@
 		const args:Record<string,unknown> = {};
 		for (const [key,value] of Object.entries(inputs)) {
 			if (!value) continue;
-			const schema = tool?.schema.properties?.[key];
+			const schema = fields[key];
 			const type = typeOf(schema);
 			if ((type === 'number' || type === 'integer') && !Number.isFinite(Number(value))) throw new Error('Enter a number for ' + key + '.');
 			args[key] = type === 'boolean' ? value === 'true' : type === 'number' || type === 'integer' ? Number(value)
@@ -91,7 +100,7 @@
 				if (!args || Array.isArray(args) || typeof args !== 'object') throw new Error('Enter a JSON object.');
 				const next: Record<string,string> = {};
 				for (const [key,value] of Object.entries(args)) {
-					const schema = tool?.schema.properties?.[key];
+					const schema = fields[key];
 					if (!schema || value === null || value === '') throw new Error('Keep JSON mode to preserve the value of ' + key + '.');
 					next[key] = typeof value === 'string' && !schema.anyOf ? value : JSON.stringify(value);
 				}
@@ -174,10 +183,10 @@ TORO_NAVIGATION_AGENT=local</pre>
 			<section class="panel stack">
 				<h2>{tool.id}</h2><p class="muted">{tool.description}</p>
 				<Field.Group>
-					{#if advanced || !Object.keys(tool.schema.properties ?? {}).length}
+					{#if advanced || !Object.keys(fields).length}
 						<Field.Field><Field.Label for="args">JSON arguments</Field.Label><Textarea id="args" rows={6} bind:value={json} oninput={() => advanced = true} /></Field.Field>
 					{:else}
-						{#each Object.entries(tool.schema.properties ?? {}) as [key,schema] (key)}
+						{#each Object.entries(fields) as [key,schema] (key)}
 							{const type = $derived(typeOf(schema))}
 							<Field.Field>
 								<Field.Label for={'arg-'+key}>{key} {tool.schema.required?.includes(key) ? '*' : ''}</Field.Label>
@@ -196,7 +205,7 @@ TORO_NAVIGATION_AGENT=local</pre>
 				<details><summary>Input schema</summary><pre>{JSON.stringify(tool.schema,null,2)}</pre></details>
 				<div class="row">
 					<Confirm label="Run tool" variant="default" disabled={busy} description={'Run ' + tool.id + ' with these arguments? This can change data or start work.'} confirm={invoke} />
-					{#if Object.keys(tool.schema.properties ?? {}).length}
+					{#if Object.keys(fields).length}
 						<Button variant="outline" onclick={toggleForm}>{advanced ? 'Show form':'Edit JSON'}</Button>
 					{/if}
 				</div>
