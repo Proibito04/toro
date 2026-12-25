@@ -1,7 +1,8 @@
 /**
  * Runs the real src/index.ts, src/mcp-stdio.ts or src/cli.ts with a recorded stand-in for every start and stop, so
  * that nothing connects to anything. The database, the API server and the stdio transport are the real ones.
- * tests/entry-points.test.ts chooses the entry, and the events that fail or never end, such as "start mcp".
+ * tests/entry-points.test.ts chooses the entry, the events that fail or never end, such as "start mcp", and whether the
+ * Telegram account is logged in.
  */
 import { appendFileSync } from "node:fs";
 import http from "node:http";
@@ -29,7 +30,7 @@ import { TelegramUserService } from "../../src/services/telegram-user.service.js
 import { TriageService } from "../../src/services/triage.service.js";
 import { WhatsAppService } from "../../src/services/whatsapp.service.js";
 
-const { TEST_ENTRY, TEST_EVENTS = "", TEST_FAIL = "", TEST_HANG = "", TORO_DB_PATH } = process.env;
+const { TEST_ENTRY, TEST_EVENTS = "", TEST_FAIL = "", TEST_HANG = "", TEST_LOGGED_IN, TORO_DB_PATH } = process.env;
 const failing = new Set(TEST_FAIL.split(","));
 const hanging = new Set(TEST_HANG.split(","));
 const record = (event: string) => appendFileSync(TEST_EVENTS, event + "\n");
@@ -68,6 +69,14 @@ standIn("senderContacts", SenderContactService, atOnce);
 standIn("mcp", McpHubService, slowly);
 standIn("telegramBot", TelegramBotService, slowly);
 standIn("telegramUser", TelegramUserService, slowly);
+const startTelegramUser = TelegramUserService.prototype.start;
+TelegramUserService.prototype.start = async function () {
+  await startTelegramUser.call(this);
+  return TEST_LOGGED_IN === "true";
+};
+TelegramUserService.prototype.listDialogs = async () => [
+  { externalId: "7", conversationId: "c7", title: "Anna", chatType: "private", username: null, linkedProjects: [] },
+];
 standIn("whatsapp", WhatsAppService, slowly);
 standIn("t3Watcher", T3EventWatcher, atOnce);
 standIn("push", PushService, atOnce);

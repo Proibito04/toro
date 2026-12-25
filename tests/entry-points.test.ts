@@ -301,6 +301,23 @@ describe("src/cli.ts", () => {
     expect(toro.output()).toContain(text);
   }, TIMEOUT);
 
+  it.each([
+    ["false", 1, "Not logged in. Run `npm run cli -- telegram login` first.\n"],
+    ["true", 0, "7                  | private    | Anna\n"],
+  ])("lists the Telegram chats only when the account is logged in: %s", async (loggedIn, code, text) => {
+    const toro = await launch("cli", { args: ["telegram", "chats"], env: { TEST_LOGGED_IN: loggedIn } });
+    expect(await toro.ends(), toro.output()).toEqual({ code, signal: null });
+    expect(toro.output()).toBe(text);
+    expect(toro.events()).toEqual(["start telegramUser", "start telegramUser: done", ...oneByOne(stopOrder)]);
+  }, TIMEOUT);
+
+  it("ends with the error when the Telegram account cannot start", async () => {
+    const toro = await launch("cli", { args: ["telegram", "chats"], fail: ["start telegramUser"] });
+    expect(await toro.ends(), toro.output()).toEqual({ code: 1, signal: null });
+    expect(toro.output()).toContain("start telegramUser: failed on purpose");
+    expect(toro.events()).toEqual(["start telegramUser", ...oneByOne(stopOrder)]);
+  }, TIMEOUT);
+
   it("starts the Telegram account only for its own commands, and closes the database when the stops fail", async () => {
     const toro = await launch("cli", { args: ["telegram", "chats"], fail: stopOrder.map((name) => `stop ${name}`) });
     expect(await toro.ends(), toro.output()).toEqual({ code: 1, signal: null });

@@ -81,6 +81,8 @@ interface CliContext {
   config: AppConfig;
   core: Core;
   telegramUserService: TelegramUserService;
+  /** False when the account is not logged in. Call it only after checking the arguments: it connects. */
+  startTelegram: () => Promise<boolean>;
   whatsappService: WhatsAppService;
   cmd?: string;
   rest: string[];
@@ -144,18 +146,24 @@ async function main() {
     logger
   );
 
-  /** No start: a command starts what it needs. */
+  const telegram = {
+    name: "telegram",
+    waits: true,
+    start: () => telegramUserService.start(),
+    stop: () => telegramUserService.stop(),
+  } satisfies RunningService;
+  /** Never started as a whole: only two commands need Telegram, and they start it themselves. All of it is stopped. */
   const services: RunningService[] = [
     { name: "database", stop: () => database.close() },
     { name: "whatsapp", stop: () => whatsappService.stop() },
-    { name: "telegram", stop: () => telegramUserService.stop() },
+    telegram,
   ];
 
   try {
     const entry = lookup(commands, group);
     const command = typeof entry === "function" ? entry : entry && lookup(entry, cmd);
     if (!command) return printHelp();
-    await command({ config, core, telegramUserService, whatsappService, cmd, rest });
+    await command({ config, core, telegramUserService, startTelegram: telegram.start, whatsappService, cmd, rest });
   } finally {
     const clean = await stopServices(services, logger);
     if (!clean) process.exitCode = 1;
@@ -223,8 +231,8 @@ async function loginTelegram({ config, core: { database } }: CliContext) {
   }
 }
 
-async function listTelegramChats({ telegramUserService }: CliContext) {
-  const ok = await telegramUserService.start();
+async function listTelegramChats({ telegramUserService, startTelegram }: CliContext) {
+  const ok = await startTelegram();
   if (!ok) {
     return fail("Not logged in. Run `npm run cli -- telegram login` first.");
   }
@@ -235,13 +243,13 @@ async function listTelegramChats({ telegramUserService }: CliContext) {
   }
 }
 
-async function syncTelegram({ telegramUserService, rest }: CliContext) {
+async function syncTelegram({ telegramUserService, startTelegram, rest }: CliContext) {
   const chatId = rest[0];
   const limit = rest[1] ? Number(rest[1]) : 50;
   if (!chatId) {
     return fail("Usage: npm run cli -- telegram sync <external_chat_id> [limit]");
   }
-  const ok = await telegramUserService.start();
+  const ok = await startTelegram();
   if (!ok) return fail();
   const res = await telegramUserService.syncChatHistory(chatId, limit);
   console.log(`Synced ${res.syncedCount} new message(s) from "${res.title}" (${res.conversationId}).`);
