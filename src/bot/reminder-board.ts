@@ -6,7 +6,7 @@ import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
-import { categoryKey, categoryLabel, normalizeCategories, taggedTitle } from "../services/categories.js";
+import { addedCategories, categoryKey, categoryLabel, normalizeCategories, taggedTitle } from "../services/categories.js";
 import { parseQuickReminder } from "../services/reminder-time.js";
 import {
   isOpenReminder,
@@ -466,7 +466,8 @@ export class ReminderBoardController {
       }
       if (input.kind === "rename") {
         const current = reminders.require(input.reminderId);
-        await runOperation(this.ops.update, { id: current.id, ...taggedTitle(text, current.categories) });
+        const { title, categories } = taggedTitle(text);
+        await runOperation(this.ops.update, { id: current.id, title, categories: addedCategories(current.categories, categories) });
       }
       if (input.kind === "notes") {
         await runOperation(this.ops.update, { id: input.reminderId, notes: text === "-" ? "" : text });
@@ -477,7 +478,7 @@ export class ReminderBoardController {
       if (input.kind === "newlist") {
         const added = normalizeCategories(text.split(/[,\n]|\s+(?=#)/u)).map(categoryLabel);
         const current = reminders.require(input.reminderId);
-        await runOperation(this.ops.update, { id: current.id, categories: [...current.categories, ...added] });
+        await runOperation(this.ops.update, { id: current.id, categories: addedCategories(current.categories, added) });
       }
       if (input.kind === "prop_title" || input.kind === "prop_due") {
         const action = this.deps.approvalService.getAction(input.actionId);

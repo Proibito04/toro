@@ -4,7 +4,7 @@ import {
 } from "../contracts/reminder.js";
 import type { ReminderRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
-import { taggedTitle } from "../services/categories.js";
+import { addedCategories, taggedTitle } from "../services/categories.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
@@ -200,12 +200,14 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
       tool: { category, present },
       run: async ({ id, projectSlug, list, ...patch }, ctx) => {
         const current = reminderService.require(id);
-        const tagged = ctx.source === "brain" && patch.title?.includes("#")
-          ? taggedTitle(patch.title, patch.categories ?? current.categories)
-          : {};
+        if (ctx.source === "brain" && patch.title?.includes("#")) {
+          const { title, categories } = taggedTitle(patch.title, patch.categories);
+          patch.title = title;
+          // Without a list in the call, name the categories only when a hashtag adds one
+          patch.categories = patch.categories ? categories : addedCategories(current.categories, categories);
+        }
         return reminderService.update(id, {
           ...patch,
-          ...tagged,
           listSlug: await listSlug(list),
           projectId: projectId(projectSlug),
         });

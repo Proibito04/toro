@@ -406,6 +406,27 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(t.memory.reminders.list()).toEqual([]);
   });
 
+  it("a new title or a category that it already has does not bring back a cleared project", async () => {
+    const t = setup();
+    const demo = t.codex.registerProject({ slug: "demo", rootPath: os.tmpdir() });
+    const shop = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const { id } = t.memory.reminders.create({ title: "Domain", projectId: demo.id, categories: ["Demo", "Shop"] });
+    t.memory.reminders.update(id, { projectId: null });
+    const cleared = { projectId: null, listSlug: "shop", categories: ["Shop"] };
+    const type = async (button: string, text: string) => {
+      await t.tap(5, `ri:${button}:${id}`);
+      expect(await t.board.consumeInput(42, 7, text)).toBe(true);
+      return t.memory.reminders.require(id);
+    };
+    expect(await type("e", "Renew the domain")).toMatchObject({ ...cleared, title: "Renew the domain" });
+    expect(await type("e", "Renew domain #shop")).toMatchObject({ ...cleared, title: "Renew domain" });
+    expect(await type("Ln", "#shop, SHOP")).toMatchObject({ ...cleared, title: "Renew domain" });
+    // A new category is a choice of its own, and can still name the project
+    expect(await type("e", "Renew #home")).toMatchObject({ title: "Renew", projectId: shop.id, categories: ["Shop", "Home"] });
+    t.memory.reminders.update(id, { projectId: null, categories: [] });
+    expect(await type("Ln", "#shop")).toMatchObject({ title: "Renew", projectId: shop.id, categories: ["Shop"] });
+  });
+
   it("shows and keeps an older recurrence when another field changes", async () => {
     const t = setup();
     const [r] = await t.board.quickAdd(42, 7, "bollo auto domani alle 9");

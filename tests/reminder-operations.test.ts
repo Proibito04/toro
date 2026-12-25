@@ -233,6 +233,24 @@ describe("an update changes only what was sent (V2)", () => {
     expect(t.reminders.require(id)).toMatchObject({ projectId: shop.id, listSlug: "project-shop" });
   });
 
+  it("a title with a hashtag from the brain does not bring back a cleared project unless the tag is new", async () => {
+    const shop = t.codexService.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const { id } = t.reminders.create({ title: "Domain", categories: ["Demo", "Shop"], projectId: t.project.id });
+    t.reminders.update(id, { projectId: null });
+    const change = async (fields: object) => {
+      await t.tool("update_reminder", { id, ...fields }, { source: "brain" });
+      return t.reminders.require(id);
+    };
+    const cleared = { projectId: null, listSlug: "shop", categories: ["Shop"] };
+    expect(await change({ title: "Renew #shop" })).toMatchObject({ ...cleared, title: "Renew" });
+    expect(await change({ title: "See https://example.test/#dns" })).toMatchObject({ ...cleared, title: "See https://example.test/#dns" });
+    expect(await change({ title: "Renew #home", projectSlug: null })).toMatchObject({ projectId: null, categories: ["Shop", "Home"] });
+    // A list of categories in the call, or a new tag, is a choice and can still name the project
+    expect(await change({ title: "Renew #shop", categories: ["Shop"] })).toMatchObject({ projectId: shop.id, categories: ["Shop"] });
+    t.reminders.update(id, { projectId: null, categories: ["Shop"] });
+    expect(await change({ title: "Renew #home" })).toMatchObject({ title: "Renew", projectId: shop.id, categories: ["Shop", "Home"] });
+  });
+
   it("an older recurrence that Toro no longer offers stays until another one is chosen", async () => {
     database.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(before.id);
     const patch = (change: object) => t.send("PATCH", `/api/reminders/${before.id}`, change);

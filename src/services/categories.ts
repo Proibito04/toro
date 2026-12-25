@@ -29,6 +29,15 @@ export function taggedTitle(input: string, existing: string[] = []) {
   return { title, categories: normalizeCategories([...existing, ...names]) };
 }
 
+/**
+ * The categories of an item with `names` added, or undefined when it has them all. An update that names the same
+ * categories chooses a project again, also after the project was cleared.
+ */
+export function addedCategories(current: string[], names: string[]): string[] | undefined {
+  const categories = normalizeCategories([...current, ...names]);
+  return categories.length > normalizeCategories(current).length ? categories : undefined;
+}
+
 export function categoryForSlug(slug: string, kind: "task" | "note"): string {
   const prefix = kind === "task" ? "project-" : "notes-project-";
   return categoryLabel(slug.startsWith(prefix) ? slug.slice(prefix.length) : slug);
