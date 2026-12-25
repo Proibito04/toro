@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Check, Clock, ListPlus, Pin, Plus, Search, Undo2 } from '@lucide/svelte';
+	import type { AppendToNoteInput, CreateNoteInput, NoteIdInput, UpdateNoteInput } from '../../../../src/contracts/note.js';
 	import type {
 		CreateReminderInput, ReminderIdInput, ReminderRecurrence, SnoozeReminderInput, UpdateReminderInput
 	} from '../../../../src/contracts/reminder.js';
@@ -131,7 +132,7 @@
 				return caption(name) + ' deleted.';
 			}
 			if (mode === 'snooze' || mode === 'append') {
-				await api(path + '/' + mode, 'POST', mode === 'append' ? { text: get('text') }
+				await api(path + '/' + mode, 'POST', mode === 'append' ? { text: get('text') } satisfies Omit<AppendToNoteInput, 'id'>
 					: { until: new Date(get('until')).toISOString() } satisfies Omit<SnoozeReminderInput, 'id'>);
 				return mode === 'append' ? 'Note extended.' : 'Reminder snoozed.';
 			}
@@ -159,9 +160,15 @@
 					: { ...fields, goalId: get('goalId') || undefined } satisfies CreateReminderInput);
 				return 'Reminder saved.';
 			}
-			const payload = note ? {
-				body, tags, date: get('date') === selected?.date?.slice(0, 10) ? selected.date : get('date') || null
-			} : goal ? {
+			if (note) {
+				await api(path, selected ? 'PATCH' : 'POST', {
+					title, body, tags, projectSlug: projectSlug || null,
+					// The form shows only the day. The same day keeps the stored time
+					date: get('date') === selected?.date?.slice(0, 10) ? selected.date : get('date') || null
+				} satisfies CreateNoteInput & Omit<UpdateNoteInput, 'id'>);
+				return 'Note saved.';
+			}
+			const payload = goal ? {
 				description: body, priority: get('priority'), targetDate: get('date') || null,
 				...(selected && { status: get('status'), progressNotes: get('progress') })
 			} : { content: body, tags, category: get('category'), pinned: data.has('pinned') };
@@ -340,7 +347,7 @@
 				<div class="row">
 					{#if mode === 'edit' && selected?.status === 'deleted'}
 						{const path = $derived(base + '/' + uri(selected.id) + '/restore')}
-						<Button disabled={request.busy} onclick={() => mutate(async () => { await api(path, 'POST', {}); return 'Note restored.'; })}>Restore note</Button>
+						<Button disabled={request.busy} onclick={() => mutate(async () => { await api(path, 'POST', {} satisfies Omit<NoteIdInput, 'id'>); return 'Note restored.'; })}>Restore note</Button>
 					{:else if mode !== 'edit' || !memory || !selected}
 						{#if note && selected && mode === 'edit'}<Button variant="outline" onclick={() => mode = 'append'} disabled={request.busy}>Append text</Button>{/if}
 						<Button type="submit" variant={mode === 'delete' ? 'destructive' : 'default'} disabled={request.busy}>

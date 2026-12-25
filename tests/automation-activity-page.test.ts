@@ -203,6 +203,66 @@ describeLive("the built Svelte dashboard", () => {
     expect(problems).toEqual([]);
   });
 
+  test("creates, edits, extends, deletes and restores a note in the planner with the documented requests", async () => {
+    const { page, button, login, noteService, database, origin, problems } = await dashboard();
+    database.sqlite.exec("INSERT INTO projects (id, slug, name, root_path, created_at, updated_at) VALUES ('demo', 'demo', 'Demo', '/x', '', '')");
+    const sent: unknown[] = [];
+    page.on("request", r => {
+      if (r.method() !== "GET" && r.url().includes("/api/notes")) sent.push([r.method(), r.url().split("/").at(-1), r.postDataJSON()]);
+    });
+    const saved = () => page.getByRole("dialog").waitFor({ state: "detached" });
+    const open = () => page.getByRole("button", { name: /^Roof/ }).click();
+    await page.goto(origin + "/#/notes/new");
+    await login();
+    await page.getByLabel("Title", { exact: true }).fill("Roof");
+    await page.getByLabel("Note", { exact: true }).fill("Call Anna");
+    await page.getByLabel("Journal date").fill("2030-02-01");
+    await page.getByLabel("Tags", { exact: true }).fill("Home, Money");
+    await page.getByRole("dialog").getByLabel("Project").selectOption("demo");
+    await button("Save note").click();
+    await saved();
+    const fields = { title: "Roof", body: "Call Anna", tags: ["Home", "Money"], date: "2030-02-01", projectSlug: "demo" };
+    expect(sent.splice(0)).toEqual([["POST", "notes", fields]]);
+    const [note] = noteService.list();
+    expect(note).toMatchObject({ title: "Roof", date: "2030-02-01", projectId: "demo", tags: ["Demo", "Home", "Money"] });
+
+    // The same day keeps the time that the phone chose
+    noteService.update(note.id, { date: "2030-02-01T20:00:00Z" });
+    const reloaded = page.waitForResponse(r => r.url().includes("/api/notes?"));
+    await button("Find").click();
+    await reloaded;
+    await open();
+    await page.getByLabel("Note", { exact: true }).fill("Call Bob");
+    await button("Save note").click();
+    await saved();
+    const edited = { ...fields, body: "Call Bob", tags: ["Demo", "Home", "Money"], date: "2030-02-01T20:00:00.000Z" };
+    expect(sent.splice(0)).toEqual([["PATCH", note.id, edited]]);
+    await open();
+    await page.getByLabel("Journal date").fill("");
+    await page.getByRole("dialog").getByLabel("Project").selectOption("");
+    await button("Save note").click();
+    await saved();
+    expect(sent.splice(0)).toEqual([["PATCH", note.id, { ...edited, tags: ["Home", "Money"], date: null, projectSlug: null }]]);
+    expect(noteService.require(note.id)).toMatchObject({ tags: ["Home", "Money"], date: null, projectId: null });
+
+    await open();
+    await button("Append text").click();
+    await page.getByLabel("Additional text").fill("on Monday");
+    await button("Append").click();
+    await saved();
+    await open();
+    await button("Delete").click();
+    await page.getByRole("dialog").getByRole("button", { name: "Delete", exact: true }).click();
+    await saved();
+    await page.getByLabel("Status", { exact: true }).selectOption("deleted");
+    await open();
+    await button("Restore note").click();
+    await saved();
+    expect(sent).toEqual([["POST", "append", { text: "on Monday" }], ["DELETE", note.id, null], ["POST", "restore", {}]]);
+    expect(noteService.require(note.id)).toMatchObject({ body: "Call Bob\non Monday", status: "active" });
+    expect(problems).toEqual([]);
+  });
+
   test("keeps an older recurrence and a cleared project until he changes them", async () => {
     const { page, button, login, memoryService, database, origin, problems } = await dashboard();
     const { reminders } = memoryService;
