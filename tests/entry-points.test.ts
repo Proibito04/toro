@@ -7,11 +7,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 /** What each entry point starts and stops, in which order, and what a failure does. See docs/core-migration.md. */
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const fixture = fileURLToPath(new URL("./fixtures/entry-point.ts", import.meta.url));
+
+/** tsx and Node keep compiled files here. Without a shared directory, every process would compile all of Toro again. */
+const temporary = mkdtempSync(join(tmpdir(), "toro-entry-tmp-"));
+afterAll(() => rmSync(temporary, { recursive: true, force: true }));
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -65,7 +69,7 @@ async function launch(entry: "index" | "mcp-stdio" | "cli", options: Options = {
   const child = spawn(process.execPath, ["--import", loader, fixture, ...(options.args ?? [])], {
     cwd: root,
     env: {
-      PATH: process.env.PATH, HOME: root, TMPDIR: root, CODEX_HOME: root, CODEX_BIN: "/bin/false",
+      PATH: process.env.PATH, HOME: root, TMPDIR: temporary, NODE_COMPILE_CACHE: temporary, CODEX_HOME: root, CODEX_BIN: "/bin/false",
       CODEX_APP_SERVER_SOCKET: "off", TORO_DB_PATH: join(root, "toro.db"),
       ...settings(root, port), TORO_API_KEY: "test", TORO_OAUTH_ENABLED: "false",
       TEST_ENTRY: entry, TEST_EVENTS: eventsFile, TEST_FAIL: options.fail?.join() ?? "", TEST_HANG: options.hang?.join() ?? "",
