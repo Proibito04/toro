@@ -313,9 +313,14 @@ describe("who creates it", () => {
       { id: expect.any(String), title: "b", body: "", tags: ["Gone"], notebook: "Gone", source: "mcp", updatedAt: expect.any(String) });
     // Names for no notebook, before and after the migration
     for (const notebook of ["Senza categoria", "Toro Notes", "toro notes"]) {
-      const { id } = await t.tool("create_note", { title: "c", notebook, date: null });
-      expect(t.notes.require(id)).toMatchObject({ tags: [], notebookSlug: null, date: null });
-      expect((await t.tool("list_notes", { notebook })).map((n: { id: string }) => n.id)).toContain(id);
+      const created = await t.tool("create_note", { title: "c", notebook, date: null });
+      expect(created).not.toHaveProperty("tags");
+      expect(t.notes.require(created.id)).toMatchObject({ tags: [], notebookSlug: null, date: null });
+      // As a filter they find every note without a category, and no other
+      const uncategorized = saved().filter(({ tags }) => !tags.length).map(({ id }) => id);
+      expect(uncategorized.length).toBeLessThan(saved().length);
+      expect((await t.tool("list_notes", { notebook })).map((n: { id: string }) => n.id)).toEqual(uncategorized);
+      expect((await t.send("GET", `/api/notes?${new URLSearchParams({ notebook })}`)).body.map((n: { id: string }) => n.id)).toEqual(uncategorized);
     }
   });
 
