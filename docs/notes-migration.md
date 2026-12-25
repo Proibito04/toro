@@ -113,9 +113,9 @@ As before, a new note and a list belong to the active project, or to another one
 
 ### Rejected input in errors
 
-Errors do not repeat what was refused, because it can be private text (E5). REST and `ToolRegistry.invoke` give the path, what was expected and the allowed fields. An unknown `projectSlug` is repeated only when it looks like one: up to 32 letters, digits, `_` or `-`.
+Validation errors do not repeat what was refused, because it can be private text (E5). REST and `ToolRegistry.invoke` give the path, what was expected and the allowed fields. An unknown `projectSlug` is repeated only when it looks like one: up to 32 letters, digits, `_` or `-`. "Note not found" repeats the ID, only in the answer to the caller. The HTTP log keeps the kind of an expected failure, its status and the route, never its message or the URL.
 
-One text still repeats it. The MCP SDK checks the input before `invoke` and names unknown keys and rejected enum values. Only the client that sent them gets that text, and Toro does not log it. The SDK has no option for it. Changing it needs a schema other than `tool.schema`, which T2 forbids, our own handler in place of the one in the SDK, or other messages for every schema in the process. So it stays.
+**Open minor point for the owner, for notes and reminders together.** The MCP SDK checks the input before `invoke`, and its text still names unknown keys and rejected enum values. Only the client that sent them gets that text, and Toro does not log it. Messages of our own in each contract, on `.strict()` and on every enum, would remove it without another schema. This phase does not add them: the reminder contracts, which are already accepted, behave the same, and a client would no longer see which field it misspelled.
 
 ### Clearing a project
 
