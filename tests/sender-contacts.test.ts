@@ -305,7 +305,7 @@ describe("contact context in alerts and reminders", () => {
         sourceLabel: "WhatsApp · Team", sourceMessageId: null, contactId: null,
       });
     }
-    const match = await call("list_reminders", { contact_id: alice.id });
+    const match = await call("list_reminders", { contactId: alice.id });
     expect(match).toMatchObject({ data: [{ sourceConversationId: chat.id, sourceMessageId: one.id, contactId: alice.id }] });
     expect(JSON.stringify(match)).not.toContain("Message 1");
     expect(await call("get_conversation_messages", { conversation_id: chat.id, message_id: one.id })).toMatchObject({ data: [{ content: "Message 1" }] });
@@ -385,9 +385,9 @@ describe("contact context in alerts and reminders", () => {
     const { conversations, call, memory, approval } = await setup();
     const chat = conversations.getOrCreateConversation({ source: "whatsapp", externalId: phoneJid, title: "Ali" });
     const row = conversations.appendMessage({ ...member(phoneJid), conversationId: chat.id, content: "Send me the report" }).message;
-    const input = { title: "Send report", source_message_id: row.id };
-    expect((await call("create_reminder", { ...input, source_message_id: "missing" })).ok).toBe(false);
-    expect(await call("create_reminder", { ...input, due_at: "2030-01-01T10:00Z", recurrence: "daily" }))
+    const input = { title: "Send report", sourceMessageId: row.id };
+    expect((await call("create_reminder", { ...input, sourceMessageId: "missing" })).ok).toBe(false);
+    expect(await call("create_reminder", { ...input, dueAt: "2030-01-01T10:00Z", recurrence: "daily" }))
       .toMatchObject({ ok: true, data: { contactId: alice.id, source: "WhatsApp · Alice Rossi (Studio)" } });
     const next = memory.reminders.complete(memory.reminders.list()[0].id).nextReminder;
     expect(next).toMatchObject({ sourceMessageId: row.id, contactId: alice.id });

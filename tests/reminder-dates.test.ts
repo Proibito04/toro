@@ -75,12 +75,12 @@ it("keeps the project of a reminder when the new one does not exist", async () =
   const update = buildReminderTools({ reminderService: memory.reminders, reminderLists, approvalService, codexService })
     .find((tool) => tool.name === "update_reminder")!;
   const run = (args: object) => update.execute(
-    update.schema.parse({ reminder_id: reminder.id, ...args }), { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] }
+    update.schema.parse({ id: reminder.id, ...args }), { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] }
   );
-  await expect(run({ project_slug: "sh0p" })).rejects.toThrow("Unknown project: sh0p");
+  await expect(run({ projectSlug: "sh0p" })).rejects.toThrow("Unknown project: sh0p");
   expect(memory.reminders.require(reminder.id).projectId).toBe(project.id);
   await run({ title: "Exam 2" });
   expect(memory.reminders.require(reminder.id).projectId).toBe(project.id);
-  await run({ project_slug: null });
+  await run({ projectSlug: null });
   expect(memory.reminders.require(reminder.id).projectId).toBeNull();
 });

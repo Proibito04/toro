@@ -532,7 +532,7 @@ describe("reminder tools (MCP and brain)", () => {
 
     const latte = (await call("create_reminder", { title: "Latte", list: "Spesa" })) as { id: string; list: string; due: null; source: string };
     expect(latte).toMatchObject({ list: "Spesa", due: null, source: "mcp" });
-    await call("create_reminder", { title: "Dentista", due_at: "2030-01-10T10:00:00+01:00" });
+    await call("create_reminder", { title: "Dentista", dueAt: "2030-01-10T10:00:00+01:00" });
 
     expect(((await call("list_reminders", {})) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Dentista", "Latte"]);
     expect(((await call("list_reminders", { list: "spesa" })) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Latte"]);
@@ -540,15 +540,15 @@ describe("reminder tools (MCP and brain)", () => {
       expect.arrayContaining([expect.objectContaining({ slug: "spesa", open: 1 })])
     );
 
-    await call("update_reminder", { reminder_id: latte.id, due_at: "2030-01-01T09:00:00Z", title: "Latte e pane" });
+    await call("update_reminder", { id: latte.id, dueAt: "2030-01-01T09:00:00Z", title: "Latte e pane" });
     expect(memory.reminders.require(latte.id)).toMatchObject({ title: "Latte e pane", dueAt: "2030-01-01T09:00:00.000Z" });
-    await call("update_reminder", { reminder_id: latte.id, due_at: null });
+    await call("update_reminder", { id: latte.id, dueAt: null });
     expect(memory.reminders.require(latte.id).dueAt).toBeNull();
 
-    await call("complete_reminder", { reminder_id: latte.id });
+    await call("complete_reminder", { id: latte.id });
     expect(((await call("list_reminders", { status: "done" })) as unknown[])).toHaveLength(1);
-    await call("reopen_reminder", { reminder_id: latte.id });
-    await call("delete_reminder", { reminder_id: latte.id });
+    await call("reopen_reminder", { id: latte.id });
+    await call("delete_reminder", { id: latte.id });
     expect(((await call("list_reminders", { status: "deleted" })) as unknown[])).toHaveLength(1);
 
     const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });

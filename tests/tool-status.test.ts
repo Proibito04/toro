@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeTool, formatTurnStatus } from "../src/bot/tool-status.js";
+import { describeTool, extractToolTarget, formatTurnStatus } from "../src/bot/tool-status.js";
 
 describe("Telegram tool progress status", () => {
   it("describes built-in tools in plain language", () => {
@@ -20,6 +20,13 @@ describe("Telegram tool progress status", () => {
       server: "calendar",
     });
     expect(describeTool("summarize_inbox")).toMatchObject({ icon: "⚙️", active: "Summarize inbox" });
+  });
+
+  it("shows what a call works on, under the new and the old parameter names", () => {
+    expect(extractToolTarget({ status: "open", projectSlug: "toro", q: "rent" })).toBe("toro");
+    expect(extractToolTarget({ q: "rent", limit: 5 })).toBe("rent");
+    expect(extractToolTarget({ project_slug: "toro" })).toBe("toro");
+    expect(extractToolTarget({ id: "rem_1", dueAt: null })).toBeUndefined();
   });
 
   it("escapes HTML in external server names", () => {

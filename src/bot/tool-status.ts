@@ -157,9 +157,11 @@ export interface TurnProgressState {
 
 const TARGET_KEYS = [
   "chat_query",
+  "projectSlug",
   "project_slug",
   "project_query",
   "query",
+  "q",
   "account_slug",
   "session_id",
   "title",

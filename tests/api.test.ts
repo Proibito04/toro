@@ -142,9 +142,12 @@ describe("Local Fastify REST API", () => {
 
     const chat = conversationService.getOrCreateConversation({ source: "whatsapp", externalId: "555@s.whatsapp.net" });
     const { message } = conversationService.appendMessage({ conversationId: chat.id, role: "member", senderName: "Anna", content: "Call me" });
-    const fromChat = await app.inject({
-      method: "POST", url: "/api/reminders", payload: { title: "Phone Anna", sourceMessageId: message.id, contactId: "fake" },
+    const fromMessage = { title: "Phone Anna", sourceMessageId: message.id };
+    const madeUpContact = await app.inject({
+      method: "POST", url: "/api/reminders", payload: { ...fromMessage, contactId: "fake" },
     });
+    expect(madeUpContact.statusCode).toBe(400);
+    const fromChat = await app.inject({ method: "POST", url: "/api/reminders", payload: fromMessage });
     expect(fromChat.json()).toMatchObject({
       sourceMessageId: message.id, sourceConversationId: chat.id, sourceLabel: "WhatsApp · Anna", contactId: null,
     });

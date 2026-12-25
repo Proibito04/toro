@@ -11,6 +11,8 @@ export interface OperationContext {
   conversationId?: string;
   /** Telegram project mode: the active project. */
   projectScope?: { id: string; slug: string };
+  /** Set by the tool adapter: a model reads the result, so lists stay short. `/api/tools` has source "api" too. */
+  forModel?: boolean;
   /** An operation that proposes an action adds it here. */
   createdPendingActions: PendingActionRow[];
 }

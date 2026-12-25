@@ -78,14 +78,14 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
               },
               {
                 name: "create_reminder",
-                arguments_json: JSON.stringify({ due_at: "2026-12-17T08:00:00Z" }), // missing title!
+                arguments_json: JSON.stringify({ dueAt: "2026-12-17T08:00:00Z" }), // missing title!
               },
             ],
             reply: "",
           };
         }
         if (callNum === 2) {
-          // Step 2: fix reminder with due_at and propose reply email
+          // Step 2: fix reminder with dueAt and propose reply email
           return {
             action: "call_tools",
             thought: "Fix missing title and draft reply email",
@@ -94,7 +94,7 @@ describe("BrainService (LLM tool selection, multi-step loop & self-correction)",
                 name: "create_reminder",
                 arguments_json: JSON.stringify({
                   title: "Pay vendor invoice (450 EUR)",
-                  due_at: "2026-12-17T08:00:00Z",
+                  dueAt: "2026-12-17T08:00:00Z",
                 }),
               },
               {

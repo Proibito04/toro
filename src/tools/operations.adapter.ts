@@ -17,7 +17,7 @@ function toTool(operation: AnyOperation): ToolDefinition {
     // The operation's own schema: rebuilding it from the shape would lose .strict()
     schema: operation.input,
     execute: async (args, ctx) => {
-      const result = await operation.run(args, ctx);
+      const result = await operation.run(args, { ...ctx, forModel: true });
       return present ? present(result) : result;
     },
   };

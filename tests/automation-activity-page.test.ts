@@ -88,6 +88,47 @@ describeLive("the built Svelte dashboard", () => {
     expect(problems).toEqual([]);
   });
 
+  test("edits a nullable date in the tool form as plain text, and clears it in JSON", async () => {
+    const { page, button, login, memoryService, origin, problems } = await dashboard();
+    const { reminders } = memoryService;
+    const { id } = reminders.create({ title: "Pay rent" });
+    await page.goto(origin + "/#/tools/update_reminder");
+    await login();
+    const field = (name: string) => page.locator("#arg-" + name);
+    const json = page.getByLabel("JSON arguments");
+    const runTool = async () => {
+      const answer = page.waitForResponse(r => r.url().endsWith("/api/tools/update_reminder"));
+      await button("Run tool").click();
+      await page.getByRole("dialog").getByRole("button", { name: "Run tool" }).click();
+      expect((await answer).status()).toBe(200);
+    };
+    // The schema of a constrained nullable field is an anyOf, which the form used to show as raw JSON
+    for (const name of ["dueAt", "projectSlug", "goalId", "list", "title"]) {
+      expect([name, await field(name).getAttribute("placeholder")]).toEqual([name, "string"]);
+    }
+    expect(await field("categories").getAttribute("placeholder")).toBe("JSON array");
+    await field("id").fill(id);
+    await field("dueAt").fill("2030-02-01T10:00:00+01:00");
+    await field("recurrence").selectOption("weekly");
+    await button("Edit JSON").click();
+    const args = { id, dueAt: "2030-02-01T10:00:00+01:00", recurrence: "weekly" };
+    expect(JSON.parse(await json.inputValue())).toEqual(args);
+    await button("Show form").click();
+    expect(await field("dueAt").inputValue()).toBe(args.dueAt);
+    expect(await field("recurrence").inputValue()).toBe("weekly");
+    await runTool();
+    expect(reminders.require(id)).toMatchObject({ title: "Pay rent", dueAt: "2030-02-01T09:00:00.000Z", recurrence: "weekly" });
+
+    await button("Edit JSON").click();
+    await json.fill(JSON.stringify({ id, dueAt: null }));
+    await button("Show form").click();
+    await page.getByText("Keep JSON mode to preserve the value of dueAt.").waitFor();
+    expect(JSON.parse(await json.inputValue())).toEqual({ id, dueAt: null });
+    await runTool();
+    expect(reminders.require(id)).toMatchObject({ title: "Pay rent", dueAt: null, recurrence: "weekly" });
+    expect(problems).toEqual([]);
+  });
+
   test("opens legacy activity links, controls a run, and revokes its session", async () => {
     const { page, button, login, controls, configRow, origin, problems } = await dashboard();
     const run = controls.submit(configRow.id, 1, false);
