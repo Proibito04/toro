@@ -126,15 +126,19 @@ Reminder rows store the contact as text, so no foreign key protects it. An ID is
 
 A new or proposed reminder belongs to the active project, or to another project named with `projectSlug`. Only `null` is refused, because it would leave the scope (P4). An update can still take a reminder out of its project, as before.
 
+The service refuses an unknown project ID in a list too (D2), with the same text as in a create or an update. An open Telegram board of a removed project shows "This project was removed." instead of an empty list. Its TODOs keep their own buttons.
+
 Approving a proposal whose project was removed in the meantime now fails, and the reason is saved with the action. Older proposals stay valid (D8): without a project, with a date without a time, or with a source message that is no longer stored.
 
 ### Clearing a project
 
 `selectCategories` links a reminder to the project that one of its categories names. That stays for every input without the project field, and for a new reminder: it has no project to clear, and the web form always sends `projectSlug: null` for "No project".
 
-In an update, `null` now means no project, whatever the categories say. Three details follow:
+In an update, `null` now means no project, whatever the categories say. An update that sends categories chooses the project again. These details follow:
 
 - The phone sends the categories with every edit. The same categories no longer link a project, so a new title does not undo the clearing. Different categories still do.
+- A rename on the Telegram board, and a title with a hashtag from the brain, send categories only when a hashtag adds one. They always sent the stored ones, which linked the project again. The same goes for a typed category that the reminder already has.
+- New hashtags, other categories and a list that the brain sends itself still choose the project.
 - The planner leaves `projectSlug` out when a reminder without a project gets other categories, so they can still choose one.
 - Notes use the same function and did not change.
 
@@ -144,7 +148,10 @@ A row saved over REST can hold a value such as `yearly`. It repeats every day, a
 
 - The planner shows "Keep yearly" and leaves `recurrence` out of the request.
 - The Telegram card shows the value. It showed "undefined".
-- The phone gets `FREQ=YEARLY`, which Toro reads back as `none`. The sync no longer saves that `none` when something else changed on the phone. Another repetition chosen there replaces the value, and removing the repetition there still clears it.
+- The phone gets `FREQ=YEARLY`, which Toro reads back as `none`. The sync keeps the value only while the rule on the phone says the same, also in other words such as `FREQ=YEARLY;WKST=SU`.
+- Any other rule from the phone replaces the value, and so does removing the rule. A rule that Toro has no word for, such as every 2 weeks or every 2 years, reads as `none`. It stays on the phone until a repetition is chosen in Toro, as for every other reminder.
+- Toro never writes such a value to a task that already exists. Nobody can choose it now, so a different rule there comes from the phone, even when Toro has not read it yet.
+- The synced fields and the stored hash did not change (D7).
 - Android sends only changed fields, so it was not affected.
 
 ### Repetition before an approval
@@ -166,7 +173,11 @@ The app that is already installed keeps working. It shows the repetition in noti
 
 ### Errors and logs
 
-`ownerErrorMessage` logs only the kind of an unexpected error, its codes and where it happened (E5). The logger does the same for every grammY error, because it holds the whole request, or the address with the bot token. Telegram's explanation stays, without the text that it quotes.
+`ownerErrorMessage` logs only the kind of an unexpected error, its codes and where it happened (E5). The logger does the same for every grammY error, because it holds the whole request, or the address with the bot token. It also does so when another error carries one, for example a failed workflow step.
+
+Nothing of Telegram's explanation is logged. It can quote the text or a refused link, in any quotes or none, and a link can hold the temporary token of an email password page. The method and the error code stay.
+
+A typed date that Toro cannot read is no longer repeated in the answer. It says "I could not read a date in your answer." and gives the same two examples.
 
 ### Differences from the reference code
 
