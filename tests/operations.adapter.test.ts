@@ -73,7 +73,7 @@ it("includes Zod issues on REST validation errors (E3)", async () => {
   expect(res.json()).toMatchObject({ error: expect.stringContaining("limit"), issues: [{ path: ["limit"] }] });
 });
 
-it("keeps rejected values out of REST responses and logs (E5)", async () => {
+it("keeps rejected values and unknown keys out of REST responses and logs (E5)", async () => {
   const secret = "a private message";
   const strict = z.object({
     mode: z.enum(["preview", "live"]).optional(),
@@ -94,17 +94,23 @@ it("keeps rejected values out of REST responses and logs (E5)", async () => {
     }),
   });
   const res = await app.inject({
-    method: "POST", url: "/private-samples", payload: { mode: secret, kind: secret, range: { unit: secret } },
+    method: "POST", url: "/private-samples",
+    payload: { mode: secret, kind: secret, range: { unit: secret, [secret]: 1 }, [secret]: 1, [`${secret} too`]: 1 },
   });
   expect(res.statusCode).toBe(400);
   expect(lines.join("")).toContain("HTTP API error");
   expect(res.body + lines.join("")).not.toContain(secret);
   // What was expected, and where, is still there
   expect(res.json().error).toContain("mode: Invalid enum value. Expected 'preview' | 'live'");
+  expect(res.json().error).toContain("Allowed fields: mode, kind, range");
   expect(res.json().issues).toMatchObject([
     { code: "invalid_enum_value", path: ["mode"], options: ["preview", "live"], received: "[redacted]" },
     { code: "invalid_literal", path: ["kind"], expected: "cron", received: "[redacted]" },
-    { code: "invalid_union", path: ["range"], unionErrors: [{}, { issues: [{ path: ["range", "unit"], options: ["week"] }] }] },
+    { code: "invalid_union", path: ["range"], unionErrors: [{}, { issues: [
+      { path: ["range", "unit"], options: ["week"] },
+      { code: "unrecognized_keys", path: ["range"], keys: ["[redacted]"] },
+    ] }] },
+    { code: "unrecognized_keys", path: [], keys: ["[redacted]", "[redacted]"], message: "Unrecognized key(s) in object" },
   ]);
 });
 

@@ -51,6 +51,6 @@ export async function execute<S extends AnyZodObject, R>(
   ctx: OperationContext
 ): Promise<R> {
   const parsed = operation.input.safeParse(input);
-  if (!parsed.success) throw InvalidInputError.fromIssues(parsed.error.issues);
+  if (!parsed.success) throw InvalidInputError.fromIssues(parsed.error.issues, Object.keys(operation.input.shape));
   return operation.run(parsed.data, ctx);
 }
