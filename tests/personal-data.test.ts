@@ -575,6 +575,22 @@ describe("phone sync without a server", () => {
     expect(await t.journals.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 0 });
   });
 
+  it.each([
+    ["55a24ee3437cf255724cc25c6824e74d18f545bd", { title: "Dominio", tags: ["Shop"] }],
+    ["6e715764131f17898d9d1e990b27fc271c6beea3", { title: "Dominio", body: "Scade a maggio", tags: ["Shop", "Casa"], date: "2027-05-10T09:00:00.123Z" }],
+  ])("keeps the stored hash %s of an untouched note (D7)", async (hash, fields) => {
+    // Computed before the migration, at 534bd5b. Another hash makes every note look edited and pushes it again
+    const t = phone();
+    const { id } = t.notes.create(fields);
+    expect(await t.journals.syncNow({ force: true })).toMatchObject({ created: 1, errors: [] });
+    const { davHref, davSyncedHash } = t.notes.require(id);
+    expect(davSyncedHash).toBe(hash);
+    const synced = t.objects.get(davHref!);
+    expect(await t.journals.syncNow({ force: true })).toMatchObject({ skipped: false, pulled: 0, pushed: 0, created: 0, errors: [] });
+    expect(t.notes.require(id).davSyncedHash).toBe(hash);
+    expect(t.objects.get(davHref!)).toBe(synced);
+  });
+
   it("keeps what he changed on the phone when he also completed the task there", async () => {
     const t = phone();
     const r = t.reminders.create({ title: "Chiamare Rossi", notes: "ufficio", dueAt: "2027-01-10T09:00:00Z" });
