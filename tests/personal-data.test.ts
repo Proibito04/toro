@@ -565,7 +565,7 @@ describe("phone sync without a server", () => {
     expect(t.reminders.require(id)).toMatchObject({ projectId: "demo", categories: ["Demo"] });
   });
 
-  it("keeps an older recurrence that the phone cannot tell apart from none", async () => {
+  it("keeps an older recurrence until he changes or removes it on the phone", async () => {
     const t = phone();
     const { id } = t.reminders.create({ title: "Bollo", dueAt: "2027-01-10T09:00:00Z" });
     db.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(id);
@@ -576,10 +576,12 @@ describe("phone sync without a server", () => {
     await t.tasks.syncNow();
     expect(t.reminders.require(id)).toMatchObject({ title: "Bollo auto", recurrence: "yearly" });
     expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 0 });
-    // A repetition chosen on the phone replaces it
-    await t.edit(href, buildTask(t.objects.get(href)!.data, id, { recurrence: "weekly" }));
-    await t.tasks.syncNow();
-    expect(t.reminders.require(id).recurrence).toBe("weekly");
+    for (const recurrence of ["weekly", "none"] as const) {
+      db.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(id);
+      await t.edit(href, buildTask(t.objects.get(href)!.data, id, { recurrence }).replace(/^LAST-MODIFIED.*$/m, "LAST-MODIFIED:20990101T000000Z"));
+      await t.tasks.syncNow();
+      expect(t.reminders.require(id).recurrence).toBe(recurrence);
+    }
   });
 
   it("reads again only the items that changed", async () => {

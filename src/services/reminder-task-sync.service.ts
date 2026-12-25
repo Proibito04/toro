@@ -272,8 +272,8 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
         title: task.title || r.title,
         notes: task.notes,
         dueAt: task.due,
-        // An older value that Toro no longer offers, such as "yearly", reads as "none" here. Keep it
-        recurrence: task.recurrence === "none" && !REMINDER_RECURRENCES.includes(r.recurrence as ReminderRecurrence)
+        // A rule that Toro no longer offers, such as "yearly", reads as "none". Keep it while the task has a rule
+        recurrence: task.rrule && task.recurrence === "none" && !REMINDER_RECURRENCES.includes(r.recurrence as ReminderRecurrence)
           ? undefined : task.recurrence,
         categories: task.categories,
       },
