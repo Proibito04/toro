@@ -70,6 +70,8 @@ Completing, quick add and undo use `/api/mobile/reminders/...`. Those routes are
 
 A Custom GPT that uses these tools must import `/openapi.json` again.
 
+A nullable field with a constraint, such as `dueAt`, is now an `anyOf` in `/openapi.json`. The dashboard tool form still shows it as an ordinary text input.
+
 ## Telegram
 
 | Place | Input | After the migration |
