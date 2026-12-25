@@ -104,7 +104,6 @@ As before, a new note and a list belong to the active project, or to another one
 - In an update, `null` means no project, whatever the tags say.
 - A new note has no project to clear, so its tags can still choose one. The planner always sends `projectSlug: null` for "No project".
 - The app and the phone sync send all tags with every edit. The same tags do not link a note without a project, so a new title does not undo the clearing. Different tags still choose the project.
-- For the same reason, a note whose tag names a project that was registered later stays without it until its tags change or the project is chosen. Before, any edit from the app or the phone linked it.
 - The planner leaves `projectSlug` out when a note without a project gets other tags, so they can still choose one.
 
 ## What must not change
