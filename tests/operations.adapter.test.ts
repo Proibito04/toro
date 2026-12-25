@@ -73,6 +73,41 @@ it("includes Zod issues on REST validation errors (E3)", async () => {
   expect(res.json()).toMatchObject({ error: expect.stringContaining("limit"), issues: [{ path: ["limit"] }] });
 });
 
+it("keeps rejected values out of REST responses and logs (E5)", async () => {
+  const secret = "a private message";
+  const strict = z.object({
+    mode: z.enum(["preview", "live"]).optional(),
+    kind: z.literal("cron").optional(),
+    range: z.union([z.enum(["day"]), z.object({ unit: z.enum(["week"]) }).strict()]).optional(),
+  }).strict();
+  const lines: string[] = [];
+  const app = createApiServer({
+    config: loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" }),
+    logger: createLogger("info", { write: (line: string) => { lines.push(line); } }),
+    memoryService: {}, approvalService: {}, conversationService: {}, emailService: {},
+    codexService: {}, toolRegistry: {}, aiProvider: {}, brainService: {},
+  } as unknown as ApiServerDeps);
+  registerOperations(app, {
+    create: defineOperation({
+      name: "create_private_sample", kind: "safe_write", description: "Create.", input: strict,
+      http: { method: "POST", path: "/private-samples" }, run: (value) => value,
+    }),
+  });
+  const res = await app.inject({
+    method: "POST", url: "/private-samples", payload: { mode: secret, kind: secret, range: { unit: secret } },
+  });
+  expect(res.statusCode).toBe(400);
+  expect(lines.join("")).toContain("HTTP API error");
+  expect(res.body + lines.join("")).not.toContain(secret);
+  // What was expected, and where, is still there
+  expect(res.json().error).toContain("mode: Invalid enum value. Expected 'preview' | 'live'");
+  expect(res.json().issues).toMatchObject([
+    { code: "invalid_enum_value", path: ["mode"], options: ["preview", "live"], received: "[redacted]" },
+    { code: "invalid_literal", path: ["kind"], expected: "cron", received: "[redacted]" },
+    { code: "invalid_union", path: ["range"], unionErrors: [{}, { issues: [{ path: ["range", "unit"], options: ["week"] }] }] },
+  ]);
+});
+
 it("rejects duplicate tool names on startup (T3) and preserves constraints in OpenAPI (T4)", () => {
   const tools = toTools(operations);
   const spy = vi.spyOn(ToolRegistry.prototype as unknown as { buildAllTools(): unknown }, "buildAllTools");
