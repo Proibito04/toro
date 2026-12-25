@@ -1,4 +1,6 @@
+import { fileURLToPath } from "node:url";
 import { Bot } from "grammy";
+import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApiServer } from "../src/api/server.js";
 import { TelegramBotService, type TelegramBotDeps } from "../src/bot/telegram.bot.js";
@@ -94,7 +96,7 @@ describe("the list of running services (M2)", () => {
     const later = async (text: string) => { await Promise.resolve(); event(text); };
     return [
       { name: "database", stop: () => event("stop database") },
-      { name: "hub", start: () => later("start hub"), stop: () => later("stop hub") },
+      { name: "hub", waits: true, start: () => later("start hub"), stop: () => later("stop hub") },
       { name: "api", start: () => event("start api"), stop: () => later("stop api") },
       { name: "sync", start: () => event("start sync"), stop: () => event("stop sync") },
     ];
@@ -126,6 +128,55 @@ describe("the list of running services (M2)", () => {
     void startServices(list(events), { from: "api" });
     expect(events).toEqual(["start api", "start sync"]);
   });
+
+  it("waits only for a start that says so, whatever the start returns", async () => {
+    const events: string[] = [];
+    const slow = (name: string) => () => {
+      events.push(name);
+      // Not a Promise, but something that `await` waits for
+      return { then: (done: () => void) => { setImmediate(() => { events.push(`${name}: done`); done(); }); } } as PromiseLike<void>;
+    };
+    const stop = () => undefined;
+    const next = { name: "next", start: () => { events.push("next"); }, stop };
+    await startServices([{ name: "slow", waits: true, start: slow("slow"), stop }, next]);
+    expect(events).toEqual(["slow", "slow: done", "next"]);
+    events.length = 0;
+    // The compiler refuses this one, see the next test
+    await startServices([{ name: "slow", start: slow("slow") as never, stop }, next]);
+    expect(events).toEqual(["slow", "next"]);
+  });
+
+  it("does not compile when a start returns something to wait for and does not say so", () => {
+    const file = fileURLToPath(new URL("./start-types.ts", import.meta.url));
+    const lines = [
+      `import type { RunningService } from "../src/core.js";`,
+      `declare const later: { start(): Promise<void> } | undefined; declare const now: { start(): void } | undefined;`,
+      `const stop = () => undefined;`,
+      `export const services: RunningService[] = [`,
+      `{ name: "accepted", stop },`,
+      `{ name: "accepted", start: () => now?.start(), stop },`,
+      `{ name: "accepted", waits: true, start: async () => later?.start(), stop },`,
+      `{ name: "refused", start: async () => undefined, stop },`,
+      `{ name: "refused", start: () => later?.start(), stop },`,
+      `{ name: "refused", waits: false, start: () => later!.start(), stop },`,
+      `{ name: "refused", start: () => ({}) as PromiseLike<void>, stop },`,
+      `{ name: "refused", waits: true, start: () => now?.start(), stop },`,
+      `{ name: "refused", waits: true, stop },`,
+      `];`,
+    ];
+    const root = fileURLToPath(new URL("../", import.meta.url));
+    const { config } = ts.readConfigFile(`${root}tsconfig.json`, ts.sys.readFile);
+    const { options } = ts.convertCompilerOptionsFromJson(config.compilerOptions, root);
+    const host = ts.createCompilerHost(options);
+    const getSourceFile = host.getSourceFile;
+    host.getSourceFile = (name, ...rest) =>
+      name === file ? ts.createSourceFile(name, lines.join("\n"), ts.ScriptTarget.ES2022) : getSourceFile(name, ...rest);
+    const program = ts.createProgram([file], { ...options, noEmit: true }, host);
+    const source = program.getSourceFile(file)!;
+    const errors = program.getSemanticDiagnostics(source).map(({ start = 0 }) => source.getLineAndCharacterOfPosition(start).line);
+    const refused = lines.flatMap((line, index) => (line.includes(`"refused"`) ? [index] : []));
+    expect([...new Set(errors)]).toEqual(refused);
+  }, 60_000);
 
   it("does not start the services after one that fails, and stops the others when a stop fails", async () => {
     const events: string[] = [];

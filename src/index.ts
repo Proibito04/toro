@@ -72,11 +72,12 @@ async function main() {
     // createDatabase opened it
     { name: "database", stop: () => database.close() },
     { name: "senderContacts", start: () => senderContacts?.start(), stop: () => senderContacts?.stop() },
-    { name: "mcp", start: () => mcpHub.start(), stop: () => mcpHub.stop() },
-    { name: "api", start: startApi, stop: () => apiServer.close() },
-    { name: "telegramBot", start: startTelegramBot, stop: () => telegramBotService.stop() },
+    { name: "mcp", waits: true, start: () => mcpHub.start(), stop: () => mcpHub.stop() },
+    { name: "api", waits: true, start: startApi, stop: () => apiServer.close() },
+    { name: "telegramBot", waits: true, start: startTelegramBot, stop: () => telegramBotService.stop() },
     {
       name: "telegramUser",
+      waits: true,
       start: () => telegramUserService.start().catch((err) => {
         logger.error({ err }, "Failed starting Telegram personal account client");
       }),
@@ -84,6 +85,7 @@ async function main() {
     },
     {
       name: "whatsapp",
+      waits: true,
       start: () => whatsappService.start().catch((err) => {
         logger.error({ err }, "Failed starting WhatsApp client");
       }),

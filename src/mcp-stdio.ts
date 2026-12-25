@@ -40,8 +40,8 @@ async function main() {
     // createDatabase opened it
     { name: "database", stop: () => database.close() },
     { name: "senderContacts", start: () => senderContacts?.start(), stop: () => senderContacts?.stop() },
-    { name: "hub", start: () => mcpHub.start(), stop: () => mcpHub.stop() },
-    { name: "server", start: () => mcpServer.connect(transport), stop: () => mcpServer.close() },
+    { name: "hub", waits: true, start: () => mcpHub.start(), stop: () => mcpHub.stop() },
+    { name: "server", waits: true, start: () => mcpServer.connect(transport), stop: () => mcpServer.close() },
   ];
   // Before anything else is built
   await startServices(services, { until: "hub" });

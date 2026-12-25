@@ -35,11 +35,15 @@ export function createCore(config: AppConfig, database: ToroDatabase, server?: S
 }
 
 /** Something that runs until the process stops. Without `start`, something else already opens it. */
-export interface RunningService<Name extends string = string> {
+export type RunningService<Name extends string = string> = {
   name: Name;
-  start?: () => unknown;
   stop: () => void | Promise<void>;
-}
+} & (
+  // The next service starts only after this one has
+  | { waits: true; start: () => PromiseLike<unknown> }
+  // Not just `void`: that would also accept a start that returns a promise, and nobody would wait for it
+  | { waits?: false; start?: () => void | undefined }
+);
 
 /** Starts the services one after the other. `until` (not included) and `from` name a part of the list. */
 export async function startServices<Name extends string>(
@@ -51,10 +55,10 @@ export async function startServices<Name extends string>(
     if (index < 0) throw new Error(`Not in the list of services: ${name}`);
     return index;
   };
-  for (const { start } of services.slice(from && position(from), until && position(until))) {
+  for (const { start, waits } of services.slice(from && position(from), until && position(until))) {
     const started = start?.();
     // Services that need no wait start together, before anything else can run
-    if (started instanceof Promise) await started;
+    if (waits) await started;
   }
 }
 

@@ -87,7 +87,7 @@ After a crash or a signal during startup, SQLite recovers the database from its 
 
 `createCore(config, database)` in `src/core.ts` wraps `createCoreServices` and adds `ReminderListCatalog`, `NoteService` and the reminder and note operations. All three entry points call it. REST, the tool registry and the bot receive the operations from it and no longer build their own. `tests/architecture.test.ts` refuses any other caller of the factories.
 
-Each entry point has one list of `{ name, start, stop }` in start order. `startServices` and `stopServices` run it, and `stopServices` hands the stops to `shutdownServices`. The daemon and stdio also have a `STOP_ORDER`, which keeps the order recorded above and is the only place that departs from M2. The entry points start their list in parts, because the automations and the tools are built after the hub has connected.
+Each entry point has one list of `{ name, start, stop }` in start order. `waits: true` marks the starts that the next service waits for, the ones with "Yes" above. A start that returns a promise without that mark does not compile. `startServices` and `stopServices` run the list, and `stopServices` hands the stops to `shutdownServices`. The daemon and stdio also have a `STOP_ORDER`, which keeps the order recorded above and is the only place that departs from M2. The entry points start their list in parts, because the automations and the tools are built after the hub has connected.
 
 Nothing changes for the owner or for a client: the tests of the orders above pass unchanged. Two details are different inside:
 
