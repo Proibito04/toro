@@ -57,21 +57,21 @@ export class ConflictError extends AppError {
 const token = (value: unknown) =>
   typeof value === "number" || (typeof value === "string" && /^[\w-]{1,60}$/.test(value)) ? value : undefined;
 
+const errorKind = ({ name, code, method, error_code }: Error & Record<string, unknown>) =>
+  ({ type: token(name), code: token(code), method: token(method), error_code: token(error_code) });
+
 /**
  * What a log may keep of an error that can quote private text (E5): its kind and where it happened, not its
  * message. A Telegram error also carries the whole request, and a network error the address with the bot token.
  */
 export function errorDetails(err: unknown): Record<string, unknown> {
   if (!(err instanceof Error)) return { type: typeof err };
-  const { name, message, stack, code, method, error_code, cause, error } = err as Error & Record<string, unknown>;
+  const { message, stack, cause, error } = err as Error & { error?: unknown };
   const inner = cause ?? error;
   const frames = (stack ?? "").replace(message, "").split("\n").filter((line) => /^ +at .*:\d+:\d+\)?$/.test(line));
   return {
-    type: token(name),
-    code: token(code),
-    method: token(method),
-    error_code: token(error_code),
-    ...(inner instanceof Error && { cause: { type: token(inner.name), code: token((inner as { code?: unknown }).code) } }),
+    ...errorKind(err as Error & Record<string, unknown>),
+    ...(inner instanceof Error && { cause: errorKind(inner as Error & Record<string, unknown>) }),
     stack: frames.slice(0, 8).join("\n"),
   };
 }

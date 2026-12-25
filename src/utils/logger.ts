@@ -1,10 +1,19 @@
 import pino from "pino";
 import { errorDetails } from "./errors.js";
 
-/** grammY errors hold the request that failed (E5). Telegram's explanation stays, but it can quote a piece of the text. */
-function serializeError(err: Error & { description?: string }) {
-  if (err?.name !== "GrammyError" && err?.name !== "HttpError") return pino.stdSerializers.err(err);
-  return { ...errorDetails(err), description: err.description?.replace(/".*"/s, '"[redacted]"') };
+/** An error of grammY, or one that carries it, because pino also writes the messages of the causes. */
+function fromTelegram(err: unknown, depth = 0): boolean {
+  if (!(err instanceof Error)) return false;
+  const { name, cause, error } = err as Error & { error?: unknown };
+  return name === "GrammyError" || name === "HttpError" || depth > 9 || [cause, error].some((e) => fromTelegram(e, depth + 1));
+}
+
+/**
+ * A grammY error holds the request that failed, or the address with the bot token. Telegram's explanation can quote
+ * the text or a link with a token, in any quotes or none, so nothing of it is kept (E5).
+ */
+function serializeError(err: Error) {
+  return fromTelegram(err) ? errorDetails(err) : pino.stdSerializers.err(err);
 }
 
 export function createLogger(level: string = "info", destination?: pino.DestinationStream) {
