@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -22,18 +23,48 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function listenAnywhere(): Promise<{ server: Server; port: string }> {
-  const server = createServer().listen(0, "127.0.0.1");
+/** Port 0 lets the kernel choose. */
+async function listenOn(wanted: number): Promise<{ server: Server; port: string }> {
+  const server = createServer().listen(wanted, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("No port");
   return { server, port: String(address.port) };
 }
 
+/**
+ * From this port on, the kernel gives ports to outgoing connections and to listen(0). One of those could be taken again
+ * between freePort and the moment the daemon listens, seconds later.
+ */
+function firstKernelPort(): number {
+  const usual = 32_768;
+  try {
+    const first = Number(readFileSync("/proc/sys/net/ipv4/ip_local_port_range", "utf8").split(/\s+/)[0]);
+    return first >= LOWEST_PORT + 1_000 ? first : usual;
+  } catch {
+    return usual; // Not Linux
+  }
+}
+
+/** Above the default port of Toro (3456) and the usual ports of other services. */
+const LOWEST_PORT = 20_000;
+const givenOut = new Set<number>();
+
+/** A port that nothing uses and that nobody gets by chance. */
 async function freePort(): Promise<string> {
-  const { server, port } = await listenAnywhere();
-  await new Promise((done) => server.close(done));
-  return port;
+  const end = firstKernelPort();
+  for (;;) {
+    const candidate = randomInt(LOWEST_PORT, end);
+    if (givenOut.has(candidate)) continue;
+    givenOut.add(candidate);
+    try {
+      const { server, port } = await listenOn(candidate);
+      await new Promise((done) => server.close(done));
+      return port;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+    }
+  }
 }
 
 /** Every optional service is configured, so that all of them appear. The addresses answer nothing. */
@@ -191,7 +222,7 @@ describe("src/index.ts", () => {
   }, TIMEOUT);
 
   it("ends without stopping anything when the port is taken", async () => {
-    const { server, port } = await listenAnywhere();
+    const { server, port } = await listenOn(0);
     cleanups.push(() => new Promise((done) => server.close(done)));
     const toro = await launch("index", { port });
     expect(await toro.ends(), toro.output()).toEqual({ code: 1, signal: null });
