@@ -116,6 +116,23 @@ describe("bad input is refused by REST, tools and direct calls, and changes noth
     await refusesEverywhere("append_to_note", t.operations.append, { id: before.id, ...bad });
   });
 
+  it.each([
+    ["get", "GET", ""], ["delete", "DELETE", ""], ["restore", "POST", "/restore"],
+  ] as const)("%s with a valid id and an unknown field", async (key, method, path) => {
+    const operation: AnyOperation = t.operations[key];
+    for (const bad of [{ force: "true" }, { note_id: before.id }]) {
+      const query = method === "POST" ? "" : `?${new URLSearchParams(bad)}`;
+      expect(await t.send(method, `/api/notes/${before.id}${path}${query}`, method === "POST" ? bad : undefined))
+        .toMatchObject({ status: 400, body: { error: expect.stringContaining("Allowed fields: id") } });
+      await refusesEverywhere(operation.name, operation, { id: before.id, ...bad });
+    }
+  });
+
+  it("an argument for the list of notebooks, which has none", async () => {
+    expect(await t.send("GET", "/api/notebooks?status=active")).toMatchObject({ status: 400, body: { error: expect.any(String) } });
+    await refusesEverywhere("list_notebooks", t.operations.notebooks, { status: "active" });
+  });
+
   it("an unknown or missing note id", async () => {
     const text = { append: { text: "x" } } as Record<string, object>;
     for (const key of ["get", "update", "append", "delete", "restore"] as const) {
