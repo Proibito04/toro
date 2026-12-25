@@ -4,15 +4,16 @@ Toro is a single-user personal assistant: Fastify API, MCP server, Telegram bot,
 
 ## Read first
 
-Before you add a feature, change an API or tool, or migrate code, read [docs/architecture.md](docs/architecture.md) in full. Its rules are mandatory. Older code that breaks them is not an example to copy.
+Before you add a feature, change an API or tool, or migrate code, read [docs/architecture.md](docs/architecture.md) in full. Its rules are mandatory. For migration phases 0 and 1, also use [docs/architecture-reference.md](docs/architecture-reference.md), if it still exists. Older code that breaks them is not an example to copy.
 
 ## Rules that matter most
 
 - Define an action's parameters once, in `src/contracts`. Never copy them into a route, tool, bot file or web page.
-- An action that enters from outside is an operation in `src/operations`. REST uses `registerOperations`, tools use `toTool`, Telegram uses `execute`.
+- An action that enters from outside is an operation in `src/operations`. REST uses `registerOperations`, tools use `toTools`, Telegram uses `execute`.
 - Business rules live in `src/services`. Services and operations never import Fastify, grammY, `src/api`, `src/bot` or `src/tools`.
 - Use classes for things with state or connections. Use plain objects and functions for the rest. No inheritance except for errors.
-- Input schemas are `.strict()` and have no defaults. In an update, absent means unchanged and `null` means clear.
+- Input schemas are `.strict()`. In an update, absent means unchanged and `null` means clear.
+- An operation input stays a plain `z.object`: no `.refine()`, defaults or coercion.
 - An unknown project, contact or ID is an error. Never turn it into `null`.
 - MCP clients may propose actions, never approve them. Do not widen any permission while moving code.
 - Do not change REST paths, response fields or stored formats without asking the owner.
