@@ -38,12 +38,13 @@ const failIfAsked = (event: string) => {
   if (failing.has(event)) throw new Error(`${event}: failed on purpose`);
 };
 
-/** Takes a moment, so that an overlap with the next event would show. */
-async function slowly(event: string): Promise<void> {
+/** Takes a moment, so that an overlap with the next event would show. `work` is the real start, if it runs at all. */
+async function slowly(event: string, work?: () => Promise<void>): Promise<void> {
   record(event);
   if (hanging.has(event)) await new Promise(() => setInterval(() => undefined, 1_000));
   await delay(5);
   failIfAsked(event);
+  await work?.();
   record(`${event}: done`);
 }
 
@@ -119,10 +120,8 @@ http.Server.prototype.close = function (this: http.Server, ...args: unknown[]) {
 
 if (TEST_ENTRY === "mcp-stdio") {
   const { connect, close: disconnect } = McpServer.prototype;
-  McpServer.prototype.connect = async function (transport) {
-    record("start server");
-    await connect.call(this, transport);
-    record("start server: done");
+  McpServer.prototype.connect = function (transport) {
+    return slowly("start server", () => connect.call(this, transport));
   };
   McpServer.prototype.close = async function () {
     await slowly("stop server");

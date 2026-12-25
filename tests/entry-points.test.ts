@@ -225,10 +225,12 @@ describe("src/mcp-stdio.ts", () => {
     "start senderContacts", "build mcp", "start mcp", "turn ends", "start mcp: done", "start server", "start server: done",
   ];
   const stopOrder = ["senderContacts", "server", "mcp"];
+  const ready = "Toro MCP stdio server ready";
 
   it.each(["SIGTERM", "SIGINT", "a closed input"])("starts three services and stops them one by one after %s", async (cause) => {
     const toro = await launch("mcp-stdio");
     await toro.reaches("start server: done");
+    await vi.waitFor(() => expect(toro.output()).toContain(ready), 10_000);
     if (cause === "a closed input") toro.child.stdin.end();
     else toro.child.kill(cause as NodeJS.Signals);
     expect(await toro.ends(), toro.output()).toEqual({ code: 0, signal: null });
@@ -284,6 +286,21 @@ describe("src/mcp-stdio.ts", () => {
     expect(await early.ends()).toEqual({ code: null, signal: "SIGTERM" });
     expect(early.stops()).toEqual([]);
   }, TIMEOUT);
+
+  it("says that it is ready only once the server is connected", async () => {
+    const failed = await launch("mcp-stdio", { fail: ["start server"] });
+    expect(await failed.ends(), failed.output()).toEqual({ code: 1, signal: null });
+    expect(failed.output()).toContain("Fatal MCP stdio error: Error: start server: failed on purpose");
+    expect(failed.output()).not.toContain(ready);
+    expect(failed.stops()).toEqual([]);
+    const waiting = await launch("mcp-stdio", { hang: ["start server"] });
+    await waiting.reaches("start server");
+    waiting.child.kill("SIGTERM");
+    // It already listens to signals
+    expect(await waiting.ends(), waiting.output()).toEqual({ code: 0, signal: null });
+    expect(waiting.stops()).toEqual(oneByOne(stopOrder));
+    expect(waiting.output()).not.toContain(ready);
+  }, TIMEOUT);
 });
 
 describe("src/cli.ts", () => {
@@ -299,6 +316,15 @@ describe("src/cli.ts", () => {
     expect(await toro.ends(), toro.output()).toEqual({ code, signal: null });
     expect(toro.events()).toEqual(oneByOne(stopOrder));
     expect(toro.output()).toContain(text);
+  }, TIMEOUT);
+
+  it.each(["telegram", "whatsapp"])("fails after a finished command when this cannot stop: %s", async (name) => {
+    const event = name === "telegram" ? "stop telegramUser" : "stop whatsapp";
+    const toro = await launch("cli", { args: ["project", "list"], fail: [event] });
+    expect(await toro.ends(), toro.output()).toEqual({ code: 1, signal: null });
+    expect(toro.events()).toEqual(oneByOne(stopOrder).filter((line) => line !== `${event}: done`));
+    const logged = toro.output().split("\n").filter((line) => line.includes("Shutdown failed")).map((line) => JSON.parse(line).service);
+    expect(logged).toEqual([name]);
   }, TIMEOUT);
 
   it.each([
