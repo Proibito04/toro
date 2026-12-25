@@ -730,7 +730,7 @@ async function main() {
     projectId: toroCore.id,
     payload: {
       title: "Controllare i log del nodo di staging, i certificati in scadenza, lo spazio libero sul disco e le copie di sicurezza prima di chiudere la settimana",
-      recurrence: "weekly",
+      recurrence: "weekly", projectId: toroCore.id,
     },
     previewText: "TODO (repeats weekly): Controllare i log del nodo di staging",
   });
