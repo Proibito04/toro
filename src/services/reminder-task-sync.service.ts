@@ -44,6 +44,9 @@ function isoSeconds(value: string | null): string {
   return d.toISOString();
 }
 
+/** Nobody can choose such a value, for example "yearly", in Toro now. Another rule on its task comes from the phone. */
+const isOlderRecurrence = (r: ReminderRow) => !REMINDER_RECURRENCES.includes(r.recurrence as ReminderRecurrence);
+
 export function fieldsOfReminder(r: ReminderRow): SyncedFields {
   return {
     categories: r.categories,
@@ -227,11 +230,14 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
       return;
     }
 
+    // A value that Toro no longer offers, such as "yearly", reads as "none". Keep it while the task says the same
+    const recurrence = plainFrequency(task.rrule) === r.recurrence.toLowerCase() ? undefined : task.recurrence;
     const localChanged = Boolean(r.taskSyncedHash) && hashFields(fieldsOfReminder(r)) !== r.taskSyncedHash;
     if (localChanged) {
       const remoteTime = task.lastModified ? Date.parse(task.lastModified) : 0;
       if (Date.parse(r.updatedAt) > remoteTime) {
-        // Toro's edit is newer: keep it, the push step overwrites the task
+        // Toro's edit is newer: keep it, the push step overwrites the task. It cannot have chosen an older repetition
+        if (recurrence && isOlderRecurrence(r)) this.reminderService.update(r.id, { recurrence }, "sync");
         this.setLink(r.id, { taskEtag: obj.etag });
         return;
       }
@@ -272,8 +278,7 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
         title: task.title || r.title,
         notes: task.notes,
         dueAt: task.due,
-        // A value that Toro no longer offers, such as "yearly", reads as "none". Keep it while the task says the same
-        recurrence: plainFrequency(task.rrule) === r.recurrence.toLowerCase() ? undefined : task.recurrence,
+        recurrence,
         categories: task.categories,
       },
       "sync"
@@ -322,8 +327,6 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
 
   private taskChanges(r: ReminderRow, remoteTask: TaskData | null) {
     const local = fieldsOfReminder(r);
-    // Nobody can choose an older value such as "yearly" in Toro now, so another rule on the task comes from the phone
-    const older = !REMINDER_RECURRENCES.includes(local.recurrence);
     return {
       title: local.title === remoteTask?.title ? undefined : local.title,
       notes: local.notes === remoteTask?.notes ? undefined : local.notes,
@@ -332,7 +335,7 @@ export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncRepor
       status: remoteTask && (remoteTask.status === "completed") === local.done
         ? undefined : local.done ? ("completed" as const) : ("open" as const),
       // Leave a repetition Toro cannot express (e.g. every 2 weeks) alone unless Toro's changed
-      recurrence: remoteTask && (older || remoteTask.recurrence === local.recurrence) ? undefined : local.recurrence,
+      recurrence: remoteTask && (isOlderRecurrence(r) || remoteTask.recurrence === local.recurrence) ? undefined : local.recurrence,
       toroReminderId: r.id,
     };
   }

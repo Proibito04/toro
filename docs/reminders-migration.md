@@ -150,7 +150,7 @@ A row saved over REST can hold a value such as `yearly`. It repeats every day, a
 - The Telegram card shows the value. It showed "undefined".
 - The phone gets `FREQ=YEARLY`, which Toro reads back as `none`. The sync keeps the value only while the rule on the phone says the same, also in other words such as `FREQ=YEARLY;WKST=SU`.
 - Any other rule from the phone replaces the value, and so does removing the rule. A rule that Toro has no word for, such as every 2 weeks or every 2 years, reads as `none`. It stays on the phone until a repetition is chosen in Toro, as for every other reminder.
-- Toro never writes such a value to a task that already exists. Nobody can choose it now, so a different rule there comes from the phone, even when Toro has not read it yet.
+- Nobody can choose such a value now, so a different rule on the phone is newer. It wins even when an unread phone edit is older than an edit in Toro, and Toro never writes the value to a task that already exists.
 - The synced fields and the stored hash did not change (D7).
 - Android sends only changed fields, so it was not affected.
 

@@ -622,6 +622,8 @@ describe("phone sync without a server", () => {
     t.reminders.update(id, { title: "Bollo auto" });
     expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 1 });
     expect(parseTask(t.objects.get(href)!.data)).toMatchObject({ title: "Bollo auto", rrule: "FREQ=WEEKLY;INTERVAL=2" });
+    expect(t.reminders.require(id)).toMatchObject({ title: "Bollo auto", recurrence: "none" });
+    expect(await t.tasks.syncNow({ force: true })).toMatchObject({ pulled: 0, pushed: 0 });
   });
 
   it("an older recurrence stays when the phone writes the same rule in other words", async () => {
