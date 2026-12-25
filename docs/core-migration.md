@@ -96,10 +96,9 @@ Nothing changes for the owner or for a client: the tests of the orders above pas
 
 ## Open decisions for the owner
 
-1. **Stop order.** M2 asks for the reverse of the start order. The daemon differs in four ways, stdio only in the first one:
+1. **Stop order.** M2 asks for the reverse of the start order. The daemon differs in three ways, stdio only in the first one:
    - `senderContacts` starts first and also stops first.
-   - The background services, from `push` to `humanizer`, stop almost in the order in which they started.
-   - `automations` and `t3Watcher` stop after services that started later.
+   - `push`, `scheduler`, `reminderTasks`, `notes`, `triage`, `attention`, `chatContext`, `email`, `retention` and `humanizer` stop in the order in which they started. `push` and `scheduler` also stop before `automations`, which started after them.
    - `mcp` stops before `whatsapp`, `telegramUser`, `telegramBot` and `api`, although it started before them. For a moment the bot and the API still accept requests that can no longer reach the tools of the hub.
 
    The reverse order would fix the last point and looks safe for the others, because most of these stops only clear a timer. It changes behaviour, so this phase keeps today's order. To change it, stop passing `STOP_ORDER` to `stopServices`.
