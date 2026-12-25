@@ -268,13 +268,13 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       source: string;
     };
     expect(spesa).toMatchObject({ notebook: "Casa", source: "mcp" });
-    await call("create_note", { title: "Decisioni", body: "x".repeat(1000), project_slug: "toro", tags: ["arch"] });
+    await call("create_note", { title: "Decisioni", body: "x".repeat(1000), projectSlug: "toro", tags: ["arch"] });
 
     const all = (await call("list_notes", {})) as Array<{ id: string; title: string; truncated?: boolean; project?: string }>;
     expect(all.map((n) => n.title)).toEqual(["Decisioni", "Lista spesa"]);
     expect(all[0]).toMatchObject({ truncated: true, project: "toro" });
-    expect(((await call("get_note", { note_id: all[0]!.id })) as { body: string }).body).toHaveLength(1000);
-    expect(((await call("list_notes", { query: "latte" })) as Array<{ id: string }>).map((n) => n.id)).toEqual([spesa.id]);
+    expect(((await call("get_note", { id: all[0]!.id })) as { body: string }).body).toHaveLength(1000);
+    expect(((await call("list_notes", { q: "latte" })) as Array<{ id: string }>).map((n) => n.id)).toEqual([spesa.id]);
     expect(((await call("list_notes", { notebook: "casa" })) as unknown[])).toHaveLength(1);
     expect(await call("list_notebooks", {})).toEqual(
       expect.arrayContaining([
@@ -283,18 +283,18 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       ])
     );
 
-    await call("append_to_note", { note_id: spesa.id, text: "uova" });
+    await call("append_to_note", { id: spesa.id, text: "uova" });
     expect(noteService.require(spesa.id).body).toBe("latte\nuova");
-    await call("update_note", { note_id: spesa.id, tags: ["casa"], date: "2026-12-20" });
+    await call("update_note", { id: spesa.id, tags: ["casa"], date: "2026-12-20" });
     expect(noteService.require(spesa.id)).toMatchObject({ tags: ["casa"], date: "2026-12-20" });
-    await call("update_note", { note_id: spesa.id, date: null, notebook: "Toro Notes" });
+    await call("update_note", { id: spesa.id, date: null, notebook: "Toro Notes" });
     expect(noteService.require(spesa.id)).toMatchObject({ date: null, notebookSlug: null });
 
-    await call("delete_note", { note_id: spesa.id });
+    await call("delete_note", { id: spesa.id });
     expect(((await call("list_notes", { status: "deleted" })) as Array<{ id: string; status: string }>)).toEqual([
       expect.objectContaining({ id: spesa.id, status: "deleted" }),
     ]);
-    await call("restore_note", { note_id: spesa.id });
+    await call("restore_note", { id: spesa.id });
     expect(noteService.require(spesa.id).status).toBe("active");
 
     // In project mode, list_notes and create_note default to the active project

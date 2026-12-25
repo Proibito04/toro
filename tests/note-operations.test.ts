@@ -1,0 +1,337 @@
+import os from "node:os";
+import type { InjectOptions } from "fastify";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createApiServer } from "../src/api/server.js";
+import { loadConfig } from "../src/config/env.js";
+import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { execute, type AnyOperation, type OperationContext } from "../src/operations/define.js";
+import { createNoteOperations } from "../src/operations/notes.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { CodexService } from "../src/services/codex.service.js";
+import { ConversationService } from "../src/services/conversation.service.js";
+import { EmailService } from "../src/services/email.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
+import { NoteService, type Note } from "../src/services/note.service.js";
+import { NotebookCatalog } from "../src/services/notebooks.js";
+import type { ToolExecutionContext } from "../src/tools/define.js";
+import { ToolRegistry } from "../src/tools/registry.js";
+import { createLogger } from "../src/utils/logger.js";
+
+let database: ToroDatabase;
+let t: ReturnType<typeof setup>;
+let before: Note;
+
+function setup() {
+  const config = loadConfig({ TORO_DB_PATH: ":memory:", TORO_API_KEY: "" });
+  const logger = createLogger("silent");
+  const conversationService = new ConversationService(database);
+  const memoryService = new MemoryService(database);
+  const approvalService = new ApprovalService(database);
+  const emailService = new EmailService(database, approvalService, logger);
+  const codexService = new CodexService(database, conversationService, config, logger);
+  const notes = new NoteService(database);
+  const notebooks = new NotebookCatalog(notes);
+  const services = { conversationService, memoryService, emailService, codexService, approvalService, noteService: notes, notebooks };
+  const toolRegistry = new ToolRegistry(services);
+  const app = createApiServer({
+    ...services, config, logger, toolRegistry, aiProvider: {} as never, brainService: {} as never,
+  });
+  const operations = createNoteOperations({ noteService: notes, notebooks, codexService });
+  const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
+  const chat = conversationService.getOrCreateConversation({ source: "telegram", externalId: "1", title: "Toro" });
+
+  const send = async (method: InjectOptions["method"], url: string, payload?: object) => {
+    const res = await app.inject({ method, url, ...(payload && { payload }) });
+    return { status: res.statusCode, body: res.json() };
+  };
+  const invoke = (name: string, args: Record<string, unknown>, ctx: Partial<ToolExecutionContext> = {}) =>
+    toolRegistry.invoke(name, args, { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [], ...ctx });
+  /** The data of a tool call that must succeed. */
+  const tool = async (name: string, args: Record<string, unknown>, ctx?: Partial<ToolExecutionContext>) => {
+    const result = await invoke(name, args, ctx);
+    expect(result).toMatchObject({ ok: true });
+    return (result as { data: any }).data;
+  };
+  const scope = { id: project.id, slug: project.slug, rootPath: project.rootPath };
+  return { app, send, invoke, tool, toolRegistry, operations, notes, codexService, project, scope, chat };
+}
+
+beforeEach(() => {
+  database = createDatabase(":memory:");
+  t = setup();
+  before = t.notes.create({ title: "Roof", body: "Call Anna", tags: ["Home"], date: "2030-01-10", projectId: t.project.id });
+});
+afterEach(async () => {
+  await t.app.close();
+  database.close();
+});
+
+const direct = (operation: AnyOperation, input: object, ctx: Partial<OperationContext> = {}) =>
+  execute(operation, input, { source: "telegram", createdPendingActions: [], ...ctx });
+const saved = () => t.notes.list({ status: "all" });
+
+/** Refused by every tool caller and by `execute`, without touching a note. */
+async function refusesEverywhere(name: string, operation: AnyOperation, input: Record<string, unknown>) {
+  for (const source of ["mcp", "brain", "api"] as const) {
+    expect(await t.invoke(name, input, { source })).toMatchObject({ ok: false, error: expect.any(String) });
+  }
+  await expect(direct(operation, input)).rejects.toMatchObject({ statusCode: 400 });
+  expect(saved()).toEqual([before]);
+}
+
+/** Never valid, whether a note is new or changed. */
+const BAD_FIELDS: Record<string, unknown>[] = [
+  { projectSlug: "typo" }, { projectSlug: "" }, { title: null }, { body: null }, { tags: "Home" }, { tags: null }, { tags: [1] },
+  { notebook: "" }, { notebook: " " }, { date: "tomorrow" }, { date: "" }, { date: "10 January 2030" }, { date: "2030-02-31" },
+  { date: "2030-01-10T21:00" }, { date: "2030-01-10T21:00:00+25:00" }, { status: "deleted" }, { source: "me" }, { categories: ["Home"] },
+  // The names before the migration (V3)
+  { project_slug: "demo" }, { note_id: "x" },
+];
+
+describe("bad input is refused by REST, tools and direct calls, and changes nothing (V1)", () => {
+  it.each([...BAD_FIELDS, { text: "x" }, { title: "", body: " " }])("update %j", async (bad) => {
+    const rest = await t.send("PATCH", `/api/notes/${before.id}`, { body: "changed", ...bad });
+    expect(rest).toMatchObject({ status: 400, body: { error: expect.any(String) } });
+    await refusesEverywhere("update_note", t.operations.update, { id: before.id, body: "changed", ...bad });
+  });
+
+  it.each([...BAD_FIELDS, { id: "note_x" }, { title: " ", body: "\n" }])("create %j", async (bad) => {
+    const rest = await t.send("POST", "/api/notes", { title: "New", ...bad });
+    expect(rest).toMatchObject({ status: 400, body: { error: expect.any(String) } });
+    await refusesEverywhere("create_note", t.operations.create, { title: "New", ...bad });
+  });
+
+  it.each([
+    { status: "open" }, { projectSlug: "typo" }, { projectSlug: "" }, { dated: "yes" }, { limit: 0 }, { limit: 1.5 }, { limit: 501 },
+    { category: "Home" }, { query: "x" }, { project_slug: "demo" },
+  ])("list %j", async (bad) => {
+    const rest = await t.send("GET", `/api/notes?${new URLSearchParams(Object.entries(bad).map(([k, v]) => [k, String(v)]))}`);
+    expect(rest).toMatchObject({ status: 400, body: { error: expect.any(String) } });
+    await refusesEverywhere("list_notes", t.operations.list, bad);
+  });
+
+  it.each([{}, { text: "" }, { text: " \n" }, { text: null }, { text: "x", body: "y" }])("append %j", async (bad) => {
+    expect((await t.send("POST", `/api/notes/${before.id}/append`, bad)).status).toBe(400);
+    await refusesEverywhere("append_to_note", t.operations.append, { id: before.id, ...bad });
+  });
+
+  it("an unknown or missing note id", async () => {
+    const text = { append: { text: "x" } } as Record<string, object>;
+    for (const key of ["get", "update", "append", "delete", "restore"] as const) {
+      const operation: AnyOperation = t.operations[key];
+      const rest = { ...text[key] };
+      expect(await t.invoke(operation.name, { id: "note_missing", ...rest })).toEqual({ ok: false, error: "Note not found: note_missing" });
+      await expect(direct(operation, { id: "note_missing", ...rest })).rejects.toMatchObject({ statusCode: 404 });
+      await expect(direct(operation, rest)).rejects.toMatchObject({ statusCode: 400 });
+      expect(await t.invoke(operation.name, { note_id: before.id, ...rest })).toMatchObject({ ok: false });
+    }
+    expect(saved()).toEqual([before]);
+  });
+
+  it("names the accepted fields, and repeats neither the unknown name nor its value", async () => {
+    const { body } = await t.send("PATCH", `/api/notes/${before.id}`, { sk_secret: "hunter2" });
+    expect(body.error).toContain("Allowed fields: title, body, tags, notebook, projectSlug, date, id");
+    expect(JSON.stringify(body)).not.toMatch(/sk_secret|hunter2/);
+  });
+});
+
+describe("an update changes only what was sent (V2)", () => {
+  const updatedAt = expect.any(String);
+  it.each([
+    [{ title: "Gutter" }], [{ title: "" }], [{ body: "Call Bob" }], [{ body: "" }], [{ date: "2031-02-03" }], [{ date: "2031-02-03T04:05:06.000Z" }],
+    [{ tags: ["Demo", "Urgent"] }],
+  ])("%j", async (change) => {
+    const same = { ...before, ...change, updatedAt };
+    expect(await t.send("PATCH", `/api/notes/${before.id}`, change)).toEqual({ status: 200, body: { ...same, notebookName: "Demo" } });
+    expect(t.notes.require(before.id)).toEqual(same);
+  });
+
+  it("null clears the date, the project and the notebook", async () => {
+    const patch = async (change: object) => {
+      const { notebookName: _, ...note } = (await t.send("PATCH", `/api/notes/${before.id}`, change)).body;
+      return note;
+    };
+    expect(await patch({ date: null })).toEqual({ ...before, date: null, updatedAt });
+    const cleared = { ...before, date: null, tags: ["Home"], notebookSlug: "home", projectId: null, updatedAt };
+    expect(await patch({ projectSlug: null })).toEqual(cleared);
+    expect(await patch({ notebook: "Ideas" })).toEqual({ ...cleared, tags: ["Ideas"], notebookSlug: "ideas" });
+    expect(await patch({ notebook: null })).toEqual({ ...cleared, tags: [], notebookSlug: null });
+    expect(await patch({ tags: ["Home"], projectSlug: "demo", date: before.date })).toEqual({ ...before, updatedAt });
+    expect(await patch({ tags: [] })).toEqual({ ...before, tags: [], notebookSlug: null, projectId: null, updatedAt });
+  });
+
+  it("the same through a tool, and an empty change changes nothing", async () => {
+    await t.tool("update_note", { id: before.id });
+    expect(t.notes.require(before.id)).toEqual({ ...before, updatedAt });
+    await t.tool("update_note", { id: before.id, date: null, projectSlug: null });
+    expect(t.notes.require(before.id)).toMatchObject({ title: "Roof", body: "Call Anna", tags: ["Home"], date: null, projectId: null });
+    await t.tool("update_note", { id: before.id, notebook: null });
+    expect(t.notes.require(before.id)).toMatchObject({ title: "Roof", body: "Call Anna", tags: [], notebookSlug: null });
+  });
+
+  it("the id in the path wins over one in the body", async () => {
+    const other = t.notes.create({ title: "Other" });
+    await t.send("PATCH", `/api/notes/${before.id}`, { id: other.id, title: "Gutter" });
+    await t.send("POST", `/api/notes/${before.id}/append`, { id: other.id, text: "today" });
+    expect(t.notes.require(before.id)).toMatchObject({ title: "Gutter", body: "Call Anna\ntoday" });
+    expect(t.notes.require(other.id)).toEqual(other);
+  });
+});
+
+describe("lists", () => {
+  it("are cut for models only: the dashboard asks for 500 notes", async () => {
+    for (let i = 0; i < 210; i++) t.notes.create({ title: `n${i}` });
+    const rest = async (query: string) => (await t.send("GET", `/api/notes${query}`)).body.length;
+    expect([await rest("?limit=500"), await rest("?limit=201"), await rest("")]).toEqual([211, 201, 100]);
+    for (const source of ["mcp", "brain", "api"] as const) {
+      expect(await t.tool("list_notes", { limit: 500 }, { source })).toHaveLength(200);
+      expect(await t.tool("list_notes", {}, { source })).toHaveLength(30);
+    }
+    // A Custom GPT: the same source as REST, but a model reads it
+    expect((await t.send("POST", "/api/tools/list_notes", {})).body.data).toHaveLength(30);
+    expect((await t.send("POST", "/api/tools/list_notes", { limit: 500 })).body.data).toHaveLength(200);
+    expect(await direct(t.operations.list, { limit: 500 })).toHaveLength(211);
+  });
+
+  it("filter by status, date, text, tag, notebook and project over REST and tools", async () => {
+    const plain = t.notes.create({ title: "Milk", tags: ["Spesa"] });
+    const bare = t.notes.create({ title: "Idea" });
+    const gone = t.notes.delete(t.notes.create({ title: "Gone" }).id);
+    for (const [filter, ids] of [
+      [{}, [bare.id, plain.id, before.id]], [{ status: "active" }, [bare.id, plain.id, before.id]], [{ status: "deleted" }, [gone.id]],
+      [{ dated: true }, [before.id]], [{ dated: false }, [bare.id, plain.id]], [{ q: "anna" }, [before.id]], [{ tag: "#spesa" }, [plain.id]],
+      [{ notebook: "Spesa" }, [plain.id]], [{ notebook: "" }, [bare.id]], [{ projectSlug: "demo" }, [before.id]],
+      // A notebook is a tag. An unused one is not an error
+      [{ notebook: "typo" }, []], [{ tag: "typo" }, []],
+    ] as [Record<string, string | boolean>, string[]][]) {
+      const query = new URLSearchParams(Object.entries(filter).map(([k, v]) => [k, String(v)]));
+      const idsOf = (rows: { id: string }[]) => ({ filter, ids: rows.map((n) => n.id) });
+      expect(idsOf((await t.send("GET", `/api/notes?${query}`)).body)).toEqual({ filter, ids });
+      expect(idsOf(await t.tool("list_notes", filter))).toEqual({ filter, ids });
+    }
+    expect(await t.tool("list_notes", { status: "all" })).toHaveLength(4);
+  });
+});
+
+describe("who creates it", () => {
+  it("sets the source, and never reads hashtags in a title", async () => {
+    const input = { title: "Fix #bug", tags: ["Work"] };
+    const kept = { title: "Fix #bug", tags: ["Work"] };
+    for (const [ctx, source] of [
+      [{ source: "mcp" }, "mcp"], [{ source: "api" }, "api"], [{ source: "brain", conversationId: t.chat.id }, "me"],
+    ] as const) {
+      const { id } = await t.tool("create_note", input, ctx);
+      expect(t.notes.require(id)).toMatchObject({ ...kept, source, sourceConversationId: "conversationId" in ctx ? t.chat.id : null });
+    }
+    expect((await t.send("POST", "/api/notes", input)).body).toMatchObject({ ...kept, source: "api" });
+    expect(await direct(t.operations.create, input)).toMatchObject({ ...kept, source: "me" });
+  });
+
+  it("accepts any notebook name, also one of a project that is gone (O7)", async () => {
+    expect(await t.tool("create_note", { title: "a", notebook: "notes-project-demo" })).toMatchObject({ project: "demo", tags: ["Demo"] });
+    expect(await t.tool("create_note", { title: "b", notebook: "notes-project-gone" })).toEqual(
+      { id: expect.any(String), title: "b", body: "", tags: ["Gone"], notebook: "Gone", source: "mcp", updatedAt: expect.any(String) });
+    expect(await t.tool("create_note", { title: "c", notebook: "Senza categoria" })).not.toHaveProperty("tags");
+  });
+
+  it("uses the active project only when none is given", async () => {
+    const ctx = { source: "brain" as const, projectScope: t.scope };
+    t.codexService.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    expect(await t.tool("create_note", { title: "In" }, ctx)).toMatchObject({ project: "demo" });
+    expect(await t.tool("create_note", { title: "Named", projectSlug: "shop" }, ctx)).toMatchObject({ project: "shop" });
+    // Without a project mode, null and an absent project mean the same
+    expect(await t.tool("create_note", { title: "Out", projectSlug: null })).not.toHaveProperty("project");
+    const titles = async (args: object) => (await t.tool("list_notes", { ...args }, ctx)).map((n: { title: string }) => n.title);
+    expect(await titles({})).toEqual(["In", "Roof"]);
+    expect(await titles({ projectSlug: "shop" })).toEqual(["Named"]);
+    // The tools that take an id work on every note, and never move it into the active project
+    const [out] = t.notes.list({ query: "Out" });
+    for (const [name, args] of [
+      ["get_note", {}], ["update_note", { body: "x" }], ["append_to_note", { text: "y" }], ["delete_note", {}], ["restore_note", {}],
+    ] as const) {
+      expect([name, await t.tool(name, { id: out.id, ...args }, ctx)]).toEqual([name, expect.objectContaining({ id: out.id })]);
+    }
+    expect(t.notes.require(out.id)).toMatchObject({ body: "x\ny", projectId: null });
+  });
+
+  it("cannot leave the active project with an explicit null (P4)", async () => {
+    const ctx = { source: "brain" as const, projectScope: t.scope };
+    const message = "This chat works on the project demo. Leave projectSlug out, or name another project.";
+    expect(await t.invoke("create_note", { title: "Out", projectSlug: null }, ctx)).toEqual({ ok: false, error: message });
+    await expect(direct(t.operations.create, { title: "Out", projectSlug: null }, ctx)).rejects.toMatchObject({ statusCode: 400, message });
+    expect(saved()).toEqual([before]);
+    // Taking an existing note out of its project was always possible
+    await t.tool("update_note", { id: before.id, projectSlug: null }, ctx);
+    expect(t.notes.require(before.id).projectId).toBeNull();
+  });
+
+  it("is told when the active project was removed during the turn (O7)", async () => {
+    t.codexService.removeProject("demo");
+    const unlinked = saved();
+    for (const [name, args] of [["list_notes", {}], ["create_note", { title: "x", tags: ["Demo"] }]] as const) {
+      expect(await t.invoke(name, args, { source: "brain", projectScope: t.scope }))
+        .toEqual({ ok: false, error: "Unknown project. It may have been removed." });
+    }
+    expect(saved()).toEqual(unlinked);
+  });
+});
+
+describe("permissions and exposure stay as they were (V5)", () => {
+  it("kinds, tools and routes", async () => {
+    const tools = t.toolRegistry.listTools().filter((x) => x.category === "notes");
+    // The order is also the one in prompts and in OpenAPI
+    expect(tools.map((x) => [x.name, x.kind])).toEqual([
+      ["list_notes", "read"], ["get_note", "read"], ["list_notebooks", "read"], ["create_note", "safe_write"], ["update_note", "safe_write"],
+      ["append_to_note", "safe_write"], ["delete_note", "safe_write"], ["restore_note", "safe_write"],
+    ]);
+    expect(tools.map((x) => [x.hideFromBrain, x.brainOnly, x.compactOutput])).toEqual(tools.map(() => [undefined, undefined, undefined]));
+    expect(Object.values(t.operations).map(({ http }) => `${http!.method} ${http!.path}`)).toEqual([
+      "GET /api/notes", "GET /api/notes/:id", "GET /api/notebooks", "POST /api/notes", "PATCH /api/notes/:id",
+      "POST /api/notes/:id/append", "DELETE /api/notes/:id", "POST /api/notes/:id/restore",
+    ]);
+  });
+
+  it("every caller may use every tool, also in project mode", async () => {
+    for (const source of ["mcp", "brain", "api"] as const) {
+      for (const projectScope of source === "brain" ? [undefined, t.scope] : [undefined]) {
+        const ctx = { source, projectScope };
+        const { id } = await t.tool("create_note", { title: "x" }, ctx);
+        await t.tool("list_notebooks", {}, ctx);
+        await t.tool("delete_note", { id }, ctx);
+        expect(await t.tool("restore_note", { id }, ctx)).toMatchObject({ id });
+      }
+    }
+  });
+
+  it("a model still gets the short result with the old field names", async () => {
+    const { id } = t.notes.create({ body: `Long\n${"x".repeat(500)}`, tags: ["Work"], source: "app", sourceLabel: "Phone · Main" });
+    const rest = { tags: ["Work"], notebook: "Work", source: "Phone · Main", updatedAt: expect.any(String) };
+    expect(await t.tool("get_note", { id })).toEqual({ id, title: "Long", body: `Long\n${"x".repeat(500)}`, ...rest });
+    expect(await t.tool("list_notes", { q: "long" }))
+      .toEqual([{ id, title: "Long", body: `Long\n${"x".repeat(395)}…`, truncated: true, ...rest }]);
+    expect(await t.tool("delete_note", { id: before.id })).toEqual({
+      id: before.id, title: "Roof", body: "Call Anna", tags: ["Demo", "Home"], notebook: "Demo", date: "2030-01-10", project: "demo",
+      status: "deleted", updatedAt: expect.any(String),
+    });
+  });
+});
+
+it("shows models the constraints of every field", () => {
+  const spec = t.toolRegistry.buildOpenApiSpec("http://127.0.0.1") as any;
+  const schema = (name: string) => spec.paths[`/api/tools/${name}`].post.requestBody.content["application/json"].schema;
+  expect(schema("update_note")).toMatchObject({
+    additionalProperties: false, required: ["id"],
+    properties: {
+      date: {
+        anyOf: [{ anyOf: [{ type: "string", format: "date-time" }, { type: "string", format: "date" }] }, { type: "null" }],
+        description: expect.stringContaining("Europe/Rome"),
+      },
+    },
+  });
+  expect(schema("create_note")).toMatchObject({ additionalProperties: false });
+  expect(schema("create_note")).not.toHaveProperty("required");
+  const catalog = t.toolRegistry.renderToolCatalogForPrompt().replace(/ \/\*.*?\*\//gs, "");
+  expect(catalog).toContain(
+    "- create_note(title?: string, body?: string, tags?: string[], notebook?: string | null, projectSlug?: string | null, date?: string | null) [safe_write]"
+  );
+});

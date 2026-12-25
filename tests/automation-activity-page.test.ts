@@ -135,6 +135,30 @@ describeLive("the built Svelte dashboard", () => {
     expect(problems).toEqual([]);
   });
 
+  test("takes a note date as plain text in the tool form, as a day or a date-time", async () => {
+    const { page, button, login, noteService, origin, problems } = await dashboard();
+    await page.goto(origin + "/#/tools/create_note");
+    await login();
+    const field = (name: string) => page.locator("#arg-" + name);
+    for (const name of ["title", "body", "notebook", "projectSlug", "date"]) {
+      expect([name, await field(name).getAttribute("placeholder")]).toEqual([name, "string"]);
+    }
+    for (const date of ["2030-02-01", "2030-02-01T10:00:00+01:00"]) {
+      await field("title").fill("Diary");
+      await field("date").fill(date);
+      await button("Edit JSON").click();
+      expect(JSON.parse(await page.getByLabel("JSON arguments").inputValue())).toEqual({ title: "Diary", date });
+      await button("Show form").click();
+      expect(await field("date").inputValue()).toBe(date);
+      const answer = page.waitForResponse(r => r.url().endsWith("/api/tools/create_note"));
+      await button("Run tool").click();
+      await page.getByRole("dialog").getByRole("button", { name: "Run tool" }).click();
+      expect((await answer).status()).toBe(200);
+    }
+    expect(noteService.list().map(note => note.date).sort()).toEqual(["2030-02-01", "2030-02-01T09:00:00.000Z"]);
+    expect(problems).toEqual([]);
+  });
+
   test("creates, edits and snoozes a reminder in the planner with the documented requests", async () => {
     const { page, button, login, memoryService, origin, problems } = await dashboard();
     const { reminders } = memoryService;

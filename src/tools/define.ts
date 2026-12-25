@@ -32,7 +32,7 @@ export interface ProjectScope {
 type Projects = { getProjectBySlug(slug: string): { id: string } | null };
 
 /** An unknown project is an error: reading or saving without one would silently mean something else. */
-export function requireProjectId(projects: Projects, slug: string): string {
+function requireProjectId(projects: Projects, slug: string): string {
   const project = projects.getProjectBySlug(slug);
   if (!project) throw new Error(`Unknown project: ${slug}`);
   return project.id;

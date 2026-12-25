@@ -13,6 +13,8 @@ import { ToolRegistry } from "../src/tools/registry.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
+import { NoteService } from "../src/services/note.service.js";
+import { NotebookCatalog } from "../src/services/notebooks.js";
 import { JobTrackerService } from "../src/services/job-tracker.service.js";
 import { createLogger } from "../src/utils/logger.js";
 import { certificate, cleanUp, launch, proxy } from "./private-page-fixture.js";
@@ -56,11 +58,14 @@ export async function dashboard(
   const memoryService = new MemoryService(database);
   const conversationService = new ConversationService(database);
   const codexService = new CodexService(database, conversationService, config, logger);
+  const noteService = new NoteService(database);
+  const notebooks = new NotebookCatalog(noteService);
   const toolRegistry = new ToolRegistry({
-    conversationService, memoryService, emailService, codexService, approvalService, automations: runtime.controls
+    conversationService, memoryService, emailService, codexService, approvalService, noteService, notebooks,
+    automations: runtime.controls
   });
   const app = createApiServer({
-    ...deps, jobTracker, memoryService, conversationService, codexService, toolRegistry,
+    ...deps, jobTracker, memoryService, conversationService, codexService, toolRegistry, noteService, notebooks,
     workflowStudio: runtime.workflowStudio, workflowMonitor: runtime.workflowMonitor,
     supervision: runtime.supervision, automations: runtime.controls, logins: runtime.logins,
   } as unknown as ApiServerDeps);
@@ -92,5 +97,5 @@ export async function dashboard(
     parameters:{siteId:SITE_ID, account:"DEMO-001", recipient:"390000000001@s.whatsapp.net"}
   });
   controls.change(configRow.id, 1, "resume");
-  return { origin:front.url, key, page, problems, button, login, runtime, controls, configRow, memoryService, approvalService, database };
+  return { origin:front.url, key, page, problems, button, login, runtime, controls, configRow, memoryService, noteService, approvalService, database };
 }
