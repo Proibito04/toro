@@ -70,7 +70,9 @@ async function setup() {
     return (result as { data: any }).data;
   };
   const scope = { id: project.id, slug: project.slug, rootPath: project.rootPath };
-  return { app, send, invoke, tool, toolRegistry, operations, reminders, approvalService, cards, project, scope, goal, chat, message };
+  return {
+    app, send, invoke, tool, toolRegistry, operations, reminders, approvalService, codexService, cards, project, scope, goal, chat, message,
+  };
 }
 
 beforeEach(async () => {
@@ -84,6 +86,8 @@ afterEach(async () => {
   await t.app.close();
   database.close();
 });
+
+const payloadOf = (id: string) => JSON.parse(t.approvalService.getAction(id)!.payloadJson);
 
 const direct = (operation: AnyOperation, input: object, ctx: Partial<OperationContext> = {}) =>
   execute(operation, input, { source: "telegram", createdPendingActions: [], ...ctx });
@@ -272,8 +276,13 @@ describe("who creates it", () => {
 
   it("uses the active project only when none is given", async () => {
     const ctx = { source: "brain" as const, projectScope: t.scope };
+    const other = t.codexService.registerProject({ slug: "shop", rootPath: os.tmpdir() });
     expect(await t.tool("create_reminder", { title: "In" }, ctx)).toMatchObject({ project: "demo" });
-    expect(await t.tool("create_reminder", { title: "Out", projectSlug: null }, ctx)).not.toHaveProperty("project");
+    expect(await t.tool("create_reminder", { title: "Named", projectSlug: "shop" }, ctx)).toMatchObject({ project: "shop" });
+    expect(payloadOf((await t.tool("propose_reminder", { title: "Named", projectSlug: "shop" }, ctx)).actionId).projectId).toBe(other.id);
+    // Without a project mode, null and an absent project mean the same
+    expect(await t.tool("create_reminder", { title: "Out", projectSlug: null })).not.toHaveProperty("project");
+    expect(payloadOf((await t.tool("propose_reminder", { title: "Out", projectSlug: null })).actionId).projectId).toBeNull();
     const titles = async (args: object) => (await t.tool("list_reminders", { ...args }, ctx)).map((r: { title: string }) => r.title).sort();
     expect(await titles({})).toEqual(["Call", "In"]);
     // An update never moves a reminder into the active project
@@ -281,11 +290,45 @@ describe("who creates it", () => {
     await t.tool("update_reminder", { id: out.id, notes: "x" }, ctx);
     expect(t.reminders.require(out.id).projectId).toBeNull();
   });
+
+  it("cannot leave the active project with an explicit null (P4)", async () => {
+    const ctx = { source: "brain" as const, projectScope: t.scope };
+    const message = "This chat works on the project demo. Leave projectSlug out, or name another project.";
+    for (const key of ["create", "propose"] as const) {
+      const operation: AnyOperation = t.operations[key];
+      const createdPendingActions: never[] = [];
+      expect(await t.invoke(operation.name, { title: "Out", projectSlug: null }, { ...ctx, createdPendingActions }))
+        .toEqual({ ok: false, error: message });
+      expect(createdPendingActions).toEqual([]);
+      await expect(direct(operation, { title: "Out", projectSlug: null }, ctx)).rejects.toMatchObject({ statusCode: 400, message });
+    }
+    expect(t.reminders.list()).toEqual([before]);
+    expect(t.approvalService.listPendingActions()).toEqual([]);
+    // Taking an existing reminder out of its project was always possible
+    await t.tool("update_reminder", { id: before.id, projectSlug: null }, ctx);
+    expect(t.reminders.require(before.id).projectId).toBeNull();
+  });
+
+  it("is told when the active project was removed during the turn (O7)", async () => {
+    const ctx = { source: "brain" as const, projectScope: t.scope };
+    t.codexService.removeProject("demo");
+    const unlinked = t.reminders.list();
+    const error = "Unknown project. It may have been removed.";
+    for (const [name, args] of [
+      ["list_reminders", {}], ["create_reminder", { title: "x", categories: ["Demo"] }], ["propose_reminder", { title: "x" }],
+    ] as const) {
+      expect(await t.invoke(name, args, ctx)).toEqual({ ok: false, error });
+    }
+    expect(t.reminders.list()).toEqual(unlinked);
+    expect(t.approvalService.listPendingActions()).toEqual([]);
+    // The service gives every caller the same answer (D2)
+    expect(() => t.reminders.create({ title: "x", projectId: t.project.id })).toThrow(error);
+    expect(() => t.reminders.update(before.id, { title: "x", projectId: t.project.id })).toThrow(error);
+    expect(t.reminders.list()).toEqual(unlinked);
+  });
 });
 
 describe("proposals", () => {
-  const payloadOf = (id: string) => JSON.parse(t.approvalService.getAction(id)!.payloadJson);
-
   it("wait for an approval and keep every field until then", async () => {
     const createdPendingActions: OperationContext["createdPendingActions"] = [];
     const input = {
@@ -330,8 +373,23 @@ describe("proposals", () => {
     const ctx = { source: "brain" as const, projectScope: t.scope };
     const scoped = await t.tool("propose_reminder", { title: "In" }, ctx);
     expect(payloadOf(scoped.actionId).projectId).toBe(t.project.id);
-    const free = await t.tool("propose_reminder", { title: "Out", projectSlug: null }, ctx);
-    expect(payloadOf(free.actionId).projectId).toBeNull();
+  });
+
+  it("fail with a reason when their project was removed, instead of losing it", async () => {
+    const { actionId } = await t.tool("propose_reminder", { title: "Report", projectSlug: "demo", sourceMessageId: t.message.id });
+    t.codexService.removeProject("demo");
+    expect(await t.approvalService.approveAction(actionId))
+      .toMatchObject({ executed: false, error: "Unknown project. It may have been removed.", action: { status: "failed" } });
+    expect(t.reminders.list({ query: "Report" })).toEqual([]);
+  });
+
+  it("outlive the message they come from, which is kept on purpose", async () => {
+    const { actionId } = await t.tool("propose_reminder", { title: "Report", projectSlug: "demo", sourceMessageId: t.message.id });
+    database.sqlite.prepare("DELETE FROM messages").run();
+    expect(await t.approvalService.approveAction(actionId)).toMatchObject({ executed: true });
+    expect(t.reminders.list({ query: "Report" })).toMatchObject([{
+      projectId: t.project.id, contactId: ANNA.id, sourceMessageId: null, sourceConversationId: t.chat.id,
+    }]);
   });
 
   it("saved before the migration can still be approved", async () => {

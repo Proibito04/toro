@@ -35,8 +35,21 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
     return project.id;
   };
   /** In project mode, new and listed reminders belong to the active project unless another is given. */
-  const scopedProjectId = (slug: string | null | undefined, ctx: OperationContext) =>
-    slug === undefined ? ctx.projectScope?.id : projectId(slug);
+  const scopedProjectId = (slug: string | null | undefined, ctx: OperationContext) => {
+    if (slug !== undefined || !ctx.projectScope) return projectId(slug);
+    // The project can be removed while the turn runs
+    reminderService.requireProject(ctx.projectScope.id);
+    return ctx.projectScope.id;
+  };
+  /** Project mode never creates or proposes a reminder outside a project (P4). */
+  const newProjectId = (slug: string | null | undefined, ctx: OperationContext) => {
+    if (slug === null && ctx.projectScope) {
+      throw new InvalidInputError(
+        `This chat works on the project ${ctx.projectScope.slug}. Leave projectSlug out, or name another project.`
+      );
+    }
+    return scopedProjectId(slug, ctx);
+  };
   const listSlug = async (list: string | null | undefined) => {
     if (list === undefined) return undefined;
     if (!list?.trim()) return null;
@@ -128,7 +141,7 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
           ...fields,
           ...titleFields(fields, ctx),
           listSlug: await listSlug(list),
-          projectId: scopedProjectId(projectSlug, ctx),
+          projectId: newProjectId(projectSlug, ctx),
           ...(sourceMessageId
             ? reminderSourceOfMessage(deps.conversationService, sourceMessageId)
             : {
@@ -146,7 +159,7 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
       input: proposeReminderInput,
       tool: { category },
       run: async ({ projectSlug, list, sourceMessageId, ...fields }, ctx) => {
-        const project = scopedProjectId(projectSlug, ctx) ?? null;
+        const project = newProjectId(projectSlug, ctx) ?? null;
         const origin = sourceMessageId
           ? reminderSourceOfMessage(deps.conversationService, sourceMessageId)
           : { source: "toro", sourceLabel: "Toro", sourceConversationId: ctx.conversationId ?? null };

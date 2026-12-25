@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, inArray, isNotNull, lte, sql, type SQL } from "drizzle-orm";
 import { reminderRecurrence, type ReminderRecurrence } from "../contracts/reminder.js";
 import type { ToroDatabase } from "../db/client.js";
-import { chatExclusions, conversations, goals, messages, reminders, type ReminderRow } from "../db/schema.js";
+import { chatExclusions, conversations, goals, messages, projects, reminders, type ReminderRow } from "../db/schema.js";
 import { categoryKey, selectCategories } from "./categories.js";
 import { InvalidInputError, NotFoundError } from "../utils/errors.js";
 import { newId, nowIso } from "../utils/ids.js";
@@ -79,7 +79,7 @@ export interface ReminderChange {
   origin: "local" | "sync";
 }
 
-/** Bad input (empty title, unreadable date, unknown goal): a 400 over the API */
+/** Bad input (empty title, unreadable date, unknown project or goal): a 400 over the API */
 export class ReminderInputError extends InvalidInputError {}
 
 class ReminderNotFoundError extends NotFoundError {
@@ -284,6 +284,16 @@ export class ReminderService {
     return row;
   }
 
+  /**
+   * A project can be removed while a chat, the board or a waiting proposal still holds its id. The reminder
+   * would then lose its project without anyone noticing.
+   */
+  requireProject(id: string): void {
+    if (!this.database.db.select({ id: projects.id }).from(projects).where(eq(projects.id, id)).get()) {
+      throw new ReminderInputError("Unknown project. It may have been removed.");
+    }
+  }
+
   /** Without this check SQLite answers "FOREIGN KEY constraint failed". */
   private checkGoal(id: string | null | undefined): void {
     if (id == null) return;
@@ -309,6 +319,7 @@ export class ReminderService {
   create(input: ReminderInput, origin: ReminderChange["origin"] = "local"): ReminderRow {
     const title = input.title.trim();
     if (!title) throw new ReminderInputError("A reminder needs a title");
+    if (input.projectId != null) this.requireProject(input.projectId);
     this.checkGoal(input.goalId);
     const ts = nowIso();
     // A proposal can outlive its message (retention or ignoring a chat).
@@ -403,6 +414,7 @@ export class ReminderService {
 
   update(id: string, patch: ReminderPatch, origin: ReminderChange["origin"] = "local"): ReminderRow {
     const existing = this.require(id);
+    if (patch.projectId != null) this.requireProject(patch.projectId);
     const set: Partial<ReminderRow> = { updatedAt: nowIso() };
     if (patch.title !== undefined) {
       const title = patch.title.trim();

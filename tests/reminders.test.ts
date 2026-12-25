@@ -395,6 +395,17 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(t.memory.reminders.update(r.id, { categories: ["Urgente", "Shop"] }, "sync").projectId).toBe(project.id);
   });
 
+  it("says that the project of an open board was removed, and adds nothing outside it", async () => {
+    const t = setup();
+    const project = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    await t.board.sendProjectView(42, project, 7);
+    await t.tap(t.sent.at(-1)!.messageId, "rb:new");
+    t.codex.removeProject("shop");
+    await t.board.consumeInput(42, 7, "Test checkout");
+    expect(t.sent.at(-1)!.html).toBe("<p>⚠️ Unknown project. It may have been removed.</p>");
+    expect(t.memory.reminders.list()).toEqual([]);
+  });
+
   it("renames, notes and re-dates through typed answers, and undoes a delete", async () => {
     const t = setup();
     const [r] = await t.board.quickAdd(42, 7, "comprare latte");
