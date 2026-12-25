@@ -1,0 +1,96 @@
+# Core migration: what each entry point starts and stops
+
+Record for phase 2 of the [architecture rules](architecture.md#11-migration-plan). It describes the code at `afb9d34`, before `src/core.ts` existed. "Today" always means that commit. `tests/entry-points.test.ts` runs the three real entry points with recorded stand-ins and was written against that code, so it proves the orders below.
+
+Phase 2 changes who builds the services, not what runs. Where today's behaviour does not fit rule M2, it stays and is listed under [open decisions](#open-decisions-for-the-owner).
+
+## The daemon: `src/index.ts`
+
+### What it creates
+
+In this order: configuration, logger, database, job tracker, the services of `createCoreServices`, then the services that only the daemon has (triage, attention, chat contexts, email listener, retention, Telegram account, WhatsApp, links, OAuth, MCP hub). After the hub has connected it builds the rest: attachments, T3, project mode, reminder categories, both phone syncs, notes, Garmin, status, automations, tool registry, brain, Telegram bot, push, scheduler and API server.
+
+Reminder operations are built four times or more: by the REST routes, by the tool registry, by each reminder board of the bot, and for every tap on a button of an older reminder ping. Note operations are built twice, for REST and for the tool registry.
+
+### Start order
+
+| Step | Service | Waits for it | When its start fails |
+| --- | --- | --- | --- |
+| 1 | `senderContacts`, only with `CALDAV_*`. Starts inside `createCoreServices`, before the conversation and memory services exist | No | Startup fails |
+| 2 | `mcp` (the hub), before the automations and the tool registry are built | Yes | Startup fails. The hub itself logs an unreadable file or an unreachable server and goes on |
+| 3 | `api`: listens, then marks approved actions that a restart interrupted. Until that is done, every request gets a 503 | Yes | Startup fails. When only the marking fails, the API server is closed first |
+| 4 | `telegramBot`, then a check every second that sends the notice about interrupted actions once the bot is connected | Yes | Logged, startup goes on |
+| 5 | `telegramUser` | Yes | Logged, startup goes on |
+| 6 | `whatsapp` | Yes | Logged, startup goes on |
+| 7 | `t3Watcher`, `push`, `scheduler`, `automations`, `reminderTasks`, `notes`, `triage`, `attention`, `chatContext`, `email`, `retention`, `humanizer`, in one go | No | Startup fails |
+
+`davWatcher` has no start of its own. The first phone sync that starts also starts it. `t3Watcher`, `push`, `automations`, both syncs and `davWatcher` exist only when they are configured. Automations that cannot be built are logged and left out.
+
+### Stop order
+
+`senderContacts`, `push`, `scheduler`, `reminderTasks`, `notes`, `davWatcher`, `triage`, `attention`, `chatContext`, `email`, `retention`, `humanizer`, `automations`, `t3Watcher`, `mcp`, `whatsapp`, `telegramUser`, `telegramBot`, `api`, `database`.
+
+The timer of the notice is cleared before the first of them.
+
+## MCP over stdio: `src/mcp-stdio.ts`
+
+It creates configuration, a logger that writes to stderr, database, the services of `createCoreServices`, importance rules, chat contexts, hub, links, notes, style services, tool registry and MCP server. Chat contexts are only read and updated on request: their timer is never started.
+
+| | Order |
+| --- | --- |
+| Start | `senderContacts` (inside `createCoreServices`), `hub` (waits), `server` (waits: it connects to stdin and stdout) |
+| Stop | `senderContacts`, `server`, `hub`, `database` |
+
+## The CLI: `src/cli.ts`
+
+Every command creates configuration, a logger that shows warnings, database, the services of `createCoreServices` without the calendar, the address book and the configured email retention, the triage queue, the approval handlers, the Telegram account and WhatsApp. It starts none of them. Then:
+
+| Commands | Creates | Starts |
+| --- | --- | --- |
+| `project`, `link`, `codex share`, `email`, `whatsapp chats` | Nothing more | Nothing |
+| `telegram chats`, `telegram sync` | Nothing more | The Telegram account |
+| `telegram login` | A Telegram client of its own, closed by the command | That client |
+| `whatsapp login` | Nothing more | The WhatsApp login |
+| `caldav`, `contacts`, `tasks sync`, `notes sync` | Calendar and address book. The two syncs also create their sync service, and `notes sync` a `NoteService` | One sync, without its timer |
+| `t3`, `push test`, `oauth`, `mcp` | The one service that they use. `mcp` only edits the configuration file | Nothing |
+| `style` | The style services | Nothing |
+| `mcp-cmd`, help | Nothing more | Nothing |
+
+Stop order, also after an error or wrong arguments: `telegram`, `whatsapp`, `database`.
+
+## Signals, exit codes and time limits
+
+| | Daemon | stdio | CLI |
+| --- | --- | --- | --- |
+| Stops on | SIGINT, SIGTERM | SIGINT, SIGTERM, the end of stdin or an error on it | The end of the command |
+| Listens to signals from | The end of startup | Just before the server connects | Never |
+| An earlier signal | Ends the process at once. Nothing is stopped and the database is not closed | The same | The same, at any time |
+| A second signal while stopping | Ignored | Ignored | Ends the process |
+| Exit code | 0, or 1 when a stop failed | The same | 0, or 1 when the command or a stop failed |
+| Start fails halfway | "Fatal startup error:" on stderr, exit code 1. Nothing is stopped and the database is not closed | "Fatal MCP stdio error:", the same | Before the command runs: the error, exit code 1, database not closed. During the command: everything is stopped first |
+| Time limit for stopping | None | None | None |
+
+After a crash or a signal during startup, SQLite recovers the database from its write-ahead log at the next start.
+
+## Compared with M2
+
+| Rule | Daemon | stdio | CLI |
+| --- | --- | --- | --- |
+| Stops in the reverse of the start order | **No**, decision 1 | **No**, decision 1 | Yes, nothing is started in a fixed order |
+| Stops one after the other | Yes | Yes | Yes |
+| A failing stop is logged and prevents neither the next one nor `database.close()` | Yes | Yes | Yes |
+| The database closes last | Yes | Yes | Yes |
+
+`shutdownServices` waits for each stop. Only inside one service do several things stop together: the connections of the hub, and the dispatcher and approvals of the automations.
+
+## Open decisions for the owner
+
+1. **Stop order.** M2 asks for the reverse of the start order. The daemon differs in four ways, stdio only in the first one:
+   - `senderContacts` starts first and also stops first.
+   - The background services, from `push` to `humanizer`, stop almost in the order in which they started.
+   - `automations` and `t3Watcher` stop after services that started later.
+   - `mcp` stops before `whatsapp`, `telegramUser`, `telegramBot` and `api`, although it started before them. For a moment the bot and the API still accept requests that can no longer reach the tools of the hub.
+
+   The reverse order would fix the last point and looks safe for the others, because most of these stops only clear a timer. It changes behaviour, so this phase keeps today's order.
+2. **A stop that never ends.** M2 speaks of a stop that fails. One that hangs blocks all later ones, `database.close()` and the exit, and a second signal does not help. A time limit for each stop would solve it.
+3. **Startup that fails or is interrupted.** Nothing that already runs is stopped and the database is not closed. M2 does not cover this case.
