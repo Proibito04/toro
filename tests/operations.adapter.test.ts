@@ -134,6 +134,26 @@ it("rejects duplicate tool names on startup (T3) and preserves constraints in Op
   }
 });
 
+it("rejects unknown parameters in the registry itself, before the operation runs (T2)", async () => {
+  const build = vi.spyOn(ToolRegistry.prototype as unknown as { buildAllTools(): unknown }, "buildAllTools");
+  const run = vi.spyOn(operations.update, "run");
+  try {
+    build.mockReturnValueOnce(toTools(operations));
+    const registry = new ToolRegistry({ memoryService: {} } as unknown as ToolServices);
+    for (const source of ["mcp", "api", "brain"] as const) {
+      const invoke = (args: object) =>
+        registry.invoke("update_sample", args, { source, createdPendingActions: [], spawnedCodexTasks: [] });
+      run.mockClear();
+      expect(await invoke({ id: "1", due_at: null })).toEqual({ ok: false, error: expect.stringContaining("due_at") });
+      expect(run).not.toHaveBeenCalled();
+      expect(await invoke({ id: "1", dueAt: null })).toEqual({ ok: true, data: { seen: { id: "1", dueAt: null } } });
+    }
+  } finally {
+    build.mockRestore();
+    run.mockRestore();
+  }
+});
+
 it("validates every direct call", async () => {
   const ctx = { source: "telegram" as const, createdPendingActions: [] };
   await expect(execute(operations.update, { id: "1", limit: 9 }, ctx)).rejects.toMatchObject({
