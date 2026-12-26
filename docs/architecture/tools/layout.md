@@ -2,45 +2,38 @@
 
 [Architecture](../../architecture.md) / [Source layout](../layout.md) / Tools
 
-Each domain assembles a [`ToolGroup`](tool-group.md) from reusable [`Tool`](tool.md) definitions. At startup, `createToolRegistry(groups)` builds a shared [`ToolRegistry`](tool-registry.md). Its `getCatalog()` function generates a [`ToolCatalog`](tool-catalog.md) for the model from the groups selected by the conversation.
+## Tool definitions
 
-Each [`ToolCall`](tool-call.md) invokes one tool and produces a [`ToolResult`](tool-result.md).
+Start with the shared types for [`Tool`](tool.md), [`ToolGroup`](tool-group.md), [`ToolCall`](tool-call.md) and [`ToolResult`](tool-result.md). These describe what an action accepts and returns, how it is called and how it belongs to a domain.
 
-## Target structure
+An interface-only task ends with the shared types and their relationships. A domain task adds the requested tools and the contracts they need. The paths below illustrate where those files belong.
 
 ```text
 src/
+├── contracts/
+│   └── <domain>/
+│       ├── <entity>.ts              Shared data shape and inferred type
+│       ├── <action>.ts              Input schema and inferred type
+│       └── outputs.ts               Named output schemas for this domain
 ├── tools/
 │   └── <domain>/
-│       └── <tool-name>.tool.ts      One hand-written tool definition
+│       └── <tool-name>.tool.ts      One hand-written tool and its private types
 └── tooling/
-    ├── types.ts                     ToolGroup, Tool, ToolCall and ToolResult
-    ├── outputs.ts                   Combine domain schemas and derive result types
-    ├── define.ts                    defineTool helper
-    ├── operations.adapter.ts        Expose operations through toTools
-    ├── registry.ts                  createToolRegistry and read-only lookups
-    ├── create-registry.ts           Collect domain groups and call the factory
-    ├── registration/
-    │   └── <domain>.ts              Assemble a ToolGroup for one domain
-    ├── policy.ts                    Visibility and access rules
-    ├── executor.ts                  Validate calls and build results
-    ├── external-mcp.ts              Look up and invoke external MCP tools
-    ├── catalog.ts                   Build the model-facing view for getCatalog()
-    └── openapi.ts                   Generate the OpenAPI specification
+    ├── types.ts                     Interfaces shared across domains
+    └── outputs.ts                   Derive result types from available domain maps
 ```
 
 ## File conventions
 
 Place each hand-written tool in its own file under `src/tools/<domain>/`. Derive the filename from the full public tool name by replacing underscores with hyphens and appending `.tool.ts`.
 
-| What to place | Example path |
+| Example | Where to work |
 | --- | --- |
 | The hand-written `search_emails` tool | `src/tools/email/search-emails.tool.ts` |
-| The `email` tool group | `src/tooling/registration/email.ts` |
-| The `reminders` tool group | `src/tooling/registration/reminders.ts` assembles the group from `toTools(reminderOperations)`. |
+| Its input contract | `src/contracts/email/search-emails.ts` |
+| The summary shared by listing and searching | `src/contracts/email/email-summary.ts` |
 | The generated `list_reminders` tool | [`src/operations/reminders.ts`](../../../src/operations/reminders.ts) contains the operation. No wrapper file is needed. |
-| The `reminder_list` output schema | `src/contracts/reminder.ts` exports it as part of `reminderOutputs`. |
 
-Each domain owns its input and output schemas in `src/contracts/<resource>.ts`. [The output registry](tool-result.md#output-registry) in `src/tooling/outputs.ts` imports each domain's map once. Adding a key to an existing map automatically extends the available result types.
+Reuse existing contracts such as [`src/contracts/reminder.ts`](../../../src/contracts/reminder.ts). Split a domain when it has multiple independent shapes or actions. Keep a single source for each schema during the split. See [Tool types and contracts](types.md) for the full email example.
 
-Keep cross-domain interfaces in `src/tooling/types.ts`. A dependency type used by one tool can stay beside its factory.
+The [output map](tool-result.md#output-registry) connects result names to schemas. It does not register or execute tools.

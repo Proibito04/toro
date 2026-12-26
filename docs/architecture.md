@@ -9,13 +9,14 @@ These guides describe the target architecture. Read the shared rules below and e
 | Before you | Required reading |
 | --- | --- |
 | Create, move or rename any file | [Source layout](architecture/layout.md) |
-| Place or name a tool, a domain registration module or shared tool infrastructure | [Tool layout](architecture/tools/layout.md) |
+| Place or name a tool and its contracts | [Tool layout](architecture/tools/layout.md) |
+| Decide where to define a schema, a shared type or a private dependency | [Tool types and contracts](architecture/tools/types.md) |
 | Group related tools by domain | [`ToolGroup`](architecture/tools/tool-group.md) |
-| Register groups at startup or look up a tool by name | [`ToolRegistry`](architecture/tools/tool-registry.md) |
-| Choose which groups and tool definitions the model sees | [`ToolCatalog`](architecture/tools/tool-catalog.md) |
-| Define a callable action, its input and output schemas, permissions or execution logic | [`Tool`](architecture/tools/tool.md) |
+| Define a callable action, its inputs, outputs or implementation | [`Tool`](architecture/tools/tool.md) |
 | Change how Toro builds a tool call or supplies its execution context | [`ToolCall`](architecture/tools/tool-call.md) |
 | Handle execution outcomes, pass data between steps or prepare results for a model | [`ToolResult`](architecture/tools/tool-result.md) |
+| Register groups at startup or look up a tool by name | [`ToolRegistry`](architecture/tools/tool-registry.md) |
+| Choose which groups and tool definitions the model sees | [`ToolCatalog`](architecture/tools/tool-catalog.md) |
 
 ## Shared rules
 

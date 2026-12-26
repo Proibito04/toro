@@ -13,7 +13,8 @@ src/
 ├── cli.ts                           Command-line entry point
 ├── core.ts                          Assemble shared services and operations
 ├── contracts/
-│   └── <resource>.ts                Zod input and output schemas and inferred types
+│   ├── <resource>.ts                Contracts for a small resource
+│   └── <domain>/                    Related schemas split by data shape and action
 ├── operations/
 │   ├── define.ts                    Operation interfaces and execution helpers
 │   └── <resources>.ts               Actions shared across entry points
@@ -37,6 +38,8 @@ The web dashboard lives in `web/src/`, the Android app in `android/app/src/` and
 
 Use the singular resource name for contracts and services and the plural for the module that groups its operations. For example, reminders use [`contracts/reminder.ts`](../../src/contracts/reminder.ts), [`services/reminder.service.ts`](../../src/services/reminder.service.ts) and [`operations/reminders.ts`](../../src/operations/reminders.ts). Use lowercase names with hyphens between words.
 
+For a domain with several independently useful schemas, use a folder such as `src/contracts/email/`. Keep each schema and its inferred type together. See [Tool types and contracts](tools/types.md) for the email example.
+
 ## Tool files
 
-Read the [tool layout](tools/layout.md) for the structure of `src/tools/` and `src/tooling/`, file naming conventions and examples.
+Read the [tool layout](tools/layout.md) for file naming, the scope of a tool definition and the boundary with runtime integration.

@@ -27,6 +27,8 @@ export interface Tool<Input extends z.AnyZodObject, Output extends ToolOutput> {
 | `execute` | Receives validated parameters and the context supplied by Toro. Returns the full data for this call. |
 | `present` | Optional function that selects or summarizes the fields the model needs. It leaves the original data intact. |
 
+Reuse the [domain's input contract](types.md) and select its named output with `outputFor`. Keep factory dependencies and private helper types in the tool's own file.
+
 Before calling `execute`, Toro checks the caller's permissions and validates the parameters against `input`. The executor validates the returned data against `output.schema` and uses `output.type` to label the [`ToolResult`](tool-result.md). The model adapter can then call `present` without changing the validated data.
 
 ## Output contract
@@ -44,7 +46,3 @@ export function outputFor<K extends ToolResultType>(type: K) {
 ```
 
 The generated `list_reminders` tool uses [`listRemindersInput`](../../../src/contracts/reminder.ts) from the [reminder list operation](../../../src/operations/reminders.ts) as its `input`. Its `output` is `outputFor("reminder_list")`. Even when the result is empty, the executor returns `type: "reminder_list"` and `data: []`.
-
-## Current implementation
-
-Today [`toTools`](../../../src/tools/operations.adapter.ts) exposes the input contract as `schema` and applies `present` inside `execute`. The [registered definition](../../../src/tools/define.ts) also carries channel-specific options such as `brainOnly` and `hideFromBrain`. Preserve these restrictions when separating execution from presentation.

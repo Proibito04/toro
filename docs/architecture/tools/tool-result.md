@@ -27,7 +27,7 @@ export interface ToolResult<T extends ToolResultType> {
 
 ## Output registry
 
-Each domain exports a map of stable result names to Zod schemas. For example, `src/contracts/reminder.ts` can reuse the same schema for a single reminder and for every item in a list.
+Each domain exports a map of stable result names to Zod schemas. Keep the map with the resource's contracts, or in `src/contracts/<domain>/outputs.ts` for a [split domain](types.md#email-example). For example, reminders can reuse the same schema for a single reminder and for every item in a list.
 
 ```ts
 export const reminderOutputs = {
@@ -36,7 +36,7 @@ export const reminderOutputs = {
 } as const;
 ```
 
-`src/tooling/outputs.ts` combines the maps. Each key belongs to one domain. Tools that produce the same result share the same key.
+`src/tooling/outputs.ts` combines the available maps. Each key belongs to one domain. Tools that produce the same result share the same key. The following example illustrates several domains together. Include a domain only once its contracts exist.
 
 ```ts
 export const outputSchemas = {
