@@ -6,6 +6,8 @@ Toro is a single-user personal assistant: Fastify API, MCP server, Telegram bot,
 
 Before you add a feature, change an API or tool, or migrate code, read [docs/architecture.md](docs/architecture.md) in full. Its rules are mandatory. Older code that breaks them is not an example to copy.
 
+Before creating, moving or renaming any file, read the [source layout guide](docs/architecture/layout.md).
+
 ## Rules that matter most
 
 - Define an action's parameters once, in `src/contracts`. Never copy them into a route, tool, bot file or web page.
