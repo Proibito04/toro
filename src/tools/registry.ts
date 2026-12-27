@@ -28,6 +28,7 @@ import { InvalidInputError } from "../utils/errors.js";
 import { errorMessage } from "../utils/text.js";
 import type { NoteOperations } from "../operations/notes.js";
 import type { ReminderOperations } from "../operations/reminders.js";
+import type { AnyToolResult } from "../tooling/types.js";
 import type { ToolDefinition, ToolExecutionContext } from "./define.js";
 import { buildApprovalTools } from "./approvals.tools.js";
 import { buildAutomationTools } from "./automations.js";
@@ -92,6 +93,12 @@ export interface ToolServices {
   messageHumanizer?: MessageHumanizerService;
   openProjectTopic?: OpenProjectTopic;
 }
+
+/** With a `type`, the data has the shape of that named result: checking `type` narrows `data`. */
+export type ToolOutcome =
+  | ({ ok: true } & AnyToolResult)
+  | { ok: true; type?: undefined; data: unknown }
+  | { ok: false; error: string };
 
 const MAX_ARGUMENTS_PREVIEW = 3000;
 
@@ -196,7 +203,7 @@ export class ToolRegistry {
     name: string,
     rawArgs: unknown,
     ctx: ToolExecutionContext
-  ): Promise<{ ok: true; data: unknown } | { ok: false; error: string }> {
+  ): Promise<ToolOutcome> {
     const tool = this.tools.get(name);
     if (tool && ctx.projectScope && PROJECT_MODE_EXCLUDED_TOOLS.has(name)) {
       return {
@@ -225,7 +232,9 @@ export class ToolRegistry {
 
       try {
         const data = await tool.execute(parsed.data, ctx);
-        return { ok: true, data };
+        if (!tool.output) return { ok: true, data };
+        // execute() has checked the data against the schema of this type
+        return { ok: true, status: "success", type: tool.output.type, data } as ToolOutcome;
       } catch (err) {
         return {
           ok: false,

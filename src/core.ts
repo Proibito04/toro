@@ -6,6 +6,7 @@ import { createCoreServices, type ServerOptions } from "./services/core.js";
 import { NoteService } from "./services/note.service.js";
 import { NotebookCatalog } from "./services/notebooks.js";
 import { ReminderListCatalog } from "./services/reminder-lists.js";
+import { ReminderReaderService } from "./services/reminder-reader.service.js";
 import type { Logger } from "./utils/logger.js";
 import { shutdownServices } from "./utils/shutdown.js";
 
@@ -29,6 +30,7 @@ export function createCore(config: AppConfig, database: ToroDatabase, server?: S
     // REST, the tools and the bot all run these objects (O2)
     reminderOperations: createReminderOperations({
       reminderService, approvalService, codexService, reminderLists, conversationService,
+      reminderReader: new ReminderReaderService(database),
     }),
     noteOperations: createNoteOperations({ noteService, notebooks, codexService }),
   };

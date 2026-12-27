@@ -5,9 +5,14 @@ import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3"
 import { defineRelations, eq } from "drizzle-orm";
 import * as schema from "./schema.js";
 import { bootstrapDatabase } from "./migrate.js";
+import { defineReminderModel, reminderCategories, reminderRecords } from "./reminder-model.js";
 import { nowIso } from "../utils/ids.js";
 
-const relations = defineRelations(schema);
+const relations = defineRelations({ ...schema, reminderRecords, reminderCategories }, (r) => ({
+  reminderRecords: {
+    categories: r.many.reminderCategories({ from: r.reminderRecords.id, to: r.reminderCategories.reminderId }),
+  },
+}));
 
 type ToroDrizzle = BetterSQLite3Database<typeof relations>;
 
@@ -32,6 +37,7 @@ export function createDatabase(dbPath: string): ToroDatabase {
     sqlite.pragma("busy_timeout = 5000");
     sqlite.pragma("foreign_keys = ON");
     bootstrapDatabase(sqlite);
+    defineReminderModel(sqlite);
   } catch (error) {
     sqlite.close();
     throw error;

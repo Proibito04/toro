@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
-  createReminderInput, listRemindersInput, proposeReminderInput, reminderIdInput, snoozeReminderInput, updateReminderInput,
+  createReminderInput, listRemindersInput, listRemindersQuery, proposeReminderInput, reminderIdInput, snoozeReminderInput,
+  updateReminderInput,
 } from "../contracts/reminder.js";
 import type { ReminderRow } from "../db/schema.js";
 import type { ApprovalService } from "../services/approval.service.js";
@@ -8,14 +9,17 @@ import { addedCategories, taggedTitle } from "../services/categories.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
+import type { ReminderReaderService } from "../services/reminder-reader.service.js";
 import {
   isOpenReminder, normalizeDueAt, reminderProposalPreview, reminderSourceOfMessage, type ReminderService,
 } from "../services/reminder.service.js";
+import { outputFor } from "../tooling/outputs.js";
 import { defineOperation, type OperationContext } from "./define.js";
 import { projectReferences } from "./projects.js";
 
 export interface ReminderOperationDeps {
   reminderService: ReminderService;
+  reminderReader: ReminderReaderService;
   approvalService: ApprovalService;
   codexService: Pick<CodexService, "getProjectBySlug" | "getProjectById">;
   reminderLists?: ReminderListCatalog;
@@ -29,7 +33,7 @@ const noInput = z.object({}).strict();
 
 /** Called once, by createCore. */
 export function createReminderOperations(deps: ReminderOperationDeps) {
-  const { reminderService, approvalService, codexService, reminderLists } = deps;
+  const { reminderService, reminderReader, approvalService, codexService, reminderLists } = deps;
   const category = "second_brain" as const;
 
   // ---- References: absent stays absent, null clears, unknown is an error (O7) ----
@@ -66,11 +70,29 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
       name: "list_reminders",
       kind: "read",
       description:
-        "List the owner's reminders, i.e. his TODOs (also on his phone's task app). Default: open ones, dated first by due time, then undated. In project mode, defaults to the active project.",
+        "List the owner's reminders, i.e. his TODOs (also on his phone's task app): filter with where, sort with orderBy, page with offset and limit. Default: open ones, dated first by due time, then undated. In project mode, defaults to the active project.",
       input: listRemindersInput,
+      tool: {
+        category,
+        output: outputFor("reminder_list"),
+      },
+      run: async ({ projectSlug, contactId, ...page }, ctx) => {
+        if (contactId !== undefined) await reminderService.requireContact(contactId);
+        return reminderReader.list(page, {
+          projectId: scopedProjectId(projectSlug, ctx) ?? undefined,
+          contactId,
+        });
+      },
+    }),
+
+    /** REST only. The dashboard and the installed Android apps depend on this query and on these rows. */
+    listRows: defineOperation({
+      name: "list_reminder_rows",
+      kind: "read",
+      description: "Reminders with every stored field.",
+      input: listRemindersQuery,
       http: { method: "GET", path: "/api/reminders" },
-      tool: { category, present: (rows: ReminderRow[]) => rows.map(present) },
-      run: async ({ status = "open", list, projectSlug, q, limit, ...filter }, ctx) => {
+      run: async ({ status = "open", list, projectSlug, q, ...filter }, ctx) => {
         if (filter.contactId !== undefined) await reminderService.requireContact(filter.contactId);
         return reminderService.list({
           ...filter,
@@ -78,8 +100,6 @@ export function createReminderOperations(deps: ReminderOperationDeps) {
           listSlug: await listSlug(list),
           projectId: scopedProjectId(projectSlug, ctx) ?? undefined,
           query: q,
-          // The Android list asks for more rows as it grows. A model's context cannot
-          limit: ctx.forModel ? Math.min(limit ?? 50, 200) : limit,
         });
       },
     }),

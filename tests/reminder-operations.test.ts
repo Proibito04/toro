@@ -13,6 +13,7 @@ import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ReminderListCatalog } from "../src/services/reminder-lists.js";
+import { ReminderReaderService } from "../src/services/reminder-reader.service.js";
 import { ReminderInputError, reminderInputFromPayload } from "../src/services/reminder.service.js";
 import { SenderContactService } from "../src/services/sender-contact.service.js";
 import type { ToolExecutionContext } from "../src/tools/define.js";
@@ -40,7 +41,10 @@ async function setup() {
   const emailService = new EmailService(database, approvalService, logger);
   const codexService = new CodexService(database, conversationService, config, logger);
   const reminderLists = new ReminderListCatalog(memoryService.reminders);
-  const services = withOperations({ conversationService, memoryService, emailService, codexService, approvalService, reminderLists });
+  const services = withOperations({
+    conversationService, memoryService, emailService, codexService, approvalService, reminderLists,
+    reminderReader: new ReminderReaderService(database),
+  });
   const toolRegistry = new ToolRegistry(services);
   const app = createApiServer({
     ...services, config, logger, toolRegistry, aiProvider: {} as never, brainService: {} as never,
@@ -222,7 +226,7 @@ describe.each(["2030-05-01T09:00:00+25:00", "2030-05-01T09:00:00+02:99"])("a dat
     const { id } = before;
     for (const [name, args] of [
       ["propose_reminder", { title: "x", dueAt: date }], ["create_reminder", { title: "x", dueAt: date }],
-      ["update_reminder", { id, dueAt: date }], ["snooze_reminder", { id, until: date }], ["list_reminders", { dueBefore: date }],
+      ["update_reminder", { id, dueAt: date }], ["snooze_reminder", { id, until: date }], ["list_reminders", { where: { dueAt: { lt: date } } }],
     ] as const) {
       expect([name, await t.invoke(name, args)]).toEqual([name, { ok: false, error }]);
     }
@@ -334,13 +338,14 @@ describe("lists", () => {
     const rest = async (query: string) => (await t.send("GET", `/api/reminders${query}`)).body.length;
     expect([await rest("?limit=501"), await rest("?limit=201"), await rest("")]).toEqual([211, 201, 100]);
     for (const source of ["mcp", "brain", "api"] as const) {
-      expect(await t.tool("list_reminders", { limit: 501 }, { source })).toHaveLength(200);
+      expect(await t.tool("list_reminders", { limit: 200 }, { source })).toHaveLength(200);
+      expect(await t.invoke("list_reminders", { limit: 201 }, { source })).toMatchObject({ ok: false });
       expect(await t.tool("list_reminders", {}, { source })).toHaveLength(50);
     }
     // A Custom GPT: the same source as REST, but a model reads it
     expect((await t.send("POST", "/api/tools/list_reminders", {})).body.data).toHaveLength(50);
-    expect((await t.send("POST", "/api/tools/list_reminders", { limit: 501 })).body.data).toHaveLength(200);
-    expect(await direct(t.operations.list, { limit: 501 })).toHaveLength(211);
+    expect((await t.send("POST", "/api/tools/list_reminders", { limit: 200 })).body.data).toHaveLength(200);
+    expect(await direct(t.operations.listRows, { limit: 501 })).toHaveLength(211);
   });
 
   it("filter by every status, date and text over REST and tools", async () => {
@@ -349,19 +354,28 @@ describe("lists", () => {
     const gone = t.reminders.create({ title: "Gone" });
     t.reminders.complete(done.id);
     t.reminders.delete(gone.id);
-    for (const [filter, ids] of [
-      [{}, [before.id, plain.id]], [{ status: "done" }, [done.id]], [{ status: "deleted" }, [gone.id]],
-      [{ status: "cancelled" }, [gone.id]], [{ status: "pending" }, [before.id, plain.id]], [{ status: "notified" }, []],
-      [{ dated: true }, [before.id]], [{ dated: false }, [plain.id]], [{ dueBefore: "2030-01-11T00:00:00Z" }, [before.id]],
-      [{ q: "MIL" }, [plain.id]], [{ category: "spesa" }, [plain.id]], [{ list: "Spesa" }, [plain.id]],
-      [{ projectSlug: "demo" }, [before.id]],
-    ] as [Record<string, string | boolean>, string[]][]) {
+    const spesa = { where: { open: true, categories: { hasSome: ["spesa"] } } };
+    for (const [filter, input, ids] of [
+      [{}, {}, [before.id, plain.id]],
+      [{ status: "done" }, { where: { status: ["done"] } }, [done.id]],
+      [{ status: "deleted" }, { where: { status: ["cancelled"] } }, [gone.id]],
+      [{ status: "cancelled" }, { where: { status: ["cancelled"] } }, [gone.id]],
+      [{ status: "pending" }, { where: { status: ["pending"] } }, [before.id, plain.id]],
+      [{ status: "notified" }, { where: { status: ["notified"] } }, []],
+      [{ dated: true }, { where: { open: true, dueAt: { isNull: false } } }, [before.id]],
+      [{ dated: false }, { where: { open: true, dueAt: { isNull: true } } }, [plain.id]],
+      [{ dueBefore: "2030-01-11T00:00:00Z" }, { where: { open: true, dueAt: { lt: "2030-01-11T00:00:00Z" } } }, [before.id]],
+      [{ q: "MIL" }, { where: { open: true, text: "MIL" } }, [plain.id]],
+      [{ category: "spesa" }, spesa, [plain.id]], [{ list: "Spesa" }, spesa, [plain.id]],
+      [{ projectSlug: "demo" }, { projectSlug: "demo" }, [before.id]],
+    ] as [Record<string, string | boolean>, Record<string, unknown>, string[]][]) {
       const query = new URLSearchParams(Object.entries(filter).map(([k, v]) => [k, String(v)]));
       const idsOf = (rows: { id: string }[]) => ({ filter, ids: rows.map((r) => r.id) });
       expect(idsOf((await t.send("GET", `/api/reminders?${query}`)).body)).toEqual({ filter, ids });
-      expect(idsOf(await t.tool("list_reminders", filter))).toEqual({ filter, ids });
+      expect(idsOf(await t.tool("list_reminders", input))).toEqual({ filter, ids });
     }
-    expect(await t.tool("list_reminders", { status: "all" })).toHaveLength(4);
+    expect((await t.send("GET", "/api/reminders?status=all")).body).toHaveLength(4);
+    expect(await t.tool("list_reminders", { where: {} })).toHaveLength(4);
   });
 
   it("find a contact added a moment ago, and refuse one that nobody knows", async () => {
@@ -567,7 +581,7 @@ describe("permissions and exposure stay as they were (V5)", () => {
       const tool = t.toolRegistry.getTool(name)!;
       expect([tool.category, tool.hideFromBrain, tool.brainOnly]).toEqual(["second_brain", undefined, undefined]);
     }
-    expect(Object.values(t.operations).filter((o) => !("http" in o)).map((o) => o.name)).toEqual(["propose_reminder"]);
+    expect(Object.values(t.operations).filter((o) => !("http" in o)).map((o) => o.name)).toEqual(["list_reminders", "propose_reminder"]);
     expect(await t.invoke("get_reminder", { id: before.id })).toMatchObject({ ok: false });
     expect(await t.invoke("list_reminder_categories", {})).toMatchObject({ ok: false });
   });

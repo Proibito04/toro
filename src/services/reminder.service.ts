@@ -24,7 +24,7 @@ export type ReminderSource = "me" | "app" | "toro" | "whatsapp" | "telegram" | "
 export type ReminderStatusFilter = ReminderStatus | "open" | "all";
 
 export const REMINDER_RECURRENCES: readonly ReminderRecurrence[] = reminderRecurrence.options;
-const OPEN_STATUSES: ReminderStatus[] = ["pending", "notified"];
+export const OPEN_STATUSES: ReminderStatus[] = ["pending", "notified"];
 
 interface ReminderInput {
   title: string;

@@ -2,6 +2,7 @@ import { z, type ZodObject, type ZodRawShape } from "zod";
 import type { PendingActionRow } from "../db/schema.js";
 import type { OperationKind, ToolCategory } from "../operations/define.js";
 import type { CodexExecutionResult } from "../services/codex.service.js";
+import type { ToolOutput } from "../tooling/outputs.js";
 
 export interface SpawnedCodexTask {
   label: string;
@@ -55,6 +56,8 @@ export interface ToolDefinition {
   description: string;
   shape: ZodRawShape;
   schema: ZodObject<ZodRawShape>;
+  /** The named result: `execute` returns data that its schema accepts. Tools that have none yet return any data. */
+  output?: ToolOutput;
   /** Not listed in the Telegram brain's tool catalog and refused when the brain calls it (MCP/API only). */
   hideFromBrain?: boolean;
   /**

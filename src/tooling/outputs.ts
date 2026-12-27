@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { reminderOutputs } from "../contracts/reminder.js";
 
 /** Result names and the schema of each one. Every domain exports one of these maps. */
 export type OutputSchemas = Readonly<Record<string, z.ZodTypeAny>>;
@@ -8,6 +9,7 @@ export const toolErrorSchema = z.object({ code: z.string(), message: z.string() 
 
 /** Every result Toro can produce. A domain adds its map here, once its contracts exist. */
 export const outputSchemas = {
+  ...reminderOutputs,
   tool_error: toolErrorSchema,
 } as const;
 

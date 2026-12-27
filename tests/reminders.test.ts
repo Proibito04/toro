@@ -13,6 +13,7 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ReminderListCatalog } from "../src/services/reminder-lists.js";
+import { ReminderReaderService } from "../src/services/reminder-reader.service.js";
 import { fieldsOfReminder, hashFields } from "../src/services/reminder-task-sync.service.js";
 import { SchedulerService } from "../src/services/scheduler.service.js";
 import {
@@ -721,8 +722,10 @@ describe("reminder tools (MCP and brain)", () => {
     const memory = new MemoryService(database);
     const approvalService = new ApprovalService(database);
     const reminderLists = new ReminderListCatalog(memory.reminders);
+    const reminderReader = new ReminderReaderService(database);
     const tools = new Map(
-      toTools(withOperations({ memoryService: memory, reminderLists, approvalService, codexService }).reminderOperations).map((t) => [t.name, t])
+      toTools(withOperations({ memoryService: memory, reminderReader, reminderLists, approvalService, codexService }).reminderOperations)
+        .map((t) => [t.name, t])
     );
     expect(tools.has("create_task")).toBe(false);
     const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
@@ -733,7 +736,7 @@ describe("reminder tools (MCP and brain)", () => {
     await call("create_reminder", { title: "Dentista", dueAt: "2030-01-10T10:00:00+01:00" });
 
     expect(((await call("list_reminders", {})) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Dentista", "Latte"]);
-    expect(((await call("list_reminders", { list: "spesa" })) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Latte"]);
+    expect(((await call("list_reminders", { where: { categories: { hasSome: ["spesa"] } } })) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Latte"]);
     expect(await call("list_reminder_lists", {})).toEqual(
       expect.arrayContaining([expect.objectContaining({ slug: "spesa", open: 1 })])
     );
@@ -744,10 +747,10 @@ describe("reminder tools (MCP and brain)", () => {
     expect(memory.reminders.require(latte.id).dueAt).toBeNull();
 
     await call("complete_reminder", { id: latte.id });
-    expect(((await call("list_reminders", { status: "done" })) as unknown[])).toHaveLength(1);
+    expect(((await call("list_reminders", { where: { status: ["done"] } })) as unknown[])).toHaveLength(1);
     await call("reopen_reminder", { id: latte.id });
     await call("delete_reminder", { id: latte.id });
-    expect(((await call("list_reminders", { status: "deleted" })) as unknown[])).toHaveLength(1);
+    expect(((await call("list_reminders", { where: { status: ["cancelled"] } })) as unknown[])).toHaveLength(1);
 
     const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
     const chat = { ...ctx, source: "brain" as const, projectScope: { id: project.id, slug: project.slug, rootPath: project.rootPath } };

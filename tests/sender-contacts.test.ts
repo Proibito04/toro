@@ -12,6 +12,7 @@ import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { ImportanceRulesStore } from "../src/services/importance-rules.js";
 import { MemoryService } from "../src/services/memory.service.js";
+import { ReminderReaderService } from "../src/services/reminder-reader.service.js";
 import { SenderContactService } from "../src/services/sender-contact.service.js";
 import { TelegramUserService } from "../src/services/telegram-user.service.js";
 import { TriageQueueStore } from "../src/services/triage-queue.js";
@@ -67,7 +68,7 @@ async function setup(vip = "") {
   const context = new ChatContextService(config, db, conversations, ai, approval, new ImportanceRulesStore(db), logger, attention, () => clock);
   const registry = new ToolRegistry(withOperations({
     conversationService: conversations, approvalService: approval, memoryService: memory,
-    codexService: codex, emailService: new EmailService(db, approval, logger),
+    codexService: codex, emailService: new EmailService(db, approval, logger), reminderReader: new ReminderReaderService(db),
   }));
   const call = (name: string, args: Record<string, unknown>) => registry.invoke(name, args,
     { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] });
@@ -307,7 +308,7 @@ describe("contact context in alerts and reminders", () => {
       });
     }
     const match = await call("list_reminders", { contactId: alice.id });
-    expect(match).toMatchObject({ data: [{ sourceConversationId: chat.id, sourceMessageId: one.id, contactId: alice.id }] });
+    expect(match).toMatchObject({ data: [{ title: "Task 1", source: "whatsapp", sourceLabel: "WhatsApp · Alice Rossi (Studio) · Team" }] });
     expect(JSON.stringify(match)).not.toContain("Message 1");
     expect(await call("get_conversation_messages", { conversation_id: chat.id, message_id: one.id })).toMatchObject({ data: [{ content: "Message 1" }] });
     conversations.excludeChat(chat.id);
