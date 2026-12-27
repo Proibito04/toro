@@ -9,6 +9,8 @@ These guides describe the target architecture. Read the shared rules below and e
 | Before you | Required reading |
 | --- | --- |
 | Create, move or rename any file | [Source layout](architecture/layout.md) |
+| Model a domain's data | [Data models](#data-models) |
+| Define how callers use a shared action | [Operations](#operations) |
 | Place or name a tool and its contracts | [Tool layout](architecture/tools/layout.md) |
 | Decide where to define a schema, a shared type or a private dependency | [Tool types and contracts](architecture/tools/types.md) |
 | Group related tools by domain | [`ToolGroup`](architecture/tools/tool-group.md) |
@@ -24,3 +26,15 @@ These guides describe the target architecture. Read the shared rules below and e
 - Define actions exposed to callers in `src/operations/`. Each channel adapts the same operation through `registerOperations` for REST, `toTools` for tools or `execute` for Telegram.
 - Keep business rules in `src/services/`. Operations and internal callers such as sync jobs and automations call services directly. Unknown references are errors.
 - Build shared services and operations once in [`createCore`](../src/core.ts). Use classes for state and connections, plain objects and functions for stateless behavior.
+
+## Data models
+
+Each guide in `docs/architecture/data-models/` describes the fields, relationships and storage rules for one domain.
+
+- [Reminders](architecture/data-models/reminders.md) covers the proposed model for one-time reminders and their categories.
+
+## Operations
+
+Each guide in `docs/architecture/operations/` describes the inputs, behavior and result of one shared action.
+
+- [`list_reminders`](architecture/operations/list-reminders.md) covers the proposed filters, sorting and pagination for reminders.
