@@ -136,7 +136,7 @@ describe("ReminderService (TODOs)", () => {
     `);
     const changed = vi.fn();
     reminders.onChange(changed);
-    expect(() => reminders.complete(task.id)).toThrow("no room");
+    expect(() => reminders.complete(task.id)).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: "no room" }) }));
     expect(reminders.require(task.id)).toEqual(task);
     expect(changed).not.toHaveBeenCalled();
   });

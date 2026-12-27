@@ -325,7 +325,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       `);
       const resume = () => database.sqlite.exec("DROP TRIGGER reject_token");
       failInsert();
-      await expect(oauthService.exchangeToken(initial)).rejects.toThrow("no room");
+      await expect(oauthService.exchangeToken(initial)).rejects.toMatchObject({ cause: { message: "no room" } });
       resume();
       expect(oauthService.listClients()[0].activeTokens).toBe(0);
       const pair = await oauthService.exchangeToken(initial);
@@ -333,7 +333,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       await expect(oauthService.exchangeToken({ ...refresh, scope: "mcp:write" })).rejects.toMatchObject({ oauthError: "invalid_scope" });
       await expect(oauthService.exchangeToken({ ...refresh, resource: "https://other.test/mcp" })).rejects.toMatchObject({ oauthError: "invalid_grant" });
       failInsert();
-      await expect(oauthService.exchangeToken(refresh)).rejects.toThrow("no room");
+      await expect(oauthService.exchangeToken(refresh)).rejects.toMatchObject({ cause: { message: "no room" } });
       resume();
       expect(oauthService.listClients()[0].activeTokens).toBe(2);
       const rotated = await oauthService.exchangeToken(refresh);
@@ -343,7 +343,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
         CREATE TRIGGER reject_delete BEFORE DELETE ON oauth_clients
         BEGIN SELECT RAISE(ABORT, 'delete failed'); END;
       `);
-      expect(() => oauthService.revokeClient(client_id)).toThrow("delete failed");
+      expect(() => oauthService.revokeClient(client_id)).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: "delete failed" }) }));
       expect(oauthService.listClients()[0].activeTokens).toBe(3);
       database.sqlite.exec("DROP TRIGGER reject_delete");
       expect(oauthService.revokeClient(client_id)).toBe(true);

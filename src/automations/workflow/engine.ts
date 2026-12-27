@@ -1,4 +1,5 @@
 import { ZodError } from "zod";
+import { unwrapQueryError } from "../../utils/errors.js";
 import { clip, errorMessage } from "../../utils/text.js";
 import { BrowserError } from "../browser/errors.js";
 import { isOwnerPause } from "../dispatcher.js";
@@ -144,7 +145,7 @@ function normalizeStepError(err: unknown, actionDef: ActionDefinition): Normaliz
       message: "Browser step failed. Check the site and try again.",
     };
   }
-  const obj = (err ?? {}) as { code?: unknown; retryable?: unknown; message?: unknown };
+  const obj = (unwrapQueryError(err) ?? {}) as { code?: unknown; retryable?: unknown; message?: unknown };
   const code = typeof obj.code === "string" ? obj.code : "step_error";
   // Provider exceptions can quote credentials, message bodies or private paths.
   const message = "The integration did not return a usable result.";

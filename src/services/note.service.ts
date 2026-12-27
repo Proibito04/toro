@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getColumns, sql, type SQL } from "drizzle-orm";
 import type { NoteStatusFilter } from "../contracts/note.js";
 import type { ToroDatabase } from "../db/client.js";
 import { toSafeFtsQuery } from "../db/fts.js";
@@ -256,7 +256,7 @@ export class NoteService {
       const fts = toSafeFtsQuery(query, "OR");
       if (fts) {
         // Filter before limiting, so a busy notebook cannot hide matches in another.
-        return this.database.db.select(getTableColumns(notes)).from(notes)
+        return this.database.db.select(getColumns(notes)).from(notes)
           .innerJoin(sql`notes_fts`, sql`notes_fts.note_id = ${notes.id}`)
           .where(and(...conditions, sql`notes_fts MATCH ${fts}`))
           .orderBy(sql`notes_fts.rank`).limit(limit).all().map(toNote);

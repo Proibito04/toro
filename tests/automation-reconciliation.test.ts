@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { getTableColumns } from "drizzle-orm";
+import { getColumns } from "drizzle-orm";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Outcome, RunStatus } from "../src/automations/contracts.js";
@@ -461,7 +461,7 @@ describe("the audit", () => {
   it("has the same columns in SQL and in Drizzle", () => {
     const { database } = boot();
     const sql = database.sqlite.pragma("table_info(automation_reconciliations)") as { name: string; notnull: number; pk: number }[];
-    expect(Object.values(getTableColumns(automationReconciliations)).map(({ name, notNull, primary }) => [name, notNull, primary]))
+    expect(Object.values(getColumns(automationReconciliations)).map(({ name, notNull, primary }) => [name, notNull, primary]))
       .toEqual(sql.map(({ name, notnull, pk }) => [name, notnull === 1 || pk === 1, pk === 1]));
   });
 });

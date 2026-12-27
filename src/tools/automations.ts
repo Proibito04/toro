@@ -3,6 +3,7 @@ import type { Automation, Controls, Run } from "../automations/contracts.js";
 import { mailFilter, mailFilterFields } from "../automations/mail-filter.js";
 import { automationName, settingsIssue } from "../automations/registry.js";
 import type { PendingActionRow } from "../db/schema.js";
+import { unwrapQueryError } from "../utils/errors.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
 /** /api/automations/<word> routes, so never an automation ID. The sign-in broker owns logins and viewer. */
@@ -61,7 +62,8 @@ export class AutomationError extends Error {
  * Domain errors keep their message. Anything unexpected (SQLite, a bug) may quote stored
  * data, so callers only learn that it failed.
  */
-export function automationError(err: unknown): { statusCode: number; message: string } {
+export function automationError(error: unknown): { statusCode: number; message: string } {
+  const err = unwrapQueryError(error);
   if (err instanceof ZodError) {
     return {
       statusCode: 400,

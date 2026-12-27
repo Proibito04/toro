@@ -1,4 +1,5 @@
 import type { JobHandle, JobTrackerService } from "../services/job-tracker.service.js";
+import { unwrapQueryError } from "../utils/errors.js";
 import type {
   Claim, DeliveryQueue, Dispatch, Execution, Handler, Outcome, Registry, Run, RunStore,
 } from "./contracts.js";
@@ -41,7 +42,7 @@ const CODE = /^(?!.*\d{4})[a-z][a-z0-9_.:-]{0,63}$/i;
 const isCode = (value: unknown): value is string => typeof value === "string" && CODE.test(value);
 
 export function errorCode(error: unknown): string {
-  const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
+  const { code, name } = (unwrapQueryError(error) ?? {}) as { code?: unknown; name?: unknown };
   return [code, name].find(isCode) ?? "unknown";
 }
 

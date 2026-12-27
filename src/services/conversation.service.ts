@@ -318,7 +318,7 @@ export class ConversationService {
     return this.database.db.select({
       conversation: conversations,
       fresh: sql<number>`(SELECT count(*) FROM messages m
-        WHERE m.conversation_id = ${conversations.id} AND m.sent_at > coalesce(${conversations.summaryUntil}, ''))`,
+        WHERE m.conversation_id = ${conversations.id} AND m.sent_at > coalesce(${conversations.summaryUntil}, ''))`.mapWith(Number),
     }).from(conversations)
       .where(and(
         this.trackedFilter(options?.source ? [options.source] : TRACKED_SOURCES),

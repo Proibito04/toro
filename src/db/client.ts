@@ -2,12 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
-import { eq } from "drizzle-orm";
+import { defineRelations, eq } from "drizzle-orm";
 import * as schema from "./schema.js";
 import { bootstrapDatabase } from "./migrate.js";
 import { nowIso } from "../utils/ids.js";
 
-type ToroDrizzle = BetterSQLite3Database<typeof schema>;
+const relations = defineRelations(schema);
+
+type ToroDrizzle = BetterSQLite3Database<typeof relations>;
 
 export interface ToroDatabase {
   sqlite: Database.Database;
@@ -35,7 +37,7 @@ export function createDatabase(dbPath: string): ToroDatabase {
     throw error;
   }
 
-  const db = drizzle(sqlite, { schema });
+  const db = drizzle({ client: sqlite, relations });
 
   return {
     sqlite,

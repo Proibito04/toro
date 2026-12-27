@@ -61,7 +61,7 @@ describe("SQLite, FTS5, Conversations, Project Links & Second Brain", () => {
       BEGIN SELECT RAISE(ABORT, 'cursor failed'); END;
     `);
     const input = { conversationId: chat.id, role: "member" as const, externalMsgId: "42", content: "rollback" };
-    expect(() => chats.appendMessage(input)).toThrow("cursor failed");
+    expect(() => chats.appendMessage(input)).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: "cursor failed" }) }));
     expect(chats.getMessages(chat.id)).toEqual([]);
     expect(database.sqlite.prepare("SELECT count(*) FROM messages_fts").pluck().get()).toBe(0);
     database.sqlite.exec("DROP TRIGGER reject_cursor");

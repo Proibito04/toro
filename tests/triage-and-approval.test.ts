@@ -26,7 +26,7 @@ describe("Smart Triage & Permission Queue", () => {
     const note = { actionType: "save_memory", payload: {}, previewText: "Note" } as const;
     expect(() => approvals.createActionBatch([
       note, { ...note, projectId: "missing" },
-    ])).toThrow(/foreign key/i);
+    ])).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: expect.stringMatching(/foreign key/i) }) }));
     expect(approvals.listPendingActions()).toEqual([]);
     expect(seen).toEqual([]);
     const { actions } = approvals.createActionBatch([note, { ...note, previewText: "Other" }]);

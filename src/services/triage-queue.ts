@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getColumns, sql } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   messages,
@@ -116,7 +116,7 @@ export class TriageQueueStore {
         .run(batchId, leaseId, now + TRIAGE_LEASE_MS, linkId, batch.batchId, batch.attempts, batch.retryAt);
 
       const rows = this.database.db
-        .select(getTableColumns(messages))
+        .select(getColumns(messages))
         .from(triageQueue)
         .innerJoin(messages, eq(messages.id, triageQueue.messageId))
         .where(and(eq(triageQueue.linkId, linkId), eq(triageQueue.leaseId, leaseId)))

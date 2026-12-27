@@ -1,3 +1,5 @@
+import { unwrapQueryError } from "./errors.js";
+
 interface ClipOptions {
   whitespace?: "collapse" | "trim" | "trimEndOnCut";
   avoidSplitSurrogate?: boolean;
@@ -20,5 +22,6 @@ export function clip(text: string, max: number, options: ClipOptions = {}): stri
 
 /** An Error can have an empty message. Only other thrown values use the fallback. */
 export function errorMessage(err: unknown, fallback?: string): string {
-  return err instanceof Error ? err.message : fallback ?? String(err);
+  const source = unwrapQueryError(err);
+  return source instanceof Error ? source.message : fallback ?? String(source);
 }

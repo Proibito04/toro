@@ -1,3 +1,4 @@
+import { DrizzleQueryError } from "drizzle-orm";
 import { z, ZodError, type ZodIssue, type ZodTypeAny } from "zod";
 
 /** An expected failure with a message that is safe to show to the caller. */
@@ -76,6 +77,9 @@ export class NotFoundError extends AppError {
 export class ConflictError extends AppError {
   constructor(message: string) { super(message, 409); }
 }
+
+/** SQLite's own error, with its code. Drizzle wraps it in one whose message quotes the SQL. */
+export const unwrapQueryError = (err: unknown): unknown => (err instanceof DrizzleQueryError ? err.cause : err);
 
 /** A name or a code, never a sentence. */
 const token = (value: unknown) =>

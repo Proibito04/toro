@@ -486,7 +486,7 @@ export class ReminderService {
       .update(reminders)
       .set({ status: "done", completedAt: ts, updatedAt: ts })
       .where(eq(reminders.id, id))
-      .returning({ anchor: sql<number | null>`monthly_anchor_day` }).get()!;
+      .returning({ anchor: sql<number | null>`monthly_anchor_day`.mapWith(Number) }).get()!;
 
     let nextReminder: ReminderRow | null = null;
     const occurrence = existing.dueAt

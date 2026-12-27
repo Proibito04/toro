@@ -148,7 +148,7 @@ describe("Blacklist", () => {
       CREATE TRIGGER reject_unlink BEFORE UPDATE ON project_links
       BEGIN SELECT RAISE(ABORT, 'link failed'); END;
     `);
-    expect(() => t.convSvc.excludeChat(group.id)).toThrow("link failed");
+    expect(() => t.convSvc.excludeChat(group.id)).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: "link failed" }) }));
     expect(t.convSvc.getMessages(group.id)).toHaveLength(1);
     expect(fs.readFileSync(savedPath, "utf8")).toBe("test");
     database.sqlite.exec("DROP TRIGGER reject_unlink");
