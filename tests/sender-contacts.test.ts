@@ -308,7 +308,9 @@ describe("contact context in alerts and reminders", () => {
       });
     }
     const match = await call("list_reminders", { contactId: alice.id });
-    expect(match).toMatchObject({ data: [{ title: "Task 1", source: "whatsapp", sourceLabel: "WhatsApp · Alice Rossi (Studio) · Team" }] });
+    expect(match).toMatchObject({ ok: true, type: "reminder_list", data: [{ title: "Task 1" }] });
+    expect(match).not.toHaveProperty("data.0.source");
+    expect(match).not.toHaveProperty("data.0.sourceLabel");
     expect(JSON.stringify(match)).not.toContain("Message 1");
     expect(await call("get_conversation_messages", { conversation_id: chat.id, message_id: one.id })).toMatchObject({ data: [{ content: "Message 1" }] });
     conversations.excludeChat(chat.id);

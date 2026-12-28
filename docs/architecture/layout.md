@@ -20,7 +20,7 @@ src/
 │   └── <resources>.ts               Actions shared across entry points
 ├── services/
 │   └── <resource>.service.ts        Business rules, storage and connections
-├── tools/                           Hand-written tool definitions by domain
+├── tools/                           One .tool.ts file per native tool, grouped by domain
 ├── tooling/                         Shared tool interfaces, registration and execution
 ├── api/                             HTTP routes and authentication
 ├── mcp/                             MCP protocol and server connections

@@ -6,7 +6,7 @@ In this proposed model, a reminder is a one-time task with an optional deadline 
 
 ## Reminder fields
 
-Only `dueAt`, `sourceLabel`, `notifiedAt` and `completedAt` can be `null`.
+Only `dueAt`, `notifiedAt` and `completedAt` can be `null`.
 
 | Field | Meaning |
 | --- | --- |
@@ -16,8 +16,6 @@ Only `dueAt`, `sourceLabel`, `notifiedAt` and `completedAt` can be `null`.
 | `dueAt` | When the task is due. A value of `null` means the task has no deadline and triggers no scheduled notification. |
 | `status` | Current state. A new task starts as `pending`. It can become `notified`, `done` or `cancelled`. |
 | `categories` | A list of distinct labels, such as `["Books", "Errands"]`. An uncategorized reminder has an empty list (`[]`). |
-| `source` | Origin of the task. Use `me` for the owner, `app` for the phone's task app and `toro` for a suggestion from Toro. Other sources are `whatsapp`, `telegram`, `email`, `api` and `mcp`. |
-| `sourceLabel` | Optional display text captured at creation, such as `Email · City Library`. Use `null` when no label is available. |
 | `notifiedAt` | When Toro marked the reminder as notified. It starts as `null` and resets to `null` when the owner snoozes the reminder. |
 | `completedAt` | When the owner completed the task. It starts as `null` and returns to `null` when the task reopens. |
 | `createdAt` | When Toro first saved the reminder locally. This timestamp stays fixed. |

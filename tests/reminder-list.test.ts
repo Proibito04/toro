@@ -45,7 +45,7 @@ function seed() {
     row("books", "Return the library books", { dueAt: FRIDAY, categories: ["Books", "Errands"], notes: "Via Roma 5" }),
     row("bread", "buy bread", { dueAt: FRIDAY, status: "notified", notifiedAt: "2030-01-04T16:02:00.000Z", categories: ["Errands"] }),
     row("call", "Call the plumber", { dueAt: SATURDAY, source: "whatsapp", sourceLabel: "WhatsApp · Mario Rossi" }),
-    row("draft", "Draft the talk", { categories: ["Work"], source: "email", sourceLabel: "Email · Studio", createdAt: "2030-01-02T08:00:00.000Z" }),
+    row("draft", "Draft the talk", { categories: ["Work"], createdAt: "2030-01-02T08:00:00.000Z" }),
     row("gone", "Old idea", { status: "cancelled", categories: ["Books"], notes: "Archived in May" }),
     row("taxes", "Pay 100% of the taxes", { dueAt: SATURDAY, status: "done", completedAt: "2030-01-03T10:00:00.000Z", categories: ["CITTÀ"] }),
     row("tidy", "È ora di riordinare", { categories: [] }),
@@ -91,7 +91,7 @@ it("reads the agreed storage unchanged, once its tables take the place of the vi
     DROP VIEW reminder_categories;
     CREATE TEMP TABLE reminder_records (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
-      source TEXT NOT NULL DEFAULT 'me', source_label TEXT, due_at INTEGER, notified_at INTEGER, completed_at INTEGER,
+      due_at INTEGER, notified_at INTEGER, completed_at INTEGER,
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     );
     CREATE TEMP TABLE reminder_categories (
@@ -115,7 +115,6 @@ describe("where", () => {
     [{ open: true }, ["books", "bread", "call", "draft", "tidy"]],
     [{ open: false }, ["gone", "taxes"]],
     [{ status: ["notified", "done"] }, ["bread", "taxes"]],
-    [{ source: ["whatsapp", "email"] }, ["call", "draft"]],
     [{ id: "books" }, ["books"]],
     [{ id: "BOOKS" }, []],
     [{ id: "" }, []],
@@ -139,10 +138,11 @@ describe("where", () => {
     [{ categories: { hasSome: ["Book"] } }, []],
     [{ categories: { isEmpty: true } }, ["call", "tidy"]],
     [{ categories: { isEmpty: false } }, ["books", "bread", "draft", "gone", "taxes"]],
-    // Text in the title, the notes, the source label and the categories, also beyond ASCII
+    // Text in titles, notes and categories, including non-ASCII characters
     [{ text: "THE" }, ["books", "call", "draft", "taxes"]],
     [{ text: "via roma" }, ["books"]],
-    [{ text: "mario" }, ["call"]],
+    [{ text: "mario" }, []],
+    [{ text: "whatsapp" }, []],
     [{ text: "errand" }, ["books", "bread"]],
     [{ text: "è ORA" }, ["tidy"]],
     // Text in one field, or an empty one
@@ -151,9 +151,7 @@ describe("where", () => {
     [{ title: "è ora" }, ["tidy"]],
     [{ notes: "via" }, ["books"]],
     [{ notes: null }, ["bread", "call", "draft", "taxes", "tidy"]],
-    [{ sourceLabel: "mario ROSSI" }, ["call"]],
-    [{ sourceLabel: null }, ["books", "bread", "gone", "taxes", "tidy"]],
-    [{ title: "the", notes: null, NOT: { sourceLabel: null } }, ["call", "draft"]],
+    [{ title: "the", notes: null, NOT: { status: ["done"] } }, ["call", "draft"]],
     // SQL and LIKE have no meaning in a text
     [{ text: "100%" }, ["taxes"]],
     [{ text: "%" }, ["taxes"]],
@@ -164,7 +162,7 @@ describe("where", () => {
     [{ OR: [{ dueAt: { isNull: true } }, { dueAt: { lt: SATURDAY } }], open: true }, ["books", "bread", "draft", "tidy"]],
     [{ AND: [{ categories: { hasSome: ["Books"] } }, { categories: { hasSome: ["Errands"] } }] }, ["books"]],
     [{ NOT: { categories: { hasSome: ["Errands"] } }, open: true }, ["call", "draft", "tidy"]],
-    [{ AND: [{ OR: [{ text: "bread" }, { text: "talk" }] }, { OR: [{ dueAt: { isNull: true } }, { source: ["app"] }] }, { NOT: { open: false } }] }, ["draft"]],
+    [{ AND: [{ OR: [{ text: "bread" }, { text: "talk" }] }, { OR: [{ dueAt: { isNull: true } }, { notes: "via" }] }, { NOT: { open: false } }] }, ["draft"]],
     [{ OR: [{ status: ["done"] }, { categories: { isEmpty: false }, NOT: { categories: { hasSome: ["Errands", "Books"] } } }] }, ["draft", "taxes"]],
     // A missing time is not before anything, so NOT keeps the reminder
     [{ NOT: { dueAt: { lt: SATURDAY } } }, ["call", "draft", "gone", "taxes", "tidy"]],
@@ -179,9 +177,9 @@ describe("where", () => {
 
   it("NOT is the exact complement of each condition", () => {
     for (const condition of [
-      { open: true }, { text: "rossi" }, { source: ["email" as const] }, { categories: { hasSome: ["Books"] } }, { categories: { isEmpty: true } },
+      { open: true }, { text: "talk" }, { status: ["done" as const] }, { categories: { hasSome: ["Books"] } }, { categories: { isEmpty: true } },
       { dueAt: { lt: SATURDAY } }, { dueAt: { isNull: true } }, { notifiedAt: { gte: CREATED } }, { completedAt: { lt: SATURDAY } }, {},
-      { id: "books" }, { title: "the" }, { notes: "via" }, { notes: null }, { sourceLabel: "mario" }, { sourceLabel: null },
+      { id: "books" }, { title: "the" }, { notes: "via" }, { notes: null },
       { categories: { hasEvery: ["Books", "Errands"] } },
     ]) {
       const [yes, no] = [matching(condition), matching({ NOT: condition })];
@@ -212,8 +210,8 @@ describe("order and pages", () => {
     // Empty ones last, by id, in both directions
     ["notes", "asc", ["gone", "books", "bread", "call", "draft", "taxes", "tidy"]],
     ["notes", "desc", ["books", "gone", "bread", "call", "draft", "taxes", "tidy"]],
-    ["sourceLabel", "asc", ["draft", "call", "books", "bread", "gone", "taxes", "tidy"]],
-    ["sourceLabel", "desc", ["call", "draft", "books", "bread", "gone", "taxes", "tidy"]],
+    ["status", "asc", ["gone", "taxes", "bread", "books", "call", "draft", "tidy"]],
+    ["status", "desc", ["books", "call", "draft", "tidy", "bread", "taxes", "gone"]],
     // The first label counts. "books" has two, and still one place
     ["categories", "asc", ["books", "gone", "taxes", "bread", "draft", "call", "tidy"]],
     ["categories", "desc", ["draft", "bread", "taxes", "books", "gone", "call", "tidy"]],
@@ -300,7 +298,7 @@ describe("the generated tool", () => {
     // Every field of the model, also the empty ones
     const books = {
       id: "books", title: "Return the library books", notes: "Via Roma 5", dueAt: FRIDAY, status: "pending", categories: ["Books", "Errands"],
-      source: "me", sourceLabel: null, notifiedAt: null, completedAt: null, createdAt: CREATED, updatedAt: CREATED,
+      notifiedAt: null, completedAt: null, createdAt: CREATED, updatedAt: CREATED,
     };
     expect(await t.invoke(input)).toEqual({ ok: true, status: "success", type: "reminder_list", data: [books] });
     expect(await run(input)).toEqual([books]);
@@ -320,7 +318,7 @@ describe("the generated tool", () => {
     expect(outputSchemas[outcome.type].safeParse(outcome.data)).toEqual({ success: true, data: page });
     // `type` also tells the compiler what the data is
     const first: Reminder = outcome.data[0];
-    expect(first).toMatchObject({ id: "books", sourceLabel: null });
+    expect(first).toMatchObject({ id: "books", notifiedAt: null, completedAt: null });
     expect(outcome.data.find(({ id }) => id === "tidy")).toMatchObject({ categories: [], notes: "", dueAt: null });
   });
 
@@ -336,8 +334,8 @@ describe("the generated tool", () => {
 
   it("refuses a row outside the contract without quoting it", async () => {
     seed();
-    database.sqlite.prepare("UPDATE reminders SET source = 'private words' WHERE id = 'books'").run();
-    expect(await t.invoke({})).toEqual({ ok: false, error: "list_reminders did not return a valid reminder_list." });
+    database.sqlite.prepare("UPDATE reminders SET status = 'private words' WHERE id = 'books'").run();
+    expect(await t.invoke({ where: {} })).toEqual({ ok: false, error: "list_reminders did not return a valid reminder_list." });
   });
 
   it.each([
@@ -349,9 +347,12 @@ describe("the generated tool", () => {
     { where: { OR: [] } }, { where: { OR: {} } }, { where: { AND: [] } }, { where: { NOT: [] } }, { where: { OR: [{ typo: true }] } },
     // Deeper than the schema that a model sees
     { where: { NOT: { NOT: { open: true } } } }, { where: { OR: [{ OR: [{ open: true }] }] } },
-    { where: { id: null } }, { where: { title: null } }, { where: { title: "" } }, { where: { notes: " " } }, { where: { sourceLabel: [] } },
+    { where: { id: null } }, { where: { title: null } }, { where: { title: "" } }, { where: { notes: " " } },
+    { where: { source: ["whatsapp"] } }, { where: { sourceLabel: "Mario" } },
+    { where: { OR: [{ source: ["email"] }] } }, { where: { NOT: { sourceLabel: null } } },
+    { orderBy: [{ field: "source", direction: "asc" }] }, { orderBy: [{ field: "sourceLabel", direction: "desc" }] },
     // Endless lists
-    { where: { status: Array(5).fill("done") } }, { where: { source: Array(9).fill("me") } },
+    { where: { status: Array(5).fill("done") } },
     { where: { categories: { hasSome: Array(21).fill("a") } } }, { where: { categories: { hasEvery: Array(21).fill("a") } } },
     { where: { OR: Array(21).fill({}) } }, { where: { OR: Array(20).fill({ NOT: {} }) } },
     { where: "1=1" }, { where: { RAW: "1=1" } }, { where: ["open"] },
@@ -369,7 +370,7 @@ describe("the generated tool", () => {
     expect(await t.invoke({ where: { OR: [{ secret: true }] } })).toEqual({
       ok: false,
       error: 'Invalid arguments for "list_reminders": where.OR.0: Unrecognized key(s) in object. Allowed fields: ' +
-        "id, open, status, text, title, notes, sourceLabel, categories, source, dueAt, notifiedAt, completedAt, createdAt, updatedAt, NOT",
+        "id, open, status, text, title, notes, categories, dueAt, notifiedAt, completedAt, createdAt, updatedAt, NOT",
     });
   });
 
@@ -406,7 +407,6 @@ describe("the generated tool", () => {
     // A page of the 257 cut before the filter would miss the reminders of Bob
     database.db.insert(reminders).values(Array.from({ length: 257 }, (_, i) => ({
       id: `r${String(i).padStart(3, "0")}`, title: i % 2 ? "Call" : "Write", dueAt: FRIDAY, createdAt: CREATED, updatedAt: CREATED,
-      source: "whatsapp" as const, sourceLabel: "WhatsApp · Someone",
       contactId: i < 250 ? "alice" : i < 256 ? "bob" : null, projectId: i < 5 || i > 251 ? demo.id : null,
     }))).run();
 
@@ -427,7 +427,7 @@ describe("the generated tool", () => {
     const args = { contactId: "bob", projectSlug: "demo", where: { OR: [{}, { title: "write" }], NOT: { title: "call" } } };
     expect(await found(args)).toEqual(["r252", "r254"]);
     expect(await found({ ...args, offset: 1, limit: 1 })).toEqual(["r254"]);
-    expect(await found({ projectSlug: "demo", where: { sourceLabel: "someone" } })).toHaveLength(10);
+    expect(await found({ projectSlug: "demo", where: { text: "write" } })).toEqual(["r000", "r002", "r004", "r252", "r254", "r256"]);
     // Neither a wider where nor an unknown contact shows the others
     expect(await found({ contactId: "bob", where: {} })).toHaveLength(6);
     expect(await t.invoke({ contactId: "carol" })).toEqual({ ok: false, error: "Unknown contact. Use an id from search_contacts." });
@@ -437,7 +437,7 @@ describe("the generated tool", () => {
     const spec = t.toolRegistry.buildOpenApiSpec("http://127.0.0.1") as any;
     const schema = spec.paths["/api/tools/list_reminders"].post.requestBody.content["application/json"].schema;
     const conditions = [
-      "id", "open", "status", "text", "title", "notes", "sourceLabel", "categories", "source",
+      "id", "open", "status", "text", "title", "notes", "categories",
       "dueAt", "notifiedAt", "completedAt", "createdAt", "updatedAt",
     ];
     const { where, orderBy, limit } = schema.properties;

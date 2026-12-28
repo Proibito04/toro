@@ -45,4 +45,4 @@ export function outputFor<K extends ToolResultType>(type: K) {
 }
 ```
 
-The generated `list_reminders` tool uses [`listRemindersInput`](../../../src/contracts/reminder.ts) from the [reminder list operation](../../../src/operations/reminders.ts) as its `input`. Its `output` is `outputFor("reminder_list")`. Even when the result is empty, the executor returns `type: "reminder_list"` and `data: []`.
+Define `list_reminders` in [its own tool file](layout.md#file-conventions). It shares [`listRemindersInput`](../../../src/contracts/reminder.ts) with the [reminder list operation](../../../src/operations/reminders.ts). Its `output` is `outputFor("reminder_list")`. Even when the result is empty, the executor returns `type: "reminder_list"` and `data: []`.

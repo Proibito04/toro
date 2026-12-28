@@ -2,7 +2,7 @@
 
 [Architecture](../../architecture.md) / [Operations](../../architecture.md#operations) / `list_reminders`
 
-This read operation returns one page of [reminders](../data-models/reminders.md). The [generated tool](../tools/layout.md#file-conventions) shares the operation's input contract.
+This read operation returns one page of [reminders](../data-models/reminders.md). Its [tool definition](../tools/layout.md#file-conventions) belongs in `src/tools/reminders/list-reminders.tool.ts` and shares the operation's input contract.
 
 ## Proposed input
 
@@ -13,7 +13,7 @@ This read operation returns one page of [reminders](../data-models/reminders.md)
 | `offset` | Skip this many matching reminders after sorting. |
 | `limit` | Return at most this many reminders. |
 
-The `open` filter matches both `pending` and `notified` reminders.
+The `open` filter matches both `pending` and `notified` reminders. The `text` filter searches titles, notes and category labels.
 
 ## Sorting and pagination
 
