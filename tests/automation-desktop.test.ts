@@ -38,6 +38,7 @@ describe("one dashboard secret", () => {
     const login = (headers: Record<string, string>) => app.inject({ method: "POST", url: SESSION, headers });
     for (let i = 0; i < 8; i++) expect((await login(SAME)).statusCode).toBe(401);
     expect((await login({ ...SAME, ...HEADERS })).statusCode).toBe(429);
+    expect((await login({ ...SAME, ...HEADERS, "x-forwarded-for": "10.0.0.8, " + PROXY["x-forwarded-for"] })).statusCode).toBe(429);
     expect((await login({ ...SAME, ...HEADERS, "x-forwarded-for": "10.0.0.3" })).statusCode).toBe(200);
     vi.setSystemTime(Date.now() + MINUTE);
     expect((await login({ ...SAME, ...HEADERS })).statusCode).toBe(200);
@@ -151,7 +152,7 @@ describe("requests", () => {
   test("are listed with a masked account, and only the ones that were shown can be asked about", async () => {
     const d = await waiting();
     expect((await d.pc.get("/requests")).json()).toEqual({ items: [{
-      runId: "a", provider: "fixture", origin: "https://portal.fixture.test", maskedAccount: "••••1902", job: "Bill a",
+      runId: "a", provider: "test-site", origin: "https://portal.fixture.test", maskedAccount: "••••1902", job: "Sync a",
     }] });
     expect((await d.pc.get("/requests/a")).json()).toEqual({
       reference: "a", signIn: "waiting", automation: "waiting_for_login", browserLeftMs: expect.any(Number),

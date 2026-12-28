@@ -49,10 +49,10 @@ private class FakePage(private val log: MutableList<String>, private val code: S
 
 private class FakeToro : LoginEndpoint {
     override val configured = MutableStateFlow(true)
-    var items = listOf(LoginRequest(RUN, "Luce", "https://luce.test", "e•••@example.test", "Bolletta"))
+    var items = listOf(LoginRequest(RUN, "Portale", "https://portale.esempio.test", "e•••@example.test", "Recupero documento"))
     var listProblem: IOException? = null
     var cancelProblem: IOException? = null
-    var grant: () -> LoginGrant = { LoginGrant.Viewer("g${codes + 1}", "https://luce.test") }
+    var grant: () -> LoginGrant = { LoginGrant.Viewer("g${codes + 1}", "https://portale.esempio.test") }
     var codes = 0
     val pages = mutableListOf<FakePage>()
     val log = mutableListOf<String>()
@@ -115,7 +115,7 @@ class LoginViewModelTest {
         model.signIn() // Toro has not confirmed it yet
         runCurrent()
         assertEquals(LoginStage.Ready, stage)
-        assertEquals("Luce", model.state.value.open!!.request!!.provider)
+        assertEquals("Portale", model.state.value.open!!.request!!.provider)
         advanceTimeBy(600_000)
         model.onBackground()
         model.onForeground()
@@ -184,7 +184,7 @@ class LoginViewModelTest {
     fun aChangedPortalAfterAnAppSwitchNeedsAnotherTap() = test {
         goLive()
         model.onBackground()
-        val newOrigin = "https://luce.test:4567"
+        val newOrigin = "https://portale.esempio.test:4567"
         toro.items = listOf(toro.items.single().copy(origin = newOrigin))
         toro.grant = { LoginGrant.Viewer("g${toro.codes + 1}", newOrigin) }
         model.onForeground()
@@ -353,7 +353,7 @@ class LoginViewModelTest {
         toro.page.end.complete(ViewerEnd.Lost)
         advanceTimeBy(3_500)
         assertEquals(LoginStage.Reconnecting, stage)
-        toro.grant = { LoginGrant.Viewer("fresh", "https://luce.test") }
+        toro.grant = { LoginGrant.Viewer("fresh", "https://portale.esempio.test") }
         advanceTimeBy(5_000)
         toro.page.frames.value = PICTURE
         runCurrent()

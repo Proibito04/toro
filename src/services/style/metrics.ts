@@ -48,7 +48,7 @@ export function detectLanguage(text: string): StyleLanguage {
   return it >= en ? "it" : "en";
 }
 
-export function extractEmojis(text: string): string[] {
+function extractEmojis(text: string): string[] {
   const matches = text.match(EMOJI_RE);
   if (!matches) return [];
   // Filter out plain ASCII/digit keycaps
@@ -286,7 +286,7 @@ export function formatMetricsForPrompt(metrics: LinguisticMetrics): string {
   return lines.join("\n");
 }
 
-export interface ProtectedEntities {
+interface ProtectedEntities {
   urls: string[];
   emails: string[];
   mentions: string[];
@@ -294,7 +294,7 @@ export interface ProtectedEntities {
   numbers: string[];
 }
 
-export function extractProtectedEntities(text: string): ProtectedEntities {
+function extractProtectedEntities(text: string): ProtectedEntities {
   const urls = [
     ...new Set(
       (text.match(/https?:\/\/[^\s)>\]"']+/gi) ?? [])
@@ -318,6 +318,12 @@ export function extractProtectedEntities(text: string): ProtectedEntities {
   ];
 
   return { urls, emails, mentions, codeSpans, numbers };
+}
+
+/** The number on its own, not as a piece of a longer one. Zero minutes or cents may follow. */
+function hasNumber(text: string, n: string): boolean {
+  const literal = n.replace(/[.]/g, "\\.");
+  return new RegExp(`(?<!\\d|\\d[:/.,-])${literal}(?:[:.,]00)?(?!\\d|[:/.,-]\\d)`).test(text);
 }
 
 /**
@@ -350,12 +356,8 @@ export function checkEntityPreservation(
   // Check multi-digit or formatted numbers (times, dates, prices, counts >= 2 chars, or explicit times)
   for (const n of src.numbers) {
     if (n.length === 1 && !/[:/.,-]/.test(n)) continue; // allow "1" -> "un/una" natural phrasing
-    if (!rewritten.includes(n)) {
-      // Allow "15:00" -> "15" when minutes are :00
-      const zeroMin = /^(\d{1,2}):00$/.exec(n);
-      if (zeroMin && new RegExp(`\\b${zeroMin[1]}\\b`).test(rewritten)) continue;
-      missing.push(n);
-    }
+    // "15:00" and "15" are the same; "15:30", "150" and "1,15" are not
+    if (!hasNumber(rewritten, n) && !hasNumber(rewritten, n.replace(/^(\d{1,2}):00$/, "$1"))) missing.push(n);
   }
 
   return { ok: missing.length === 0, missing };

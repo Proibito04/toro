@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   attentionItems,
@@ -15,6 +15,7 @@ import {
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
+import { clip } from "../utils/text.js";
 import { pruneSenderPhones, trackedSenders, type ChatMessage, type SenderContact, type SenderContactService } from "./sender-contact.service.js";
 import { deleteWhatsAppDownloads, whatsAppAttachmentSummary, type WhatsAppAttachmentSummary } from "./whatsapp-media.js";
 
@@ -28,9 +29,19 @@ export type ConversationSource =
   | "mcp"
   | "codex";
 export type ChatType = "dm" | "group" | "supergroup" | "channel" | "bot" | "codex";
-export type MessageRole = "user" | "assistant" | "member" | "system" | "tool";
+type MessageRole = "user" | "assistant" | "member" | "system" | "tool";
 
-export interface UpsertConversationInput {
+/** Conversations Toro keeps a running context of. */
+export const TRACKED_SOURCES: readonly string[] = ["telegram_user", "whatsapp", "email"];
+
+export interface ContextListOptions {
+  source?: ConversationSource;
+  sinceHours?: number;
+  limit?: number;
+  includeEmpty?: boolean;
+}
+
+interface UpsertConversationInput {
   source: ConversationSource;
   externalId: string;
   chatType?: ChatType;
@@ -39,7 +50,7 @@ export interface UpsertConversationInput {
   triageEnabled?: boolean;
 }
 
-export interface AppendMessageInput {
+interface AppendMessageInput {
   conversationId: string;
   role: MessageRole;
   content: string;
@@ -50,7 +61,7 @@ export interface AppendMessageInput {
   sentAt?: string;
 }
 
-export interface ConversationSearchHit {
+interface ConversationSearchHit {
   messageId: string;
   conversationId: string;
   conversationTitle: string;
@@ -62,7 +73,7 @@ export interface ConversationSearchHit {
   sentAt: string;
 }
 
-export interface MultiMessageRecord extends ConversationSearchHit {
+interface MultiMessageRecord extends ConversationSearchHit {
   externalId: string;
   chatType: string;
   externalMsgId: string | null;
@@ -71,7 +82,7 @@ export interface MultiMessageRecord extends ConversationSearchHit {
   attachment?: WhatsAppAttachmentSummary;
 }
 
-export interface QueryMessagesOptions {
+interface QueryMessagesOptions {
   conversationIds?: string[];
   sources?: ConversationSource[];
   chatTypes?: ChatType[];
@@ -86,7 +97,7 @@ export interface QueryMessagesOptions {
   groupByChat?: boolean;
 }
 
-export interface QueryMessagesResult {
+interface QueryMessagesResult {
   messages: MultiMessageRecord[];
   chats?: Array<{
     conversationId: string;
@@ -101,7 +112,7 @@ export interface QueryMessagesResult {
   hasMore: boolean;
 }
 
-export interface MessageWindow {
+interface MessageWindow {
   messageId: string;
   conversation: {
     id: string;
@@ -115,7 +126,7 @@ export interface MessageWindow {
   after: ChatMessage[];
 }
 
-export interface ReplyPairRecord {
+interface ReplyPairRecord {
   conversationId: string;
   externalId: string;
   chatTitle: string;
@@ -128,7 +139,7 @@ export interface ReplyPairRecord {
   messageIds: string[];
 }
 
-export interface ReplyPairsOptions {
+interface ReplyPairsOptions {
   conversationId?: string;
   source?: "telegram_user" | "whatsapp" | "all";
   chatType?: "dm" | "group" | "all";
@@ -141,7 +152,7 @@ export interface ReplyPairsOptions {
   coalesceWindowMs?: number;
 }
 
-export interface ReplyPairsResult {
+interface ReplyPairsResult {
   pairs: ReplyPairRecord[];
   totalReturned: number;
   nextCursor: string | null;
@@ -151,11 +162,11 @@ export interface ReplyPairsResult {
 const MEDIA_PLACEHOLDER_RE =
   /^\[(photo|video|audio|voice note|video note|sticker|gif|location|contact|poll|file(?::[^\]]+)?)\]$/i;
 
-export function isMediaPlaceholderText(text: string): boolean {
+function isMediaPlaceholderText(text: string): boolean {
   return MEDIA_PLACEHOLDER_RE.test(text.trim());
 }
 
-export function isToroApprovedMetadata(metadataJson: string | null | undefined): boolean {
+function isToroApprovedMetadata(metadataJson: string | null | undefined): boolean {
   if (!metadataJson) return false;
   return safeJsonParse<{ sentByToroApproved?: boolean }>(metadataJson, {}).sentByToroApproved === true;
 }
@@ -171,12 +182,12 @@ function encodeCursor(sentAt: string, id: string): string {
   return `${sentAt}|${id}`;
 }
 
-export interface LinkedProjectInfo {
+interface LinkedProjectInfo {
   link: ProjectLinkRow;
   project: ProjectRow;
 }
 
-export interface ProjectLinkWithDetails {
+interface ProjectLinkWithDetails {
   link: ProjectLinkRow;
   project: ProjectRow;
   conversation: ConversationRow | null;
@@ -279,43 +290,49 @@ export class ConversationService {
   }
 
   listConversations(filter?: { source?: ConversationSource; limit?: number }): ConversationRow[] {
-    const limit = filter?.limit ?? 50;
-    if (filter?.source) {
-      return this.database.db
-        .select()
-        .from(conversations)
-        .where(eq(conversations.source, filter.source))
-        .orderBy(desc(conversations.updatedAt))
-        .limit(limit)
-        .all();
-    }
-    return this.database.db
-      .select()
-      .from(conversations)
+    return this.database.db.select().from(conversations)
+      .where(filter?.source ? eq(conversations.source, filter.source) : undefined)
       .orderBy(desc(conversations.updatedAt))
-      .limit(limit)
-      .all();
+      .limit(filter?.limit ?? 50).all();
+  }
+
+  private trackedFilter(sources: readonly string[]) {
+    return and(inArray(conversations.source, [...sources]), sql`NOT EXISTS (
+      SELECT 1 FROM chat_exclusions e
+      WHERE e.source = ${conversations.source} AND e.external_id = ${conversations.externalId}
+    )`);
+  }
+
+  listTrackedConversations(limit: number, sources = TRACKED_SOURCES): ConversationRow[] {
+    return this.database.db.select().from(conversations)
+      .where(this.trackedFilter(sources))
+      .orderBy(desc(conversations.updatedAt)).limit(limit).all();
+  }
+
+  /** Apply scope, exclusions and recency before the limit, including for tool callers. */
+  listContextRows(options?: ContextListOptions & { orderByMessage?: boolean }, now = Date.now()) {
+    const sinceIso =
+      options?.sinceHours !== undefined
+        ? new Date(now - options.sinceHours * 3600_000).toISOString()
+        : null;
+    return this.database.db.select({
+      conversation: conversations,
+      fresh: sql<number>`(SELECT count(*) FROM messages m
+        WHERE m.conversation_id = ${conversations.id} AND m.sent_at > coalesce(${conversations.summaryUntil}, ''))`.mapWith(Number),
+    }).from(conversations)
+      .where(and(
+        this.trackedFilter(options?.source ? [options.source] : TRACKED_SOURCES),
+        options?.includeEmpty ? undefined : sql`${conversations.summary} <> ''`,
+        sinceIso ? gte(conversations.summaryUpdatedAt, sinceIso) : undefined
+      ))
+      .orderBy(desc(options?.orderByMessage ? conversations.summaryUntil : sql`coalesce(${conversations.summaryUntil}, ${conversations.summaryUpdatedAt}, '')`),
+        desc(conversations.updatedAt))
+      .limit(options?.limit ?? 20).all();
   }
 
   appendMessage(input: AppendMessageInput): { message: MessageRow; inserted: boolean } {
     const ts = nowIso();
     const sentAt = input.sentAt ?? ts;
-
-    if (input.externalMsgId) {
-      const existing = this.database.db
-        .select()
-        .from(messages)
-        .where(
-          and(
-            eq(messages.conversationId, input.conversationId),
-            eq(messages.externalMsgId, input.externalMsgId)
-          )
-        )
-        .get();
-      if (existing) {
-        return { message: existing, inserted: false };
-      }
-    }
 
     const row: MessageRow = {
       id: newId("msg"),
@@ -330,18 +347,19 @@ export class ConversationService {
       createdAt: ts,
     };
 
-    this.database.db.insert(messages).values(row).run();
-
-    this.database.db
-      .update(conversations)
-      .set({
-        updatedAt: ts,
-        ...(input.externalMsgId ? { lastSyncedMsgId: input.externalMsgId } : {}),
-      })
-      .where(eq(conversations.id, input.conversationId))
-      .run();
-
-    return { message: row, inserted: true };
+    // Deduplication, searchable content and the sync cursor must agree after a crash.
+    return this.database.sqlite.transaction(() => {
+      if (row.externalMsgId !== null) {
+        const existing = this.findMessage(row.conversationId, row.externalMsgId);
+        if (existing) return { message: existing, inserted: false };
+      }
+      this.database.db.insert(messages).values(row).run();
+      this.database.db.update(conversations)
+        .set({ updatedAt: ts, ...(row.externalMsgId ? { lastSyncedMsgId: row.externalMsgId } : {}) })
+        .where(eq(conversations.id, row.conversationId))
+        .run();
+      return { message: row, inserted: true };
+    }).immediate();
   }
 
   /** Resolve at read time so a manual link also works for earlier messages and queued windows. */
@@ -384,6 +402,18 @@ export class ConversationService {
       : rows;
   }
 
+  /**
+   * Stores a message Toro sent for Edoardo. The platform can deliver its echo first: that row gets the
+   * mark too, or the message would pass for one he wrote himself.
+   */
+  appendSentByToro(input: Omit<AppendMessageInput, "role">): MessageRow {
+    const metadata = { sentByToroApproved: true, ...input.metadata };
+    const { message, inserted } = this.appendMessage({ ...input, role: "user", metadata });
+    if (inserted) return message;
+    this.mergeMessageMetadata(message.id, metadata);
+    return this.getMessage(message.id) ?? message;
+  }
+
   /** Shallow-merges keys into a message's metadata (e.g. where its WhatsApp file was downloaded). */
   mergeMessageMetadata(messageId: string, patch: Record<string, unknown>): void {
     const row = this.database.db.select().from(messages).where(eq(messages.id, messageId)).get();
@@ -401,6 +431,13 @@ export class ConversationService {
    * WhatsApp files downloaded from them are deleted too.
    */
   clearConversationMessages(conversationId: string): number {
+    const cleared = this.database.sqlite.transaction(() => this.clearMessageRows(conversationId)).immediate();
+    deleteWhatsAppDownloads(this.database.sqlite.name, cleared.downloads);
+    return cleared.count;
+  }
+
+  /** Only unlink downloads once the entire change (including any exclusion) commits. */
+  private clearMessageRows(conversationId: string) {
     const downloads = this.database.sqlite
       .prepare(`SELECT metadata_json AS metadataJson FROM messages WHERE conversation_id = ? AND metadata_json LIKE '%"savedPath"%'`)
       .all(conversationId) as Array<{ metadataJson: string | null }>;
@@ -408,18 +445,15 @@ export class ConversationService {
       .delete(messages)
       .where(eq(messages.conversationId, conversationId))
       .run();
-    if (res.changes > 0) {
-      pruneSenderPhones(this.database);
-      this.database.db
-        .update(conversations)
-        .set({ summary: null, summaryUntil: null, summaryUpdatedAt: null, updatedAt: nowIso() })
-        .where(eq(conversations.id, conversationId))
-        .run();
-    }
-    if (downloads.length > 0) {
-      deleteWhatsAppDownloads(this.database.sqlite.name, downloads.map((d) => d.metadataJson));
-    }
-    return res.changes;
+    if (res.changes > 0) pruneSenderPhones(this.database);
+    // The context can outlive its messages (retention): it is forgotten either way
+    this.database.db
+      .update(conversations)
+      .set({ summary: null, summaryUntil: null, summaryUpdatedAt: null, updatedAt: nowIso() })
+      .where(and(eq(conversations.id, conversationId), res.changes > 0 ? undefined
+        : or(isNotNull(conversations.summary), isNotNull(conversations.summaryUntil))))
+      .run();
+    return { count: res.changes, downloads: downloads.map(d => d.metadataJson) };
   }
 
   /** Number of stored messages newer than the current context watermark. */
@@ -471,7 +505,7 @@ export class ConversationService {
         ? `${existing.summary.trim()}\n${trimmed}`
         : trimmed;
     const maxChars = input.maxChars ?? 4000;
-    const finalSummary = combined.length > maxChars ? `${combined.slice(0, maxChars)}…` : combined;
+    const finalSummary = clip(combined, maxChars, { append: "ellipsis" });
     const ts = input.updatedAt ?? nowIso();
     const summaryUntil =
       input.coversUntil !== undefined ? input.coversUntil : existing.summaryUntil;
@@ -527,7 +561,7 @@ export class ConversationService {
   } {
     const conversation = this.getConversationById(conversationId);
     if (!conversation) throw new Error(`Conversation not found: ${conversationId}`);
-    return this.database.sqlite.transaction(() => {
+    const { downloads, ...result } = this.database.sqlite.transaction(() => {
       const existing = this.getExclusion(conversation.source, conversation.externalId);
       const exclusion: ChatExclusionRow = existing ?? {
         id: newId("excl"),
@@ -540,31 +574,29 @@ export class ConversationService {
       if (!existing) this.database.db.insert(chatExclusions).values(exclusion).run();
 
       this.database.db.delete(attentionItems).where(eq(attentionItems.conversationId, conversation.id)).run();
-      const deletedMessages = this.clearConversationMessages(conversation.id);
+      const { count: deletedMessages, downloads } = this.clearMessageRows(conversation.id);
       const monitoringStopped: string[] = [];
       for (const { link, project } of this.getLinkedProjectsForConversation(conversation.id)) {
         if (!link.autoTriage) continue;
         this.database.db.update(projectLinks).set({ autoTriage: false }).where(eq(projectLinks.id, link.id)).run();
         monitoringStopped.push(project.slug);
       }
-      return { exclusion, conversation, alreadyExcluded: Boolean(existing), deletedMessages, monitoringStopped };
-    })();
+      return { exclusion, conversation, alreadyExcluded: Boolean(existing), deletedMessages, monitoringStopped, downloads };
+    }).immediate();
+    deleteWhatsAppDownloads(this.database.sqlite.name, downloads);
+    return result;
   }
 
   /** Tracked Telegram/WhatsApp chats with the most messages since `sinceIso` (for /ignore). */
   mostActiveChats(sinceIso: string, limit: number = 10): Array<{ conversation: ConversationRow; messages: number }> {
-    const rows = this.database.sqlite
-      .prepare(
-        `SELECT c.id AS id, COUNT(m.id) AS n
-         FROM conversations c JOIN messages m ON m.conversation_id = c.id AND m.sent_at >= ?
-         WHERE c.source IN ('telegram_user', 'whatsapp')
-           AND NOT EXISTS (SELECT 1 FROM chat_exclusions x WHERE x.source = c.source AND x.external_id = c.external_id)
-         GROUP BY c.id ORDER BY n DESC LIMIT ?`
-      )
-      .all(sinceIso, limit) as Array<{ id: string; n: number }>;
-    return rows
-      .map((r) => ({ conversation: this.getConversationById(r.id), messages: r.n }))
-      .filter((r): r is { conversation: ConversationRow; messages: number } => r.conversation !== null);
+    return this.database.db.select({ conversation: conversations, messages: count() })
+      .from(conversations)
+      .innerJoin(messages, eq(messages.conversationId, conversations.id))
+      .leftJoin(chatExclusions, and(eq(chatExclusions.source, conversations.source),
+        eq(chatExclusions.externalId, conversations.externalId)))
+      .where(and(gte(messages.sentAt, sinceIso), inArray(conversations.source, ["telegram_user", "whatsapp"]),
+        isNull(chatExclusions.id)))
+      .groupBy(conversations.id).orderBy(desc(count())).limit(limit).all();
   }
 
   /** Track a blacklisted chat again (from now on: deleted messages do not come back). */
@@ -959,12 +991,6 @@ export class ConversationService {
       params.push(options.until);
     }
 
-    const parsedCursor = parseCursor(options.cursor);
-    if (parsedCursor) {
-      clauses.push(`(m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))`);
-      params.push(parsedCursor.sentAt, parsedCursor.sentAt, parsedCursor.id);
-    }
-
     let fromClause = `FROM messages m JOIN conversations c ON c.id = m.conversation_id`;
     if (options.query?.trim()) {
       const fts = toSafeFtsQuery(options.query, "OR");
@@ -972,6 +998,20 @@ export class ConversationService {
       fromClause = `FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id JOIN conversations c ON c.id = m.conversation_id`;
       clauses.unshift(`messages_fts MATCH ?`);
       params.unshift(fts);
+    }
+
+    // Edoardo's next bubbles in a chat after a given one, whatever page they are on
+    const newerStmt = this.database.sqlite.prepare(
+      `SELECT m.content AS content, m.sent_at AS sentAt ${fromClause}
+       WHERE ${clauses.join(" AND ")} AND m.conversation_id = ? AND (m.sent_at > ? OR (m.sent_at = ? AND m.id > ?))
+       ORDER BY m.sent_at ASC, m.id ASC LIMIT 5`
+    );
+    const newerParams = [...params];
+
+    const parsedCursor = parseCursor(options.cursor);
+    if (parsedCursor) {
+      clauses.push(`(m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))`);
+      params.push(parsedCursor.sentAt, parsedCursor.sentAt, parsedCursor.id);
     }
 
     // Over-fetch raw user bubbles so coalescing + filtering still yields `limit` full pairs
@@ -1024,6 +1064,22 @@ export class ConversationService {
        LIMIT 4`
     );
 
+    // One reply: bubbles close in time with no message from anyone else in between
+    const betweenStmt = this.database.sqlite.prepare(
+      `SELECT 1 FROM messages
+       WHERE conversation_id = ? AND role != 'user' AND sent_at > ? AND sent_at < ?
+       LIMIT 1`
+    );
+    const sameReply = (convId: string, earlier: string, later: string) => {
+      const gap = Date.parse(later) - Date.parse(earlier);
+      return gap >= 0 && gap <= coalesceMs && !betweenStmt.get(convId, earlier, later);
+    };
+    // When the raw limit cut the list, older bubbles of a reply near the end may be missing
+    const truncated = rawRows.length >= rawLimit;
+    const oldestMs = truncated ? Date.parse(rawRows[rawRows.length - 1].sentAt) : NaN;
+    const position = new Map(rawRows.map((row, i) => [row.id, i]));
+    let firstIncomplete = Infinity;
+
     const pairs: ReplyPairRecord[] = [];
     for (const [convId, convRowsDesc] of byConv) {
       const convRows = [...convRowsDesc].reverse();
@@ -1041,29 +1097,11 @@ export class ConversationService {
 
       for (const row of convRows) {
         const last = clusters[clusters.length - 1];
-        const prevMs = last ? Date.parse(last.lastSentAt) : NaN;
-        const currMs = Date.parse(row.sentAt);
-        const canMerge =
-          last &&
-          Number.isFinite(prevMs) &&
-          Number.isFinite(currMs) &&
-          currMs - prevMs >= 0 &&
-          currMs - prevMs <= coalesceMs;
-        if (canMerge) {
-          // Ensure no incoming member message intervened between bubbles
-          const between = this.database.sqlite
-            .prepare(
-              `SELECT 1 FROM messages
-               WHERE conversation_id = ? AND role != 'user' AND sent_at > ? AND sent_at < ?
-               LIMIT 1`
-            )
-            .get(convId, last.lastSentAt, row.sentAt);
-          if (!between) {
-            last.parts.push(row.content.trim());
-            last.ids.push(row.id);
-            last.lastSentAt = row.sentAt;
-            continue;
-          }
+        if (last && sameReply(convId, last.lastSentAt, row.sentAt)) {
+          last.parts.push(row.content.trim());
+          last.ids.push(row.id);
+          last.lastSentAt = row.sentAt;
+          continue;
         }
         clusters.push({
           firstSentAt: row.sentAt,
@@ -1072,6 +1110,21 @@ export class ConversationService {
           parts: [row.content.trim()],
           meta: row,
         });
+      }
+
+      const newest = clusters[clusters.length - 1];
+      if (parsedCursor && newest) {
+        const next = (newerStmt.all(...newerParams, convId, newest.lastSentAt, newest.lastSentAt, newest.ids.at(-1)) as
+          Array<{ content: string; sentAt: string }>)
+          .find((m) => m.content.trim() && !isMediaPlaceholderText(m.content.trim()));
+        // The end of this reply was on the page before, which already gave all of it
+        if (next && sameReply(convId, newest.lastSentAt, next.sentAt)) clusters.pop();
+      }
+      const oldest = clusters[0];
+      // Position 0 cannot wait for the next page: it would be cut there too
+      const oldestEnd = oldest ? position.get(oldest.ids.at(-1)!)! : 0;
+      if (truncated && oldestEnd > 0 && Date.parse(oldest.firstSentAt) - oldestMs <= coalesceMs) {
+        firstIncomplete = Math.min(firstIncomplete, oldestEnd);
       }
 
       for (const cluster of clusters) {
@@ -1111,11 +1164,14 @@ export class ConversationService {
       }
     }
 
-    pairs.sort((a, b) => b.sentAt.localeCompare(a.sentAt) || b.messageIds[0].localeCompare(a.messageIds[0]));
-    const hasMore = pairs.length > limit || rawRows.length >= rawLimit;
-    const page = pairs.slice(0, limit);
-    const tail = page[page.length - 1];
-    const nextCursor = hasMore && tail ? encodeCursor(tail.sentAt, tail.messageIds[0]) : null;
+    // Newest reply first, in the order of the bubbles that end them: the cursor continues after one of those
+    const endOf = (pair: ReplyPairRecord) => position.get(pair.messageIds.at(-1)!)!;
+    const complete = pairs.filter((pair) => endOf(pair) < firstIncomplete).sort((a, b) => endOf(a) - endOf(b));
+    const page = complete.slice(0, limit);
+    const hasMore = complete.length > limit || truncated;
+    const resumeAfter = complete.length > limit ? endOf(page[page.length - 1])
+      : Math.min(firstIncomplete, rawRows.length) - 1;
+    const nextCursor = hasMore ? encodeCursor(rawRows[resumeAfter].sentAt, rawRows[resumeAfter].id) : null;
 
     return {
       pairs: page,
@@ -1213,49 +1269,44 @@ export class ConversationService {
     return res.changes > 0;
   }
 
-  getLinkedProjectsForConversation(conversationId: string): LinkedProjectInfo[] {
-    const links = this.database.db
-      .select()
+  /** Fetch only the slugs needed for a list, with one parameter regardless of list size. */
+  withLinkedProjects<T extends { conversationId: string }>(rows: T[]): Array<T & { linkedProjects: string[] }> {
+    if (!rows.length) return [];
+    const ids = JSON.stringify(rows.map(row => row.conversationId));
+    const links = this.database.db.select({ id: projectLinks.conversationId, slug: projects.slug })
       .from(projectLinks)
+      .innerJoin(projects, eq(projects.id, projectLinks.projectId))
+      .where(sql`${projectLinks.conversationId} IN (SELECT value FROM json_each(${ids}))`).all();
+    const byId = new Map<string, string[]>();
+    for (const { id, slug } of links) {
+      if (!id) continue;
+      const slugs = byId.get(id);
+      if (slugs) slugs.push(slug);
+      else byId.set(id, [slug]);
+    }
+    return rows.map(row => ({ ...row, linkedProjects: byId.get(row.conversationId) ?? [] }));
+  }
+
+  getLinkedProjectsForConversation(conversationId: string): LinkedProjectInfo[] {
+    return this.database.db.select({ link: projectLinks, project: projects })
+      .from(projectLinks)
+      .innerJoin(projects, eq(projects.id, projectLinks.projectId))
       .where(eq(projectLinks.conversationId, conversationId))
       .all();
+  }
 
-    const results: LinkedProjectInfo[] = [];
-    for (const link of links) {
-      const project = this.database.db
-        .select()
-        .from(projects)
-        .where(eq(projects.id, link.projectId))
-        .get();
-      if (project) {
-        results.push({ link, project });
-      }
-    }
-    return results;
+  private projectLinkDetails() {
+    return this.database.db.select({ link: projectLinks, project: projects, conversation: conversations })
+      .from(projectLinks)
+      .innerJoin(projects, eq(projects.id, projectLinks.projectId))
+      .leftJoin(conversations, eq(conversations.id, projectLinks.conversationId));
+  }
+
+  getProjectLink(linkId: string): ProjectLinkWithDetails | undefined {
+    return this.projectLinkDetails().where(eq(projectLinks.id, linkId)).get();
   }
 
   listProjectLinks(projectId?: string): ProjectLinkWithDetails[] {
-    const links = projectId
-      ? this.database.db
-          .select()
-          .from(projectLinks)
-          .where(eq(projectLinks.projectId, projectId))
-          .all()
-      : this.database.db.select().from(projectLinks).all();
-
-    const out: ProjectLinkWithDetails[] = [];
-    for (const link of links) {
-      const project = this.database.db
-        .select()
-        .from(projects)
-        .where(eq(projects.id, link.projectId))
-        .get();
-      if (!project) continue;
-      const conversation = link.conversationId
-        ? this.getConversationById(link.conversationId)
-        : null;
-      out.push({ link, project, conversation });
-    }
-    return out;
+    return this.projectLinkDetails().where(projectId ? eq(projectLinks.projectId, projectId) : undefined).all();
   }
 }

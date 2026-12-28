@@ -9,7 +9,7 @@ import { LoginError, type LoginBroker, type WebAccess } from "./index.js";
 import { refuseUpgrade, routeUpgrade } from "./upgrade.js";
 import { MAX_INPUT_BYTES } from "./viewer.js";
 
-export const DESKTOP_PATH = "/accessi";
+const DESKTOP_PATH = "/accessi";
 const API = `${DESKTOP_PATH}/api`;
 const VIEWER_PATH = `${DESKTOP_PATH}/viewer`;
 const FIRST_MESSAGE_MS = 5_000;

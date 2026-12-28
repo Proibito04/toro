@@ -4,6 +4,7 @@
  * authentication and rate-limit errors, which would fail every source anyway.
  */
 
+import { errorMessage } from "../../utils/text.js";
 import { GarminApiError } from "./client.js";
 import { addDays, addMonths, daysBetween, eachDay, gmtIso, parseGmt, periodKey, previousRange, wallTime, type DateRange, type Granularity } from "./dates.js";
 import { distanceSplits, downsample, encodePolyline, hrZoneMinutes, simplifyTrack, trackPoints, type RecordField } from "./fit.js";
@@ -66,7 +67,7 @@ function soft<T>(q: GarminQuery, what: string, fallback: T) {
       q.notes.push(`${what}: Garmin has no data.`);
       return fallback;
     }
-    q.notes.push(`${what} unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    q.notes.push(`${what} unavailable: ${errorMessage(err)}`);
     return fallback;
   };
 }
@@ -577,7 +578,7 @@ interface MetricDef {
   additive?: boolean;
 }
 
-export const METRICS: Record<string, MetricDef> = {
+const METRICS: Record<string, MetricDef> = {
   steps: { source: "daily", key: "steps", additive: true },
   distance_km: { source: "daily", key: "distance_km", additive: true },
   floors_up: { source: "daily", key: "floors_up", additive: true },

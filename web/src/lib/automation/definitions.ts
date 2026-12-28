@@ -1,9 +1,8 @@
 export type Trigger = {
-	kind: 'manual' | 'cron' | 'mail' | 'email';
+	kind: 'manual' | 'cron' | 'mail';
 	expression?: string;
 	timezone?: string;
 	misfire?: string;
-	provider?: string;
 	account?: string;
 	filter?: Record<string, unknown>;
 };
@@ -11,11 +10,11 @@ export type Trigger = {
 export interface Automation {
 	id: string;
 	name: string;
-	handler: 'bill' | 'heartbeat' | 'browser_task';
+	handler: 'heartbeat' | 'browser_task' | (string & {});
 	version: number;
 	mode: 'preview' | 'live';
 	trigger: Trigger;
-	parameters: { provider?: string; account?: string; recipient?: string; shareBps?: number };
+	parameters: Record<string, unknown>;
 	revision: number;
 	enabled: boolean;
 	retired: boolean;
@@ -33,6 +32,6 @@ export type Inspection = {
 	warning?: string;
 };
 
-export const handlerNames = { bill: 'Bill download', heartbeat: 'Heartbeat', browser_task: 'Browser tasks' };
-export const triggerNames = { manual: 'On demand', cron: 'Schedule', email: 'Bill email', mail: 'Incoming email' };
+export const handlerNames: Record<string, string> = { heartbeat: 'Heartbeat', browser_task: 'Browser tasks', workflow: 'Checklist' };
+export const triggerNames = { manual: 'On demand', cron: 'Schedule', mail: 'Incoming email' };
 export const statusOf = (item: Automation) => item.retired ? 'Retired' : item.enabled ? 'Enabled' : 'Paused';

@@ -77,10 +77,10 @@ data class RunItem(
     val headline: String get() = resultLabel ?: stateLabel
     val isWrong: Boolean get() = state == "stalled" || state == "unverified" || worker == "lost" || outcome == "failure"
 
-    /** Waits for him, and no other part of this app says so: sign-ins and bills have their own cards */
+    /** Waits for him, and no other part of this app says so: non-task sign-ins have LoginCard. */
     val asks: Boolean
         get() = !isPreview && (state == "stalled" || worker == "lost" || state == "unverified" ||
-            needKind != null && (isTask || needKind != "login" && needKind != "approval"))
+            needKind != null && !waitsForLogin)
 
     /** The sign-in page of this app serves it. Those of a request are on its own page. */
     val waitsForLogin: Boolean get() = needKind == "login" && !isTask

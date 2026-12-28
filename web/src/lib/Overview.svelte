@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Activity as Pulse, ArrowRight, ArrowUpRight, CalendarCheck, Check, CheckCheck, Circle, FolderGit2, MousePointer2, NotebookPen, Plus, Workflow } from '@lucide/svelte';
+	import type { ReminderIdInput } from '../../../src/contracts/reminder.js';
 	import { api, date, href, message } from './api.js';
 	import type { Dashboard } from './data.svelte.js';
 	import { Button } from './components/ui/button/index.js';
@@ -17,7 +18,7 @@
 	async function complete(id:string) {
 		if (pending) return;
 		pending = id;
-		try { await api('/api/reminders/' + encodeURIComponent(id) + '/complete','POST',{}); await data.refresh(); }
+		try { await api('/api/reminders/' + encodeURIComponent(id) + '/complete','POST',{} satisfies Omit<ReminderIdInput, 'id'>); await data.refresh(); }
 		catch(e) { data.error = message(e); }
 		finally { pending = ''; }
 	}
@@ -77,7 +78,7 @@
 				<h2>Quick actions</h2>
 				<a href={href('notes','new')}><NotebookPen size={17}/>Write a note<ArrowUpRight size={15}/></a>
 				{#if data.info?.learning}<a href={href('procedures','new')}><MousePointer2 size={17}/>Teach a procedure<ArrowUpRight size={15}/></a>{/if}
-				{#if data.info?.automations}<a href={href('automations','new')}><Workflow size={17}/>Create automation<ArrowUpRight size={15}/></a>
+				{#if data.info?.automations}<a href={href('automations','create')}><Workflow size={17}/>Create automation<ArrowUpRight size={15}/></a>
 				{:else}<a href={href('projects','new')}><FolderGit2 size={17}/>Add a project<ArrowUpRight size={15}/></a>{/if}
 			</section>
 		</div>

@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { AppConfig } from "../../config/env.js";
 import type { Logger } from "../../utils/logger.js";
+import { errorMessage } from "../../utils/text.js";
 import { GarminApiError, GarminClient, newFetchStats, type FetchStats, type QueryValue } from "./client.js";
 import { addDays, daysBetween, gmtIso, isValidTimeZone, isoInZone, localDate, localWall, parseGmt, splitRange } from "./dates.js";
 import { decodeFit, extractActivityFile, fitSizeBytes, productName, type FitActivity, type FitDevice } from "./fit.js";
@@ -12,7 +13,7 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 
 /** Longest inclusive range each endpoint accepts per request (Garmin's OpenAPI document). */
-export const MAX_WINDOW_DAYS = {
+const MAX_WINDOW_DAYS = {
   dailySummaries: 365, // "up to a maximum of 1 year"
   sleep: 31,
   hrv: 365,
@@ -26,7 +27,7 @@ export const MAX_WINDOW_DAYS = {
 } as const;
 
 /** Garmin caps activity search pages. */
-export const ACTIVITY_PAGE_SIZE = 45;
+const ACTIVITY_PAGE_SIZE = 45;
 const ID_PATH = /^\/(activity-service\/activity\/\d|download-service\/)/;
 
 /** Context of one tool call: user time zone/date, cache policy and request bookkeeping. */
@@ -61,7 +62,7 @@ interface FitCacheEntry {
   size: number;
 }
 
-export interface GarminServiceOptions {
+interface GarminServiceOptions {
   defaultTz: string;
   exportDir: string | null;
   logger?: Logger;
@@ -120,7 +121,7 @@ export class GarminService {
   }
 
   /** Fetches from..to in the windows an endpoint accepts (in parallel, bounded by the client). */
-  private async windowed(q: GarminQuery, from: string, to: string, maxDays: number, fetchWindow: (a: string, b: string) => Promise<unknown>): Promise<unknown[]> {
+  private async windowed(from: string, to: string, maxDays: number, fetchWindow: (a: string, b: string) => Promise<unknown>): Promise<unknown[]> {
     const windows = splitRange(from, to, maxDays);
     const pages = await Promise.all(windows.map(([a, b]) => fetchWindow(a, b)));
     return pages.flatMap((p) => (Array.isArray(p) ? p : p ? [p] : []));
@@ -140,7 +141,7 @@ export class GarminService {
   // ------------------------------------------------------------------ wellness sources
 
   async dailySummaries(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.dailySummaries, async (a, b) => {
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.dailySummaries, async (a, b) => {
       const page = await this.get<Json>(q, "/usersummary-service/v2/dailysummaries", this.ttlFor(b, q), { startDate: a, endDate: b });
       return arr(page?.data ?? page);
     });
@@ -153,7 +154,7 @@ export class GarminService {
   }
 
   async sleeps(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.sleep, (a, b) =>
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.sleep, (a, b) =>
       this.get(q, "/sleep-service/sleep/dailySleepSummariesByDate", this.ttlFor(b, q), { startDate: a, endDate: b })
     );
     return this.byDate(rows, (r) => r.calendarDate);
@@ -164,7 +165,7 @@ export class GarminService {
   }
 
   async hrvSummaries(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.hrv, async (a, b) => {
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.hrv, async (a, b) => {
       const page = await this.get<Json>(q, `/hrv-service/hrv/daily/${a}/${b}`, this.ttlFor(b, q));
       return arr(page?.hrvSummaries);
     });
@@ -180,7 +181,7 @@ export class GarminService {
   }
 
   async bodyBattery(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.bodyBattery, (a, b) =>
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.bodyBattery, (a, b) =>
       this.get(q, "/wellness-service/wellness/bodyBattery/reports/daily", this.ttlFor(b, q), { startDate: a, endDate: b })
     );
     return this.byDate(rows, (r) => r.date);
@@ -214,7 +215,7 @@ export class GarminService {
   }
 
   async vo2max(q: GarminQuery, from: string, to: string, sport?: string[]): Promise<unknown[]> {
-    return this.windowed(q, from, to, MAX_WINDOW_DAYS.vo2max, (a, b) =>
+    return this.windowed(from, to, MAX_WINDOW_DAYS.vo2max, (a, b) =>
       this.get(q, `/metrics-service/metrics/maxmet/daily/${a}/${b}`, this.ttlFor(b, q), sport?.length ? { sport } : undefined)
     );
   }
@@ -224,7 +225,7 @@ export class GarminService {
   }
 
   async wellnessActivities(q: GarminQuery, from: string, to: string): Promise<Json[]> {
-    const rows = await this.windowed(q, from, to, MAX_WINDOW_DAYS.wellnessActivities, (a, b) =>
+    const rows = await this.windowed(from, to, MAX_WINDOW_DAYS.wellnessActivities, (a, b) =>
       this.get(q, `/wellnessactivity-service/activity/summary/range/${a}/${b}`, this.ttlFor(b, q))
     );
     return rows.map((r) => obj(r) ?? {});
@@ -364,10 +365,12 @@ export class GarminService {
 
   private storeFit(id: number, entry: FitCacheEntry): void {
     const max = this.opts.fitCacheMaxBytes ?? 32 * 1024 * 1024;
-    if (entry.size > max) return;
     const old = this.fitCache.get(id);
-    if (old) this.fitCacheBytes -= old.size;
-    this.fitCache.delete(id);
+    if (old) {
+      this.fitCacheBytes -= old.size;
+      this.fitCache.delete(id);
+    }
+    if (entry.size > max) return;
     this.fitCache.set(id, entry);
     this.fitCacheBytes += entry.size;
     for (const [key, e] of this.fitCache) {
@@ -493,7 +496,7 @@ export class GarminService {
           if (key !== "|") sensors.set(key, { ...sensors.get(key), ...s });
         }
       } catch (err) {
-        q.notes.push(`Could not read the file of activity ${id}: ${err instanceof Error ? err.message : String(err)}`);
+        q.notes.push(`Could not read the file of activity ${id}: ${errorMessage(err)}`);
       }
     }
     const lastSync = parseGmt(v1?.lastSyncTimestampGMT);

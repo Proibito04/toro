@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { api, href, message, sessionPath } from '#lib/api.js';
+	import { api, beginSession, href, message, sessionPath } from '#lib/api.js';
 	import Login from '#lib/Login.svelte';
 	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import Dashboard from '#lib/Dashboard.svelte';
+	import { forgetBuilders } from '#lib/automation/builder/builder.svelte.js';
 	let expiresAt = $state(0);
 	let checking = $state(true);
 	let notice = $state('');
@@ -11,6 +12,7 @@
 	let sessionEvents: BroadcastChannel | undefined;
 	const expire = () => {
 		clearTimeout(expiry);
+		forgetBuilders();
 		expiresAt = 0;
 		notice = 'Your session ended. Enter your key to continue.';
 		document.documentElement.classList.remove('dark');
@@ -24,6 +26,7 @@
 		expiry = setTimeout(scheduleExpiry, Math.min(remaining, 86_400_000));
 	}
 	function unlock(deadline: number) {
+		beginSession();
 		expiresAt = deadline;
 		notice = '';
 		scheduleExpiry();

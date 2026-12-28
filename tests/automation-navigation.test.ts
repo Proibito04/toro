@@ -267,3 +267,21 @@ it("invalidates pre-takeover references, and a client can close only its own gra
     await own.close();
   }
 });
+
+it("does not emit an unhandled rejection when timed-out work rejects later", async () => {
+  const custom = { ...limits, repair: { ...limits.repair, activeMs: 15 } };
+  budget = new NavigationBudget(db.sqlite, Date.now, custom);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let rejectLate!: (err: Error) => void;
+    const lateWork = new Promise<void>((_, reject) => { rejectLate = reject; });
+    await expect(budget.charge("r_late", "repair", "model", () => lateWork)).rejects.toThrow("activeMs");
+    rejectLate(new Error("socket reset after deadline"));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

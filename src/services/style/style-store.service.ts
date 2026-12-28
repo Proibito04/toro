@@ -193,6 +193,24 @@ export class StyleStoreService {
       return { example: existing, inserted: false };
     }
 
+    // The same reply harvested again: retention may have deleted its context, or its chat joined a project
+    const again = input.conversationId ? this.database.db
+      .select()
+      .from(styleExamples)
+      .where(and(eq(styleExamples.conversationId, input.conversationId), eq(styleExamples.sentAt, input.sentAt),
+        eq(styleExamples.myReply, myReply)))
+      .get() : undefined;
+    if (again) {
+      if (again.register === input.register) return { example: again, inserted: false };
+      const updated = { register: input.register, contentHash: hashExample({ ...again, register: input.register }) };
+      // The original context may differ from today's input after retention.
+      const duplicate = updated.contentHash !== contentHash && this.database.db.select().from(styleExamples)
+        .where(eq(styleExamples.contentHash, updated.contentHash)).get();
+      if (duplicate) return { example: duplicate, inserted: false };
+      this.database.db.update(styleExamples).set(updated).where(eq(styleExamples.id, again.id)).run();
+      return { example: { ...again, ...updated }, inserted: false };
+    }
+
     const row: StyleExampleRow = {
       id: newId("stex"),
       contentHash,
@@ -236,9 +254,10 @@ export class StyleStoreService {
     conversationId?: string;
     contactId?: string;
     languages?: StyleLanguage[];
+    /** At most 2000, or Infinity for all of them */
     limit?: number;
   }): StyleExampleRow[] {
-    const limit = Math.max(1, Math.min(filter?.limit ?? 100, 2000));
+    const limit = filter?.limit === Infinity ? -1 : Math.max(1, Math.min(filter?.limit ?? 100, 2000));
     const clauses: string[] = [];
     const params: unknown[] = [];
 
@@ -494,12 +513,13 @@ export class StyleStoreService {
     return this.database.db.select().from(styleCorrections).where(eq(styleCorrections.id, id)).get() ?? null;
   }
 
+  /** Newest first; Infinity = all of them. */
   listCorrections(limit: number = 50): StyleCorrectionRow[] {
     return this.database.db
       .select()
       .from(styleCorrections)
       .orderBy(desc(styleCorrections.createdAt))
-      .limit(limit)
+      .limit(limit === Infinity ? -1 : limit)
       .all();
   }
 
@@ -604,27 +624,25 @@ export class StyleStoreService {
     // Paginate reply pairs from messages table
     let cursor: string | undefined;
     let collected = 0;
-    const convCache = new Map<string, ConversationRow | null>();
+    const registers = new Map<string, StyleRegister>();
 
-    while (collected < chatTarget) {
+    // A page of only short answers has no pairs, but older ones can. Bounded, because it blocks the event loop
+    for (let pages = 0; pages < 10 && collected < chatTarget; pages++) {
       const page = conversationService.getReplyPairs({
         minChars,
         limit: Math.min(200, chatTarget - collected),
         cursor,
       });
-      if (page.pairs.length === 0) break;
-
       for (const pair of page.pairs) {
-        if (!convCache.has(pair.conversationId)) {
-          convCache.set(pair.conversationId, conversationService.getConversationById(pair.conversationId));
-        }
-        const conv = convCache.get(pair.conversationId);
         const platform: StylePlatform = pair.source === "whatsapp" ? "whatsapp" : "telegram";
-        const register: StyleRegister = conv
-          ? this.classifyChatRegister(conversationService, conv)
-          : pair.chatType === "dm"
-            ? "casual_dm"
-            : "casual_group";
+        let register = registers.get(pair.conversationId);
+        if (!register) {
+          const conv = conversationService.getConversationById(pair.conversationId);
+          register = conv
+            ? this.classifyChatRegister(conversationService, conv)
+            : pair.chatType === "dm" ? "casual_dm" : "casual_group";
+          registers.set(pair.conversationId, register);
+        }
 
         inputs.push({
           platform,
@@ -641,7 +659,7 @@ export class StyleStoreService {
       }
 
       collected += page.pairs.length;
-      if (!page.hasMore || !page.nextCursor) break;
+      if (!page.nextCursor) break;
       cursor = page.nextCursor;
     }
 

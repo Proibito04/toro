@@ -7,11 +7,16 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { afterEach, beforeEach, describe, expect, vi } from "vitest";
-import { createBrowserFactory, FIXTURE_LOGIN, startFixture } from "../src/automations/browser/index.js";
+import { createBrowserFactory, type SiteSession } from "../src/automations/browser/index.js";
 import { processes } from "../src/automations/browser/processes.js";
-import type { PortalSession } from "../src/automations/browser/session.js";
+import {
+  attachDirectDownload,
+  SITE_LOGIN,
+  siteSessionConfig,
+  startSiteFixture,
+} from "./automation-site-fixture.js";
 
-/** Shared by the live tests: real sandboxed Chromium in a private display, against the local fixture. */
+/** Shared by the live tests: real sandboxed Chromium in a private display, against the neutral test portal. */
 const missing = [
   ...["Xvfb", "flock"].filter((name) => spawnSync("sh", ["-c", `command -v ${name}`]).status !== 0),
   ...(existsSync(chromium.executablePath()) ? [] : ["Playwright Chromium"]),
@@ -22,8 +27,10 @@ export const PDF = Buffer.from("%PDF-1.4\nsynthetic\n%%EOF");
 export const never = new AbortController().signal;
 type Override = (request: IncomingMessage, response: ServerResponse) => boolean;
 
+export type LiveSession = SiteSession & { download(signal: AbortSignal): Promise<Buffer> };
+
 export let root: string;
-/** Requests that reached the portal. */
+/** Requests that reached the test portal. */
 export let hits: string[];
 export const closers: (() => unknown)[] = [];
 
@@ -46,7 +53,7 @@ export function describeLive(name: string, body: () => void) {
 export const ours = () => processes().filter((p) => p.command.includes(root)).map((p) => p.command.slice(0, 80));
 
 export async function portal(override: Override = () => false) {
-  const fixture = await startFixture(PDF, (request, response) => {
+  const fixture = await startSiteFixture(PDF, (request, response) => {
     hits.push(`${request.method} ${request.url}`);
     return override(request, response);
   });
@@ -54,27 +61,26 @@ export async function portal(override: Override = () => false) {
   return fixture.origin;
 }
 
-export async function open(origin: string, signal = never) {
-  const session = await createBrowserFactory(root, origin)(
-    { provider: "fixture", account: "DEMO-001", recipient: "", shareBps: 0 }, signal) as PortalSession;
+export async function open(origin: string, signal = never, account = "DEMO-001"): Promise<LiveSession> {
+  const session = (await createBrowserFactory(root)(siteSessionConfig(origin, account), signal)) as SiteSession;
   closers.push(() => session.close());
-  return session;
+  return attachDirectDownload(session, account);
 }
 
 /** Types like the owner does in the Android viewer. */
-export async function signIn(session: PortalSession, user: string = FIXTURE_LOGIN.user) {
+export async function signIn(session: SiteSession, user: string = SITE_LOGIN.user) {
   const frames: Buffer[] = [];
   const accountPages = () => hits.filter((hit) => hit === "GET /account").length;
   const before = accountPages();
   await session.view((jpeg) => frames.push(jpeg));
   await session.input({ type: "text", text: user });
   await session.input({ type: "key", key: "Tab" });
-  await session.input({ type: "text", text: FIXTURE_LOGIN.password });
+  await session.input({ type: "text", text: SITE_LOGIN.password });
   await session.input({ type: "key", key: "Enter" });
   await vi.waitFor(() => expect(hits).toContain("GET /mfa"), 5_000);
   await sleep(300);
   expect(await session.check()).toBe("login");
-  await session.input({ type: "text", text: FIXTURE_LOGIN.code });
+  await session.input({ type: "text", text: SITE_LOGIN.code });
   await session.input({ type: "key", key: "Enter" });
   await vi.waitFor(() => expect(accountPages()).toBeGreaterThan(before), 5_000);
   await sleep(300);

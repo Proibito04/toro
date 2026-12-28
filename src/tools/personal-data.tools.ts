@@ -8,11 +8,11 @@ import { defineTool, type ToolDefinition } from "./define.js";
 
 /**
  * Calendar and contact tools (Edoardo's Radicale CalDAV/CardDAV server). TODOs are reminders
- * (reminder.tools.ts): ReminderTaskSyncService syncs tasks and categories on the same calendar.
+ * (src/operations/reminders.ts): ReminderTaskSyncService syncs tasks and categories on the same calendar.
  * Exposed to the Telegram brain and over MCP like every other registry tool.
  */
 
-export interface PersonalDataToolServices {
+interface PersonalDataToolServices {
   conversationService?: ConversationService;
   calendarService?: CalendarService;
   contactService?: ContactService;
@@ -178,7 +178,7 @@ export function buildPersonalDataTools(services: PersonalDataToolServices): Tool
       category: "contacts",
       kind: "read",
       description:
-        "Recent incoming messages from one saved contact across Telegram and WhatsApp DMs and groups. Each result identifies the original chat. Use list_reminders with the same contact_id for related tasks.",
+        "Recent incoming messages from one saved contact across Telegram and WhatsApp DMs and groups. Each result identifies the original chat. Use list_reminders with this id as contactId for related tasks.",
       shape: {
         contact_id: z.string().min(1).describe("Exact contact id from search_contacts"),
         limit: z.number().int().min(1).max(100).optional(),

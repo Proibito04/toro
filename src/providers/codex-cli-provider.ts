@@ -1,5 +1,7 @@
+import { parseStructuredOutput } from "./ai-provider.js";
 import { childEnvironment } from "../utils/child-env.js";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { spawnWorker, terminateWorker } from "../utils/child-process.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +9,7 @@ import crypto from "node:crypto";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/env.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import type { AiProvider, StructuredCompletionParams } from "./ai-provider.js";
 
 const execFileAsync = promisify(execFile);
@@ -45,16 +48,20 @@ export class CodexCliProvider implements AiProvider {
     } catch (err) {
       return {
         ok: false,
-        details: err instanceof Error ? err.message : String(err),
+        details: errorMessage(err),
       };
     }
   }
 
   async completeStructured<T>(params: StructuredCompletionParams): Promise<T> {
+    if (params.signal?.aborted) {
+      throw new Error("Request cancelled.");
+    }
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-codex-"));
     const id = crypto.randomBytes(4).toString("hex");
-    const schemaPath = path.join(tmpDir, `${params.schemaName}-${id}.schema.json`);
-    const outPath = path.join(tmpDir, `${params.schemaName}-${id}.out.json`);
+    const safeSchemaName = params.schemaName.replace(/[^a-zA-Z0-9._-]+/g, "_") || "schema";
+    const schemaPath = path.join(tmpDir, `${safeSchemaName}-${id}.schema.json`);
+    const outPath = path.join(tmpDir, `${safeSchemaName}-${id}.out.json`);
 
     try {
       fs.writeFileSync(schemaPath, JSON.stringify(params.jsonSchema, null, 2), "utf8");
@@ -87,7 +94,7 @@ export class CodexCliProvider implements AiProvider {
       if (this.config.CODEX_BRAIN_REASONING_EFFORT) {
         args.push("-c", `model_reasoning_effort=${this.config.CODEX_BRAIN_REASONING_EFFORT}`);
       }
-      args.push(...(await this.toolLimits(params.untrusted ?? false)));
+      args.push(...(await this.toolLimits(params.untrusted ?? false, params.signal)));
       args.push("-");
 
       const combinedPrompt = [
@@ -135,16 +142,7 @@ export class CodexCliProvider implements AiProvider {
         throw new Error("Codex CLI returned empty structured output");
       }
 
-      try {
-        return JSON.parse(rawJson) as T;
-      } catch {
-        // Fallback: extract outermost JSON object if wrapped in markdown fences
-        const match = rawJson.match(/\{[\s\S]*\}/);
-        if (match) {
-          return JSON.parse(match[0]) as T;
-        }
-        throw new Error(`Failed to parse Codex JSON output: ${rawJson.slice(0, 300)}`);
-      }
+      return parseStructuredOutput<T>(rawJson, `Failed to parse Codex JSON output: ${rawJson.slice(0, 300)}`);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -154,8 +152,8 @@ export class CodexCliProvider implements AiProvider {
    * Flags that keep Codex from acting on its own. It refuses flags it does not know, so only features
    * this version has are listed. Fails closed: untrusted text never runs with a shell.
    */
-  private async toolLimits(untrusted: boolean): Promise<string[]> {
-    const known = await this.listFeatures();
+  private async toolLimits(untrusted: boolean, signal?: AbortSignal): Promise<string[]> {
+    const known = await this.awaitWithSignal(this.listFeatures(), signal);
     if (untrusted && !known.has("shell_tool")) {
       throw new Error("This Codex version cannot run without tools, so it does not read emails (update it).");
     }
@@ -168,12 +166,31 @@ export class CodexCliProvider implements AiProvider {
     ];
   }
 
+  private awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(new Error("Request cancelled."));
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new Error("Request cancelled."));
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
   private listFeatures(): Promise<Set<string>> {
     this.knownFeatures ??= execFileAsync(this.config.CODEX_BIN, ["features", "list"], { timeout: 15_000, env: childEnvironment() })
       .then(({ stdout }) => new Set(stdout.split("\n").map((line) => line.trim().split(/\s+/)[0]).filter(Boolean)))
       .catch((err) => {
         this.knownFeatures = null;
-        throw new Error(`Could not list the Codex features: ${err instanceof Error ? err.message : String(err)}`);
+        throw new Error(`Could not list the Codex features: ${errorMessage(err)}`);
       });
     return this.knownFeatures;
   }
@@ -196,21 +213,20 @@ export class CodexCliProvider implements AiProvider {
     }
 
     return new Promise((resolve, reject) => {
-      const child = spawn(this.config.CODEX_BIN, args, {
-        cwd,
-        env: childEnvironment(),
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+      const child = spawnWorker(this.config.CODEX_BIN, args, cwd);
 
       let stdout = "";
       let stderr = "";
       let timedOut = false;
       let aborted = false;
+      let terminating = false;
       let settled = false;
       let killTimer: NodeJS.Timeout | null = null;
 
       const terminateChild = (reason: "timeout" | "abort") => {
-        if (settled) return;
+        if (settled || terminating) return;
+        terminating = true;
+        clearTimeout(timer);
         if (reason === "timeout") {
           timedOut = true;
           stderr += `\nTimed out after ${timeoutMs}ms`;
@@ -218,32 +234,19 @@ export class CodexCliProvider implements AiProvider {
           aborted = true;
           stderr += "\nCancelled by user";
         }
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore if already exited
-        }
-        // Escalate to SIGKILL if child ignores SIGTERM or leaves stdio open.
-        if (!killTimer) {
-          killTimer = setTimeout(() => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-            if (!settled) {
-              settled = true;
-              cleanup();
-              resolve({ stdout, stderr, exitCode: 1, timedOut, aborted });
-            }
-          }, 4000);
-          killTimer.unref?.();
-        }
+        killTimer = terminateWorker(child, () => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            resolve({ stdout, stderr, exitCode: 1, timedOut, aborted });
+          }
+        });
       };
 
       const onAbort = () => terminateChild("abort");
 
       const timer = setTimeout(() => terminateChild("timeout"), timeoutMs);
+      timer.unref?.();
 
       const cleanup = () => {
         clearTimeout(timer);
@@ -260,12 +263,12 @@ export class CodexCliProvider implements AiProvider {
 
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
-        stdout += chunk;
+        if (!settled) stdout += chunk;
       });
 
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
-        stderr += chunk;
+        if (!settled) stderr += chunk;
       });
 
       child.on("error", (err) => {
@@ -283,8 +286,9 @@ export class CodexCliProvider implements AiProvider {
         resolve({ stdout, stderr, exitCode: code ?? 1, timedOut, aborted });
       });
 
-      child.stdin.write(stdinText);
-      child.stdin.end();
+      // Codex may stop before it has read everything. Its exit code and stderr say why.
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(stdinText);
     });
   }
 }

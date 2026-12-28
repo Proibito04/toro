@@ -3,12 +3,13 @@ import { openSession } from "./session.js";
 
 export { VIEW } from "./display.js";
 export { BrowserError, type BrowserErrorCode } from "./errors.js";
-export { exampleHistory, FIXTURE_LOGIN, startFixture, type FixtureBill, type FixtureHistory } from "./fixture.js";
+export { openSession, SiteSession, type SiteAutomation } from "./session.js";
 
 /**
- * Opens the portal in a private display on this machine. The signal covers opening only: afterwards the session
- * lives until close(), so a login can outlast the job that asked for it. Rejections are always a BrowserError.
+ * Opens an approved site in a private display on this machine. The signal covers opening only:
+ * afterwards the session lives until close(), so a login can outlast the job that asked for it.
+ * Rejections are always a BrowserError.
  */
-export function createBrowserFactory(profileRoot: string, fixtureOrigin: string): BrowserFactory {
-  return (parameters, signal) => openSession(profileRoot, fixtureOrigin, parameters, signal);
+export function createBrowserFactory(profileRoot: string): BrowserFactory {
+  return (site, signal) => openSession(profileRoot, site, signal);
 }

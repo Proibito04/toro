@@ -13,7 +13,7 @@ function isTextual(mimeType: string): boolean {
 }
 
 /** The downloaded file itself, for MCP clients that cannot read Toro's disk. */
-export function whatsAppAttachmentContent(result: WhatsAppDownloadResult): McpExtraContent[] {
+function whatsAppAttachmentContent(result: WhatsAppDownloadResult): McpExtraContent[] {
   const { path: file, mimeType, sizeBytes } = result.attachment;
   if (INLINE_IMAGE_TYPES.has(mimeType) && sizeBytes <= MAX_INLINE_IMAGE_BYTES) {
     return [{ type: "image", data: fs.readFileSync(file).toString("base64"), mimeType }];

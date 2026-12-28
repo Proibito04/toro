@@ -1,7 +1,7 @@
 import { api, message } from './api.js';
 
 export interface Overview {
-	automations: boolean; supervision: boolean; tasks: boolean; learning: boolean;
+	automations: boolean; checklists: boolean; supervision: boolean; tasks: boolean; learning: boolean;
 	t3: boolean; privateOrigin: string | null; projects: number; tools: number; emailAccounts: number;
 }
 export interface Job {
@@ -19,7 +19,10 @@ export interface Run {
 export interface Decision {
 	id: string; version: string; actionType: string; status: string; createdAt: string; expiresAt?: string; groupId?: string;
 	recipient?: string; projectSlug?: string; chatTitle?: string; previewText: string; text?: string; subject?: string;
-	sender?: string; originalMessage?: string; canRestyle: boolean; attachments?: {filename:string}[]; dueAt?: string;
+	sender?: string; originalMessage?: string; canRestyle: boolean; dueAt?: string; channel?: string;
+	/** Requested by an automation. The owner can only approve or reject exactly what is shown. */
+	locked?: boolean;
+	attachments?: {filename:string; sizeBytes?:number; sha256?:string; contentType?:string}[];
 }
 export interface Reminder {id:string; title:string; dueAt?:string}
 export const supervision = '/attivita/api/runs';
@@ -29,13 +32,15 @@ export class Dashboard {
 	runs = $state.raw<Run[]>([]);
 	private allJobs = $state.raw<Job[]>([]);
 	jobs = $derived.by(() => {
-		const ids = this.runs.map(r => r.id);
-		return this.allJobs.filter(j => !ids.includes(j.id));
+		const ids = new Set(this.runs.map(r => r.id));
+		return this.allJobs.filter(j => !ids.has(j.id));
 	});
 	decisions = $state.raw<Decision[]>([]);
 	reminders = $state.raw<Reminder[]>([]);
 	error = $state('');
 	liveError = $state('');
+	/** The outcome of the last decision, shown after the page has moved on. */
+	notice = $state('');
 	busy = $state(false);
 	tick = $state(0);
 	active = $derived(this.runs.filter(r => !r.result));

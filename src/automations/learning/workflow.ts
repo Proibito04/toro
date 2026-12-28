@@ -1,27 +1,30 @@
 import { z } from "zod";
-import type { RouteName } from "../browser/session.js";
+import { isStableName as isStableControlName } from "../shared/names.js";
 
 /**
- * What Toro may learn: how to reach one bill and press its download control. Everything that decides whether the
- * result is right is fixed here, so neither a page nor an agent nor a proposal can weaken a check.
+ * Typed schema for learned browser workflows. Everything that decides whether a step or
+ * download outcome is valid stays fixed in code, so neither a page nor a proposal can weaken checks.
  */
-export const TASK = "download_bill";
-export const PARAMS = ["invoiceNumber", "billingPeriod"] as const;
+export const TASK = "download_document";
+// Previously registered code adapters can still provide their existing filter names.
+export const PARAMS = ["documentNumber", "documentPeriod", "invoiceNumber", "billingPeriod"] as const;
 export type Param = (typeof PARAMS)[number];
+export const numberParam = (param: Param) => param === "documentNumber" || param === "invoiceNumber";
 export type Selection = "latest" | "requested";
 export type Action = "navigate" | "click" | "select" | "fill" | "download";
+export type RouteName = string;
 
-/** The bill this run is about, always from trusted code. */
-export interface Wanted { number: string; period: string }
+/** The target item this run is retrieving, always supplied by trusted code. */
+export interface Wanted {
+  number: string;
+  period: string;
+}
 
 const MAX_ALTERNATIVES = 5;
-/** Only the values of the current run fill these in. The stored name never contains them. */
-const PLACEHOLDER = /\{(?:invoiceNumber|billingPeriod)\}/g;
 
-/** False for a name that may hold private or changing data: such a control cannot be found again next month. */
+/** False for a name that may hold private or volatile data (delegates to shared `isStableName`). */
 export function isStableName(name: string): boolean {
-  const rest = name.replace(PLACEHOLDER, "");
-  return name.length <= 80 && /\p{L}/u.test(rest) && !/[{}@\p{Cc}\p{Sc}]|:\/\/|\d{3}|\d[.,]\d/u.test(rest);
+  return isStableControlName(name, PARAMS);
 }
 
 const role = z.enum(["link", "button", "combobox", "textbox"]);
@@ -32,9 +35,9 @@ const target = z.union([
 ]);
 export type Target = z.infer<typeof target>;
 
-const route = z.enum(["account", "bill_history"] satisfies [RouteName, ...RouteName[]]);
+const route = z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/);
 const common = {
-  step: z.string().regex(/^[a-z][a-z_]{1,38}[a-z0-9]$/),
+  step: z.string().regex(/^[a-z][a-z0-9_-]{1,50}[a-z0-9]$/),
   route,
   requires: z.array(z.string()),
   timeoutMs: z.number().int().min(1_000).max(60_000),
@@ -46,8 +49,8 @@ const input = z.object({ param: z.enum(PARAMS) }).strict();
 const scope = z.object({
   role: z.enum(["row", "listitem", "article"]),
   match: z.object({
-    invoice_number: z.object({ param: z.literal("invoiceNumber") }).strict(),
-    billing_period: z.object({ param: z.literal("billingPeriod") }).strict(),
+    document_number: z.object({ param: z.literal("documentNumber") }).strict(),
+    period: z.object({ param: z.literal("documentPeriod") }).strict(),
   }).strict(),
   expectedMatches: z.literal(1),
 }).strict();
@@ -64,80 +67,122 @@ export type Step = z.infer<typeof step>;
 export type ControlStep = Exclude<Step, { action: "navigate" }>;
 
 export const visible = (name: RouteName) => `${name}_visible`;
-/** Where a finished step must have led. */
-export const leadsTo = (item: Step): RouteName | undefined =>
-  route.options.find((name) => item.requiresAfter[0] === visible(name));
 
-const requires = (item: Step) => item.action === "navigate" ? ["verified_account"] : ["verified_account", visible(item.route)];
+/** Where a finished step must have led, derived from `<route>_visible`. */
+export const leadsTo = (item: Step): RouteName | undefined => {
+  const after = item.requiresAfter[0];
+  if (!after?.endsWith("_visible")) return undefined;
+  const candidate = after.slice(0, -"_visible".length);
+  return route.safeParse(candidate).success ? candidate : undefined;
+};
+
+const requires = (item: Step) =>
+  item.action === "navigate" ? ["verified_account"] : ["verified_account", visible(item.route)];
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 function conditionsHold(item: Step): boolean {
   if (!same(item.requires, requires(item))) return false;
   switch (item.action) {
-    case "navigate": return same(item.requiresAfter, [visible(item.route)]);
-    case "click": return item.requiresAfter.length === 1 && leadsTo(item) !== undefined;
+    case "navigate":
+      return same(item.requiresAfter, [visible(item.route)]);
+    case "click":
+      return item.requiresAfter.length === 1 && leadsTo(item) !== undefined;
     case "select":
-    case "fill": return same(item.requiresAfter, ["input_set"]);
-    case "download": return same(item.requiresAfter, ["verified_pdf", "account_matches", "invoice_matches"]);
+    case "fill":
+      return same(item.requiresAfter, ["input_set"]);
+    case "download":
+      return same(item.requiresAfter, ["verified_pdf", "account_matches", "document_matches"]);
   }
 }
 
-export const workflowSchema = z.object({
-  schema: z.literal(1),
-  task: z.literal(TASK),
-  /** Null until the owner answers which bill a run without a named invoice is about */
-  selection: z.enum(["latest", "requested"]).nullable(),
-  steps: z.array(step).min(1).max(12),
-}).strict().superRefine(({ steps }, context) => {
-  const refuse = (message: string, index: number) => context.addIssue({ code: "custom", message, path: ["steps", index] });
-  let at: RouteName | undefined;
-  steps.forEach((item, index) => {
-    if (!conditionsHold(item)) refuse("conditions_changed", index);
-    if (steps.findIndex((other) => other.step === item.step) !== index) refuse("repeated_step", index);
-    if ((item.action === "download") !== (index === steps.length - 1)) refuse("download_must_be_last", index);
-    if (at && item.action !== "navigate" && item.route !== at) refuse("unreachable_route", index);
-    at = leadsTo(item) ?? item.route;
-    if (item.action === "navigate") return;
-    const all = [item.target, ...item.alternatives];
-    if (new Set(all.map(describe)).size !== all.length) refuse("repeated_alternative", index);
+export const workflowSchema = z
+  .object({
+    schema: z.literal(1),
+    task: z.literal(TASK),
+    /** Null until the owner answers which item a run without an explicit reference should target */
+    selection: z.enum(["latest", "requested"]).nullable(),
+    steps: z.array(step).min(1).max(12),
+  })
+  .strict()
+  .superRefine(({ steps }, context) => {
+    const refuse = (message: string, index: number) =>
+      context.addIssue({ code: "custom", message, path: ["steps", index] });
+    let at: RouteName | undefined;
+    steps.forEach((item, index) => {
+      if (!conditionsHold(item)) refuse("conditions_changed", index);
+      if (steps.findIndex((other) => other.step === item.step) !== index) refuse("repeated_step", index);
+      if ((item.action === "download") !== (index === steps.length - 1)) refuse("download_must_be_last", index);
+      if (at && item.action !== "navigate" && item.route !== at) refuse("unreachable_route", index);
+      at = leadsTo(item) ?? item.route;
+      if (item.action === "navigate") return;
+      const all = [item.target, ...item.alternatives];
+      if (new Set(all.map(describe)).size !== all.length) refuse("repeated_alternative", index);
+    });
   });
-});
 export type Workflow = z.infer<typeof workflowSchema>;
 
-/** Short and stable: the metrics count by it and the owner reads it. */
+/** Short and stable: metrics count by it and the owner reads it. */
 export const describe = (item: Target) => `${item.role} ${"name" in item ? `"${item.name}"` : `#${item.identifier}`}`;
 
 const TIMEOUT_MS = 15_000;
 
 /** The only way a recorded action becomes a step: the caller says what was done, not what must be checked. */
 export function buildStep(
-  name: string, route: RouteName,
-  done: { action: "navigate" } | { action: "click"; target: Target; to: RouteName }
-    | { action: "select" | "fill"; target: Target; param: Param } | { action: "download"; target: Target; role: ScopeRole },
+  name: string,
+  routeName: RouteName,
+  done:
+    | { action: "navigate" }
+    | { action: "click"; target: Target; to: RouteName }
+    | { action: "select" | "fill"; target: Target; param: Param }
+    | { action: "download"; target: Target; role: ScopeRole },
 ): Step {
-  const base = { step: name, route, timeoutMs: TIMEOUT_MS };
-  const page = ["verified_account", visible(route)];
+  const base = { step: name, route: routeName, timeoutMs: TIMEOUT_MS };
+  const page = ["verified_account", visible(routeName)];
   switch (done.action) {
     case "navigate":
-      return { ...base, action: "navigate", requires: ["verified_account"], onTimeout: "recheck_page", requiresAfter: [visible(route)] };
+      return {
+        ...base,
+        action: "navigate",
+        requires: ["verified_account"],
+        onTimeout: "recheck_page",
+        requiresAfter: [visible(routeName)],
+      };
     case "click":
-      return { ...base, action: "click", requires: page, target: done.target, alternatives: [], onTimeout: "recheck_page", requiresAfter: [visible(done.to)] };
+      return {
+        ...base,
+        action: "click",
+        requires: page,
+        target: done.target,
+        alternatives: [],
+        onTimeout: "recheck_page",
+        requiresAfter: [visible(done.to)],
+      };
     case "select":
     case "fill":
       return {
-        ...base, action: done.action, requires: page, target: done.target, alternatives: [],
-        input: { param: done.param }, onTimeout: "recheck_page", requiresAfter: ["input_set"],
+        ...base,
+        action: done.action,
+        requires: page,
+        target: done.target,
+        alternatives: [],
+        input: { param: done.param },
+        onTimeout: "recheck_page",
+        requiresAfter: ["input_set"],
       };
     case "download":
       return {
-        ...base, action: "download", requires: page,
+        ...base,
+        action: "download",
+        requires: page,
         scope: {
           role: done.role,
-          match: { invoice_number: { param: "invoiceNumber" }, billing_period: { param: "billingPeriod" } },
+          match: { document_number: { param: "documentNumber" }, period: { param: "documentPeriod" } },
           expectedMatches: 1,
         },
-        target: done.target, alternatives: [], onTimeout: "reconcile_download",
-        requiresAfter: ["verified_pdf", "account_matches", "invoice_matches"],
+        target: done.target,
+        alternatives: [],
+        onTimeout: "reconcile_download",
+        requiresAfter: ["verified_pdf", "account_matches", "document_matches"],
       };
   }
 }
@@ -158,14 +203,23 @@ export interface Change {
 export function compare(from: Workflow | null, to: Workflow): Change[] {
   const before = from?.steps ?? [];
   const changes: Change[] = [];
-  if (from && from.selection !== to.selection) changes.push({ step: "selection", kind: "other", from: from.selection, to: to.selection });
+  if (from && from.selection !== to.selection) {
+    changes.push({ step: "selection", kind: "other", from: from.selection, to: to.selection });
+  }
   for (const item of before) {
-    if (!to.steps.some((other) => other.step === item.step)) changes.push({ step: item.step, kind: "removed", from: item.action, to: null });
+    if (!to.steps.some((other) => other.step === item.step)) {
+      changes.push({ step: item.step, kind: "removed", from: item.action, to: null });
+    }
   }
   to.steps.forEach((item, index) => {
     const old = before.find((other) => other.step === item.step);
     if (!old) {
-      changes.push({ step: item.step, kind: "added", from: null, to: item.action === "navigate" ? "navigate" : `${item.action} ${describe(item.target)}` });
+      changes.push({
+        step: item.step,
+        kind: "added",
+        from: null,
+        to: item.action === "navigate" ? "navigate" : `${item.action} ${describe(item.target)}`,
+      });
       return;
     }
     if (item.action !== "navigate" && old.action !== "navigate") {

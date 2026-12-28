@@ -5,6 +5,7 @@ import {
   type OAuthService,
   type RegisterClientInput,
 } from "../services/oauth.service.js";
+import { errorMessage } from "../utils/text.js";
 
 export function escapeHtml(str: string): string {
   return str
@@ -164,7 +165,7 @@ function sendOAuthError(reply: FastifyReply, err: unknown) {
         error_description: err.errorDescription,
       });
   }
-  const message = err instanceof Error ? err.message : String(err);
+  const message = errorMessage(err);
   return reply.code(400).header("Cache-Control", "no-store").send({
     error: "invalid_request",
     error_description: message,
@@ -244,6 +245,7 @@ export function registerOAuthRoutes(
       resource?: string;
     };
   }>("/oauth/authorize", async (req, reply) => {
+    reply.header("Referrer-Policy", "no-referrer");
     try {
       const validated = oauthService.validateAuthorizeParams(req.query ?? {});
       const html = renderConsentHtml({
@@ -283,6 +285,7 @@ export function registerOAuthRoutes(
       decision?: string;
     };
   }>("/oauth/authorize", async (req, reply) => {
+    reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
     const body = req.body ?? {};
     let validated;
     try {
@@ -315,7 +318,6 @@ export function registerOAuthRoutes(
       return reply
         .code(401)
         .header("Content-Type", "text/html; charset=utf-8")
-        .header("Cache-Control", "no-store")
         .header("X-Frame-Options", "DENY")
         .send(html);
     }

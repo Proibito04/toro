@@ -12,7 +12,7 @@ import type { EmailService } from "./email.service.js";
 
 type Email = EmailCacheRow & { accountSlug: string };
 
-export interface EmailReaderDeps {
+interface EmailReaderDeps {
   database: ToroDatabase;
   emailService: EmailService;
   conversationService: ConversationService;
@@ -38,7 +38,7 @@ export class EmailReaderService {
     const unread = database.sqlite.prepare(`
       SELECT COUNT(*) FROM email_cache e JOIN email_accounts a ON a.id = e.account_id
       WHERE e.is_read = 0 AND e.mailbox = 'INBOX' AND (@slug IS NULL OR a.slug = @slug)
-    `).pluck().get({ slug: filter.accountSlug ?? null }) as number;
+    `).pluck().get({ slug: filter.accountSlug?.trim().toLowerCase() ?? null }) as number;
     return {
       unread,
       hasMore: mails.length === filter.limit,
@@ -97,7 +97,8 @@ export class EmailReaderService {
       conversation, messageId: message.id, requester: conversation.title, again: true,
       write: async () => {
         const draft = await attentionService.draftEmailReply(conversation, message);
-        this.saveContext(conversation.id, message.sentAt, draft.context);
+        // Excluded or cleared while the AI was writing: its messages are gone, and so is the context
+        if (conversationService.getMessage(message.id)) this.saveContext(conversation.id, message.sentAt, draft.context);
         return draft;
       },
     }, { text });
@@ -126,11 +127,12 @@ export class EmailReaderService {
   /** What he and this person wrote to each other before this email, oldest first. */
   private exchange(mail: Email, person: string, own: ReadonlySet<string>): Email[] {
     const { database, emailService } = this.deps;
+    const escaped = person.replace(/[\\%_]/g, "\\$&");
     const rows = database.sqlite.prepare(`
       SELECT id, mailbox, from_addr AS fromAddr, to_addrs AS toAddrs, message_id AS messageId FROM email_cache
-      WHERE sent_at < @before AND id != @id AND (from_addr LIKE @like OR to_addrs LIKE @like)
+      WHERE sent_at < @before AND id != @id AND (from_addr LIKE @like ESCAPE '\\' OR to_addrs LIKE @like ESCAPE '\\')
       ORDER BY sent_at DESC LIMIT 60
-    `).all({ before: mail.sentAt, id: mail.id, like: `%${person}%` }) as Array<Pick<Email, "id" | "mailbox" | "fromAddr" | "toAddrs" | "messageId">>;
+    `).all({ before: mail.sentAt, id: mail.id, like: `%${escaped}%` }) as Array<Pick<Email, "id" | "mailbox" | "fromAddr" | "toAddrs" | "messageId">>;
     const seen = new Set<string>();
     const ids = rows.filter((row) => {
       // The same email can be in two folders

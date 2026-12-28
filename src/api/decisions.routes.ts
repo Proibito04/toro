@@ -1,3 +1,4 @@
+import { hasOwnerKey } from "./api-key.js";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -27,6 +28,10 @@ const stop = z.object({ turnId: z.string().trim().min(1).max(256) }).strict();
 type Item = { Params: { id: string } };
 type Payload = Record<string, unknown>;
 
+/** He must see that a proposed reminder repeats before he approves it. The same words as in the app. */
+const REPEATS: Record<string, string> = { daily: "🔁 Ogni giorno", weekly: "🔁 Ogni settimana", monthly: "🔁 Ogni mese" };
+const repeats = (payload: Payload) => REPEATS[String(payload.recurrence)];
+
 function parse<T>(schema: z.ZodType<T>, body: unknown) {
   const result = schema.safeParse(body);
   if (!result.success) mobileError(400, "Verifica i campi della richiesta.");
@@ -44,11 +49,12 @@ function editableField(row: PendingActionRow) {
   if (actionType === "create_reminder") return "title";
 }
 
-function attachmentList(payload: Payload) {
+function attachmentList(payload: Payload, locked = false) {
   if (!Array.isArray(payload.attachments)) return [];
   return payload.attachments.map((file) => typeof file === "string"
     ? { filename: path.basename(file) }
-    : { filename: String(file.filename), sizeBytes: Number(file.sizeBytes) });
+    : { filename: String(file.filename), sizeBytes: Number(file.sizeBytes),
+        ...(locked ? { sha256: readString(file.sha256), contentType: readString(file.contentType) } : {}) });
 }
 
 // Construct an allowlisted projection. Never return raw payloads, transport responses,
@@ -56,17 +62,19 @@ function attachmentList(payload: Payload) {
 export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
   const payload = safeJsonParse<Payload>(row.payloadJson, {});
   const result = safeJsonParse<Payload>(row.resultJson, {});
-  const bill = deps.approvalService.isBill(row.id);
-  const field = bill ? undefined : editableField(row);
-  const channel = outgoingChannel(row.actionType);
+  const locked = row.requestedBy === "automation";
+  const field = locked ? undefined : editableField(row);
+  const channel = outgoingChannel(row.actionType) ??
+    (locked && row.actionType === "workflow_step" ? readString(payload.channel) : undefined);
   const origin = parseOrigin(payload.origin);
-  const link = channel && deps.approvalService.getReplyLink(row.id);
+  const link = channel ? deps.approvalService.getReplyLink(row.id) : undefined;
   const sourceMessageId = origin?.messageId ?? link?.messageId ?? readString(payload.sourceMessageId);
   const message = sourceMessageId && deps.conversationService.getMessage(sourceMessageId);
   const chat = row.sourceConversationId ? deps.conversationService.getConversationById(row.sourceConversationId) : null;
   const source = message && message.conversationId === chat?.id ? message : null;
   const platform = chat && (chat.source === "email" ? "email" : platformOfSource(chat.source));
-  const destination = channel === "email" ? readString(payload.to)
+  const destination = locked && row.actionType === "workflow_step" ? readString(payload.recipient)
+    : channel === "email" ? readString(payload.to)
     : channel === "telegram" ? readString(payload.externalChatId)
     : channel === "whatsapp" ? readString(payload.jid) : undefined;
   const recipient = channel === "email"
@@ -74,8 +82,8 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
     : destination && chat?.externalId === destination && platform === channel && chat.title !== destination
       ? `${chat.title} · ${destination}` : destination;
   const project = row.projectId ? deps.codexService.getProjectById(row.projectId) : null;
-  const attachments = attachmentList(payload);
-  const text = field && readString(payload[field]);
+  const attachments = attachmentList(payload, locked);
+  const text = locked ? readString(payload.text) : field && readString(payload[field]);
   const title = readString(payload.title);
   const session = link?.sessionId ?? readString(payload.sessionId) ?? readString(result.sessionId);
   // The app opens this as a Codex session; T3 threads are not one
@@ -83,8 +91,9 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
 
   let previewText = row.previewText;
   if (field === "prompt") previewText = title || "Istruzione per l'agente";
-  if (channel) previewText = channel === "email" ? String(payload.subject ?? "") : text ?? row.previewText;
-  if (field === "title") previewText = [title, payload.notes].filter(Boolean).join("\n");
+  if (channel && !locked) previewText = channel === "email" ? String(payload.subject ?? "") : text ?? row.previewText;
+  // The repetition comes first: a list shows two or three lines, and a long title must not hide it
+  if (field === "title") previewText = [repeats(payload), title, payload.notes].filter(Boolean).join("\n");
   if (row.actionType === "save_memory") previewText = [title, payload.content].filter(Boolean).join("\n");
   if (row.actionType === "create_goal") previewText = [title, payload.description].filter(Boolean).join("\n");
   if (row.actionType === "external_mcp_tool") {
@@ -93,6 +102,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
 
   return {
     id: row.id, version: actionVersion(row), actionType: row.actionType, status: row.status,
+    ...(locked ? { locked: true } : {}),
     // Set when Toro withdrew the draft itself: "answered_in_chat" or "alert_dismissed"
     dismissedReason: row.status === "rejected" ? readString(result.dismissed) : undefined,
     createdAt: row.createdAt, expiresAt: row.expiresAt, resolvedAt: row.resolvedAt,
@@ -105,7 +115,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
     priority: source && mentionsMe(source) ? "urgent" : "normal",
     recipient, subject: readString(payload.subject), accountSlug: readString(payload.accountSlug),
     previewText, text, originalText: readString(payload.originalText), dueAt: readString(payload.dueAt),
-    canRestyle: Boolean(!bill && channel && deps.messageHumanizer?.isEnabled()), attachments, sessionId,
+    canRestyle: Boolean(!locked && channel && deps.messageHumanizer?.isEnabled()), attachments, sessionId,
     phase: link?.phase, proposalId: link?.proposalId,
     ...(field === "prompt" ? deps.approvalService.getReplyIds(row.id) : {}),
   };
@@ -116,7 +126,7 @@ export function mobileDecision(deps: ApiServerDeps, row: PendingActionRow) {
 async function prepareEdit(
   deps: ApiServerDeps, action: PendingActionRow, input: z.infer<typeof edit>
 ): Promise<ReviewedAction["edit"]> {
-  if (deps.approvalService.isBill(action.id)) throw new ReviewConflict();
+  if (action.requestedBy === "automation") throw new ReviewConflict();
   const field = editableField(action);
   const payload = safeJsonParse<Payload>(action.payloadJson, {});
   if (input.restyle) {
@@ -139,7 +149,7 @@ async function prepareEdit(
   }
   if (field === "title") {
     if (input.dueAt !== undefined) updated.dueAt = normalizeDueAt(input.dueAt);
-    return { payload: updated, previewText: [text, updated.dueAt, payload.sourceLabel].filter(Boolean).join(" · ") };
+    return { payload: updated, previewText: [text, updated.dueAt, repeats(payload), payload.sourceLabel].filter(Boolean).join(" · ") };
   }
   const agent = action.actionType.endsWith("_t3_thread") ? "T3" : "Codex";
   const target = payload.sessionId ?? payload.projectSlug ?? "host";
@@ -154,11 +164,20 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
   const actions = deps.approvalService;
   const base = "/api/mobile/decisions";
   const present = (row: PendingActionRow) => mobileDecision(deps, row);
-  app.get(base, async () => actions.listPendingActions(200).filter(row => row.requestedBy !== "automation").map(present));
-  app.get<Item>(base + "/:id", async (req) => {
+  app.get(base, async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const owner = hasOwnerKey(req, deps.config?.TORO_API_KEY);
+    return actions.listPendingActions(200).filter(row =>
+      row.requestedBy !== "automation" || (owner && actions.isWorkflowAction(row.id))
+    ).map(present);
+  });
+  app.get<Item>(base + "/:id", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
     actions.expireStaleActions();
     const row = actions.getAction(req.params.id);
-    if (!row) throw new ReviewConflict(404);
+    if (!row || (row.requestedBy === "automation" && (!hasOwnerKey(req, deps.config?.TORO_API_KEY) || !actions.isWorkflowAction(row.id)))) {
+      throw new ReviewConflict(404);
+    }
     return present(row);
   });
 
@@ -177,6 +196,15 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
   });
 
   app.post<Item>(base + "/:id/approve", async (req) => {
+    if (actions.isWorkflowAction(req.params.id)) {
+      if (!hasOwnerKey(req, deps.config?.TORO_API_KEY)) throw new ReviewConflict(403);
+      const { version } = parse(review, req.body);
+      const result = await actions.approveExternalAction(req.params.id, version);
+      if (!result.executed && !result.uncertain) {
+        throw new ReviewConflict(result.action.status === "expired" ? 410 : 409);
+      }
+      return present(result.action);
+    }
     const input = parse(confirmation, req.body);
     const item = { id: req.params.id, version: input.version };
     const action = actions.requirePendingAction(item);
@@ -194,6 +222,10 @@ export function registerDecisionRoutes(app: FastifyInstance, deps: ApiServerDeps
 
   app.post<Item>(base + "/:id/reject", async (req) => {
     const { version } = parse(review, req.body);
+    if (actions.isWorkflowAction(req.params.id)) {
+      if (!hasOwnerKey(req, deps.config?.TORO_API_KEY)) throw new ReviewConflict(403);
+      return present(actions.rejectExternalAction(req.params.id, version));
+    }
     const [row] = await actions.resolveReviewedActions([{ id: req.params.id, version }], "reject");
     return present(row);
   });

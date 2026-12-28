@@ -1,12 +1,12 @@
 import { expect, test, vi } from "vitest";
-import { FIXTURE_LOGIN } from "../src/automations/browser/index.js";
-import { PortalSession } from "../src/automations/browser/session.js";
+import { SiteSession } from "../src/automations/browser/session.js";
 import { describeLive, closers } from "./automation-browser-live.js";
+import { SITE_LOGIN } from "./automation-site-fixture.js";
 import { dashboard } from "./dashboard-fixture.js";
 
 describeLive("teaching through the dashboard", () => {
   test("signs in through the canvas and records clicks as reviewed semantic steps", async () => {
-    const launches = vi.spyOn(PortalSession.prototype, "start");
+    const launches = vi.spyOn(SiteSession.prototype, "start");
     closers.push(() => launches.mockRestore());
     const { page, button, login, configRow, origin, runtime, database, problems } = await dashboard();
     runtime.start();
@@ -17,7 +17,7 @@ describeLive("teaching through the dashboard", () => {
     await button("Open browser").click();
     const canvas = page.locator("canvas");
     await canvas.waitFor();
-    const remote = (launches.mock.instances[0] as unknown as PortalSession).portalPage;
+    const remote = (launches.mock.instances[0] as unknown as SiteSession).portalPage;
     const point = async (selector: string, index = 0) => {
       const target = await remote.locator(selector).nth(index).evaluate(el => {
         const r = el.getBoundingClientRect();
@@ -27,12 +27,12 @@ describeLive("teaching through the dashboard", () => {
       return { x: target[0] * rect!.width, y: target[1] * rect!.height };
     };
     await canvas.click({position:await point("input[name=user]")});
-    await page.keyboard.type(FIXTURE_LOGIN.user);
+    await page.keyboard.type(SITE_LOGIN.user);
     await page.keyboard.press("Tab");
-    await page.keyboard.type(FIXTURE_LOGIN.password);
+    await page.keyboard.type(SITE_LOGIN.password);
     await page.keyboard.press("Enter");
     await remote.waitForURL("**/mfa");
-    await page.keyboard.type(FIXTURE_LOGIN.code);
+    await page.keyboard.type(SITE_LOGIN.code);
     await page.keyboard.press("Enter");
     await button("Start recording").click();
     await canvas.waitFor();
@@ -40,14 +40,14 @@ describeLive("teaching through the dashboard", () => {
     await canvas.hover({position:link});
     await vi.waitFor(async () => expect(await remote.locator("main a:hover").count()).toBe(1));
     await canvas.click({position:link});
-    await page.getByText("Bollette", { exact:true }).first().waitFor();
+    await page.getByText("Documents", { exact:true }).first().waitFor();
     await canvas.click({position:await point("main button",1)});
     await button("Review steps").click();
     await button("Confirm download").click();
     await vi.waitFor(() => {
       const saved = database.sqlite.prepare("SELECT definition_json FROM automation_workflow_versions").pluck().get() as string;
       expect(JSON.parse(saved).steps.map((s:{action:string}) => s.action)).toEqual(["navigate","click","download"]);
-      expect(saved).not.toContain(FIXTURE_LOGIN.password);
+      expect(saved).not.toContain(SITE_LOGIN.password);
     },8_000);
     expect(problems).toEqual([]);
   });

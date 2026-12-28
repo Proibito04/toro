@@ -1,15 +1,14 @@
 import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test, vi } from "vitest";
-import { FIXTURE_LOGIN } from "../src/automations/browser/index.js";
 import { processes } from "../src/automations/browser/processes.js";
-import type { PortalSession } from "../src/automations/browser/session.js";
-import { describeLive, hits, never, open, PDF, portal, root, signIn } from "./automation-browser-live.js";
+import { describeLive, hits, never, open, PDF, portal, root, signIn, type LiveSession } from "./automation-browser-live.js";
+import { SITE_LOGIN } from "./automation-site-fixture.js";
 
 describeLive("browser login", () => {
   test("signs in through the viewer and downloads once in the same browser, with the viewer already closed", async () => {
     process.env.TORO_TEST_SECRET = "must-not-leak";
-    let session: PortalSession;
+    let session: LiveSession;
     try {
       session = await open(await portal());
     } finally {
@@ -34,7 +33,7 @@ describeLive("browser login", () => {
     // The owner's own tap on the link is not the reviewed download.
     await session.input({ type: "tap", x: 100 / 540, y: 158 / 960 });
     await sleep(300);
-    expect(hits).not.toContain("GET /invoice.pdf");
+    expect(hits).not.toContain("GET /document.pdf");
 
     const download = session.download(never);
     await expect(session.view(() => {})).rejects.toThrow(/^browser_busy$/);
@@ -43,7 +42,7 @@ describeLive("browser login", () => {
     const shown = frames.length;
     await sleep(500);
     expect(frames).toHaveLength(shown);
-    expect(hits.filter((hit) => hit === "GET /invoice.pdf")).toHaveLength(1);
+    expect(hits.filter((hit) => hit === "GET /document.pdf")).toHaveLength(1);
   });
 
   test("keeps the profile but not the session after closing, and allows one browser at a time", async () => {
@@ -68,12 +67,12 @@ describeLive("browser login", () => {
     expect(remembered).toEqual(["", "device=known"]);
   });
 
-  test("blocks the bill of a different account", async () => {
+  test("blocks the document of a different account", async () => {
     const session = await open(await portal());
-    await signIn(session, FIXTURE_LOGIN.otherUser);
+    await signIn(session, SITE_LOGIN.otherUser);
     expect(await session.check()).toBe("mismatch");
     await expect(session.download(never)).rejects.toThrow(/^account_mismatch$/);
-    expect(hits).not.toContain("GET /invoice.pdf");
+    expect(hits).not.toContain("GET /document.pdf");
   });
 
   test("applies input in order, refuses anything else and lets a new view replace the old one", async () => {

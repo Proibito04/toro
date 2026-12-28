@@ -1,43 +1,95 @@
-import path from "node:path";
+import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { expect, vi } from "vitest";
-import { textPdf } from "../src/automations/billing/fixture.js";
-import { exampleHistory, startFixture, type FixtureBill, type FixtureHistory } from "../src/automations/browser/index.js";
-import type { PortalSession } from "../src/automations/browser/session.js";
-import { Learning, migrateLearning, type RecoveryRequest } from "../src/automations/learning/index.js";
-import { lines } from "./automation-billing-fixture.js";
-import { context, database, dir } from "./automation-billing-harness.js";
-import { closers, hits, open, signIn } from "./automation-browser-live.js";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import type { Execution } from "../src/automations/contracts.js";
+import { Learning, migrateLearning, registerProvider, type RecoveryRequest } from "../src/automations/learning/index.js";
+import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { closers, hits, open, signIn, type LiveSession } from "./automation-browser-live.js";
+import {
+  exampleCatalog,
+  numberOf,
+  SITE_ID,
+  siteDoc,
+  sitePdf,
+  siteProvider,
+  startSiteFixture,
+  type SiteCatalog,
+  type SiteDocument,
+} from "./automation-site-fixture.js";
 
-/** Shared by the learning tests: real sandboxed Chromium on a private display, a file-backed database, the synthetic portal. */
+/** Shared by the learning tests: file-backed database, neutral test site, and real sandboxed Chromium. */
 
-export const pdf = (number: string, period: string, account = "DEMO-001") => textPdf(lines.map((line) =>
-  line.replace("FX-2026-0042", number).replace("2026-11", period).replace("DEMO-001", account)));
-export const bill = (number: string, period: string, account?: string): FixtureBill => ({ number, period, pdf: pdf(number, period, account) });
-export const NOVEMBER = bill("FX-2026-0042", "2026-11");
-export const DECEMBER = bill("FX-2026-0043", "2026-12");
-export const JANUARY = bill("FX-2027-0001", "2027-01");
+export const parameters = { siteId: SITE_ID, account: "DEMO-001" };
+export let dir: string;
+export let database: ToroDatabase;
+
+/** Reopens the file-backed database (used to verify multi-process and restart persistence). */
+export function openDatabase() {
+  database = createDatabase(path.join(dir, "toro.db"));
+}
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-learning-"));
+  openDatabase();
+  migrateLearning(database.sqlite);
+  registerProvider(siteProvider());
+});
+afterEach(() => {
+  database.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+export function context(runId = "run_1", over: { parameters?: object; mode?: "preview" | "live"; preview?: boolean } = {}) {
+  const abort = new AbortController();
+  const steps: string[] = [];
+  const guard = vi.fn();
+  const ctx: Execution = {
+    config: {
+      id: "aut_1", revision: 1, enabled: true, retired: false, nextAt: null, name: "Document sync", handler: "site_doc", version: 1,
+      parameters: { ...parameters, ...over.parameters }, trigger: { kind: "manual" }, mode: over.mode ?? "live",
+    },
+    run: {
+      id: runId, automationId: "aut_1", revision: 1, eventKey: runId, preview: over.preview ?? false,
+      status: "running", attempts: 1, step: "", result: null, createdAt: "", updatedAt: "",
+    },
+    token: "token", signal: abort.signal, guard, checkpoint: (step) => { steps.push(step); },
+  };
+  return { ctx, abort, steps, guard };
+}
+
+export const pdf = (number: string, period: string, account = "DEMO-001") => sitePdf({ account, number, period });
+export const doc = (number: string, period: string, account?: string): SiteDocument => siteDoc(number, period, account);
+export const NOVEMBER = doc("DOC-2026-0042", "2026-11");
+export const DECEMBER = doc("DOC-2026-0043", "2026-12");
+export const JANUARY = doc("DOC-2027-0001", "2027-01");
+export { numberOf };
 
 export type Override = (request: IncomingMessage, response: ServerResponse) => boolean;
-/** Which bill a document is, so that a failed test prints a number and not a PDF. */
-export const numberOf = (bytes: Buffer) => /Number: ([\w-]+)/.exec(bytes.toString("latin1"))?.[1];
 export const documents = () => hits.filter((hit) => hit.includes(".pdf")).length;
 export const noRecovery = vi.fn(async (_request: RecoveryRequest) => { throw new Error("a model was asked"); });
 
-/** Null = the portal the original adapter was written for. */
-export async function portal(history: FixtureHistory | null, override: Override = () => false, rememberIn?: string) {
-  const fixture = await startFixture(NOVEMBER.pdf, (request, response) => {
-    hits.push(`${request.method} ${request.url}`);
-    return override(request, response);
-  }, history ?? undefined, rememberIn);
+/** Null = the portal layout with a single direct download link on `/account`. */
+export async function portal(catalog: SiteCatalog | null, override: Override = () => false, rememberIn?: string) {
+  const fixture = await startSiteFixture(
+    NOVEMBER.pdf,
+    (request, response) => {
+      hits.push(`${request.method} ${request.url}`);
+      return override(request, response);
+    },
+    catalog ?? undefined,
+    rememberIn,
+  );
   closers.push(fixture.close);
   return fixture;
 }
 
-export async function setup(history: FixtureHistory | null = exampleHistory(), override?: Override) {
+export async function setup(catalog: SiteCatalog | null = exampleCatalog(), override?: Override) {
   migrateLearning(database.sqlite);
+  registerProvider(siteProvider());
   noRecovery.mockClear();
-  const fixture = await portal(history, override);
+  const fixture = await portal(catalog, override);
   const session = await open(fixture.origin);
   await signIn(session);
   hits.length = 0;
@@ -61,7 +113,7 @@ export const waiting = (learning: Learning) => learning.command("review", {}) as
 export const recent = (learning: Learning) => (learning.command("metrics", {}) as { recent: Record<string, unknown>[] }[])[0].recent;
 
 /** One approved workflow, learned from the agent on the page with a "Download PDF" button. */
-export async function learned(learning: Learning, session: PortalSession, recover = agent("download")) {
+export async function learned(learning: Learning, session: LiveSession, recover = agent("download")) {
   const first = await learning.download(context("run_learn").ctx, session, recover);
   const [version] = waiting(learning);
   expect(learning.command("approve", { versionId: version.id })).toMatchObject({ activated: true });

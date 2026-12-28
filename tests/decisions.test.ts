@@ -18,6 +18,7 @@ import { TriageQueueStore } from "../src/services/triage-queue.js";
 import { TriageService } from "../src/services/triage.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const token = "test-only-device";
 const auth = { authorization: `Bearer ${token}` };
@@ -57,14 +58,14 @@ function fixture() {
     const approvalService = new ApprovalService(database);
     const codexService = new CodexService(database, conversationService, config, logger);
     const emailService = new EmailService(database, approvalService, logger);
-    const toolRegistry = new ToolRegistry({ conversationService, memoryService, approvalService, codexService, emailService });
+    const toolRegistry = new ToolRegistry(withOperations({ conversationService, memoryService, approvalService, codexService, emailService }));
     const brainService = new BrainService(config, aiProvider, toolRegistry, conversationService, memoryService, emailService,
       codexService, approvalService, logger);
     const triageService = new TriageService(config, aiProvider, conversationService, memoryService, codexService,
       approvalService, logger, new TriageQueueStore(database, config.TRIAGE_WINDOW_MS));
     const deps = { config, logger, database, aiProvider, conversationService, memoryService, approvalService, codexService,
       emailService, toolRegistry, brainService, triageService };
-    const app = createApiServer(deps);
+    const app = createApiServer(withOperations(deps));
     if (!app.hasRoute({ method: "GET", url: base })) registerDecisionRoutes(app, deps);
     let stopped = false;
     const close = async () => {
@@ -203,6 +204,24 @@ describe("Android decisions", () => {
     expect(state.body).not.toContain("transport-timeout-detail");
     expect((await t.submit(url + "/approve", confirm)).statusCode).toBe(409);
     expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("shows that a proposed reminder repeats, also after an edit", async () => {
+    const t = fixture();
+    const propose = (payload: object) => t.approvalService.createPendingAction({
+      actionType: "create_reminder", payload: { title: "Affitto", notes: "Bonifico", ...payload }, previewText: "TODO: Affitto",
+    });
+    const shown = async (id: string) => (await t.get(base + "/" + id)).json();
+    const { id } = propose({ recurrence: "monthly" });
+    const first = await shown(id);
+    expect(first).toMatchObject({ text: "Affitto", previewText: "🔁 Ogni mese\nAffitto\nBonifico" });
+    const saved = (await t.submit(base + "/" + id, { version: first.version, text: "Affitto casa" }, "PATCH")).json();
+    expect(saved).toMatchObject({ text: "Affitto casa", previewText: "🔁 Ogni mese\nAffitto casa\nBonifico" });
+    expect(t.approvalService.getAction(id)!.previewText).toBe("Affitto casa · 🔁 Ogni mese");
+    // The same fields and the same text as before when it does not repeat
+    const once = await shown(propose({ recurrence: "none" }).id);
+    expect(once.previewText).toBe("Affitto\nBonifico");
+    expect(Object.keys(once).sort()).toEqual(Object.keys(first).sort());
   });
 
   it("rolls back the entire reviewed group on a stale item and claims only selected actions", async () => {

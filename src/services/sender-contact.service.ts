@@ -75,7 +75,7 @@ export function pruneSenderPhones(database: ToroDatabase): void {
 export class SenderContactService {
   private byId = new Map<string, SenderContact>();
   private byPhone = new Map<string, SenderContact | null>();
-  private refreshing?: Promise<void>;
+  private refreshing?: Promise<boolean>;
   private timer?: NodeJS.Timeout;
   private loaded = false;
 
@@ -97,9 +97,11 @@ export class SenderContactService {
     this.timer = undefined;
   }
 
-  refresh(): Promise<void> {
-    this.refreshing ??= this.load().catch(() => {
+  /** False when the address book did not answer. */
+  refresh(): Promise<boolean> {
+    this.refreshing ??= this.load().then(() => true, () => {
       this.logger.warn("Cannot refresh CardDAV sender names. Keeping the last successful lookup.");
+      return false;
     }).finally(() => { this.refreshing = undefined; });
     return this.refreshing;
   }
@@ -128,6 +130,11 @@ export class SenderContactService {
   /** A cold start without DAV must not hide a reminder's saved attribution. */
   get ready(): boolean {
     return this.loaded;
+  }
+
+  /** Whether the last successful lookup has this contact. */
+  has(contactId: string): boolean {
+    return this.byId.has(contactId);
   }
 
   /** Record only numbers supplied by the messaging client, never names or text from a message. */
@@ -165,7 +172,7 @@ export class SenderContactService {
   setLink(source: string, sender: Sender, mode: Identity["mode"], contactId?: string): SenderContact | undefined {
     const id = senderKey(source, sender);
     if (!id) throw new Error("Choose an incoming WhatsApp or Telegram message with an identifiable sender.");
-    if (mode === "manual" && (!contactId || !this.byId.has(contactId))) {
+    if (mode === "manual" && (!contactId || !this.has(contactId))) {
       throw new Error("Choose an existing contact_id from search_contacts.");
     }
     this.database.sqlite.prepare(`

@@ -1,8 +1,10 @@
 import { z } from "zod";
+import { rankChatsByNormalized } from "../services/chat-match.js";
 import type { ChatType, ConversationService, ConversationSource } from "../services/conversation.service.js";
 import type { EmailService } from "../services/email.service.js";
-import { platformLabel, platformOfSource, scoreText, type LinkService } from "../services/link.service.js";
+import { platformLabel, platformOfSource, type LinkService } from "../services/link.service.js";
 import { whatsAppAttachmentSummary } from "../services/whatsapp-media.js";
+import { clip } from "../utils/text.js";
 import { defineTool, type ToolDefinition } from "./define.js";
 
 /** `{ attachment }` for a WhatsApp message with a file, else nothing. */
@@ -11,7 +13,7 @@ function attachmentOf(metadataJson: string | null): { attachment?: ReturnType<ty
   return attachment ? { attachment } : {};
 }
 
-export interface MessageToolServices {
+interface MessageToolServices {
   conversationService: ConversationService;
   emailService: EmailService;
   linkService?: LinkService;
@@ -37,29 +39,24 @@ function resolveChatQueryToIds(
 
   const candidates = linkService
     ? linkService.findChatCandidates(query, plat)
-    : conversationService
-        .listConversations({ limit: 5000 })
-        .map((c) => {
-          const p = platformOfSource(c.source);
-          if (!p) return null;
-          if (plat !== "any" && p !== plat) return null;
-          if (conversationService.isExcluded(c.source, c.externalId)) return null;
-          const raw = query.trim();
-          let score = Math.max(scoreText(raw, c.title), scoreText(raw, c.username ?? ""));
-          if (c.externalId.toLowerCase() === raw.toLowerCase()) score = 100;
-          if (score <= 0) return null;
-          return {
-            conversationId: c.id,
-            platform: p,
-            externalId: c.externalId,
-            title: c.title,
-            chatType: c.chatType,
-            score,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null)
-        .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
-        .slice(0, 8);
+    : rankChatsByNormalized(
+        conversationService
+          .listTrackedConversations(5000, ["telegram_user", "whatsapp"])
+          .filter((c) => {
+            const p = platformOfSource(c.source);
+            return p !== null && (plat === "any" || p === plat);
+          }),
+        query,
+        (c) => ({ title: c.title, username: c.username, externalId: c.externalId }),
+        { externalIdMatch: "exact_lower", tieBreak: "title", limit: 8 }
+      ).map(({ item: c, score }) => ({
+        conversationId: c.id,
+        platform: platformOfSource(c.source)!,
+        externalId: c.externalId,
+        title: c.title,
+        chatType: c.chatType,
+        score,
+      }));
 
   if (candidates.length === 0) return { matchedIds: [] };
   const exact = candidates.filter((c) => c.score >= 95);
@@ -196,7 +193,7 @@ export function buildMessageTools(services: MessageToolServices): ToolDefinition
 
         const shrink = <T extends { content: string }>(m: T): T =>
           args.compact && m.content.length > 400
-            ? { ...m, content: `${m.content.slice(0, 400)}…` }
+            ? { ...m, content: clip(m.content, 400, { append: "ellipsis" }) }
             : m;
 
         return {

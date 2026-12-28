@@ -125,20 +125,23 @@ object ToroNotifications {
     private fun online() = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 
     /** Brings the shade in line with Toro. Throws when Toro cannot be reached. */
-    suspend fun sync(context: Context, api: ToroApi) = withContext(Dispatchers.IO) {
-        syncLock.withLock { syncLocked(context, api) }
+    suspend fun sync(context: Context, api: ToroApi, forToday: Boolean = false) = withContext(Dispatchers.IO) {
+        syncLock.withLock { syncLocked(context, api, forToday) }
     }
 
-    private suspend fun syncLocked(context: Context, api: ToroApi) {
-        if (!api.isConfigured.value || !api.notificationsEnabled.value) return
+    /** Return the waiting run and request IDs for Today, even if Android has silenced notifications. */
+    private suspend fun syncLocked(context: Context, api: ToroApi, forToday: Boolean): Map<String, String> {
+        if (!api.isConfigured.value || !forToday && !api.notificationsEnabled.value) return emptyMap()
         val items = JSONObject(api.get("/api/mobile/notifications", READ_TIMEOUT_MS))
             .getJSONArray("items").rows().map(PhoneNotification::read)
+        val workflows = items.mapNotNull { item -> item.workflowRequest?.let { item.id to it } }.toMap()
+        if (!api.notificationsEnabled.value) return workflows
         val changes = notificationChanges(items, api.getShownNotifications())
         val manager = NotificationManagerCompat.from(context)
         manager.cancel(TAG_UNREAD, NOTIFICATION_ID)
         changes.cancel.forEach { manager.cancel(it, NOTIFICATION_ID) }
         // Without the permission nothing appears: keep the items new until he grants it
-        if (!canNotify(context)) return
+        if (!canNotify(context)) return workflows
         // The most important one is posted last and ends up on top
         changes.show.asReversed().forEach { item ->
             show(
@@ -156,6 +159,7 @@ object ToroNotifications {
             )
         }
         api.setShownNotifications(changes.shown)
+        return workflows
     }
 
     /** Removes the notification of an item handled in the app, without waiting for the next check. */

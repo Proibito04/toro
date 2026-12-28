@@ -59,6 +59,57 @@ class ToroModelsAndApiTest {
         assertEquals(1240L, item.attachments[0].sizeBytes)
     }
 
+    private fun decision(type: String, vararg fields: Pair<String, Any>) = DecisionItem.read(
+        fields.fold(JSONObject().put("id", "act_1").put("version", "v").put("actionType", type).put("status", "pending")) { o, (key, value) ->
+            o.put(key, value)
+        }
+    )
+
+    @Test
+    fun proposedReminderShowsThatItRepeatsBeforeHeApproves() {
+        // The same text as in tests/decisions.test.ts
+        val preview = "🔁 Ogni mese\nAffitto\nBonifico"
+        val plain = decision("create_reminder", "text" to "Affitto", "previewText" to preview)
+        assertEquals(preview, plain.reminderPreview)
+        assertEquals(preview, plain.cardSnippet)
+        assertNull(plain.cardReminder)
+        // The field that he edits and sends holds only the title
+        assertTrue(plain.isEditableText)
+        assertEquals("Affitto", plain.text)
+
+        val fromChat = decision(
+            "create_reminder", "text" to "Affitto", "previewText" to preview, "originalMessage" to "Ricordati l'affitto", "sender" to "Ada",
+        )
+        assertEquals("Ricordati l'affitto", fromChat.cardSnippet)
+        assertEquals(preview, fromChat.cardReminder)
+        assertEquals(preview, fromChat.reminderPreview)
+    }
+
+    @Test
+    fun otherProposalsKeepTheirTexts() {
+        val title = decision("create_reminder", "text" to "Affitto", "previewText" to "Affitto\n")
+        assertNull(title.reminderPreview)
+        assertEquals("Affitto", title.cardSnippet)
+        val fromChat = decision("create_reminder", "text" to "Affitto", "previewText" to "Affitto", "originalMessage" to "Ciao")
+        assertEquals("Ciao", fromChat.cardSnippet)
+        assertNull(fromChat.cardReminder)
+        val locked = decision("create_reminder", "previewText" to "Affitto\nBonifico", "locked" to true)
+        assertNull(locked.reminderPreview)
+        assertEquals("Affitto\nBonifico", locked.cardSnippet)
+        // A server that sends no preview
+        assertNull(decision("create_reminder", "text" to "Affitto").reminderPreview)
+        assertEquals("Affitto", decision("create_reminder", "text" to "Affitto").cardSnippet)
+
+        val texts = arrayOf<Pair<String, Any>>("text" to "Testo", "previewText" to "Anteprima", "originalMessage" to "Messaggio")
+        for ((type, snippet) in listOf("send_email" to "Testo", "start_codex_session" to "Messaggio", "save_memory" to "Messaggio")) {
+            val item = decision(type, *texts)
+            assertEquals(type, snippet, item.cardSnippet)
+            assertNull(type, item.cardReminder)
+            assertNull(type, item.reminderPreview)
+        }
+        assertEquals("Anteprima", decision("save_memory", "previewText" to "Anteprima").cardSnippet)
+    }
+
     @Test
     fun alertsSnapshotDistinguishesWaitingSnoozedMutedAndExcluded() {
         val raw = JSONObject(

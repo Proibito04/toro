@@ -22,6 +22,7 @@ import { MemoryService } from "../src/services/memory.service.js";
 import { ProjectModeService } from "../src/services/project-mode.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -75,9 +76,9 @@ function fixture() {
     config, database, codexService, conversationService, memoryService, approvalService, attachmentService, logger,
   });
   const linkService = new LinkService(database, conversationService, codexService, { projectsDirs: [projectsDir] });
-  const toolRegistry = new ToolRegistry({
+  const toolRegistry = new ToolRegistry(withOperations({
     conversationService, memoryService, emailService, codexService, approvalService, projectModeService, linkService,
-  });
+  }));
   const brainService = new BrainService(
     config, aiProvider, toolRegistry, conversationService, memoryService, emailService, codexService, approvalService, logger,
     linkService,

@@ -11,6 +11,7 @@ import { EmailService, type EmailTransportAdapter } from "../src/services/email.
 import { CodexService } from "../src/services/codex.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("Multi-message reading MCP tools & batch email sync", () => {
   let database: ToroDatabase;
@@ -122,13 +123,13 @@ describe("Multi-message reading MCP tools & batch email sync", () => {
     });
     conversationService.excludeChat(ignored.id);
 
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
     const mcpServer = createToroMcpServer({
       toolRegistry,
       conversationService,
@@ -287,13 +288,13 @@ describe("Multi-message reading MCP tools & batch email sync", () => {
     expect(listed).toHaveLength(2);
 
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
 
     const batchOutcome = await toolRegistry.invoke(
       "read_emails_batch",

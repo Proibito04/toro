@@ -80,30 +80,30 @@
 					<Button href={href('automations', current.automationId)} variant="outline">Configuration</Button>
 				</div>
 				{#if enabled(current)}
-					<p>Sign in on the demo portal first. Start recording in the remote browser, point to controls and click through the steps. You’ll review the document before Toro saves a candidate.</p>
+					<p>Sign in on the site first. Start recording in the remote browser, point to controls and click through the steps. You’ll review the result before Toro saves a candidate.</p>
 					<Field.Group>
 						<Field.Field>
-							<Field.Label for="bill-selection">Which bill should Toro find?</Field.Label>
-							<Select.Root id="bill-selection" bind:value={selection}>
-								<Select.Option value="latest">Latest billing period</Select.Option>
-								<Select.Option value="requested">Bill named by the verified source</Select.Option>
+							<Field.Label for="item-selection">Which item should Toro find?</Field.Label>
+							<Select.Root id="item-selection" bind:value={selection}>
+								<Select.Option value="latest">Latest item</Select.Option>
+								<Select.Option value="requested">Requested item</Select.Option>
 							</Select.Root>
 						</Field.Field>
 					</Field.Group>
 					<div class="a-actions">
 						<Confirm label="Start demonstration" variant="default" disabled={request.busy}
-							description="Start one live run. Any message about the verified bill requires a separate approval."
+							description="Start one live run. Any external action or message requires a separate approval."
 							confirm={() => action(current, 'teach')} />
 						<Confirm label="Learn with assistance" disabled={request.busy}
 							description="Let the configured local assistant discover the steps. Any message requires a separate approval."
 							confirm={() => action(current, 'learn')} />
 					</div>
 				{:else}
-					<p>Set the bill automation to live mode, review the saved revision and enable it before starting a demonstration.</p>
+					<p>Set this automation to live mode, review the saved revision and enable it before starting a demonstration.</p>
 				{/if}
 			</section>
 			<section class="panel stack">
-				<h2>Portal session</h2>
+				<h2>Site session</h2>
 				<p class="a-meta">Last verified · {asDate(current.verifiedAt)}</p>
 				<div class="a-actions">
 					<Button variant="outline" disabled={request.busy} onclick={() => action(current, 'check')}>Check session</Button>
@@ -112,7 +112,7 @@
 							confirm={() => action(current, 'enable_repair')} />
 					{/if}
 					<Confirm label="Forget session" disabled={request.busy} variant="destructive"
-						description="Stop unfinished runs on this account and remove local access. Saved procedures stay in place. The portal may retain its own session."
+						description="Stop unfinished runs on this account and remove local access. Saved procedures stay in place. The site may retain its own session."
 						confirm={() => action(current, 'forget')} />
 				</div>
 			</section>
@@ -161,8 +161,8 @@
 			{/if}
 			<section class="panel stack">
 				<div class="between">
-					<h2>{focusId ? 'Choose a bill automation' : 'Bill automations'}</h2>
-					<Button variant="outline" href={href('automations', 'new-bill')}><Plus data-icon="inline-start" /> New bill</Button>
+					<h2>{focusId ? 'Choose a site automation' : 'Site automations'}</h2>
+					<Button variant="outline" href={href('automations', 'create')}><Plus data-icon="inline-start" /> New automation</Button>
 				</div>
 				{#if library.accounts.length}
 					<PageList items={library.accounts} keyOf={a => a.automationId} empty="No accounts">
@@ -183,11 +183,11 @@
 					<Empty.Root>
 						<Empty.Header>
 							<Empty.Media variant="icon"><MonitorPlay /></Empty.Media>
-							<Empty.Title>Teach a bill download</Empty.Title>
-							<Empty.Description>Enable browser learning and the demo history on your server. Create a live bill automation, then review and enable it to start recording.</Empty.Description>
+							<Empty.Title>No site automations yet</Empty.Title>
+							<Empty.Description>Enable browser learning on your server and configure a live automation to teach or review saved procedures.</Empty.Description>
 						</Empty.Header>
 						<Empty.Content>
-							<Button href={href('automations', 'new-bill')}>Set up bill automation</Button>
+							<Button href={href('automations', 'create')}>Create automation</Button>
 						</Empty.Content>
 					</Empty.Root>
 				{/if}

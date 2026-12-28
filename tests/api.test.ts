@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import os from "node:os";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { loadConfig } from "../src/config/env.js";
@@ -15,6 +15,7 @@ import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService } from "../src/services/brain.service.js";
 import { createApiServer } from "../src/api/server.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("Local Fastify REST API", () => {
   let database: ToroDatabase;
@@ -44,13 +45,13 @@ describe("Local Fastify REST API", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -63,7 +64,7 @@ describe("Local Fastify REST API", () => {
       logger
     );
 
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -74,7 +75,7 @@ describe("Local Fastify REST API", () => {
       codexService,
       brainService,
       toolRegistry,
-    });
+    }));
 
     const health = await app.inject({ method: "GET", url: "/health" });
     expect(health.statusCode).toBe(200);
@@ -106,6 +107,20 @@ describe("Local Fastify REST API", () => {
     expect(searchMem.statusCode).toBe(200);
     expect(searchMem.json()).toHaveLength(1);
 
+    // A typo in a project filter must never read or write across projects.
+    for (const resource of ["memories", "memories/search", "goals", "reminders"]) {
+      const read = await app.inject({ method: "GET", url: `/api/${resource}?projectSlug=missing&q=Server` });
+      expect(read.statusCode).toBe(400);
+      expect(read.json().error).toMatch(/Unknown project/);
+    }
+    for (const resource of ["memories", "goals"]) {
+      const write = await app.inject({ method: "POST", url: `/api/${resource}`,
+        payload: { title: "Test", content: "Test", projectSlug: "missing" } });
+      expect(write.statusCode).toBe(400);
+    }
+    expect(memoryService.listMemories()).toHaveLength(1);
+    expect(memoryService.listGoals()).toHaveLength(0);
+
     const chatRes = await app.inject({
       method: "POST",
       url: "/api/chat",
@@ -128,9 +143,12 @@ describe("Local Fastify REST API", () => {
 
     const chat = conversationService.getOrCreateConversation({ source: "whatsapp", externalId: "555@s.whatsapp.net" });
     const { message } = conversationService.appendMessage({ conversationId: chat.id, role: "member", senderName: "Anna", content: "Call me" });
-    const fromChat = await app.inject({
-      method: "POST", url: "/api/reminders", payload: { title: "Phone Anna", sourceMessageId: message.id, contactId: "fake" },
+    const fromMessage = { title: "Phone Anna", sourceMessageId: message.id };
+    const madeUpContact = await app.inject({
+      method: "POST", url: "/api/reminders", payload: { ...fromMessage, contactId: "fake" },
     });
+    expect(madeUpContact.statusCode).toBe(400);
+    const fromChat = await app.inject({ method: "POST", url: "/api/reminders", payload: fromMessage });
     expect(fromChat.json()).toMatchObject({
       sourceMessageId: message.id, sourceConversationId: chat.id, sourceLabel: "WhatsApp · Anna", contactId: null,
     });
@@ -161,6 +179,21 @@ describe("Local Fastify REST API", () => {
     expect(mcpRes.statusCode).toBe(200);
     expect(mcpRes.body).toContain("toro-second-brain");
 
+    // Both the REST fallback (without the AI context service) and the tool
+    // must find recent summaries behind unrelated, newer conversation rows.
+    conversationService.setConversationContext(chat.id, { context: "Important call" });
+    database.sqlite.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+      INSERT INTO conversations (id, source, external_id, title, created_at, updated_at)
+      SELECT 'other'||i, 'whatsapp', i, 'New chat', '2099', '2099' FROM n
+    `);
+    const contexts = await app.inject({ method: "GET", url: "/api/conversations/contexts?limit=1" });
+    expect(contexts.json()).toMatchObject([{ conversationId: chat.id, context: "Important call" }]);
+    const tool = await toolRegistry.invoke("list_chat_contexts", { limit: 1 }, {
+      source: "api", createdPendingActions: [], spawnedCodexTasks: [],
+    });
+    expect(tool).toMatchObject({ ok: true, data: [{ conversation_id: chat.id, context: "Important call" }] });
+
     await app.close();
   });
 
@@ -184,13 +217,13 @@ describe("Local Fastify REST API", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -202,7 +235,7 @@ describe("Local Fastify REST API", () => {
       approvalService,
       logger
     );
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -213,11 +246,35 @@ describe("Local Fastify REST API", () => {
       codexService,
       brainService,
       toolRegistry,
-    });
+    }));
 
     // /health and /openapi.json stay accessible
     expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
     expect((await app.inject({ method: "GET", url: "/openapi.json" })).statusCode).toBe(200);
+
+    // Health polls share one subprocess. Only an authenticated owner should
+    // see provider failures, which can include local paths or command output.
+    let finish!: (value: { ok: boolean; details: string }) => void;
+    const pending = new Promise<{ ok: boolean; details: string }>(resolve => { finish = resolve; });
+    const probe = vi.spyOn(aiProvider, "healthCheck").mockReturnValueOnce(pending);
+    const first = app.inject({ method: "GET", url: "/health" }).then(res => res.json());
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+    const second = app.inject({ method: "GET", url: "/health", headers: { "x-api-key": secret } }).then(res => res.json());
+    await new Promise(resolve => setImmediate(resolve));
+    finish({ ok: false, details: "Private provider diagnostics" });
+    expect((await first).aiProvider.details).not.toContain("Private");
+    expect((await second).aiProvider.details).toBe("Private provider diagnostics");
+    expect(probe).toHaveBeenCalledOnce();
+    probe.mockResolvedValueOnce({ ok: true, details: "https://private.example.test/endpoint" });
+    const healthy = await app.inject({ method: "GET", url: "/health" });
+    expect(healthy.headers["cache-control"]).toBe("no-store");
+    expect(healthy.json().aiProvider).toMatchObject({ ok: true, details: "Provider available" });
+    expect(probe).toHaveBeenCalledTimes(2);
+    probe.mockRejectedValueOnce(new Error("Private provider exception"));
+    const down = await app.inject({ method: "GET", url: "/health" });
+    expect(down.statusCode).toBe(200);
+    expect(down.json().aiProvider).toMatchObject({ ok: false, details: "Provider unavailable" });
+    probe.mockRestore();
 
     // Without key -> 401
     expect((await app.inject({ method: "GET", url: "/api/projects" })).statusCode).toBe(401);
@@ -332,7 +389,7 @@ describe("Local Fastify REST API", () => {
     } as unknown as TelegramUserService;
     chatContextService.setTelegramUserService(fakeTelegramUser);
 
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -341,7 +398,7 @@ describe("Local Fastify REST API", () => {
       telegramUserService: fakeTelegramUser,
       chatContextService,
       importanceRules: rules,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -353,7 +410,7 @@ describe("Local Fastify REST API", () => {
       approvalService,
       logger
     );
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -366,7 +423,7 @@ describe("Local Fastify REST API", () => {
       toolRegistry,
       telegramUserService: fakeTelegramUser,
       chatContextService,
-    });
+    }));
 
     // 1) Read Telegram chat context directly by Telegram externalId (syncs + AI-updates automatically)
     const tgCtxRes = await app.inject({

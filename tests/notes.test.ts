@@ -1,4 +1,5 @@
 import { makeCalendar } from "./dav-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,7 +30,7 @@ import {
 } from "../src/services/note.service.js";
 import { NotebookCatalog } from "../src/services/notebooks.js";
 import { createPersonalDataServices } from "../src/services/personal-data.js";
-import { buildNoteTools } from "../src/tools/note.tools.js";
+import { toTools } from "../src/tools/operations.adapter.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
 
@@ -129,6 +130,18 @@ describe("NoteService", () => {
     return { notes: new NoteService(database), codex };
   }
 
+  it("applies filters before limiting full-text matches, even beyond the first 500", () => {
+    const { notes } = setup();
+    database!.sqlite.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
+      INSERT INTO notes (id, title, created_at, updated_at)
+        SELECT 'n'||i, 'meeting', '2020', '2020' FROM n;
+    `);
+    const match = notes.create({ title: "meeting with the owner", tags: ["work"] });
+    expect(notes.list({ query: "meeting", tag: "work", limit: 1 }).map(note => note.id)).toEqual([match.id]);
+    expect(notes.list({ query: "meeting", limit: 502 })).toHaveLength(502);
+  });
+
   it("needs a title or a body, normalizes tags, and lists newest first", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const { notes } = setup();
@@ -150,6 +163,27 @@ describe("NoteService", () => {
     expect(() => notes.update(spesa.id, { title: "", body: "" })).toThrow(NoteInputError);
     expect(() => notes.create({ title: "x", date: "not a date" })).toThrow(NoteInputError);
     expect(() => notes.require("note_nope")).toThrow(NoteNotFoundError);
+  });
+
+  it("refuses a project that does not exist, instead of losing it or finding nothing (D2)", () => {
+    const { notes, codex } = setup();
+    const { id: projectId } = codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const { id } = notes.create({ title: "Checkout", projectId });
+    codex.removeProject("shop");
+    const before = notes.list();
+    expect(before).toMatchObject([{ id, projectId: null }]);
+    const error = new NoteInputError("Unknown project. It may have been removed.");
+    expect(() => notes.create({ title: "x", projectId })).toThrow(error);
+    expect(() => notes.update(id, { title: "x", projectId })).toThrow(error);
+    expect(() => notes.list({ projectId })).toThrow(error);
+    expect(notes.list()).toEqual(before);
+  });
+
+  it("reports bad input as a 400 and a missing note as a 404 (E2)", () => {
+    const { notes } = setup();
+    const failure = (run: () => unknown) => { try { run(); } catch (err) { return err; } };
+    expect(failure(() => notes.create({}))).toMatchObject({ name: "NoteInputError", statusCode: 400 });
+    expect(failure(() => notes.require("note_nope"))).toMatchObject({ name: "NoteNotFoundError", statusCode: 404 });
   });
 
   it("searches title, body and tags, filters by tag, notebook and date", () => {
@@ -210,7 +244,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
     const codexService = new CodexService(database, conversationService, config, logger);
     const noteService = new NoteService(database);
     const notebooks = new NotebookCatalog(noteService);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -218,14 +252,15 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       approvalService,
       noteService,
       notebooks,
-    });
+    }));
     return { config, conversationService, memoryService, approvalService, emailService, codexService, noteService, notebooks, toolRegistry };
   }
 
   it("create, list, search, read, append, update, delete and restore notes on the same service", async () => {
-    const { codexService, noteService, notebooks } = setup();
+    const services = setup();
+    const { codexService, noteService } = services;
     codexService.registerProject({ slug: "toro", rootPath: os.tmpdir() });
-    const tools = new Map(buildNoteTools({ noteService, notebooks, codexService }).map((t) => [t.name, t]));
+    const tools = new Map(toTools(withOperations(services).noteOperations!).map((t) => [t.name, t]));
     const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
     const call = (name: string, args: Record<string, unknown>) => tools.get(name)!.execute(tools.get(name)!.schema.parse(args), ctx);
 
@@ -235,13 +270,13 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       source: string;
     };
     expect(spesa).toMatchObject({ notebook: "Casa", source: "mcp" });
-    await call("create_note", { title: "Decisioni", body: "x".repeat(1000), project_slug: "toro", tags: ["arch"] });
+    await call("create_note", { title: "Decisioni", body: "x".repeat(1000), projectSlug: "toro", tags: ["arch"] });
 
     const all = (await call("list_notes", {})) as Array<{ id: string; title: string; truncated?: boolean; project?: string }>;
     expect(all.map((n) => n.title)).toEqual(["Decisioni", "Lista spesa"]);
     expect(all[0]).toMatchObject({ truncated: true, project: "toro" });
-    expect(((await call("get_note", { note_id: all[0]!.id })) as { body: string }).body).toHaveLength(1000);
-    expect(((await call("list_notes", { query: "latte" })) as Array<{ id: string }>).map((n) => n.id)).toEqual([spesa.id]);
+    expect(((await call("get_note", { id: all[0]!.id })) as { body: string }).body).toHaveLength(1000);
+    expect(((await call("list_notes", { q: "latte" })) as Array<{ id: string }>).map((n) => n.id)).toEqual([spesa.id]);
     expect(((await call("list_notes", { notebook: "casa" })) as unknown[])).toHaveLength(1);
     expect(await call("list_notebooks", {})).toEqual(
       expect.arrayContaining([
@@ -250,18 +285,18 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       ])
     );
 
-    await call("append_to_note", { note_id: spesa.id, text: "uova" });
+    await call("append_to_note", { id: spesa.id, text: "uova" });
     expect(noteService.require(spesa.id).body).toBe("latte\nuova");
-    await call("update_note", { note_id: spesa.id, tags: ["casa"], date: "2026-12-20" });
+    await call("update_note", { id: spesa.id, tags: ["casa"], date: "2026-12-20" });
     expect(noteService.require(spesa.id)).toMatchObject({ tags: ["casa"], date: "2026-12-20" });
-    await call("update_note", { note_id: spesa.id, date: null, notebook: "Toro Notes" });
+    await call("update_note", { id: spesa.id, date: null, notebook: "Toro Notes" });
     expect(noteService.require(spesa.id)).toMatchObject({ date: null, notebookSlug: null });
 
-    await call("delete_note", { note_id: spesa.id });
+    await call("delete_note", { id: spesa.id });
     expect(((await call("list_notes", { status: "deleted" })) as Array<{ id: string; status: string }>)).toEqual([
       expect.objectContaining({ id: spesa.id, status: "deleted" }),
     ]);
-    await call("restore_note", { note_id: spesa.id });
+    await call("restore_note", { id: spesa.id });
     expect(noteService.require(spesa.id).status).toBe("active");
 
     // In project mode, list_notes and create_note default to the active project
@@ -290,7 +325,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       s.approvalService,
       logger
     );
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config: s.config,
       logger,
       aiProvider,
@@ -303,7 +338,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
       toolRegistry: s.toolRegistry,
       noteService: s.noteService,
       notebooks: s.notebooks,
-    });
+    }));
 
     const created = await app.inject({
       method: "POST",
@@ -340,7 +375,7 @@ describe("note tools (MCP and brain), REST API and MCP server", () => {
 
   it("exposes the note tools and the recent-notes resource over MCP", async () => {
     const s = setup();
-    expect(new ToolRegistry({ ...s, noteService: undefined }).getTool("create_note")).toBeUndefined();
+    expect(new ToolRegistry(withOperations({ ...s, noteService: undefined })).getTool("create_note")).toBeUndefined();
     const mcpServer = createToroMcpServer({
       toolRegistry: s.toolRegistry,
       conversationService: s.conversationService,

@@ -10,6 +10,7 @@ import {
   jidDecode,
   makeWASocket,
   useMultiFileAuthState,
+  type BaileysEventMap,
   type WAMessage,
   type WASocket,
 } from "@whiskeysockets/baileys";
@@ -18,7 +19,9 @@ import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
+import { rankChatsByLiteral } from "./chat-match.js";
 import type { SenderContact } from "./sender-contact.service.js";
+import { checkWhatsAppDocument } from "./approval.service.js";
 import {
   extractWhatsAppMedia,
   whatsAppAttachmentSummary,
@@ -26,7 +29,7 @@ import {
 } from "./whatsapp-media.js";
 import type { ReuploadRequest } from "./whatsapp-media.service.js";
 
-export interface WhatsAppChatSummary {
+interface WhatsAppChatSummary {
   externalId: string; // JID, e.g. 120363...@g.us or 39333...@s.whatsapp.net
   conversationId: string;
   title: string;
@@ -34,7 +37,7 @@ export interface WhatsAppChatSummary {
   linkedProjects: string[];
 }
 
-export interface ReadWhatsAppChatResult {
+interface ReadWhatsAppChatResult {
   found: boolean;
   chat: WhatsAppChatSummary | null;
   messages: Array<{
@@ -117,7 +120,7 @@ export function extractWhatsAppMessageText(msg: WAMessage): string {
 }
 
 /** Who the message @-mentions, and whose message it quotes (replies to). */
-export function extractWhatsAppMentions(msg: WAMessage): {
+function extractWhatsAppMentions(msg: WAMessage): {
   mentionedJids: string[];
   quotedParticipant: string | null;
 } {
@@ -144,11 +147,23 @@ function jidToFallbackTitle(jid: string): string {
   return jid.replace(/@s\.whatsapp\.net$|@g\.us$|@lid$/i, "");
 }
 
+/** A chat Toro can write to: a phone number, a LID or a group, without the device. Null for anything else. */
+function sendableJid(value: string): { jid: string; user: string; phone?: string } | null {
+  const match = /^(\d+)(?::\d+)?@(s\.whatsapp\.net|lid)$|^(\d+(?:-\d+)?)@g\.us$/i.exec(value.trim());
+  if (!match) return null;
+  const [, user, server, group] = match;
+  if (group) return { jid: `${group}@g.us`, user: group };
+  const jid = `${user}@${server.toLowerCase()}`;
+  return jid.endsWith("@lid") ? { jid, user } : { jid, user, phone: `+${user}` };
+}
+
 export class WhatsAppService {
   private sock: WASocket | null = null;
   private connected = false;
   private stopping = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private connectGeneration = 0;
   private readonly groupNameCache = new Map<string, string>();
   private readonly contactNameCache = new Map<string, string>();
   /** My own phone-number and LID user parts, to spot @mentions and replies to me */
@@ -157,7 +172,7 @@ export class WhatsAppService {
   constructor(
     private readonly config: AppConfig,
     private readonly conversationService: ConversationService,
-    private readonly triageService: TriageService,
+    private readonly triageService: Pick<TriageService, "enqueueMessage">,
     private readonly logger: Logger,
     private readonly attentionService?: AttentionService
   ) {}
@@ -196,24 +211,31 @@ export class WhatsAppService {
     }
 
     this.stopping = false;
+    this.reconnectAttempts = 0;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     await this.connectSocket();
     return true;
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.connectGeneration++;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     if (this.sock) {
+      const old = this.sock;
+      this.sock = null;
+      this.connected = false;
       try {
-        this.sock.end(undefined);
+        old.end(undefined);
       } catch {
         // ignore close errors
       }
-      this.sock = null;
-      this.connected = false;
     }
   }
 
@@ -221,7 +243,7 @@ export class WhatsAppService {
    * Interactive QR login flow used by `npm run cli -- whatsapp login`.
    */
   async loginInteractive(onQr: (qr: string) => void): Promise<void> {
-    fs.mkdirSync(this.config.resolvedWhatsAppAuthDir, { recursive: true });
+    fs.mkdirSync(this.config.resolvedWhatsAppAuthDir, { recursive: true, mode: 0o700 });
     this.stopping = false;
 
     await new Promise<void>((resolve, reject) => {
@@ -287,40 +309,27 @@ export class WhatsAppService {
 
   listChats(limit: number = 40): WhatsAppChatSummary[] {
     const convs = this.conversationService.listConversations({ source: "whatsapp", limit });
-    return convs.map((c) => ({
+    return this.conversationService.withLinkedProjects(convs.map((c) => ({
       externalId: c.externalId,
       conversationId: c.id,
       title: c.title,
       chatType: c.chatType as ChatType,
-      linkedProjects: this.conversationService
-        .getLinkedProjectsForConversation(c.id)
-        .map((l) => l.project.slug),
-    }));
+    })));
   }
 
   findChatsByQuery(query: string, limit: number = 10): WhatsAppChatSummary[] {
-    const q = query.trim().toLowerCase();
     const chats = this.listChats(100);
-    if (!q) return chats.slice(0, limit);
-
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const scored = chats
-      .map((c) => {
-        const hayTitle = c.title.toLowerCase();
-        const hayId = c.externalId.toLowerCase();
-        let score = 0;
-        if (hayId === q || hayTitle === q) score += 100;
-        else if (hayTitle.includes(q) || hayId.includes(q)) score += 60;
-        else {
-          const hits = tokens.filter((t) => hayTitle.includes(t) || hayId.includes(t));
-          if (hits.length > 0) score += (hits.length / tokens.length) * 40;
-        }
-        return { chat: c, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score);
-
-    return scored.slice(0, limit).map((x) => x.chat);
+    return rankChatsByLiteral(
+      chats,
+      query,
+      (c) => ({ title: c.title, externalId: c.externalId }),
+      {
+        emptyQueryReturnsAll: true,
+        includeUsername: false,
+        externalIdMode: "all",
+        limit,
+      }
+    ).map((x) => x.item);
   }
 
   readChatByQuery(query: string, options?: { limit?: number }): ReadWhatsAppChatResult {
@@ -376,29 +385,65 @@ export class WhatsAppService {
     jid: string;
     text: string;
   }): Promise<{ jid: string; messageId: string; sent: true }> {
+    const result = await this.connectedSocket().sendMessage(input.jid, { text: input.text });
+    const msgId = result?.key?.id;
+    if (!msgId) throw new Error("No WhatsApp message receipt.");
+    this.recordSent(input.jid, msgId, input.text);
+    this.logger.info({ jid: input.jid, msgId }, "Sent approved message via WhatsApp");
+    return { jid: input.jid, messageId: msgId, sent: true };
+  }
+
+  /** Sends one document from memory. Baileys would also read a path or a URL, so only bytes get through. */
+  async sendDocument(input: {
+    jid: string;
+    document: Buffer;
+    mimetype: string;
+    fileName: string;
+    caption?: string;
+  }): Promise<{ jid: string; messageId: string; fileName: string; sent: true }> {
+    const jid = sendableJid(input.jid)?.jid;
+    if (!jid) throw new Error("Expected the JID of a WhatsApp person or group");
+    const { filename: fileName, contentType: mimetype, content: document } = checkWhatsAppDocument({
+      filename: input.fileName, contentType: input.mimetype, content: input.document,
+    });
+    const caption = input.caption?.trim();
+    const result = await this.connectedSocket().sendMessage(jid, {
+      document, mimetype, fileName, ...(caption ? { caption } : {}),
+    });
+    const msgId = result?.key?.id;
+    if (!msgId) throw new Error("No WhatsApp document receipt.");
+    this.recordSent(jid, msgId, caption ? `${caption}\n[file: ${fileName}]` : `[file: ${fileName}]`, {
+      attachmentName: fileName, attachmentMimeType: mimetype,
+    });
+    this.logger.info({ jid, msgId, sizeBytes: document.length }, "Sent approved document via WhatsApp");
+    return { jid, messageId: msgId, fileName, sent: true };
+  }
+
+  private connectedSocket(): WASocket {
     if (!this.sock || !this.connected) {
       throw new Error(
         "WhatsApp is not connected. Run `npm run cli -- whatsapp login` and ensure Toro daemon is running."
       );
     }
+    return this.sock;
+  }
 
-    const result = await this.sock.sendMessage(input.jid, { text: input.text });
-    const msgId = result?.key?.id ?? "";
-    const resolvedTitle = this.resolveChatTitle(input.jid);
+  /** Stores what Toro just sent, and tells the alerts that the chat has its answer. */
+  private recordSent(jid: string, msgId: string, content: string, metadata: Record<string, unknown> = {}): void {
+    const resolvedTitle = this.resolveChatTitle(jid);
     const conv = this.conversationService.getOrCreateConversation({
       source: "whatsapp",
-      externalId: input.jid,
-      chatType: isJidGroup(input.jid) ? "group" : "dm",
+      externalId: jid,
+      chatType: isJidGroup(jid) ? "group" : "dm",
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
     });
 
-    const { message: sentRecord } = this.conversationService.appendMessage({
+    const sentRecord = this.conversationService.appendSentByToro({
       conversationId: conv.id,
       externalMsgId: msgId || null,
-      role: "user",
       senderName: "Me",
-      content: input.text,
-      metadata: { sentByToroApproved: true },
+      content,
+      metadata,
     });
     this.attentionService?.onIncoming({
       platform: "whatsapp",
@@ -408,9 +453,6 @@ export class WhatsAppService {
       mentionsMe: false,
       monitored: false,
     });
-
-    this.logger.info({ jid: input.jid, msgId }, "Sent approved message via WhatsApp");
-    return { jid: input.jid, messageId: msgId, sent: true };
   }
 
   /**
@@ -425,15 +467,19 @@ export class WhatsAppService {
     // Blacklisted by Edoardo: not stored, not summarized, never notified
     if (this.conversationService.isExcluded("whatsapp", jid)) return false;
 
-    const rawTs = msg.messageTimestamp;
-    const tsSeconds =
+    const rawTs: unknown = msg.messageTimestamp;
+    const parsedTs =
       typeof rawTs === "number"
         ? rawTs
         : typeof rawTs === "bigint"
           ? Number(rawTs)
-          : rawTs && typeof rawTs === "object" && "toNumber" in rawTs
-            ? (rawTs as { toNumber(): number }).toNumber()
-            : Math.floor(Date.now() / 1000);
+          : typeof rawTs === "string" && rawTs.trim() !== ""
+            ? Number(rawTs)
+            : rawTs && typeof rawTs === "object" && "toNumber" in rawTs && typeof rawTs.toNumber === "function"
+              ? rawTs.toNumber()
+              : NaN;
+    const tsSeconds = Number.isFinite(parsedTs) && parsedTs > 0 && parsedTs <= 8.64e12
+      ? parsedTs : Math.floor(Date.now() / 1000);
     const sentAt = new Date(tsSeconds * 1000).toISOString();
 
     // Outgoing emoji reaction (e.g. 👍) acknowledges the chat and clears waiting alerts
@@ -552,11 +598,34 @@ export class WhatsAppService {
     }
   }
 
+  private scheduleReconnect(statusCode?: number): void {
+    if (this.stopping) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const delayMs = Math.min(60_000, 5_000 * 2 ** Math.min(this.reconnectAttempts, 4));
+    this.reconnectAttempts++;
+    this.logger.warn({ statusCode, delayMs }, `WhatsApp disconnected; reconnecting in ${Math.round(delayMs / 1000)}s...`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopping) return;
+      void this.connectSocket().catch((err) => {
+        this.logger.error({ err }, "WhatsApp reconnect failed");
+        this.scheduleReconnect();
+      });
+    }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
+
   private async connectSocket(): Promise<void> {
-    fs.mkdirSync(this.config.resolvedWhatsAppAuthDir, { recursive: true });
+    const generation = ++this.connectGeneration;
+    fs.mkdirSync(this.config.resolvedWhatsAppAuthDir, { recursive: true, mode: 0o700 });
     const { state, saveCreds } = await useMultiFileAuthState(this.config.resolvedWhatsAppAuthDir);
     const { version } = await fetchLatestBaileysVersion();
+    if (this.stopping || generation !== this.connectGeneration) return;
 
+    const prev = this.sock;
     const sock = makeWASocket({
       version,
       auth: state,
@@ -566,12 +635,22 @@ export class WhatsAppService {
       markOnlineOnConnect: false,
     });
     this.sock = sock;
+    this.connected = false;
+    if (prev) {
+      try {
+        prev.end(undefined);
+      } catch {
+        // ignore close errors on replaced socket
+      }
+    }
 
     sock.ev.on("creds.update", saveCreds);
 
     sock.ev.on("connection.update", (update) => {
+      if (this.sock !== sock) return;
       if (update.connection === "open") {
         this.connected = true;
+        this.reconnectAttempts = 0;
         this.setSelfJids([sock.user?.id, sock.user?.lid, sock.user?.phoneNumber]);
         const contacts = this.conversationService.senderContacts;
         if (contacts) void this.resolveLids(sock, contacts.whatsappLids());
@@ -593,12 +672,7 @@ export class WhatsAppService {
           return;
         }
 
-        this.logger.warn({ statusCode }, "WhatsApp disconnected; reconnecting in 5s...");
-        this.reconnectTimer = setTimeout(() => {
-          void this.connectSocket().catch((err) => {
-            this.logger.error({ err }, "WhatsApp reconnect failed");
-          });
-        }, 5000);
+        this.scheduleReconnect(statusCode);
       }
     });
 
@@ -625,31 +699,7 @@ export class WhatsAppService {
       }
     });
 
-    sock.ev.on("messaging-history.set", ({ chats, contacts, messages: histMsgs }) => {
-      for (const c of contacts ?? []) {
-        const name = c.name || c.notify || c.verifiedName;
-        if (c.id && name) this.contactNameCache.set(c.id, name);
-      }
-      for (const chat of chats ?? []) {
-        if (!chat.id || chat.id === "status@broadcast") continue;
-        const isGrp = Boolean(isJidGroup(chat.id));
-        const name = chat.name || this.contactNameCache.get(chat.id) || jidToFallbackTitle(chat.id);
-        if (isGrp && chat.name) this.groupNameCache.set(chat.id, chat.name);
-        this.conversationService.getOrCreateConversation({
-          source: "whatsapp",
-          externalId: chat.id,
-          chatType: isGrp ? "group" : "dm",
-          title: name,
-        });
-      }
-      let synced = 0;
-      for (const m of histMsgs ?? []) {
-        if (this.ingestMessage(m, false)) synced++;
-      }
-      if (synced > 0) {
-        this.logger.info({ synced }, "Synced WhatsApp message history into SQLite");
-      }
-    });
+    sock.ev.on("messaging-history.set", (history) => this.ingestHistory(history));
 
     sock.ev.on("messages.upsert", ({ messages: upserted, type }) => {
       const isLive = type === "notify";
@@ -661,6 +711,38 @@ export class WhatsAppService {
         }
       }
     });
+  }
+
+  private ingestHistory({ chats, contacts, messages }: Pick<BaileysEventMap["messaging-history.set"], "chats" | "contacts" | "messages">): void {
+    for (const c of contacts ?? []) {
+      const name = c.name || c.notify || c.verifiedName;
+      if (c.id && name) this.contactNameCache.set(c.id, name);
+    }
+    for (const chat of chats ?? []) {
+      if (!chat.id || chat.id.endsWith("@broadcast")) continue;
+      const isGrp = Boolean(isJidGroup(chat.id));
+      if (isGrp && chat.name) this.groupNameCache.set(chat.id, chat.name);
+      // The bare number is only for a new chat: it must not replace a name stored earlier
+      const title = chat.name || this.resolveChatTitle(chat.id) ||
+        (this.conversationService.getConversationByExternalId("whatsapp", chat.id) ? undefined : jidToFallbackTitle(chat.id));
+      this.conversationService.getOrCreateConversation({
+        source: "whatsapp",
+        externalId: chat.id,
+        chatType: isGrp ? "group" : "dm",
+        ...(title ? { title } : {}),
+      });
+    }
+    let synced = 0;
+    for (const m of messages ?? []) {
+      try {
+        if (this.ingestMessage(m, false)) synced++;
+      } catch (err) {
+        this.logger.error({ err }, "Failed ingesting WhatsApp message");
+      }
+    }
+    if (synced > 0) {
+      this.logger.info({ synced }, "Synced WhatsApp message history into SQLite");
+    }
   }
 
   private async refreshGroupMetadata(sock: WASocket): Promise<void> {

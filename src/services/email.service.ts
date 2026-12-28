@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { ImapFlow, type FetchMessageObject } from "imapflow";
 import nodemailer from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
@@ -18,24 +18,29 @@ import { toSafeFtsQuery } from "../db/fts.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { attachmentDirectory } from "./attachment.service.js";
 import { prepareEmailAttachments, type EmailAttachment, type EmailAttachmentInput } from "./email-attachments.js";
-import { EMAIL_SECRET_FILE, emailPassword, writeEmailSecret } from "./email-secret.js";
+import { EMAIL_SECRET_FILE, emailLoginTarget, emailPassword, writeEmailSecret } from "./email-secret.js";
 import { ASK_PATTERN } from "./attention-patterns.js";
 import { emailAddresses, readEmailHeaders, threadReferences, type EmailHeaders } from "./email-headers.js";
 
+/** Toro reads text only: no HTML made from it, no pictures copied into the HTML as base64 */
+const TEXT_ONLY = { skipTextToHtml: true, skipImageLinks: true };
 const TRIAGE_PREFIX = "email_triage:";
 const LISTEN_PREFIX = "email_listen:";
 const SENT_PREFIX = "email_sent_position:";
 /** Largest part of one email the listener downloads: attachments are not kept anyway */
 const MAX_LISTEN_BYTES = 2_000_000;
+/** Saved read-flag overrides expire once any in-flight sync has long finished */
+const READ_MARK_TTL_MS = 60 * 60_000;
 /** Largest email read again for its attachments */
 export const MAX_ORIGINAL_BYTES = 15 * 1024 * 1024;
 /** Drafts wait for Edoardo this long; an email is rarely answered within the hour */
 export const EMAIL_DRAFT_TTL_MINUTES = 3 * 24 * 60;
 const DEADLINE_PATTERN = /\b(scadenz[ae]|scade|entro (oggi|domani)|deadline|due (today|tomorrow|by))\b/i;
 
-export interface AddEmailAccountInput {
+interface AddEmailAccountInput {
   slug: string;
   emailAddress: string;
   displayName?: string;
@@ -73,7 +78,7 @@ export interface SendEmailInput<Attachment = EmailAttachmentInput> {
 
 type PendingAttachment = Omit<EmailAttachment, "content"> & { sizeBytes: number };
 
-export interface EmailMailboxInfo {
+interface EmailMailboxInfo {
   path: string;
   specialUse?: string;
 }
@@ -104,7 +109,7 @@ export interface IntakeMail {
 }
 
 /** One exact email on the server. */
-export interface OriginalRef {
+interface OriginalRef {
   mailbox: string;
   uidValidity: string;
   uid: number;
@@ -124,12 +129,12 @@ export class MailRefused extends Error {
 }
 
 /** Where the listener stopped reading a mailbox. */
-export interface MailboxCursor {
+interface MailboxCursor {
   uidValidity: string;
   lastUid: number;
 }
 
-export interface NewMail {
+interface NewMail {
   mailbox: string;
   cursor: MailboxCursor;
   messages: FetchedImapMessage[];
@@ -167,7 +172,7 @@ export interface SentEmail {
   inReplyTo?: string;
 }
 
-export interface SentMessage {
+interface SentMessage {
   messageId: string;
   accepted: string[];
   /** The exact bytes handed to SMTP, so the Sent copy matches what recipients got. */
@@ -177,7 +182,7 @@ export interface SentMessage {
 // These providers file SMTP submissions in Sent themselves; another copy would be a duplicate.
 const SAVES_SENT_ITSELF = /(^|\.)(gmail|googlemail|office365|outlook)\.com$/i;
 
-export interface EmailLoginCheck {
+interface EmailLoginCheck {
   imapOk: boolean;
   smtpOk: boolean;
   /** A server answered and refused the login: the password is wrong, changed or expired */
@@ -189,6 +194,12 @@ export interface EmailLoginCheck {
 function isLoginRefused(err: unknown): boolean {
   const { authenticationFailed, code } = (err ?? {}) as { authenticationFailed?: boolean; code?: string };
   return authenticationFailed === true || code === "EAUTH";
+}
+
+function safeIso(value: unknown): string | undefined {
+  if (!value) return undefined;
+  const date = value instanceof Date ? value : new Date(value as string | number);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
 /** What went wrong in words Edoardo can act on; a file-backed login never leaks the server's text. */
@@ -267,11 +278,12 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
 
   // A provider's welcome message can quote the login. Keep it out of the cache and FTS.
   private redactor(account: EmailAccountRow, pass: string) {
-    return (text: string) => account.password === EMAIL_SECRET_FILE ? text.replaceAll(pass, "[redacted]") : text;
+    return (text: string) =>
+      account.password === EMAIL_SECRET_FILE && pass.length > 0 ? text.replaceAll(pass, "[redacted]") : text;
   }
 
   private async parseMessage(msg: FetchMessageObject, clean: (text: string) => string): Promise<FetchedImapMessage> {
-    return this.readMessage(msg, clean, msg.source && await simpleParser(msg.source));
+    return this.readMessage(msg, clean, msg.source && await simpleParser(msg.source, TEXT_ONLY));
   }
 
   private readMessage(msg: FetchMessageObject, clean: (text: string) => string, parsed?: ParsedMail): FetchedImapMessage {
@@ -296,6 +308,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       .filter(Boolean)
       .join(", ");
     const flags = msg.flags ?? new Set<string>();
+    const receivedAt = safeIso(msg.internalDate);
     return {
       uid: msg.uid,
       messageId: msg.envelope?.messageId && clean(msg.envelope.messageId),
@@ -304,11 +317,11 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       ...(msg.envelope?.cc?.length ? { ccAddrs: clean(addresses(msg.envelope.cc)) } : {}),
       subject: clean(msg.envelope?.subject ?? "(no subject)"),
       textBody: clean(textBody).slice(0, 50_000),
-      sentAt: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : nowIso(),
+      sentAt: safeIso(msg.envelope?.date) ?? receivedAt ?? nowIso(),
       isRead: flags.has("\\Seen"),
       isFlagged: flags.has("\\Flagged"),
       headers,
-      ...(msg.internalDate ? { receivedAt: new Date(msg.internalDate).toISOString() } : {}),
+      ...(receivedAt ? { receivedAt } : {}),
       ...(authBelowReceived ? { authBelowReceived } : {}),
     };
   }
@@ -367,12 +380,14 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     signal.throwIfAborted();
     const pass = emailPassword(account);
     const client = this.imapClient(account, pass);
+    let onAbort: (() => void) | undefined;
     // imapflow never settles a connection closed while it is being made, so the abort ends the wait itself
     const aborted = new Promise<never>((_, reject) => {
-      signal.addEventListener("abort", () => {
+      onAbort = () => {
         client.close();
         reject(signal.reason);
-      }, { once: true });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
     });
     try {
       return await Promise.race([aborted, this.readOriginal(client, ref, this.redactor(account, pass))]);
@@ -380,7 +395,11 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       if (signal.aborted) throw signal.reason;
       throw err instanceof MailRefused ? err : mailError(account, err, "IMAP fetch failed");
     } finally {
-      await client.logout().catch(() => undefined);
+      try {
+        await client.logout().catch(() => undefined);
+      } finally {
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+      }
     }
   }
 
@@ -404,7 +423,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
       }, { uid: true });
       if (!msg || !msg.source) throw missing();
       if (msg.source.length > MAX_ORIGINAL_BYTES) throw new MailRefused("mail_too_large");
-      const parsed = await simpleParser(msg.source, { skipTextToHtml: true, skipImageLinks: true });
+      const parsed = await simpleParser(msg.source, TEXT_ONLY);
       return {
         ...this.readMessage(msg, clean, parsed),
         attachments: parsed.attachments.map(({ filename, contentType, content }) => ({ filename, contentType, content })),
@@ -456,6 +475,8 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
         uid: true,
         envelope: true,
         flags: true,
+        internalDate: true,
+        // Full sync may need a MIME part after a large attachment. Only live polling reads a prefix.
         source: true,
       })) {
         results.push(await this.parseMessage(msg, clean));
@@ -493,7 +514,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     const transporter = this.smtpTransport(account);
 
     const fromHeader = account.displayName
-      ? `"${account.displayName}" <${account.emailAddress}>`
+      ? { name: account.displayName, address: account.emailAddress }
       : account.emailAddress;
 
     // Build the MIME message once: SMTP gets these bytes and the Sent copy gets the same ones.
@@ -514,14 +535,19 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     const messageId = mail.messageId();
     const raw = await mail.build();
 
-    const info = await transporter.sendMail({
-      envelope: mail.getEnvelope(),
-      raw,
-      disableFileAccess: true,
-      disableUrlAccess: true,
-    }).catch((err) => {
+    let info;
+    try {
+      info = await transporter.sendMail({
+        envelope: mail.getEnvelope(),
+        raw,
+        disableFileAccess: true,
+        disableUrlAccess: true,
+      });
+    } catch (err) {
       throw mailError(account, err, "SMTP delivery failed");
-    });
+    } finally {
+      transporter.close?.();
+    }
 
     return {
       messageId,
@@ -592,7 +618,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     } catch (err) {
       loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
-        ? "IMAP connection failed" : `IMAP error: ${err instanceof Error ? err.message : String(err)}`);
+        ? "IMAP connection failed" : `IMAP error: ${errorMessage(err)}`);
     } finally {
       await imap.logout().catch(() => undefined);
     }
@@ -604,7 +630,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
     } catch (err) {
       loginRefused ||= isLoginRefused(err);
       notes.push(account.password === EMAIL_SECRET_FILE
-        ? "SMTP connection failed" : `SMTP error: ${err instanceof Error ? err.message : String(err)}`);
+        ? "SMTP connection failed" : `SMTP error: ${errorMessage(err)}`);
     } finally {
       smtp.close();
     }
@@ -618,7 +644,7 @@ export class RealEmailTransportAdapter implements EmailTransportAdapter {
   }
 }
 
-export type PublicEmailAccount = Omit<EmailAccountRow, "password" | "smtpPassword">;
+type PublicEmailAccount = Omit<EmailAccountRow, "password" | "smtpPassword">;
 
 function toPublicAccount(row: EmailAccountRow): PublicEmailAccount {
   const { password: _password, smtpPassword: _smtpPassword, ...pub } = row;
@@ -755,11 +781,18 @@ export class EmailService {
   removeAccount(slug: string): boolean {
     const account = this.getAccountBySlug(slug);
     if (!account) return false;
-    return this.database.sqlite.transaction(() => {
+    const removed = this.database.sqlite.transaction(() => {
       this.database.sqlite.prepare("DELETE FROM app_settings WHERE key IN (?, ?, ?)")
         .run(TRIAGE_PREFIX + account.id, LISTEN_PREFIX + account.id, SENT_PREFIX + account.id);
       return this.database.db.delete(emailAccounts).where(eq(emailAccounts.id, account.id)).run().changes > 0;
     })();
+    if (removed) {
+      for (const [key, mark] of this.readMarks) {
+        if (mark.accountId === account.id) this.readMarks.delete(key);
+      }
+      this.flagging.delete(account.id);
+    }
+    return removed;
   }
 
   // ---- Listener (opt in per account): reads new mail as it arrives ----
@@ -841,9 +874,8 @@ export class EmailService {
           }).onConflictDoNothing().run().changes;
           queued += added;
           if (mailbox !== "INBOX") continue;
-          // email_cache predates UIDVALIDITY. After a rebuild a newly arrived message
-          // can reuse a cached UID and its old intake row. The automation reference
-          // is unique by mailbox generation, so capture that new identity as well.
+          // After a rebuild a new email without a Message-ID can still land on a cached UID and its
+          // old intake row. The automation reference is unique by mailbox generation, so capture it.
           if (!added && (!state.inbox || state.inbox.uidValidity !== cursor.uidValidity ||
               mail.uid <= state.inbox.lastUid || row.messageId === mail.messageId)) continue;
           for (const listener of this.intakeListeners) listener({ account: acct, uidValidity: cursor.uidValidity, mail });
@@ -946,6 +978,11 @@ export class EmailService {
           replyTo: mail.headers.replyTo ?? null, threadRefs: threadReferences(mail.headers, mail.messageId),
         } : {}),
       };
+      // A rebuilt mailbox gives old numbers to new mail: another Message-ID is another email. Its copy
+      // goes with what the listener noted, or the new email would count as already sorted.
+      this.database.sqlite.prepare(`
+        DELETE FROM email_cache WHERE account_id = ? AND mailbox = ? AND uid = ? AND message_id IS NOT ?
+      `).run(acct.id, mailbox, mail.uid, mail.messageId ?? null);
       const row = this.database.db.insert(emailCache)
         .values({ id: newId("mail"), accountId: acct.id, mailbox, uid: mail.uid, messageId: mail.messageId ?? null, ...values })
         .onConflictDoUpdate({ target: [emailCache.accountId, emailCache.mailbox, emailCache.uid], set: values })
@@ -953,15 +990,6 @@ export class EmailService {
       stored.push({ row, mail });
     }
     return stored;
-  }
-
-  /** Opt in per account. Store only INBOX UIDs, never message text, in the briefing state. */
-  setBriefingTriage(slug: string, enabled: boolean): void {
-    const acct = this.getAccountBySlug(slug);
-    if (!acct) throw new Error(`Email account not found: ${slug}`);
-    const key = TRIAGE_PREFIX + acct.id;
-    if (!enabled) this.database.sqlite.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
-    else if (this.database.getSetting(key) === null) this.database.setSetting(key, "[]");
   }
 
   private updateBriefingTriage(accountId: string): void {
@@ -1016,11 +1044,15 @@ export class EmailService {
     // A separate SMTP password stays, unless it was just a copy of the old one
     const smtpPassword = acct.smtpPassword === acct.password ? null : acct.smtpPassword;
     const { imapOk, smtpOk, loginRefused } = await this.transport.testConnection({ ...acct, password, smtpPassword });
-    const saved = imapOk || (smtpOk && !smtpPassword);
-    if (saved) {
+    const saved = (imapOk || (smtpOk && !smtpPassword)) && this.database.sqlite.transaction(() => {
+      // Another client can replace the login while IMAP or SMTP is checking the new password.
+      const current = this.getAccountBySlug(slug);
+      if (!current || emailLoginTarget(current) !== emailLoginTarget(acct) ||
+        current.password !== acct.password || current.smtpPassword !== acct.smtpPassword) return false;
       if (acct.password === EMAIL_SECRET_FILE) writeEmailSecret(acct, password);
       else this.database.db.update(emailAccounts).set({ password, smtpPassword }).where(eq(emailAccounts.id, acct.id)).run();
-    }
+      return true;
+    }).immediate();
     this.logger.info({ slug: acct.slug, saved, imapOk, smtpOk }, "Email password change");
     return { saved, imapOk, smtpOk, loginRefused };
   }
@@ -1038,7 +1070,7 @@ export class EmailService {
     const startedAt = Date.now();
     const fetched = this.keepReadMarks(acct.id, mailbox, startedAt, await this.transport.fetchMessages(acct, { mailbox, limit }));
     const ts = nowIso();
-    this.storeMessages(acct, mailbox, fetched, ts, options?.keepOld);
+    this.database.sqlite.transaction(() => this.storeMessages(acct, mailbox, fetched, ts, options?.keepOld)).immediate();
 
     if (mailbox === "INBOX") this.updateBriefingTriage(acct.id);
     this.database.db
@@ -1078,7 +1110,9 @@ export class EmailService {
       if (!this.transport.setReadFlags) return false;
       try {
         await this.transport.setReadFlags(acct, marks);
-        for (const mark of marks) mark.savedAt = Date.now();
+        const now = Date.now();
+        for (const mark of marks) mark.savedAt = now;
+        this.pruneReadMarks(now);
         return true;
       } catch (err) {
         this.logger.warn({ err, slug: acct.slug }, "Could not mark email on the server, retrying at the next sync");
@@ -1086,7 +1120,16 @@ export class EmailService {
       }
     });
     this.flagging.set(acct.id, run);
+    void run.finally(() => {
+      if (this.flagging.get(acct.id) === run) this.flagging.delete(acct.id);
+    });
     return run;
+  }
+
+  private pruneReadMarks(now: number): void {
+    for (const [key, mark] of this.readMarks) {
+      if (mark.savedAt !== null && now - mark.savedAt > READ_MARK_TTL_MS) this.readMarks.delete(key);
+    }
   }
 
   /** A sync that was already reading, or a flag the server does not have yet, must not undo what he did. */
@@ -1096,7 +1139,8 @@ export class EmailService {
     return fetched.map((mail) => {
       const key = `${accountId}:${mailbox}:${mail.uid}`;
       const mark = this.readMarks.get(key);
-      if (!mark) return mail;
+      // A rebuilt mailbox gives the same number to another email
+      if (!mark || (mark.messageId && mail.messageId && mark.messageId !== mail.messageId)) return mail;
       if (mark.savedAt === null || mark.savedAt >= startedAt) return { ...mail, isRead: mark.isRead };
       this.readMarks.delete(key);
       return mail;
@@ -1120,7 +1164,7 @@ export class EmailService {
           accountSlug: acct.slug,
           syncedCount: 0,
           mailbox: "INBOX",
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         });
       }
     }
@@ -1179,7 +1223,7 @@ export class EmailService {
         const mailbox = (await this.findSentMailbox(acct.slug)) ?? "Sent";
         results.push(await this.syncAccount(acct.slug, { mailbox, limit, keepOld: true }));
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorMessage(err);
         this.logger.warn({ err, slug: acct.slug }, "Failed syncing Sent mailbox");
         results.push({ accountSlug: acct.slug, syncedCount: 0, mailbox: "Sent", error: msg });
       }
@@ -1408,7 +1452,7 @@ export class EmailService {
 
     return rows.map((r) => ({
       ...r,
-      textBody: maxChars && r.textBody.length > maxChars ? `${r.textBody.slice(0, maxChars)}…` : r.textBody,
+      textBody: maxChars ? clip(r.textBody, maxChars, { append: "ellipsis" }) : r.textBody,
       isRead: Boolean(r.isRead),
       isFlagged: Boolean(r.isFlagged),
     }));
@@ -1419,7 +1463,7 @@ export class EmailService {
     const row = this.database.sqlite.prepare(`
       SELECT e.message_id AS messageId, e.from_addr AS fromAddr FROM email_cache e JOIN email_accounts a ON a.id = e.account_id
       WHERE a.slug = ? AND (e.message_id IN (@ref, '<' || @ref || '>') OR e.id = @ref) LIMIT 1
-    `).get(accountSlug, { ref: ref.trim() }) as { messageId: string | null; fromAddr: string } | undefined;
+    `).get(accountSlug.trim().toLowerCase(), { ref: ref.trim() }) as { messageId: string | null; fromAddr: string } | undefined;
     return row ?? null;
   }
 

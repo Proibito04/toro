@@ -20,8 +20,24 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { BrainService, type BrainStatusEvent } from "../src/services/brain.service.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("JobTrackerService & /jobs formatting", () => {
+  it("keeps step handles stable as milestones roll old entries out of history", () => {
+    const tracker = new JobTrackerService();
+    const job = tracker.startJob({ kind: "brain", title: "test", phase: "working" });
+    const old = job.startStep("old");
+    const live = job.startStep("live");
+    for (let i = 0; i < 11; i++) job.addMilestone("checkpoint");
+    job.finishStep(old, "failed");
+    expect(tracker.getJob(job.id)?.steps[0]).toMatchObject({ label: "live", status: "running" });
+    job.finishStep(live, "done", "result");
+    const steps = tracker.getJob(job.id)!.steps;
+    expect(steps).toHaveLength(12);
+    expect(steps[0]).toMatchObject({ label: "live", status: "done", detail: "result" });
+    expect(steps[1].detail).toBeUndefined();
+  });
+
   it("tracks lifecycle, steps, cancellation, and recent history", () => {
     const tracker = new JobTrackerService();
     let cancelled = false;
@@ -164,6 +180,49 @@ describe("JobTrackerService & /jobs formatting", () => {
     );
     expect(report).not.toContain("/cancel");
   });
+
+  it("allows a subscriber to cancel a job as soon as it is published", () => {
+    const tracker = new JobTrackerService();
+    tracker.onChange(() => {
+      for (const job of tracker.listActive()) if (job.canCancel) tracker.cancelJob(job.id);
+    });
+    const job = tracker.startJob({ kind: "brain", title: "Test", phase: "Starting", cancel: () => {} });
+    expect(tracker.getJob(job.id)?.status).toBe("cancelled");
+    expect(tracker.listActive()).toEqual([]);
+  });
+
+  it("finalizes running steps on cancelJob, emits change on setCancel, and restores state if cancel throws", () => {
+    const tracker = new JobTrackerService();
+    let changes = 0;
+    tracker.onChange(() => { changes++; });
+
+    const job = tracker.startJob({ kind: "brain", title: "Cancellable", phase: "Working…" });
+    expect(tracker.getJob(job.id)?.canCancel).toBe(false);
+    const beforeSetCancel = changes;
+    let shouldThrow = true;
+    job.setCancel(() => {
+      if (shouldThrow) throw new Error("transient cancel error");
+    });
+    expect(changes).toBe(beforeSetCancel + 1);
+    expect(tracker.getJob(job.id)?.canCancel).toBe(true);
+
+    job.startStep("Running step");
+    const failedCancel = tracker.cancelJob(job.id);
+    expect(failedCancel.ok).toBe(false);
+    expect(failedCancel.reason).toBe("transient cancel error");
+    // Job stays active, cancellable, and restored to its previous phase
+    const afterFailed = tracker.getJob(job.id)!;
+    expect(afterFailed.canCancel).toBe(true);
+    expect(afterFailed.phase).toBe("Working…");
+
+    shouldThrow = false;
+    const okCancel = tracker.cancelJob(job.id);
+    expect(okCancel.ok).toBe(true);
+    expect(okCancel.job?.status).toBe("cancelled");
+    expect(okCancel.job?.steps[0].status).toBe("failed");
+    expect(okCancel.job?.steps[0].finishedAt).toBeTypeOf("number");
+    expect(formatDuration(Number.NaN)).toBe("0s");
+  });
 });
 
 describe("Live turn status formatting", () => {
@@ -249,13 +308,13 @@ describe("BrainService lifecycle events, job tracking, and cancellation", () => 
     const approvalSvc = new ApprovalService(database);
     const emailSvc = new EmailService(database, approvalSvc, logger);
     const codexSvc = new CodexService(database, convSvc, config, logger, jobTracker);
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
-    });
+    }));
 
     let stepNum = 0;
     let phaseDuringStep2 = "";
@@ -339,13 +398,13 @@ describe("BrainService lifecycle events, job tracking, and cancellation", () => 
     const approvalSvc = new ApprovalService(database);
     const emailSvc = new EmailService(database, approvalSvc, logger);
     const codexSvc = new CodexService(database, convSvc, config, logger, jobTracker);
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: convSvc,
       memoryService: memSvc,
       emailService: emailSvc,
       codexService: codexSvc,
       approvalService: approvalSvc,
-    });
+    }));
 
     const aiMock: AiProvider = {
       name: "mock-hanging",

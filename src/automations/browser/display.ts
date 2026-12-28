@@ -11,7 +11,7 @@ import { terminate } from "./processes.js";
 /** Frame size in pixels. Viewer taps are normalized to the frame. */
 export const VIEW = { width: 540, height: 960, fps: 15, maxFrameBytes: 1024 * 1024 } as const;
 
-export interface Display {
+interface Display {
   /** Everything a child process may know. Toro's keys and the owner's desktop session are left out. */
   env: Record<string, string>;
   stop(): Promise<void>;

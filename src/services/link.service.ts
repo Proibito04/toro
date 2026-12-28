@@ -3,6 +3,7 @@ import path from "node:path";
 import { and, desc, eq, gt } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
+  conversations,
   linkRequests,
   type ConversationRow,
   type LinkRequestRow,
@@ -10,13 +11,22 @@ import {
   type ProjectRow,
 } from "../db/schema.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
+import {
+  bestScore,
+  normalizeForMatch,
+  parseQuery,
+  rankChatsByNormalized,
+  type ChatPlatform,
+} from "./chat-match.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService, ConversationSource } from "./conversation.service.js";
 
-export type ChatPlatform = "telegram" | "whatsapp";
-export type ChatPlatformFilter = ChatPlatform | "any";
+export { normalizeForMatch, parseQuery, type ChatPlatform };
+export { scoreText } from "./chat-match.js";
+type ChatPlatformFilter = ChatPlatform | "any";
+type ChatIdentity = Pick<ConversationRow, "id" | "source" | "externalId" | "title" | "chatType" | "username">;
 
-export interface ChatCandidate {
+interface ChatCandidate {
   conversationId: string;
   platform: ChatPlatform;
   externalId: string;
@@ -27,7 +37,7 @@ export interface ChatCandidate {
   score: number;
 }
 
-export interface ProjectCandidate {
+interface ProjectCandidate {
   /** true = already in the projects table; false = a folder that gets registered on confirmation */
   registered: boolean;
   projectId: string | null;
@@ -66,12 +76,12 @@ export interface LinkedResult {
   requestId: string | null;
 }
 
-export interface NeedsChoiceResult {
+interface NeedsChoiceResult {
   status: "needs_choice";
   request: LinkRequestView;
 }
 
-export interface NotFoundResult {
+interface NotFoundResult {
   status: "not_found";
   missing: Array<"chat" | "project">;
   chatQuery: string;
@@ -82,7 +92,7 @@ export interface NotFoundResult {
 
 export type LinkOutcome = LinkedResult | NeedsChoiceResult | NotFoundResult;
 
-export interface RequestLinkInput {
+interface RequestLinkInput {
   chatQuery?: string | null;
   projectQuery?: string | null;
   platform?: ChatPlatformFilter | null;
@@ -95,7 +105,7 @@ export interface RequestLinkInput {
   sourceConversationId?: string | null;
 }
 
-export interface LinkServiceOptions {
+interface LinkServiceOptions {
   /** Folders whose direct subdirectories are offered as (not yet registered) projects */
   projectsDirs?: string[];
   /** Called once when no chat matches, to refresh chats from the live Telegram account */
@@ -105,106 +115,6 @@ export interface LinkServiceOptions {
 
 const MAX_CHAT_CANDIDATES = 8;
 const MAX_PROJECT_CANDIDATES = 10;
-
-const STOPWORDS = new Set([
-  "chat",
-  "gruppo",
-  "group",
-  "canale",
-  "channel",
-  "progetto",
-  "project",
-  "repo",
-  "conversazione",
-  "conversation",
-  "il",
-  "lo",
-  "la",
-  "i",
-  "gli",
-  "le",
-  "di",
-  "del",
-  "della",
-  "dei",
-  "con",
-  "su",
-  "in",
-  "on",
-  "the",
-  "my",
-  "mio",
-  "mia",
-]);
-
-const PLATFORM_WORDS: Record<string, ChatPlatform> = {
-  telegram: "telegram",
-  tg: "telegram",
-  whatsapp: "whatsapp",
-  wa: "whatsapp",
-  whats: "whatsapp",
-};
-
-export function normalizeForMatch(input: string): string {
-  return input
-    .normalize("NFD")
-    .replace(/\p{M}+/gu, "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}@.+-]+/gu, " ")
-    .trim()
-    .replace(/\s+/g, " ");
-}
-
-function compact(normalized: string): string {
-  return normalized.replace(/[^\p{L}\p{N}]+/gu, "");
-}
-
-/** Strips filler words ("chat", "gruppo", "progetto", ...) and detects a platform hint ("su whatsapp"). */
-export function parseQuery(raw: string): { text: string; platform: ChatPlatform | null } {
-  const tokens = normalizeForMatch(raw).split(" ").filter(Boolean);
-  let platform: ChatPlatform | null = null;
-  const kept: string[] = [];
-  for (const t of tokens) {
-    if (PLATFORM_WORDS[t]) {
-      platform = PLATFORM_WORDS[t];
-      continue;
-    }
-    if (STOPWORDS.has(t)) continue;
-    kept.push(t);
-  }
-  return { text: kept.join(" "), platform };
-}
-
-/** 0..100 similarity between a (normalized) query and a candidate field. */
-export function scoreText(query: string, hay: string): number {
-  const q = normalizeForMatch(query);
-  const h = normalizeForMatch(hay);
-  if (!q || !h) return 0;
-  if (q === h) return 100;
-  const qc = compact(q);
-  const hc = compact(h);
-  if (qc && qc === hc) return 95;
-  if (q.length < 2) return 0;
-  if (h.startsWith(q) || (qc.length >= 2 && hc.startsWith(qc))) return 80;
-  if (` ${h} `.includes(` ${q} `)) return 75;
-  if (h.includes(q) || (qc.length >= 3 && hc.includes(qc))) return 60;
-  const tokens = q.split(" ").filter((t) => t.length >= 2);
-  if (tokens.length === 0) return 0;
-  const hits = tokens.filter((t) => h.includes(t) || hc.includes(t));
-  return hits.length > 0 ? Math.round((hits.length / tokens.length) * 45) : 0;
-}
-
-function bestScore(raw: string, stripped: string, fields: string[]): number {
-  let best = 0;
-  for (const f of fields) {
-    if (!f) continue;
-    best = Math.max(best, scoreText(raw, f));
-    if (stripped && stripped !== normalizeForMatch(raw)) {
-      best = Math.max(best, scoreText(stripped, f));
-    }
-  }
-  return best;
-}
 
 /**
  * The top match is trusted only if no other candidate comes close. A rival on the *other* platform
@@ -231,8 +141,7 @@ export function platformLabel(platform: ChatPlatform): string {
   return platform === "telegram" ? "Telegram" : "WhatsApp";
 }
 
-/** Conversations Toro keeps a running context of. */
-export const TRACKED_SOURCES: readonly string[] = ["telegram_user", "whatsapp", "email"];
+export { TRACKED_SOURCES } from "./conversation.service.js";
 
 /** Name of any conversation source, including the ones that cannot be linked to a project. */
 export function sourceLabel(source: string): string {
@@ -269,7 +178,7 @@ export class LinkService {
 
   // ===================== CANDIDATE SEARCH =====================
 
-  private toChatCandidate(conv: ConversationRow, score: number): ChatCandidate | null {
+  private toChatCandidate(conv: ChatIdentity, score: number, includeLinks = true): ChatCandidate | null {
     const platform = platformOfSource(conv.source);
     if (!platform) return null;
     return {
@@ -279,9 +188,9 @@ export class LinkService {
       title: conv.title,
       chatType: conv.chatType,
       username: conv.username,
-      linkedProjects: this.conversationService
-        .getLinkedProjectsForConversation(conv.id)
-        .map((l) => l.project.slug),
+      linkedProjects: includeLinks
+        ? this.conversationService.getLinkedProjectsForConversation(conv.id).map(l => l.project.slug)
+        : [],
       score,
     };
   }
@@ -290,29 +199,35 @@ export class LinkService {
     const parsed = parseQuery(query);
     const effectivePlatform: ChatPlatformFilter =
       platform !== "any" ? platform : (parsed.platform ?? "any");
-    const raw = query.trim();
-    const rawNorm = normalizeForMatch(raw);
-    const digits = raw.replace(/\D/g, "");
 
-    const scored: ChatCandidate[] = [];
+    const rows: ChatIdentity[] = [];
     for (const source of sourcesFor(effectivePlatform)) {
-      const convs = this.conversationService.listConversations({ source, limit: 5000 });
-      for (const conv of convs) {
-        let score = bestScore(raw, parsed.text, [conv.title, conv.username ?? ""]);
-        const extId = conv.externalId.toLowerCase();
-        if (extId === raw.toLowerCase() || extId === rawNorm) score = 100;
-        else if (digits.length >= 6 && extId.replace(/\D/g, "").includes(digits)) {
-          score = Math.max(score, 70);
-        }
-        if (score <= 0) continue;
-        const cand = this.toChatCandidate(conv, score);
-        if (cand) scored.push(cand);
-      }
+      // Ranking uses only identity fields. Leave potentially large summaries in SQLite.
+      rows.push(
+        ...this.database.db.select({
+          id: conversations.id, source: conversations.source, externalId: conversations.externalId,
+          title: conversations.title, chatType: conversations.chatType, username: conversations.username,
+        }).from(conversations).where(eq(conversations.source, source))
+          .orderBy(desc(conversations.updatedAt)).limit(5000).all()
+      );
     }
 
-    return scored
-      .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
-      .slice(0, MAX_CHAT_CANDIDATES);
+    const best = rankChatsByNormalized(
+      rows,
+      query,
+      (conv) => ({ title: conv.title, username: conv.username, externalId: conv.externalId }),
+      {
+        strippedQuery: parsed.text,
+        externalIdMatch: "exact_or_digits",
+        tieBreak: "title",
+        limit: MAX_CHAT_CANDIDATES,
+      }
+    )
+      .map(({ item, score }) => this.toChatCandidate(item, score, false))
+      .filter((c): c is ChatCandidate => c !== null);
+
+    // Links do not affect ranking. Load only the slugs on the shortlist.
+    return this.conversationService.withLinkedProjects(best);
   }
 
   /** Registered projects plus unregistered subfolders of the configured projects dirs. */

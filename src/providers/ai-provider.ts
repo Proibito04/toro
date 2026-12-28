@@ -23,3 +23,20 @@ export interface AiProvider {
   completeStructured<T>(params: StructuredCompletionParams): Promise<T>;
   healthCheck(): Promise<{ ok: boolean; details: string }>;
 }
+
+/** Accept a JSON value, or a single JSON object surrounded by explanatory text. */
+export function parseStructuredOutput<T>(raw: string, failure: string): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    const object = raw.match(/\{[\s\S]*\}/)?.[0];
+    if (object && object !== raw) {
+      try {
+        return JSON.parse(object) as T;
+      } catch {
+        // Both forms were invalid. Report the provider-specific diagnostic below.
+      }
+    }
+    throw new Error(failure);
+  }
+}

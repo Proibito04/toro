@@ -36,9 +36,10 @@ export interface CodexCompletion {
 
 export function parseOrigin(value: unknown): CodexOrigin | null {
   const raw = typeof value === "string" ? safeParse(value) : value;
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   if (typeof o.conversationId !== "string" || typeof o.messageId !== "string") return null;
+  if (!o.conversationId.trim() || !o.messageId.trim()) return null;
   return {
     conversationId: o.conversationId,
     messageId: o.messageId,
@@ -145,8 +146,9 @@ export async function draftReplyFromCodex(
     jsonSchema: REPLY_SCHEMA,
     schemaName: "chat_reply",
     timeoutMs: 90_000,
+    untrusted: true,
   });
-  const raw = out.reply.trim();
+  const raw = typeof out?.reply === "string" ? out.reply.trim() : "";
   if (raw && input.messageHumanizer) {
     const styled = await input.messageHumanizer.humanize({
       text: raw,

@@ -1,5 +1,6 @@
 import { InlineKeyboard } from "grammy";
 import type { ServiceCheck } from "../services/service-status.service.js";
+import { clip } from "../utils/text.js";
 import { escapeRichHtml as esc } from "./rich.js";
 
 const MAX_DETAIL = 160;
@@ -11,9 +12,8 @@ export function buildServiceStatusView(
 ): { html: string; keyboard: InlineKeyboard } {
   const broken = checks.filter((c) => c.state === "down");
   const label = (c: ServiceCheck) => (c.group === "email" ? `Email ${c.name}` : c.name);
-  const clip = (text: string) => (text.length > MAX_DETAIL ? `${text.slice(0, MAX_DETAIL - 1)}…` : text);
   const row = (c: ServiceCheck, name = c.name) =>
-    `<li>${c.state === "ok" ? "✅" : "❌"} <b>${esc(name)}</b> · ${esc(clip(c.detail))}</li>`;
+    `<li>${c.state === "ok" ? "✅" : "❌"} <b>${esc(name)}</b> · ${esc(clip(c.detail, MAX_DETAIL))}</li>`;
 
   const blocks = ["<h3>🩺 Toro status</h3>"];
   if (broken.length === 0) blocks.push("<p>✅ Everything works.</p>");

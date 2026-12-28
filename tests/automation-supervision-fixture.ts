@@ -6,7 +6,7 @@ import type { Page } from "playwright";
 import { expect, vi } from "vitest";
 import { WebSocket } from "ws";
 import { z } from "zod";
-import type { BrowserSession, DeliveryQueue, Dispatch, Execution, Handler, Outcome, ViewerInput } from "../src/automations/contracts.js";
+import type { BrowserSession, DeliveryQueue, Dispatch, Execution, Outcome, ViewerInput } from "../src/automations/contracts.js";
 import { AutomationControls } from "../src/automations/controls.js";
 import { Dispatcher, type DispatcherOptions } from "../src/automations/dispatcher.js";
 import { HandlerRegistry } from "../src/automations/registry.js";
@@ -177,12 +177,10 @@ export class Desk {
   constructor(private readonly options: DeskOptions = {}) {
     this.database = options.database ?? createDatabase(":memory:");
     this.store = new AutomationStore(this.database);
-    // The second has the name that the runtime gives to the owner's own requests
-    const handlers = ["visit", "browser_task"].map((name): Handler => ({
-      name, version: 1, schema: z.object({ provider: z.string(), account: z.string() }).strict(), triggers: ["manual"],
+    const registry = new HandlerRegistry([{
+      name: "visit", version: 1, schema: z.object({ provider: z.string(), account: z.string() }).strict(), triggers: ["manual"],
       execute: (ctx) => this.work.get(ctx.config.name)!(ctx, this),
-    }));
-    const registry = new HandlerRegistry(handlers);
+    }]);
     this.dispatcher = new Dispatcher(this.store, registry, new DirectQueue(options.workers ?? 1), this.jobs, {
       tickMs: 10, ownershipMs: 20, graceMs: 50, boundary: (ctx) => this.supervision.boundary(ctx), ...options.dispatcher,
     });
@@ -204,17 +202,6 @@ export class Desk {
     });
     this.controls.change(id, revision, "resume");
     return this.controls.submit(id, revision, false).id;
-  }
-
-  /** Queues a request of the owner. Like the real tasks, it does not go through the controls of automations. */
-  request(name: string, work: Work): string {
-    this.work.set(name, work);
-    const { id, revision } = this.store.create({
-      name, handler: "browser_task", version: 1, mode: "live", trigger: { kind: "manual" },
-      parameters: { provider: "fixture", account: "DEMO-001" },
-    }, null);
-    this.store.setState(id, revision, "resume");
-    return this.store.admit(id, revision, name).id;
   }
 
   card(runId: string): RunCard {

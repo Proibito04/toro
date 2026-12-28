@@ -4,22 +4,39 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { toAutomationDefinition, workflowDefinitionSchema } from "../src/automations/workflow/schema.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import { NavigationBudget } from "../src/automations/navigation/budget.js";
 import { Teaching } from "../src/automations/navigation/teaching.js";
 import { registerNavigation } from "../src/automations/navigation/owner.js";
-import { BrowserChat } from "../src/automations/navigation/chat.js";
+import { SiteRegistry } from "../src/automations/shared/sites.js";
 import { AutomationStore } from "../src/automations/store.js";
 import { AutomationControls } from "../src/automations/controls.js";
 import { installedRegistry } from "../src/automations/handlers.js";
-import { registerChatRoutes } from "../src/api/mobile-chat.routes.js";
-import { MobileReceipts } from "../src/api/mobile-support.js";
-import { ConversationService } from "../src/services/conversation.service.js";
-import { MemoryService } from "../src/services/memory.service.js";
-import type { ApiServerDeps } from "../src/api/server.js";
 import type { BrowserSession, Execution } from "../src/automations/contracts.js";
-import { ToolRegistry } from "../src/tools/registry.js";
 import { loadConfig } from "../src/config/env.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { CodexService } from "../src/services/codex.service.js";
+import { ConversationService } from "../src/services/conversation.service.js";
+import { EmailService } from "../src/services/email.service.js";
+import { MemoryService } from "../src/services/memory.service.js";
+import { ToolRegistry } from "../src/tools/registry.js";
+import { createLogger } from "../src/utils/logger.js";
+import { SITE_ID, siteDescriptor } from "./automation-site-fixture.js";
+import { withOperations } from "./operations-fixture.js";
+
+function createPortalWorkflow() {
+  const definition = workflowDefinitionSchema.parse({
+    name: "Test document sync",
+    mode: "live",
+    trigger: { kind: "manual" },
+    checklist: [{ id: "open", action: "browser.open", account: "DEMO-001", siteId: SITE_ID }],
+  });
+  const draft = store.create(toAutomationDefinition(definition), null);
+  const controls = new AutomationControls(store, installedRegistry());
+  controls.change(draft.id, 1, "resume");
+  return { draft, controls };
+}
 
 const key = randomUUID();
 const headers = {
@@ -44,26 +61,21 @@ afterEach(async () => {
 });
 
 it("requires private owner authority and confirmation to forget the selected account", async () => {
-  const controls = new AutomationControls(store, installedRegistry());
-  const draft = controls.create({
-    name: "Test bolletta",
-    handler: "bill",
-    mode: "live",
-    trigger: { kind: "manual" },
-    parameters: { account: "DEMO-001", provider: "fixture", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
-  });
-  controls.change(draft.id, 1, "resume");
+  const { draft, controls } = createPortalWorkflow();
   const run = controls.submit(draft.id, 1, false);
   const close = vi.fn(),
     stopAccount = vi.fn();
   const factory = vi.fn(async () => ({ check: async () => "signed_in", close }) as unknown as BrowserSession);
   const command = vi.fn();
+  const sites = new SiteRegistry();
+  sites.registerTestSite(siteDescriptor("http://127.0.0.1:4000", SITE_ID));
   registerNavigation(
     http,
     {
       controls,
       database,
       root,
+      sites,
       factory,
       stopAccount,
       teaching: new Teaching(),
@@ -91,7 +103,7 @@ it("requires private owner authority and confirmation to forget the selected acc
   expect((await post({ op: "forget", ...args, revision: 2, confirmed: true })).statusCode).toBe(409);
   expect(stopAccount).not.toHaveBeenCalled();
   expect((await post({ op: "forget", ...args, confirmed: true })).json()).toEqual({ forgotten: true });
-  expect(stopAccount).toHaveBeenCalledWith("fixture", "DEMO-001");
+  expect(stopAccount).toHaveBeenCalledWith(SITE_ID, "DEMO-001");
   expect(store.run(run.id).status).toBe("cancelled");
   expect(command.mock.calls.map((args) => args[0])).toEqual(["list", "review"]);
 });
@@ -105,7 +117,7 @@ it.each(["return", "discard"] as const)("ends the manual grant on %s and invalid
     act: vi.fn(),
     done: () => false,
     endTeaching: vi.fn(),
-    snapshot: async () => ({ state: "bill", controls: [] }),
+    snapshot: async () => ({ state: "documents", controls: [] }),
   };
   const wait = teaching.offer(ctx, session, request).catch((e) => e.message);
   await vi.waitFor(() => expect(teaching.view("run")?.phase).toBe("ready"));
@@ -128,7 +140,7 @@ it("records semantic choices only after start and freezes before confirmation", 
     act,
     done: () => act.mock.calls.length === 1,
     snapshot: async () => ({
-      state: "bill",
+      state: "documents",
       controls: [{ ref: "one", role: "button", name: "Scarica documento", action: "download" }],
     }),
   };
@@ -149,72 +161,38 @@ it("records semantic choices only after start and freezes before confirmation", 
   expect(teaching.view("run")).toBeNull();
 });
 
-function chatFixture() {
-  const initial = { runId: "run_1", status: "queued", revision: 1, summary: "Richiesta ricevuta." };
-  const tasks = {
-    canHandle: (text: string) => text.includes("fattura"),
-    intake: vi.fn(() => initial),
-    inspect: vi.fn(() => initial),
-    respond: vi.fn(() => ({ ...initial, revision: 2 })),
-  };
-  const browserChat = new BrowserChat(database, tasks, store, "https://toro.test");
-  return { tasks, browserChat };
-}
-
-it("handles an authenticated chat before the general brain and deduplicates both prompts and replies", async () => {
-  const { tasks, browserChat } = chatFixture();
-  const config = loadConfig({ TORO_API_KEY: key, TORO_DB_PATH: ":memory:" });
+it("offers workflow tools without exposing raw browser operations through the general MCP registry", async () => {
+  const command = vi.fn();
+  const logger = createLogger("silent");
   const conversationService = new ConversationService(database);
-  const brainService = { handleMessage: vi.fn() };
-  registerChatRoutes(
-    http,
-    { config, database, browserChat, conversationService, brainService } as unknown as ApiServerDeps,
-    new MobileReceipts(database),
-  );
-  const post = (text: string, requestId: string, auth = true) =>
-    http.inject({ method: "POST", url: "/api/chat", headers: auth ? headers : {}, payload: { text, requestId } });
-  const id = randomUUID();
-  expect((await post("Prepara una fattura", id, false)).statusCode).toBe(401);
-  for (let i = 0; i < 2; i++)
-    expect((await post("Prepara una fattura", id)).json()).toMatchObject({ runId: "run_1", status: "queued" });
-  const answer = randomUUID();
-  for (let i = 0; i < 2; i++) await post("Rispondi run_1 1 consulenza", answer);
-  expect(tasks.intake).toHaveBeenCalledOnce();
-  expect(tasks.respond).toHaveBeenCalledExactlyOnceWith("run_1", 1, "answer", { text: "consulenza" });
-  expect(brainService.handleMessage).not.toHaveBeenCalled();
-  const transcript = database.sqlite.prepare("SELECT content FROM messages").pluck().all().join();
-  expect(transcript).not.toMatch(/consulenza|fattura/);
-});
-
-it("MCP and tool callers only propose, and a reviewed proposal can be accepted once", async () => {
-  const { tasks, browserChat } = chatFixture();
-  const registry = new ToolRegistry({ browserChat, memoryService: new MemoryService(database) } as never);
+  const approvalService = new ApprovalService(database);
+  const registry = new ToolRegistry(withOperations({
+    learning: { command },
+    conversationService,
+    approvalService,
+    memoryService: new MemoryService(database),
+    emailService: new EmailService(database, approvalService, logger),
+    codexService: new CodexService(database, conversationService, loadConfig({ TORO_DB_PATH: ":memory:" }), logger),
+  }));
+  const names = registry.listTools().map(tool => tool.name);
   const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
-  const result = await registry.invoke("propose_browser_task", { goal: "Prepara una fattura" }, ctx);
-  expect(result.ok).toBe(true);
   for (const name of ["browser_download", "browser_approve", "browser_click", "browser_snapshot", "browser_navigate"]) {
-    expect((await registry.invoke(name, {}, ctx)).ok).toBe(false);
+    expect(names).not.toContain(name);
+    expect(await registry.invoke(name, {}, ctx)).toMatchObject({ ok: false, error: expect.stringContaining("Unknown tool") });
   }
-  expect(tasks.intake).not.toHaveBeenCalled();
-  const [{ id }] = browserChat.proposals() as Array<{ id: string }>;
-  browserChat.accept(id);
-  expect(() => browserChat.accept(id)).toThrow();
-  expect(tasks.intake).toHaveBeenCalledOnce();
+  expect(command).not.toHaveBeenCalled();
+  expect(names).toEqual(expect.arrayContaining(["browser_workflows", "propose_browser_workflow"]));
+  const proposal = { workflowId: "fixture", definition: {} };
+  expect((await registry.invoke("browser_workflows", { action: "list" }, ctx)).ok).toBe(true);
+  expect((await registry.invoke("propose_browser_workflow", proposal, ctx)).ok).toBe(true);
+  expect(command.mock.calls).toEqual([["list", {}], ["propose", proposal]]);
 });
 
 it("applies workflow-specific ceilings on first use and preserves usage after a config change", async () => {
-  const controls = new AutomationControls(store, installedRegistry());
-  const draft = controls.create({
-    name: "Test",
-    handler: "bill",
-    mode: "live",
-    trigger: { kind: "manual" },
-    parameters: { account: "DEMO-001", provider: "fixture", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
-  });
-  controls.change(draft.id, 1, "resume");
+  const { draft, controls } = createPortalWorkflow();
   const { id } = controls.submit(draft.id, 1, false);
   const load = (models: number) =>
-    loadConfig({ TORO_NAVIGATION_LIMITS: JSON.stringify({ bill: { repair: { models } } }) });
+    loadConfig({ TORO_NAVIGATION_LIMITS: JSON.stringify({ workflow: { repair: { models } } }) });
   const first = new NavigationBudget(database.sqlite, Date.now, undefined, load(1).TORO_NAVIGATION_LIMITS);
   await first.charge(id, "repair", "model", async () => true);
   const reopened = new NavigationBudget(database.sqlite, Date.now, undefined, load(20).TORO_NAVIGATION_LIMITS);
@@ -252,15 +230,4 @@ it("uses the reviewed filter name in a demonstration, and never saves private el
   await control("stop");
   await control("confirm");
   expect(await wait).toBe("confirmed");
-});
-
-it("never interprets a proposal as an answer to a current request", () => {
-  const { tasks, browserChat } = chatFixture();
-  const reply = "Rispondi run_1 3 prepara una fattura";
-  expect(() => browserChat.propose(reply)).toThrow();
-  const id = randomUUID();
-  database.sqlite.prepare("INSERT INTO browser_proposals VALUES(?,?,?,NULL)").run(id, reply, Date.now());
-  expect(() => browserChat.accept(id)).toThrow();
-  expect(tasks.respond).not.toHaveBeenCalled();
-  expect(tasks.intake).not.toHaveBeenCalled();
 });

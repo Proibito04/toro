@@ -38,9 +38,11 @@ export class SchedulerService {
       this.approvalService.expireStaleActions();
       const due = this.memoryService.reminders.getDue();
       for (const reminder of due) {
-        this.memoryService.reminders.markNotified(reminder.id);
+        if (!reminder.dueAt) continue;
+        const claimed = this.memoryService.reminders.markNotified(reminder.id, reminder.dueAt);
+        if (!claimed) continue;
         try {
-          await this.onReminderDue(reminder);
+          await this.onReminderDue(claimed);
         } catch (err) {
           this.logger.error({ err, reminderId: reminder.id }, "Failed notifying due reminder");
         }

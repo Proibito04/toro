@@ -39,6 +39,7 @@ import { TriageService } from "../../src/services/triage.service.js";
 import { ToolRegistry } from "../../src/tools/registry.js";
 import { newId, nowIso } from "../../src/utils/ids.js";
 import { createLogger } from "../../src/utils/logger.js";
+import { withOperations } from "../../tests/operations-fixture.js";
 
 function initGitRepo(dir: string, files: Record<string, string>, dirtyFile?: [string, string]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -714,6 +715,27 @@ async function main() {
     },
   ]);
 
+  // Reminders that repeat: one from a message, one with a title of several lines
+  approvalService.createPendingAction({
+    actionType: "create_reminder",
+    sourceConversationId: commDm.id,
+    payload: {
+      title: "Inviare l'estratto trimestrale allo Studio Conti", recurrence: "monthly",
+      dueAt: new Date(Date.now() + 48 * 3600_000).toISOString(), notes: "Lo chiede ogni mese per la contabilità",
+      source: "telegram", sourceLabel: "Telegram · Studio Conti", sourceConversationId: commDm.id, sourceMessageId: commMsg.id,
+    },
+    previewText: "TODO (repeats monthly): Inviare l'estratto trimestrale allo Studio Conti · Telegram · Studio Conti",
+  });
+  approvalService.createPendingAction({
+    actionType: "create_reminder",
+    projectId: toroCore.id,
+    payload: {
+      title: "Controllare i log del nodo di staging, i certificati in scadenza, lo spazio libero sul disco e le copie di sicurezza prima di chiudere la settimana",
+      recurrence: "weekly", projectId: toroCore.id,
+    },
+    previewText: "TODO (repeats weekly): Controllare i log del nodo di staging",
+  });
+
   // Pre-existing idle Codex session with 2 turns
   const existingSessionId = "cdx_fixture_history";
   database.db.insert(codexSessions).values({
@@ -936,7 +958,7 @@ async function main() {
     "Segnala sempre: bug bloccanti sui rilasci, messaggi di Elena e del team Studio Dev, scadenze universitarie PoliTO e fatture in scadenza. Ignora newsletter e gruppi promo."
   );
 
-  const toolRegistry = new ToolRegistry({
+  const toolRegistry = new ToolRegistry(withOperations({
     conversationService,
     memoryService,
     emailService,
@@ -951,7 +973,7 @@ async function main() {
     noteService,
     notebooks,
     messageHumanizer,
-  });
+  }));
 
   const brainService = new BrainService(
     config,
@@ -967,7 +989,7 @@ async function main() {
     jobTracker
   );
 
-  const app = createApiServer({
+  const app = createApiServer(withOperations({
     config,
     database,
     logger,
@@ -991,7 +1013,7 @@ async function main() {
     triageService,
     importanceRules,
     linkService,
-  });
+  }));
 
   await app.listen({ host, port });
   console.log(`TORO_FIXTURE_READY url=http://${host}:${port} key=${apiKey} root=${root}`);

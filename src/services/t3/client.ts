@@ -8,7 +8,7 @@
 
 const PROTOCOL_VERSION = "2026-07-28";
 
-export type T3ErrorKind = "unreachable" | "signed_out" | "refused";
+type T3ErrorKind = "unreachable" | "signed_out" | "refused";
 
 export class T3Error extends Error {
   /** What Toro's REST API answers */
@@ -26,12 +26,12 @@ export class T3Error extends Error {
   }
 }
 
-export interface T3Environment {
+interface T3Environment {
   environmentId: string;
   serverVersion: string;
 }
 
-export interface T3ClientOptions {
+interface T3ClientOptions {
   /** Origin of the T3 server, without a trailing slash */
   url: string;
   /** Read for every request, so a new sign-in works without a restart. Throws when there is none. */
@@ -44,7 +44,7 @@ type Json = Record<string, unknown>;
 
 export type T3EventName = "thread.run_settled" | "thread.needs_input" | "thread.input_resolved";
 
-export interface T3EventPage {
+interface T3EventPage {
   events: Array<{ data: Json }>;
   cursor: string;
   truncated: boolean;
@@ -60,8 +60,11 @@ export class T3Client {
   /** Public: answers without a sign-in, so it tells "T3 is down" from "Toro is signed out". */
   async environment(): Promise<T3Environment> {
     const res = await t3Fetch(this.options, "/.well-known/t3/environment", { headers: { accept: "application/json" } });
-    if (!res.ok) throw new T3Error(`T3 answered with error ${res.status}`, "unreachable");
-    return (await res.json()) as T3Environment;
+    const environment = parseJson(await readT3Body(this.options, res));
+    if (!res.ok || typeof environment !== "object" || environment === null || Array.isArray(environment)) {
+      throw new T3Error(`T3 answered with error ${res.status}`, "unreachable");
+    }
+    return environment as T3Environment;
   }
 
   /** Calls one of T3's MCP tools and returns its structured result. */
@@ -113,12 +116,14 @@ export class T3Client {
       await res.body?.cancel();
       throw new T3Error("T3 no longer accepts Toro's sign-in. On the server run: npm run cli -- t3 connect", "signed_out");
     }
-    const body = await res.text();
+    const body = await readT3Body(this.options, res);
     const reply = messages(res.headers.get("content-type") ?? "", body).find((m) => m.id === id) as
       | { result?: Json; error?: { message?: string } }
       | undefined;
     if (reply?.error) throw new T3Error(reply.error.message ?? `T3 refused ${method}`, "refused");
-    if (!res.ok || !reply?.result) throw new T3Error(`T3 answered with error ${res.status}`, "refused");
+    if (!res.ok || !reply?.result) {
+      throw new T3Error(`T3 answered with error ${res.status}`, res.status >= 500 ? "unreachable" : "refused");
+    }
     return reply.result;
   }
 }
@@ -129,16 +134,26 @@ export async function t3Fetch(
   path: string,
   init: RequestInit = {}
 ): Promise<Response> {
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 20_000);
   try {
     return await (options.fetchImpl ?? fetch)(`${options.url}${path}`, {
       ...init,
       redirect: "error",
-      signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
+      signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
     });
   } catch (err) {
-    const timedOut = err instanceof Error && err.name === "TimeoutError";
-    throw new T3Error(timedOut ? "T3 did not answer in time" : `T3 is not running at ${options.url}`, "unreachable");
+    throw unreachable(options, err);
   }
+}
+
+/** The connection can also fail, or time out, after the headers arrived. */
+export async function readT3Body(options: { url: string }, res: Response): Promise<string> {
+  return res.text().catch((err) => { throw unreachable(options, err); });
+}
+
+function unreachable({ url }: { url: string }, err: unknown): T3Error {
+  const timedOut = err instanceof Error && err.name === "TimeoutError";
+  return new T3Error(timedOut ? "T3 did not answer in time" : `T3 is not running at ${url}`, "unreachable");
 }
 
 function messages(contentType: string, body: string): Json[] {
@@ -149,7 +164,7 @@ function messages(contentType: string, body: string): Json[] {
   return parts.map(parseJson).filter((m): m is Json => typeof m === "object" && m !== null);
 }
 
-function parseJson(text: string | undefined): unknown {
+export function parseJson(text: string | undefined): unknown {
   if (!text) return undefined;
   try {
     return JSON.parse(text);

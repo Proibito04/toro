@@ -331,7 +331,7 @@ describe("the view", () => {
 
 describe("handing the page back", () => {
   test("the owner's input ends and the view stops before the run is queued", async () => {
-    const { phone, browser, store, tick, log, broker } = await signingIn();
+    const { phone, browser, store, tick, log, broker, site } = await signingIn();
     let finishInput: () => void = () => undefined;
     browser.input.mockImplementationOnce(() => new Promise((resolve) => {
       finishInput = resolve;
@@ -351,10 +351,15 @@ describe("handing the page back", () => {
     expect(await phone.closed).toEqual([1000, "login_complete"]);
     expect(store.resolved).toEqual(["a:queued:login_verified"]);
 
-    await broker.open((() => {
-      store.set("a", "running");
-      return { ...executionOf(store), signal: new AbortController().signal };
-    })());
+    const signal = new AbortController().signal;
+    await broker.open(
+      (() => {
+        store.set("a", "running");
+        return { ...executionOf(store), signal };
+      })(),
+      site("a"),
+      (session) => session.download!(signal),
+    );
     expect(log).toEqual(["view stopped", "download", "browser closed"]);
     expect(browser.input).toHaveBeenCalledTimes(1);
   });

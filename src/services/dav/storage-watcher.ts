@@ -44,6 +44,7 @@ export class DavStorageWatcher {
             }
           }
         }, this.debounceMs);
+        this.timer.unref?.();
       });
       this.watcher.on("error", (err) => {
         this.logger.warn({ err: String(err) }, "[dav] Stopped watching Radicale storage: phone changes arrive at the next check");

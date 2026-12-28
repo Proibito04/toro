@@ -2,12 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
-import { eq } from "drizzle-orm";
+import { defineRelations, eq } from "drizzle-orm";
 import * as schema from "./schema.js";
 import { bootstrapDatabase } from "./migrate.js";
+import { defineReminderModel, reminderCategories, reminderRecords } from "./reminder-model.js";
 import { nowIso } from "../utils/ids.js";
 
-export type ToroDrizzle = BetterSQLite3Database<typeof schema>;
+const relations = defineRelations({ ...schema, reminderRecords, reminderCategories }, (r) => ({
+  reminderRecords: {
+    categories: r.many.reminderCategories({ from: r.reminderRecords.id, to: r.reminderCategories.reminderId }),
+  },
+}));
+
+type ToroDrizzle = BetterSQLite3Database<typeof relations>;
 
 export interface ToroDatabase {
   sqlite: Database.Database;
@@ -19,19 +26,24 @@ export interface ToroDatabase {
 
 export function createDatabase(dbPath: string): ToroDatabase {
   if (dbPath !== ":memory:") {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   }
 
   const sqlite = new Database(dbPath);
-  if (dbPath !== ":memory:") {
-    sqlite.pragma("journal_mode = WAL");
+  try {
+    if (dbPath !== ":memory:") {
+      sqlite.pragma("journal_mode = WAL");
+    }
+    sqlite.pragma("busy_timeout = 5000");
+    sqlite.pragma("foreign_keys = ON");
+    bootstrapDatabase(sqlite);
+    defineReminderModel(sqlite);
+  } catch (error) {
+    sqlite.close();
+    throw error;
   }
-  sqlite.pragma("busy_timeout = 5000");
-  sqlite.pragma("foreign_keys = ON");
 
-  bootstrapDatabase(sqlite);
-
-  const db = drizzle(sqlite, { schema });
+  const db = drizzle({ client: sqlite, relations });
 
   return {
     sqlite,

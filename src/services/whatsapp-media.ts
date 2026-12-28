@@ -20,7 +20,7 @@ const MEDIA_TYPES = [
   "stickerMessage",
 ] as const;
 
-export type WhatsAppMediaMessageType = (typeof MEDIA_TYPES)[number];
+type WhatsAppMediaMessageType = (typeof MEDIA_TYPES)[number];
 export type WhatsAppMediaKind = "photo" | "video" | "audio" | "voice_note" | "document" | "sticker";
 
 /** Stored under `media` in the message's metadata_json. Never returned by a tool as is. */
@@ -171,10 +171,11 @@ export function whatsAppMediaDirectory(dbPath: string): string {
 
 /** A recorded download path, if it still points at a regular file in Toro's WhatsApp folder. */
 export function existingDownload(savedPath: string | undefined, mediaDir: string): string | null {
-  if (!savedPath) return null;
+  if (typeof savedPath !== "string" || !path.isAbsolute(savedPath)) return null;
   const resolved = path.resolve(savedPath);
   if (path.dirname(resolved) !== path.resolve(mediaDir)) return null;
   try {
+    if (!fs.lstatSync(path.dirname(mediaDir)).isDirectory() || !fs.lstatSync(mediaDir).isDirectory()) return null;
     const stat = fs.lstatSync(resolved);
     return stat.isFile() && stat.nlink === 1 ? resolved : null;
   } catch {

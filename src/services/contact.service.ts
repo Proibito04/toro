@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { errorMessage } from "../utils/text.js";
 import type { DavClient, DavCollection } from "./dav/dav-client.js";
 import { sameHref } from "./dav/dav-client.js";
 import {
@@ -20,7 +21,7 @@ export interface ContactItem extends ContactData {
   addressBook: string;
 }
 
-export interface ContactImportResult {
+interface ContactImportResult {
   addressBook: string;
   total: number;
   written: number;
@@ -96,6 +97,12 @@ export class ContactService {
 
   async allContacts(addressBook?: string): Promise<ContactItem[]> {
     const books = addressBook ? [await this.resolveAddressBook(addressBook)] : await this.listAddressBooks(true);
+    if (!addressBook) {
+      const active = new Set(books.map((b) => b.href));
+      for (const href of this.cache.keys()) {
+        if (!active.has(href)) this.cache.delete(href);
+      }
+    }
     const out: ContactItem[] = [];
     for (const book of books) out.push(...(await this.contactsOf(book)));
     return out;
@@ -130,9 +137,10 @@ export class ContactService {
   }
 
   private async bookOf(id: string): Promise<DavCollection> {
-    const parent = id.replace(/[^/]+$/, "");
+    const parent = this.client.objectParent(id, "vcf");
+    if (parent === null) throw new Error(`Not a contact id: ${id}`);
     const book = (await this.listAddressBooks(true)).find((c) => sameHref(c.href, parent));
-    if (!book || !/\.vcf$/i.test(id)) throw new Error(`Not a contact id: ${id}`);
+    if (!book) throw new Error(`Not a contact id: ${id}`);
     return book;
   }
 
@@ -161,6 +169,7 @@ export class ContactService {
     const book = await this.bookOf(id);
     const obj = await this.client.getObject(id);
     if (!obj) throw new Error(`Contact not found: ${id}`);
+    if (!parseContact(obj.data)) throw new Error(`Not a contact: ${id}`);
     const data = buildContact(obj.data, "", changes);
     await this.client.putObject(id, data, "text/vcard", { ifMatch: obj.etag ?? "*" });
     this.cache.delete(book.href);
@@ -184,7 +193,7 @@ export class ContactService {
         await this.client.putObject(href, vcard, "text/vcard", { overwrite: true });
         result.written++;
       } catch (err) {
-        result.failed.push({ name, error: err instanceof Error ? err.message : String(err) });
+        result.failed.push({ name, error: errorMessage(err) });
       }
       options.onProgress?.(++done, cards.length);
     }

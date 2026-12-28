@@ -5,8 +5,14 @@ export class ApiError extends Error {
 }
 
 export const sessionPath = '/api/dashboard/session';
+let sessionGeneration = 0;
+
+export function beginSession() {
+	sessionGeneration++;
+}
 
 async function request(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>) {
+	const generation = sessionGeneration;
 	const res = await fetch(path, {
 		method, credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error',
 		headers: {
@@ -17,7 +23,10 @@ async function request(path: string, method = 'GET', body?: unknown, headers?: R
 		body: body === undefined ? undefined : JSON.stringify(body)
 	});
 	if (!res.ok) {
-		if (res.status === 401 && path !== sessionPath) window.dispatchEvent(new Event('toro:expired'));
+		// A delayed failure from a previous sign-in cannot expire the current session.
+		if (res.status === 401 && path !== sessionPath && generation === sessionGeneration) {
+			window.dispatchEvent(new Event('toro:expired'));
+		}
 		const payload = await res.json().catch(() => ({}));
 		const message = res.status === 404 && payload.message?.includes('not found')
 			? 'This feature is unavailable on this server.'

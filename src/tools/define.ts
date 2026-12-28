@@ -1,5 +1,48 @@
 import { z, type ZodObject, type ZodRawShape } from "zod";
-import type { ToolExecutionContext } from "./registry.js";
+import type { PendingActionRow } from "../db/schema.js";
+import type { OperationKind, ToolCategory } from "../operations/define.js";
+import type { CodexExecutionResult } from "../services/codex.service.js";
+import type { ToolOutput } from "../tooling/outputs.js";
+
+export interface SpawnedCodexTask {
+  label: string;
+  promise: Promise<CodexExecutionResult>;
+}
+
+export interface ToolExecutionContext {
+  source: "brain" | "mcp" | "api";
+  conversationId?: string;
+  createdPendingActions: PendingActionRow[];
+  /** Only proposals already pending at the start of this conversational turn. */
+  approvalVersions?: ReadonlyMap<string, string>;
+  spawnedCodexTasks: SpawnedCodexTask[];
+  /** Chat<->project link requests created or answered in this turn (the bot renders choice buttons) */
+  linkRequestIds?: string[];
+  /** Set in Telegram project mode: Codex and second-brain tools are pinned to this project. */
+  projectScope?: ProjectScope;
+  /** Live progress of background Codex workers started in this turn (label, e.g. "cmd: npm test"). */
+  onCodexProgress?: (label: string, update: string) => void;
+}
+
+export interface ProjectScope {
+  id: string;
+  slug: string;
+  rootPath: string;
+}
+
+type Projects = { getProjectBySlug(slug: string): { id: string } | null };
+
+/** An unknown project is an error: reading or saving without one would silently mean something else. */
+function requireProjectId(projects: Projects, slug: string): string {
+  const project = projects.getProjectBySlug(slug);
+  if (!project) throw new Error(`Unknown project: ${slug}`);
+  return project.id;
+}
+
+/** The project a tool works on: the one it names, or the active one in project mode. */
+export function projectIdOf(projects: Projects, slug: string | undefined, ctx: ToolExecutionContext): string | undefined {
+  return slug ? requireProjectId(projects, slug) : ctx.projectScope?.id;
+}
 
 /** Extra MCP content blocks (e.g. an image), sent after the JSON result. */
 export type McpExtraContent =
@@ -8,11 +51,13 @@ export type McpExtraContent =
 
 export interface ToolDefinition {
   name: string;
-  category: "conversations" | "second_brain" | "notes" | "email" | "codex" | "t3" | "calendar" | "contacts" | "garmin";
-  kind: "read" | "safe_write" | "permission_required" | "async_task";
+  category: ToolCategory;
+  kind: OperationKind | "async_task";
   description: string;
   shape: ZodRawShape;
   schema: ZodObject<ZodRawShape>;
+  /** The named result: `execute` returns data that its schema accepts. Tools that have none yet return any data. */
+  output?: ToolOutput;
   /** Not listed in the Telegram brain's tool catalog and refused when the brain calls it (MCP/API only). */
   hideFromBrain?: boolean;
   /**

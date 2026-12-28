@@ -1,16 +1,15 @@
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createBillHandler } from "../src/automations/billing/index.js";
+import { z } from "zod";
 import { BrowserError, type BrowserErrorCode } from "../src/automations/browser/errors.js";
-import type { DeliveryQueue } from "../src/automations/contracts.js";
+import type { DeliveryQueue, Handler } from "../src/automations/contracts.js";
 import { Dispatcher } from "../src/automations/dispatcher.js";
 import { LoginBroker } from "../src/automations/login/index.js";
 import { HandlerRegistry } from "../src/automations/registry.js";
 import { AutomationStore, MAX_RETRIES } from "../src/automations/store.js";
-import { billingSql } from "../src/db/automation-billing.js";
 import { storeSql } from "../src/db/automation-store.js";
-import { cleanUp, FakeBrowser, fixture, later, PDF, serve, type Fixture } from "./automation-login-fixture.js";
+import {
+  cleanUp, FakeBrowser, fixture, later, PDF, PORTAL_ORIGIN, serve, SITE_ID, siteResolver, type Fixture,
+} from "./automation-login-fixture.js";
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
@@ -314,14 +313,13 @@ describe("while the retry is pending", () => {
   });
 });
 
-/** The real store, dispatcher and bill handler; only the browser and the delivery queue are fakes. */
+/** The real store, dispatcher and a neutral browser handler; only the browser and delivery queue are fakes. */
 async function realRun(random: number) {
   vi.spyOn(Math, "random").mockReturnValue(random);
   const f = fixture();
   f.database.sqlite.exec(storeSql);
-  f.database.sqlite.exec(billingSql);
   const store = new AutomationStore(f.database);
-  const broker = new LoginBroker(f.database, store, f.factory);
+  const broker = new LoginBroker(f.database, store, f.factory, siteResolver(PORTAL_ORIGIN));
   later(() => broker.close());
   let consume: Parameters<DeliveryQueue["start"]>[0];
   const queue: DeliveryQueue = {
@@ -331,15 +329,35 @@ async function realRun(random: number) {
     },
     stop: async () => undefined,
   };
-  const handler = createBillHandler({
-    database: f.database, archiveRoot: join(tmpdir(), "toro-login-retry-never-written"), attachment: async () => null,
-    portal: broker, approvals: { propose: () => ({ status: "review", result: "unexpected" }), reconcile: () => undefined },
-  });
+  const handler: Handler = {
+    name: "site_doc",
+    version: 1,
+    usesBrowser: true,
+    triggers: ["manual"],
+    schema: z.object({ siteId: z.string(), account: z.string() }).strict(),
+    async execute(ctx) {
+      const site = {
+        siteId: String(ctx.config.parameters.siteId),
+        account: String(ctx.config.parameters.account),
+        origin: PORTAL_ORIGIN,
+      };
+      try {
+        const result = await broker.open(ctx, site, (session) => session.download!(ctx.signal));
+        if (result.status === "waiting_for_login") return { status: "waiting_for_login", result: "login_required" };
+        return { status: "succeeded", result: "downloaded" };
+      } catch (error) {
+        if (error instanceof BrowserError && error.code === "portal_unavailable") {
+          return { status: "transient", result: error.code };
+        }
+        throw error;
+      }
+    },
+  };
   const dispatcher = new Dispatcher(store, new HandlerRegistry([handler]), queue);
   later(() => dispatcher.stop());
   const { id } = store.create({
-    name: "Bill", handler: "bill", version: 1, mode: "live", trigger: { kind: "manual" },
-    parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
+    name: "Sync", handler: "site_doc", version: 1, mode: "live", trigger: { kind: "manual" },
+    parameters: { siteId: SITE_ID, account: "DEMO-001" },
   }, null);
   store.setState(id, 1, "resume");
   const run = store.admit(id, 1, "manual:1");

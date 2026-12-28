@@ -1,4 +1,6 @@
 import { Api, TelegramClient, utils } from "telegram";
+import { CustomFile } from "telegram/client/uploads.js";
+import { plainFileName } from "./approval.service.js";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage, Raw, type NewMessageEvent } from "telegram/events/index.js";
 import { Logger as GramJsLogger, LogLevel } from "telegram/extensions/Logger.js";
@@ -8,6 +10,7 @@ import type { Logger } from "../utils/logger.js";
 import type { ChatType, ConversationService } from "./conversation.service.js";
 import type { TriageService } from "./triage.service.js";
 import type { AttentionService } from "./attention.service.js";
+import { rankChatsByLiteral } from "./chat-match.js";
 import type { SenderContact } from "./sender-contact.service.js";
 
 interface TelegramSender {
@@ -65,7 +68,7 @@ export function extractTelegramMessageContent(msg: {
   return "";
 }
 
-export interface TelegramDialogSummary {
+interface TelegramDialogSummary {
   externalId: string;
   conversationId: string;
   title: string;
@@ -74,7 +77,7 @@ export interface TelegramDialogSummary {
   linkedProjects: string[];
 }
 
-export interface ReadTelegramChatResult {
+interface ReadTelegramChatResult {
   found: boolean;
   chat: TelegramDialogSummary | null;
   syncedLive: boolean;
@@ -101,6 +104,12 @@ export interface ReadTelegramChatResult {
   context?: string | null;
 }
 
+function mentionsUsername(text: string, username: string | null): boolean {
+  if (!username) return false;
+  const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9_])@${escaped}(?![a-z0-9_])`, "i").test(text);
+}
+
 export class TelegramUserService {
   private client: TelegramClient | null = null;
   private connected = false;
@@ -112,7 +121,7 @@ export class TelegramUserService {
     private readonly config: AppConfig,
     private readonly database: ToroDatabase,
     private readonly conversationService: ConversationService,
-    private readonly triageService: TriageService,
+    private readonly triageService: Pick<TriageService, "enqueueMessage">,
     private readonly logger: Logger,
     private readonly attentionService?: AttentionService
   ) {}
@@ -139,6 +148,8 @@ export class TelegramUserService {
   }
 
   async start(): Promise<boolean> {
+    if (this.client && this.connected) return true;
+
     const apiId = this.config.TELEGRAM_API_ID;
     const apiHash = this.config.TELEGRAM_API_HASH;
     const sessionStr = this.getSessionString();
@@ -161,17 +172,23 @@ export class TelegramUserService {
       baseLogger: new GramJsLogger(LogLevel.ERROR),
     });
 
-    await client.connect();
-    const isAuthorized = await client.isUserAuthorized();
-    if (!isAuthorized) {
-      this.logger.warn(
-        "Saved Telegram session is no longer authorized. Run `npm run cli -- telegram login` again."
-      );
-      await client.disconnect().catch(() => undefined);
-      return false;
-    }
+    let me: Awaited<ReturnType<TelegramClient["getMe"]>>;
+    try {
+      await client.connect();
+      const isAuthorized = await client.isUserAuthorized();
+      if (!isAuthorized) {
+        this.logger.warn(
+          "Saved Telegram session is no longer authorized. Run `npm run cli -- telegram login` again."
+        );
+        await client.disconnect().catch(() => undefined);
+        return false;
+      }
 
-    const me = await client.getMe();
+      me = await client.getMe();
+    } catch (err) {
+      await client.disconnect().catch(() => undefined);
+      throw err;
+    }
     this.selfUserId = me?.id ? String(me.id) : null;
     this.selfUsername = (me as { username?: string })?.username ?? null;
     this.client = client;
@@ -188,18 +205,7 @@ export class TelegramUserService {
 
     // Count Edoardo's own emoji reactions (e.g. 👍) as answering/acknowledging the chat
     client.addEventHandler(
-      (update: unknown) => {
-        if (!(update instanceof Api.UpdateMessageReactions)) return;
-        const choseReaction = update.reactions?.results?.some((r) => r.chosenOrder !== undefined);
-        if (!choseReaction) return;
-        try {
-          const peerId = String(utils.getPeerId(update.peer));
-          if (!peerId || (this.ignoredBotUserId && peerId === this.ignoredBotUserId)) return;
-          this.attentionService?.markAnsweredByExternalId("telegram_user", peerId);
-        } catch {
-          // Ignore unresolvable peer types
-        }
-      },
+      (update: unknown) => this.handleReactions(update),
       new Raw({})
     );
 
@@ -225,20 +231,17 @@ export class TelegramUserService {
         source: "telegram_user",
         limit,
       });
-      return cached.map((c) => ({
+      return this.conversationService.withLinkedProjects(cached.map((c) => ({
         externalId: c.externalId,
         conversationId: c.id,
         title: c.title,
         chatType: c.chatType as ChatType,
         username: c.username,
-        linkedProjects: this.conversationService
-          .getLinkedProjectsForConversation(c.id)
-          .map((l) => l.project.slug),
-      }));
+      })));
     }
 
     const dialogs = await this.client.getDialogs({ limit });
-    const results: TelegramDialogSummary[] = [];
+    const results: Omit<TelegramDialogSummary, "linkedProjects">[] = [];
 
     for (const d of dialogs) {
       const externalId = d.id ? String(d.id) : "";
@@ -272,13 +275,10 @@ export class TelegramUserService {
         title: conv.title,
         chatType,
         username: conv.username,
-        linkedProjects: this.conversationService
-          .getLinkedProjectsForConversation(conv.id)
-          .map((l) => l.project.slug),
       });
     }
 
-    return results;
+    return this.conversationService.withLinkedProjects(results);
   }
 
   async syncChatHistory(
@@ -336,6 +336,7 @@ export class TelegramUserService {
         sender?.username ||
         (msg.out ? "Me" : "Unknown");
 
+      if (this.conversationService.isExcluded("telegram_user", externalChatId)) break; // ignored during the sync
       const sentAt = msg.date ? new Date(msg.date * 1000).toISOString() : undefined;
       const { message, inserted } = this.conversationService.appendMessage({
         conversationId: conv.id,
@@ -347,40 +348,30 @@ export class TelegramUserService {
         sentAt,
       });
       if (sender?.phone && !sender.bot) this.conversationService.senderContacts?.observePhone("telegram_user", message, sender.phone);
-      if (inserted) insertedCount++;
+      if (!inserted) continue;
+      insertedCount++;
+      // An answer written while Toro was offline: nothing before it waits for him
+      if (msg.out) {
+        this.attentionService?.onIncoming({ platform: "telegram", conversation: conv, message, fromMe: true, mentionsMe: false, monitored: false });
+      }
     }
 
     return { conversationId: conv.id, title: conv.title, syncedCount: insertedCount };
   }
 
   async findChatsByQuery(query: string, limit: number = 10): Promise<TelegramDialogSummary[]> {
-    const q = query.trim().toLowerCase();
     const dialogs = await this.listDialogs(80);
-    if (!q) return dialogs.slice(0, limit);
-
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const scored = dialogs
-      .map((d) => {
-        const hayTitle = d.title.toLowerCase();
-        const hayUser = (d.username ?? "").toLowerCase();
-        const hayId = d.externalId.toLowerCase();
-        let score = 0;
-        if (hayId === q || hayTitle === q || hayUser === q) score += 100;
-        else if (hayTitle.includes(q) || hayUser.includes(q)) score += 60;
-        else {
-          const matchedTokens = tokens.filter(
-            (t) => hayTitle.includes(t) || hayUser.includes(t) || hayId.includes(t)
-          );
-          if (matchedTokens.length > 0) {
-            score += (matchedTokens.length / tokens.length) * 40;
-          }
-        }
-        return { dialog: d, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score);
-
-    return scored.slice(0, limit).map((x) => x.dialog);
+    return rankChatsByLiteral(
+      dialogs,
+      query,
+      (d) => ({ title: d.title, username: d.username, externalId: d.externalId }),
+      {
+        emptyQueryReturnsAll: true,
+        includeUsername: true,
+        externalIdMode: "exact_and_tokens",
+        limit,
+      }
+    ).map((x) => x.item);
   }
 
   async readChatByQuery(
@@ -446,10 +437,24 @@ export class TelegramUserService {
     };
   }
 
+  /** Only the reviewed workflow adapter supplies these bytes and destination. */
+  async sendDocument(externalChatId: string, bytes: Buffer, name: string, caption?: string) {
+    if (!this.client || !this.connected) throw new Error("Personal Telegram client is not connected.");
+    if (!Buffer.isBuffer(bytes) || !bytes.length || plainFileName(name) !== name) throw new Error("Invalid Telegram document.");
+    const sent = await this.client.sendFile(externalChatId, {
+      file: new CustomFile(name, bytes.length, "", bytes),
+      forceDocument: true, caption, formattingEntities: [],
+    });
+    if (!sent?.id) throw new Error("No Telegram receipt.");
+    return { messageId: sent.id, sent: true as const };
+  }
+
   async sendMessage(input: {
     externalChatId: string;
     text: string;
     replyToMsgId?: string;
+    /** Preserve reviewed text and avoid requesting previews of untrusted links. */
+    literal?: boolean;
   }): Promise<{ externalChatId: string; messageId: string; sent: true }> {
     if (!this.client || !this.connected) {
       throw new Error("Personal Telegram client is not connected. Run `npm run cli -- telegram login`.");
@@ -459,21 +464,21 @@ export class TelegramUserService {
     const replyTo = input.replyToMsgId ? Number(input.replyToMsgId) : undefined;
     const sentMsg = await this.client.sendMessage(entity, {
       message: input.text,
-      replyTo: replyTo && !Number.isNaN(replyTo) ? replyTo : undefined,
+      ...(input.literal ? { formattingEntities: [], linkPreview: false } : {}),
+      replyTo: replyTo !== undefined && Number.isSafeInteger(replyTo) && replyTo > 0 ? replyTo : undefined,
     });
+    if (!sentMsg?.id) throw new Error("No Telegram receipt.");
 
     const conv = this.conversationService.getOrCreateConversation({
       source: "telegram_user",
       externalId: input.externalChatId,
     });
-    const { message: sentRecord } = this.conversationService.appendMessage({
+    const sentRecord = this.conversationService.appendSentByToro({
       conversationId: conv.id,
       externalMsgId: sentMsg?.id ? String(sentMsg.id) : null,
-      role: "user",
       senderId: this.selfUserId,
       senderName: "Me",
       content: input.text,
-      metadata: { sentByToroApproved: true },
     });
     this.attentionService?.onIncoming({
       platform: "telegram",
@@ -494,6 +499,25 @@ export class TelegramUserService {
       messageId: sentMsg?.id ? String(sentMsg.id) : "",
       sent: true,
     };
+  }
+
+  /** The update lists every reaction on the message, also when somebody else just added one. */
+  private handleReactions(update: unknown): void {
+    if (!(update instanceof Api.UpdateMessageReactions)) return;
+    const choseReaction = update.reactions?.results?.some((r) => r.chosenOrder !== undefined);
+    if (!choseReaction) return;
+    try {
+      const peerId = String(utils.getPeerId(update.peer));
+      if (!peerId || (this.ignoredBotUserId && peerId === this.ignoredBotUserId)) return;
+      // The latest reactions with their dates, where the chat shows who reacted. Dates have no milliseconds
+      const recent = update.reactions.recentReactions ?? [];
+      const mine = recent.filter((r) => r.my || String(utils.getPeerId(r.peerId)) === this.selfUserId);
+      if (recent.length > 0 && mine.length === 0) return;
+      const reactedAt = mine.length > 0 ? new Date(Math.max(...mine.map((r) => r.date)) * 1000 + 999).toISOString() : undefined;
+      this.attentionService?.markAnsweredByExternalId("telegram_user", peerId, ...(reactedAt ? [reactedAt] as const : []));
+    } catch {
+      // Ignore unresolvable peer types
+    }
   }
 
   private async handleIncomingMessage(event: NewMessageEvent): Promise<void> {
@@ -531,6 +555,8 @@ export class TelegramUserService {
     let chatType: ChatType = "dm";
     if (chat?.className === "Chat") chatType = "group";
     else if (chat?.className === "Channel") chatType = chat.megagroup ? "supergroup" : "channel";
+    // Telegram did not say: marked ids still tell a private chat (positive) from a group
+    else if (!chat && chatId.startsWith("-")) chatType = chatId.startsWith("-100") && chatId.length > 10 ? "supergroup" : "group";
 
     const sender = (await msg.getSender().catch(() => null)) as TelegramSender | null;
     const senderId = telegramSenderId(sender, msg.senderId);
@@ -542,18 +568,18 @@ export class TelegramUserService {
 
     // Telegram sets `mentioned` for @tags and for replies to one of my messages
     const mentionsMe =
-      !msg.out &&
-      (Boolean(msg.mentioned) ||
-        (this.selfUsername !== null &&
-          text.toLowerCase().includes(`@${this.selfUsername.toLowerCase()}`)));
+      !msg.out && (Boolean(msg.mentioned) || mentionsUsername(text, this.selfUsername));
 
-    const conv = this.conversationService.getOrCreateConversation({
-      source: "telegram_user",
-      externalId: chatId,
-      chatType,
-      title,
-      username: chat?.username ?? null,
-    });
+    // He may have ignored the chat while Telegram was answering
+    if (this.conversationService.isExcluded("telegram_user", chatId)) return;
+    const conv = (chat ? null : this.conversationService.getConversationByExternalId("telegram_user", chatId)) ??
+      this.conversationService.getOrCreateConversation({
+        source: "telegram_user",
+        externalId: chatId,
+        chatType,
+        title,
+        username: chat?.username ?? null,
+      });
 
     const sentAt = msg.date ? new Date(msg.date * 1000).toISOString() : new Date().toISOString();
     const { message, inserted } = this.conversationService.appendMessage({

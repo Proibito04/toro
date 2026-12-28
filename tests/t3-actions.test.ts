@@ -90,4 +90,31 @@ describe("T3 thread actions", () => {
     expect(await service.listModels(" test ")).toEqual({ providers: [] });
     expect(call).toHaveBeenCalledWith("orchestrator_capabilities", { search: "test" });
   });
+
+  it("reads Toro projects only once per listThreads page instead of once per thread", async () => {
+    db = createDatabase(":memory:");
+    const projects = new ProjectService(db, "read-only");
+    projects.registerProject({ slug: "demo", rootPath: process.cwd() });
+    projects.registerProject({ slug: "second-alias", rootPath: process.cwd() });
+    const listProjectsSpy = vi.spyOn(projects, "listProjects");
+    const service = createT3Service(loadConfig({ TORO_DB_PATH: ":memory:", T3_URL: "http://localhost:3773" }), projects, {
+      sessionFile: "/dev/null", fetchImpl: async () => { throw new Error("Unexpected network request"); },
+    })!;
+    const call = vi.spyOn(service.client, "callTool");
+    call
+      .mockResolvedValueOnce({ projects: [{ id: "p1", title: "Demo", workspaceRoot: process.cwd() }], nextCursor: null })
+      .mockResolvedValueOnce({
+        threads: Array.from({ length: 15 }, (_, i) => ({
+          threadId: `t-${i}`, projectId: "p1", title: `Thread ${i}`, status: "running",
+          providerInstanceId: "codex", model: "m", runtimeMode: "full-access", createdAt: "t0", updatedAt: "t1",
+        })),
+        total: 15,
+        nextCursor: null,
+      });
+
+    const page = await service.listThreads();
+    expect(page.threads).toHaveLength(15);
+    expect(page.threads.every((t) => t.projectSlug === "demo")).toBe(true);
+    expect(listProjectsSpy).toHaveBeenCalledTimes(1);
+  });
 });

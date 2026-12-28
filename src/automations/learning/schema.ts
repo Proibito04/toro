@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS automation_workflow_versions (
   source TEXT NOT NULL CHECK(source IN ('teach', 'discovery', 'repair', 'answer', 'proposal')),
   change TEXT NOT NULL CHECK(change IN ('first', 'selector', 'workflow')),
   definition_json TEXT NOT NULL,
-  -- The pages it was tested on, without any bill, account or document
+  -- The pages it was tested on, without any item number, account or document
   pages_json TEXT NOT NULL,
   validation_json TEXT NOT NULL,
   run_id TEXT,
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS automation_learning_runs (
   -- Pinned for the whole run, also across restarts
   version_id TEXT REFERENCES automation_workflow_versions(id),
   path TEXT NOT NULL CHECK(path IN ('adapter', 'replay', 'repair', 'discovery', 'teach')),
-  -- The bill this run is about. Never shown, like the archive's own copy
+  -- The document this run is about. Never shown, like the archive's own copy
   wanted_json TEXT,
   -- Steps that discovery has verified so far, to continue after a sign-in or a budget review
   draft_json TEXT,

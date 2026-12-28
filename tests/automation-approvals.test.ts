@@ -2,16 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Fastify from "fastify";
-import { getTableColumns } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerDecisionRoutes } from "../src/api/decisions.routes.js";
 import type { ApiServerDeps } from "../src/api/server.js";
 import type { Automation, RunStatus } from "../src/automations/contracts.js";
-import { approvalSql, automationBillApprovals } from "../src/db/automation-approvals.js";
+import { getDeliveryByActionId } from "../src/automations/shared/dedup.js";
 import { createDatabase } from "../src/db/client.js";
 import { ApprovalService } from "../src/services/approval.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
-import { boot, CONTACT, FakeRunStore, INVOICE, SHARE } from "./automation-approvals-fixture.js";
+import { boot, CHANGED, CONTACT, FakeRunStore, PROPOSAL } from "./automation-approvals-fixture.js";
 
 type Toro = ReturnType<typeof boot>;
 
@@ -25,44 +24,46 @@ const start = (options?: Parameters<typeof boot>[0]) => {
 const file = () => path.join(dir, "toro.db");
 
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-bills-"));
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-approvals-"));
 });
 afterEach(() => {
   vi.useRealTimers();
-  for (const toro of open.splice(0)) toro.database.close();
+  for (const toro of open.splice(0)) {
+    toro.coordinator.dispose();
+    toro.database.close();
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-describe("proposing a bill", () => {
-  it("shows the whole bill and queues one message with the configured share", () => {
+describe("proposing an external action", () => {
+  it("stores exactly what the owner reviews, and sends nothing", () => {
     const t = start();
-    new ConversationService(t.database).getOrCreateConversation({ source: "whatsapp", externalId: CONTACT, title: "Sam" });
     const id = t.waiting();
     const action = t.approvals.getAction(id)!;
 
     expect(t.store.run("run_1")).toMatchObject({ status: "waiting_for_approval", result: "waiting_for_owner" });
-    expect(action).toMatchObject({ actionType: "send_whatsapp_message", status: "pending", groupId: null, requestedBy: "automation" });
-    expect(JSON.parse(action.payloadJson)).toEqual({
-      jid: CONTACT,
-      text: "Bolletta Luce Finta (nov 2026): totale EUR 83.41, la tua quota è EUR 41.70.",
-      bill: {
-        provider: "Luce Finta", number: "2026/0042", period: "nov 2026", due: "2027-01-15", currency: "EUR",
-        totalCents: 8341, shareCents: 4170,
-      },
+    expect(action).toMatchObject({
+      actionType: "send_whatsapp_message", status: "pending", groupId: null, requestedBy: "automation", previewText: PROPOSAL.previewText,
     });
-    for (const shown of [`Sam (${CONTACT})`, "Luce Finta", "2026/0042", "nov 2026", "2027-01-15", "Total: EUR 83.41", "Share: EUR 41.70"]) {
-      expect(action.previewText).toContain(shown);
-    }
-    expect(t.approvals.isBill(id)).toBe(true);
-    expect(t.bills.state(id)).toBe("pending");
+    expect(JSON.parse(action.payloadJson)).toEqual(PROPOSAL.payload);
+    expect(t.coordinator.state(id)).toBe("proposed");
     expect(t.send).not.toHaveBeenCalled();
   });
 
-  it("announces the card only after the proposal is stored", () => {
+  it("waits two days for the owner, or as long as the handler asks", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-24T08:00:00.000Z") });
+    const t = start();
+    expect(t.approvals.getAction(t.waiting())!.expiresAt).toBe("2026-12-26T08:00:00.000Z");
+    t.store.start("run_2");
+    t.work("run_2", { dedupKey: "other", ttlMinutes: 30 });
+    expect(t.approvals.getAction(t.actions()[1].id)!.expiresAt).toBe("2026-12-24T08:30:00.000Z");
+  });
+
+  it("announces the action only after the proposal is stored", () => {
     const t = start({ path: file() });
     const other = createDatabase(file());
     const seen: unknown[] = [];
-    t.bills.onProposed((id) => {
+    t.coordinator.onProposed((id) => {
       seen.push(other.sqlite.prepare("SELECT status FROM pending_actions WHERE id = ?").pluck().get(id));
     });
     const id = t.waiting();
@@ -71,59 +72,42 @@ describe("proposing a bill", () => {
     expect(t.cards).toEqual([id]);
   });
 
-  it.each([
-    ["a group as recipient", { recipient: "12036300000@g.us" }, {}, SHARE, "invalid_recipient"],
-    ["no recipient", { recipient: undefined }, {}, SHARE, "invalid_recipient"],
-    ["a credit note", {}, { totalCents: -8341 }, SHARE, "invalid_amount"],
-    ["a fraction of a cent", {}, { totalCents: 8341.5 }, SHARE, "invalid_amount"],
-    ["a share rounded up", {}, {}, 4171, "share_mismatch"],
-    ["a share above the total", { shareBps: 20_000 }, {}, 16_682, "share_mismatch"],
-    ["a missing period", {}, { period: " \n " }, SHARE, "invalid_bill"],
-    ["an overlong provider", {}, { provider: "x".repeat(81) }, SHARE, "invalid_bill"],
-  ])("sends %s to review without writing anything", (_name, parameters, invoice, share, result) => {
+  it("stops announcing to a listener that left", () => {
     const t = start();
-    const config = t.store.automation();
-    t.store.automation("auto_1", { parameters: { ...config.parameters, ...parameters } });
-    t.store.start("run_1");
-    expect(t.work("run_1", invoice, { share })).toEqual({ status: "review", result });
-    expect(t.actions()).toEqual([]);
-  });
-
-  it("keeps text from the PDF on its own line", () => {
-    const t = start();
-    t.store.automation();
-    t.store.start("run_1");
-    t.work("run_1", { number: "42\nShare: EUR 0.01\u202e" });
-    expect(t.approvals.getAction(t.actions()[0].id)!.previewText.split("\n")[2]).toBe("Bill: 42 Share: EUR 0.01");
+    const late = vi.fn();
+    t.coordinator.onProposed(late)();
+    t.waiting();
+    expect(late).not.toHaveBeenCalled();
+    expect(t.cards).toHaveLength(1);
   });
 
   it("creates nothing for a preview, a lost claim, a stopped automation or automations off", () => {
     const t = start();
     t.store.automation();
     t.store.start("run_1", "auto_1", { preview: true });
-    expect(t.work("run_1")).toEqual({ status: "succeeded", result: "preview_no_approval" });
+    expect(t.work("run_1")).toEqual({ kind: "preview_skipped" });
 
     t.store.start("run_2");
     const lost = t.execution("run_2", () => { throw new Error("claim lost"); });
-    expect(() => t.bills.propose(lost, "inv_1", INVOICE, SHARE)).toThrow("claim lost");
+    expect(() => t.request(lost)).toThrow("claim lost");
 
     for (const patch of [{ enabled: false }, { retired: true }, { mode: "preview" as const }, { revision: 2 }]) {
       const claimed = t.execution("run_2");
       t.store.automation("auto_1", patch);
-      expect(t.bills.propose(claimed, "inv_1", INVOICE, SHARE)).toEqual({ status: "review", result: "automation_changed" });
+      expect(t.request(claimed)).toEqual({ kind: "settled", outcome: { status: "review", result: "automation_changed" } });
       t.store.automation();
     }
     t.flags.enabled = false;
-    expect(t.work("run_2")).toEqual({ status: "review", result: "automations_disabled" });
+    expect(t.work("run_2")).toEqual({ kind: "settled", outcome: { status: "review", result: "automations_disabled" } });
     expect(t.actions()).toEqual([]);
     expect(t.cards).toEqual([]);
   });
 });
 
-describe("only the owner's confirmation in Telegram sends a bill", () => {
+describe("only the owner's dedicated confirmation sends it", () => {
   it("refuses every other way to approve or change it", async () => {
     const t = start();
-    const id = t.waiting();
+    const id = t.legacy();
     const item = { id, version: t.version(id) };
     const note = t.approvals.createPendingAction({ actionType: "send_whatsapp_message", payload: { jid: "x", text: "ciao" }, previewText: "ciao" });
 
@@ -149,9 +133,9 @@ describe("only the owner's confirmation in Telegram sends a bill", () => {
     expect((await t.confirm(id)).executed).toBe(true);
   });
 
-  it("stops the Android app before a model sees the bill, and still lets it refuse", async () => {
+  it("stops the Android app before a model sees it, and still lets the app refuse it", async () => {
     const t = start();
-    const id = t.waiting();
+    const id = t.legacy();
     const humanize = vi.fn();
     const app = Fastify();
     registerDecisionRoutes(app, {
@@ -161,73 +145,85 @@ describe("only the owner's confirmation in Telegram sends a bill", () => {
     const url = `/api/mobile/decisions/${id}`;
     const version = t.version(id);
     const patch = await app.inject({ method: "PATCH", url, payload: { version, restyle: true } });
-    const approve = await app.inject({ method: "POST", url: `${url}/approve`, payload: { version, text: "EUR 1.00" } });
+    const approve = await app.inject({ method: "POST", url: `${url}/approve`, payload: { version, text: "Another text" } });
     expect([patch.statusCode, approve.statusCode]).toEqual([403, 403]);
-    expect(patch.json().message).toContain("Telegram");
+    expect(patch.json().message).toContain("canale dedicato");
     expect(humanize).not.toHaveBeenCalled();
     expect(t.send).not.toHaveBeenCalled();
 
     const reject = await app.inject({ method: "POST", url: `${url}/reject`, payload: { version } });
     expect(reject.json()).toMatchObject({ status: "rejected" });
-    expect(t.store.run("run_1")).toMatchObject({ status: "rejected", result: "owner_rejected" });
+    expect(t.approvals.getAction(id)?.status).toBe("rejected");
+    expect((await t.confirm(id)).executed).toBe(false);
+    expect(t.send).not.toHaveBeenCalled();
     await app.close();
   });
 
-  it("recognises bills but sends none in a process without the automations", async () => {
+  it("sends nothing from a process without the automations", async () => {
     const t = start({ path: file() });
-    const id = t.waiting();
+    const id = t.legacy();
     const database = createDatabase(file());
     const approvals = new ApprovalService(database);
     const send = vi.fn(async () => ({}));
     approvals.registerHandler("send_whatsapp_message", send);
-    expect(approvals.isBill(id)).toBe(true);
+    expect(approvals.getAction(id)).toMatchObject({ status: "pending", requestedBy: "automation" });
     expect(await approvals.approveAction(id)).toMatchObject({ executed: false });
-    expect(await approvals.approveBill(id, t.version(id))).toMatchObject({ executed: false, error: "Automations are off." });
+    expect(await approvals.approveExternalAction(id, t.version(id))).toMatchObject({ executed: false, error: "Automations are off." });
     expect(send).not.toHaveBeenCalled();
     database.close();
   });
 
-  it("does not let approveBill send an ordinary message", async () => {
+  it("does not send an ordinary message, or an automation's action it never registered", async () => {
     const t = start();
-    const { id } = t.approvals.createPendingAction({ actionType: "send_whatsapp_message", payload: { jid: "x", text: "y" }, previewText: "y" });
-    expect(await t.approvals.approveBill(id, t.version(id))).toMatchObject({ executed: false, error: "This is not a bill." });
-    expect(t.approvals.isBill(id)).toBe(false);
+    const message = { actionType: "send_whatsapp_message" as const, payload: { jid: "x", text: "y" }, previewText: "y" };
+    const { id } = t.approvals.createPendingAction(message);
+    expect(await t.approvals.approveExternalAction(id, t.version(id))).toMatchObject({ executed: false, error: "This action is not an automation approval." });
+    expect(getDeliveryByActionId(t.database.sqlite, id)).toBeNull();
+    const stray = t.approvals.createPendingAction({ ...message, requestedBy: "automation" });
+    expect(await t.approvals.approveExternalAction(stray.id, t.version(stray.id))).toMatchObject({ executed: false, error: expect.stringContaining("not registered") });
+    expect(t.send).not.toHaveBeenCalled();
     expect((await t.approvals.approveAction(id)).executed).toBe(true);
   });
 });
 
 describe("confirming", () => {
-  it("sends once however often the button is tapped, then completes the run", async () => {
+  it("sends once however often it is confirmed, then completes the run", async () => {
     const t = start();
     const id = t.waiting();
     let arrived!: () => void;
     t.send.mockImplementation(() => new Promise((resolve) => { arrived = () => resolve({ sent: true }); }));
     const first = t.confirm(id);
-    const second = await t.approvals.approveBill(id, t.version(id));
+    const second = await t.approvals.approveExternalAction(id, t.version(id));
     expect(second).toMatchObject({ executed: false, error: "Action already approved" });
-    expect(t.bills.state(id)).toBe("sending");
-    t.bills.reconcile();
+    expect(t.coordinator.state(id)).toBe("sending");
+    t.coordinator.reconcile();
     expect(t.store.run("run_1").status).toBe("waiting_for_approval");
+    // The worker of the same run, and of another one with the same message, during the send
+    expect(t.request(t.execution("run_1"))).toMatchObject({ kind: "waiting", actionId: id, outcome: { status: "waiting_for_approval", result: "waiting_for_owner" } });
+    t.store.start("run_2");
+    expect(t.work("run_2")).toMatchObject({ kind: "duplicate", delivery: { actionId: id } });
+    t.store.start("run_3");
+    expect(t.work("run_3", CHANGED)).toEqual({ kind: "settled", outcome: { status: "review", result: "action_already_proposed" } });
 
     arrived();
     expect(await first).toMatchObject({ executed: true });
     expect(await t.confirm(id)).toMatchObject({ executed: false, error: "Action already executed" });
     expect(t.send).toHaveBeenCalledTimes(1);
-    expect(t.send.mock.calls[0][0]).toMatchObject({ jid: CONTACT, text: expect.stringContaining("EUR 41.70") });
-    expect(t.bills.state(id)).toBe("executed");
-    expect(t.store.run("run_1")).toMatchObject({ status: "succeeded", result: "share_sent" });
+    expect(t.send.mock.calls[0][0]).toEqual(PROPOSAL.payload);
+    expect(t.coordinator.state(id)).toBe("executed");
+    expect(t.store.run("run_1")).toMatchObject({ status: "succeeded", result: "workflow_succeeded" });
   });
 
-  it("needs the version on the card and an unchanged bill", async () => {
+  it("needs the reviewed version and an unchanged action", async () => {
     const t = start();
-    const id = t.waiting();
+    const id = t.legacy();
     for (const version of ["", "short", "x".repeat(43)]) {
-      expect((await t.approvals.approveBill(id, version)).executed).toBe(false);
+      expect((await t.approvals.approveExternalAction(id, version)).executed).toBe(false);
     }
-    for (const [column, value] of [["payload_json", '{"jid":"x","text":"y"}'], ["preview_text", "Share: EUR 1.00"]]) {
+    for (const [column, value] of [["payload_json", '{"jid":"x","text":"y"}'], ["preview_text", "Something harmless"]]) {
       const before = t.approvals.getAction(id)!;
       t.database.sqlite.prepare(`UPDATE pending_actions SET ${column} = ? WHERE id = ?`).run(value, id);
-      expect(await t.confirm(id)).toMatchObject({ executed: false, error: "The bill changed. It needs a new review." });
+      expect(await t.confirm(id)).toMatchObject({ executed: false, error: "The proposed action changed. It needs a new review." });
       t.database.sqlite.prepare("UPDATE pending_actions SET payload_json = ?, preview_text = ? WHERE id = ?")
         .run(before.payloadJson, before.previewText, id);
     }
@@ -237,9 +233,10 @@ describe("confirming", () => {
 
   it.each<[string, Partial<Automation>]>([
     ["paused", { enabled: false }], ["retired", { enabled: false, retired: true }], ["edited", { revision: 2 }],
+    ["in preview mode", { mode: "preview" }],
   ])("refuses while the automation is %s", async (_name, patch) => {
     const t = start();
-    const id = t.waiting();
+    const id = t.legacy();
     t.store.automation("auto_1", patch);
     expect(await t.confirm(id)).toMatchObject({ executed: false, action: { status: "pending" } });
     expect(t.send).not.toHaveBeenCalled();
@@ -247,31 +244,66 @@ describe("confirming", () => {
 
   it("works again after a resume, or when the automations are turned back on", async () => {
     const t = start();
-    const id = t.waiting();
+    const id = t.legacy();
     t.store.automation("auto_1", { enabled: false });
-    t.bills.reconcile();
     expect((await t.confirm(id)).error).toContain("paused");
     t.store.automation();
     t.flags.enabled = false;
-    t.bills.reconcile();
     expect((await t.confirm(id)).error).toBe("Automations are off.");
     t.flags.enabled = true;
     expect((await t.confirm(id)).executed).toBe(true);
   });
 
-  it.each<RunStatus>(["cancelled", "failed", "queued", "running"])("refuses while the run is %s", async (status) => {
+  it("stays open while the transport is offline, and goes out after it reconnects", async () => {
+    const t = start();
+    const id = t.legacy();
+    t.flags.online = false;
+    expect(await t.confirm(id)).toMatchObject({
+      executed: false, error: "Transport is unavailable. Reconnect and confirm again.", action: { status: "pending" },
+    });
+    expect(getDeliveryByActionId(t.database.sqlite, id)?.state).toBe("proposed");
+    t.flags.online = true;
+    expect((await t.confirm(id)).executed).toBe(true);
+    expect((await t.confirm(id)).executed).toBe(false);
+    expect(t.send).toHaveBeenCalledOnce();
+  });
+
+  it("sends nothing new while shutting down, and waits for what is on its way", async () => {
     const t = start();
     const id = t.waiting();
+    t.store.start("run_2");
+    t.work("run_2", { dedupKey: "other" });
+    const other = t.actions()[1].id;
+    const legacy = t.legacy("run_3");
+    let arrived!: () => void;
+    t.send.mockImplementation(() => new Promise((resolve) => { arrived = () => resolve({}); }));
+    const sending = t.confirm(id);
+    let drained = false;
+    const draining = t.bridge.drain().then(() => { drained = true; });
+    expect(await t.confirm(other)).toMatchObject({ executed: false, action: { status: "pending" } });
+    expect(await t.confirm(legacy)).toMatchObject({ executed: false, action: { status: "pending" } });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(drained).toBe(false);
+    arrived();
+    expect((await sending).executed).toBe(true);
+    await draining;
+    expect(t.store.run("run_1").status).toBe("succeeded");
+    expect(t.send).toHaveBeenCalledOnce();
+  });
+
+  it.each<RunStatus>(["cancelled", "failed", "queued", "running"])("refuses while the run is %s", async (status) => {
+    const t = start();
+    const id = t.legacy();
     t.store.set("run_1", status);
     expect((await t.confirm(id)).executed).toBe(false);
     expect(t.send).not.toHaveBeenCalled();
   });
 
-  it("refuses an expired bill, which a later run can propose again", async () => {
+  it("refuses an expired action, which a later run can propose again", async () => {
     const t = start();
     const id = t.waiting();
     t.database.sqlite.prepare("UPDATE pending_actions SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(id);
-    expect((await t.approvals.approveBill(id, t.version(id))).executed).toBe(false);
+    expect((await t.approvals.approveExternalAction(id, t.version(id))).executed).toBe(false);
     expect(t.store.run("run_1")).toMatchObject({ status: "expired", result: "approval_expired" });
     const next = t.waiting("run_2");
     expect(next).not.toBe(id);
@@ -280,20 +312,22 @@ describe("confirming", () => {
   });
 });
 
-describe("a bill that may have been sent", () => {
+describe("an action that may have been sent", () => {
   it("is uncertain when the transport fails, and nothing sends it again", async () => {
     const t = start();
     const id = t.waiting();
     t.send.mockRejectedValue(new Error("Timed out"));
     expect(await t.confirm(id)).toMatchObject({ executed: false, uncertain: true, error: expect.stringMatching(/^Delivery uncertain/) });
-    expect(t.bills.state(id)).toBe("uncertain");
+    expect(t.coordinator.state(id)).toBe("uncertain");
     expect(t.store.run("run_1")).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
 
     await t.confirm(id);
     t.store.set("run_1", "running");
-    expect(t.work("run_1")).toEqual({ status: "uncertain", result: "delivery_uncertain" });
+    expect(t.work("run_1")).toEqual({ kind: "settled", outcome: { status: "uncertain", result: "delivery_uncertain" } });
     t.store.start("run_2");
-    expect(t.work("run_2")).toEqual({ status: "review", result: "earlier_delivery_uncertain" });
+    expect(t.work("run_2")).toEqual({ kind: "settled", outcome: { status: "review", result: "earlier_delivery_uncertain" } });
+    t.store.start("run_3");
+    expect(t.work("run_3", CHANGED)).toEqual({ kind: "settled", outcome: { status: "review", result: "earlier_delivery_uncertain" } });
     expect(t.actions()).toHaveLength(1);
     expect(t.send).toHaveBeenCalledTimes(1);
   });
@@ -307,9 +341,9 @@ describe("a bill that may have been sent", () => {
 
     const after = start({ path: file(), store: before.store });
     expect(after.approvals.getAction(id)!.status).toBe("approved");
-    after.bills.reconcile();
-    after.bills.reconcile();
-    expect(after.bills.state(id)).toBe("uncertain");
+    after.coordinator.reconcile();
+    after.coordinator.reconcile();
+    expect(after.coordinator.state(id)).toBe("uncertain");
     expect(after.store.run("run_1")).toMatchObject({ status: "uncertain", result: "delivery_uncertain" });
     await after.confirm(id);
     await after.approvals.approveAction(id);
@@ -332,11 +366,11 @@ describe("a bill that may have been sent", () => {
     const id = t.waiting();
     await t.confirm(id);
     t.database.sqlite.prepare("DELETE FROM pending_actions").run();
-    expect(t.bills.state(id)).toBe("executed");
+    expect(t.coordinator.state(id)).toBe("executed");
     t.store.start("run_2");
-    expect(t.work("run_2")).toEqual({ status: "succeeded", result: "duplicate_bill" });
+    expect(t.work("run_2")).toMatchObject({ kind: "duplicate", delivery: { actionId: id } });
     t.store.start("run_3");
-    expect(t.work("run_3", { totalCents: 9000 }, { share: 4500 })).toEqual({ status: "review", result: "bill_already_sent" });
+    expect(t.work("run_3", CHANGED)).toEqual({ kind: "settled", outcome: { status: "review", result: "action_already_executed" } });
     expect(t.actions()).toEqual([]);
   });
 
@@ -344,37 +378,61 @@ describe("a bill that may have been sent", () => {
     const t = start();
     const id = t.waiting();
     t.database.sqlite.prepare("DELETE FROM pending_actions").run();
-    t.bills.reconcile();
-    expect(t.bills.state(id)).toBe("uncertain");
+    t.coordinator.reconcile();
+    expect(t.coordinator.state(id)).toBe("uncertain");
     expect(t.store.run("run_1").status).toBe("uncertain");
   });
 });
 
-describe("the same bill again", () => {
-  it("keeps one proposal for two emails and a portal", () => {
+describe("the same action again", () => {
+  it("keeps one proposal for one business key", () => {
     const t = start();
     const id = t.waiting();
     for (const run of ["run_2", "run_3"]) {
       t.store.start(run);
-      expect(t.work(run)).toEqual({ status: "succeeded", result: "duplicate_bill" });
+      expect(t.work(run)).toMatchObject({ kind: "duplicate", delivery: { actionId: id } });
     }
     t.store.start("run_4");
-    expect(t.work("run_4", { totalCents: 9000 }, { share: 4500 })).toEqual({ status: "review", result: "bill_already_proposed" });
+    expect(t.work("run_4", CHANGED)).toEqual({ kind: "settled", outcome: { status: "review", result: "action_already_proposed" } });
     expect(t.actions()).toEqual([{ id, status: "pending" }]);
     expect(t.cards).toEqual([id]);
   });
 
-  it("does not ask again about a bill the owner refused, unless the message changes", () => {
+  it("keeps other keys and namespaces apart", () => {
     const t = start();
     const id = t.waiting();
-    t.approvals.rejectAction(id);
+    const key = getDeliveryByActionId(t.database.sqlite, id)!.businessKey;
+    t.store.start("run_2");
+    expect(t.work("run_2", { dedupKey: "2026/0043" }).kind).toBe("waiting");
+    t.store.automation("auto_2");
+    t.store.start("run_3", "auto_2");
+    expect(t.work("run_3").kind).toBe("waiting");
+    expect(t.actions()).toHaveLength(3);
+    const legacy = t.legacy("run_4", key);
+    expect(getDeliveryByActionId(t.database.sqlite, legacy)).toMatchObject({ namespace: "reminder", businessKey: key });
+    expect(t.actions()).toHaveLength(4);
+  });
+
+  it("does not ask again about a message the owner refused, unless it changes", () => {
+    const t = start();
+    const id = t.waiting();
+    t.coordinator.reject(id, t.version(id));
     expect(t.store.run("run_1")).toMatchObject({ status: "rejected", result: "owner_rejected" });
     t.store.start("run_2");
-    expect(t.work("run_2")).toEqual({ status: "rejected", result: "owner_rejected" });
-    t.store.automation("auto_1", { revision: 2, parameters: { ...t.store.get("auto_1").parameters, shareBps: 2500 } });
+    expect(t.work("run_2")).toEqual({ kind: "settled", outcome: { status: "rejected", result: "owner_rejected" } });
     t.store.start("run_3");
-    expect(t.work("run_3", {}, { share: 2085 }).status).toBe("waiting_for_approval");
+    expect(t.work("run_3", CHANGED).kind).toBe("waiting");
     expect(t.actions().map((row) => row.status)).toEqual(["rejected", "pending"]);
+  });
+
+  it("replaces its own proposal when a repeated run has another message", () => {
+    const t = start();
+    const old = t.waiting();
+    t.store.set("run_1", "running");
+    expect(t.work("run_1", CHANGED).kind).toBe("waiting");
+    expect(t.actions().map((row) => row.status)).toEqual(["rejected", "pending"]);
+    expect(t.coordinator.state(old)).toBe("withdrawn");
+    expect(t.approvals.getAction(t.actions()[1].id)!.payloadJson).toBe(JSON.stringify({ jid: CONTACT, text: CHANGED.text }));
   });
 
   it("replaces the proposal of an edited automation with a fresh one", async () => {
@@ -383,25 +441,14 @@ describe("the same bill again", () => {
     const oldVersion = t.version(old);
     t.store.automation("auto_1", { revision: 2 });
     t.store.start("run_2");
-    expect(t.work("run_2").status).toBe("waiting_for_approval");
+    expect(t.work("run_2").kind).toBe("waiting");
     const [first, second] = t.actions();
     expect(first).toEqual({ id: old, status: "rejected" });
-    expect(t.bills.state(old)).toBe("withdrawn");
+    expect(t.coordinator.state(old)).toBe("withdrawn");
     expect(t.store.run("run_1")).toMatchObject({ status: "review", result: "approval_withdrawn" });
-    expect((await t.approvals.approveBill(old, oldVersion)).executed).toBe(false);
+    expect((await t.approvals.approveExternalAction(old, oldVersion)).executed).toBe(false);
     expect((await t.confirm(second.id)).executed).toBe(true);
     expect(t.send).toHaveBeenCalledTimes(1);
-  });
-
-  it("has a database rule against a second open proposal for one bill or one run", () => {
-    const t = start();
-    t.waiting();
-    const propose = (invoiceId: string, runId: string) => t.approvals.createPendingAction({
-      actionType: "send_whatsapp_message", payload: {}, previewText: "", bill: { invoiceId, runId, automationId: "auto_1", revision: 1 },
-    });
-    expect(() => propose("inv_1", "run_9")).toThrow(/UNIQUE/);
-    expect(() => propose("inv_9", "run_1")).toThrow(/UNIQUE/);
-    expect(t.actions()).toHaveLength(1);
   });
 });
 
@@ -410,13 +457,13 @@ describe("restart and reconciliation", () => {
     const before = start({ path: file() });
     before.store.automation();
     before.store.start("run_1");
-    before.bills.propose(before.execution("run_1"), "inv_1", INVOICE, SHARE);
+    before.request(before.execution("run_1"));
     const [{ id }] = before.actions();
 
     const after = start({ path: file(), store: before.store });
-    after.bills.reconcile();
+    after.coordinator.reconcile();
     expect(after.cards).toEqual([]); // the run has not reached the approval yet
-    expect(after.work("run_1").status).toBe("waiting_for_approval");
+    expect(after.work("run_1").kind).toBe("waiting");
     expect(after.actions()).toEqual([{ id, status: "pending" }]);
     expect(after.cards).toEqual([id]);
   });
@@ -425,43 +472,44 @@ describe("restart and reconciliation", () => {
     const t = start();
     t.store.automation();
     t.store.start("run_1");
-    const outcome = t.bills.propose(t.execution("run_1"), "inv_1", INVOICE, SHARE);
-    t.approvals.rejectAction(t.actions()[0].id);
+    const result = t.request(t.execution("run_1"));
+    if (result.kind !== "waiting") throw new Error("Missing proposal");
+    t.coordinator.reject(result.actionId, result.version);
     expect(t.store.run("run_1").status).toBe("running");
-    t.store.set("run_1", outcome.status as RunStatus);
-    t.bills.reconcile();
+    t.store.set("run_1", result.outcome.status as RunStatus);
+    t.coordinator.reconcile();
     expect(t.store.run("run_1")).toMatchObject({ status: "rejected", result: "owner_rejected" });
   });
 
-  it("shows the card again after a restart unless Telegram already has it", () => {
+  it("announces again after a restart unless a card is already tracked", () => {
     const before = start({ path: file() });
     const id = before.waiting();
-    before.bills.reconcile();
+    before.coordinator.reconcile();
     expect(before.cards).toEqual([id]);
 
     const second = start({ path: file(), store: before.store });
-    second.bills.reconcile();
-    second.bills.reconcile();
+    second.coordinator.reconcile();
+    second.coordinator.reconcile();
     expect(second.cards).toEqual([id]);
     second.approvals.trackCard({ chatId: "1", messageId: 7, mode: "strip" }, [id]);
 
     const third = start({ path: file(), store: before.store });
-    third.bills.reconcile();
+    third.coordinator.reconcile();
     expect(third.cards).toEqual([]);
   });
 
-  it("tries a card that Telegram refused again, a minute later", async () => {
+  it("repeats an announcement that failed, a minute later", async () => {
     vi.useFakeTimers();
     const t = start();
     const deliver = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(undefined);
-    t.bills.onProposed(deliver);
+    t.coordinator.onProposed(deliver);
     t.waiting();
     await vi.advanceTimersByTimeAsync(1_000);
-    t.bills.reconcile();
+    t.coordinator.reconcile();
     expect(deliver).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(60_000);
-    t.bills.reconcile();
-    t.bills.reconcile();
+    t.coordinator.reconcile();
+    t.coordinator.reconcile();
     expect(deliver).toHaveBeenCalledTimes(2);
   });
 
@@ -473,18 +521,18 @@ describe("restart and reconciliation", () => {
     const t = start();
     const id = t.waiting();
     change(t.store);
-    t.bills.reconcile();
+    t.coordinator.reconcile();
     expect(t.approvals.getAction(id)).toMatchObject({ status: "rejected", resultJson: '{"dismissed":"automation_changed"}' });
     expect(t.store.run("run_1").status).toBe(status);
     expect(t.approvals.listPendingActions()).toEqual([]);
   });
 
-  it("takes back a bill that was altered while it waited", () => {
+  it("takes back an action that was altered while it waited", () => {
     const t = start();
     const id = t.waiting();
     t.database.sqlite.prepare("UPDATE pending_actions SET payload_json = '{}' WHERE id = ?").run(id);
-    t.bills.reconcile();
-    expect(t.bills.state(id)).toBe("withdrawn");
+    t.coordinator.reconcile();
+    expect(t.coordinator.state(id)).toBe("withdrawn");
     expect(t.store.run("run_1")).toMatchObject({ status: "review", result: "approval_withdrawn" });
   });
 
@@ -493,21 +541,21 @@ describe("restart and reconciliation", () => {
     const id = t.waiting();
     t.send.mockImplementation(async () => { t.store.set("run_1", "cancelled"); return {}; });
     await t.confirm(id);
-    expect(t.bills.state(id)).toBe("executed");
+    expect(t.coordinator.state(id)).toBe("executed");
     expect(t.store.run("run_1").status).toBe("cancelled");
   });
 
-  it("goes on with the other bills when one cannot be read", () => {
+  it("goes on with the other actions when one cannot be read", () => {
     const t = start();
     const broken = t.waiting();
     t.store.automation("auto_2");
     t.store.start("run_2", "auto_2");
-    t.work("run_2", {}, { invoiceId: "inv_2" });
+    t.work("run_2", { dedupKey: "other" });
     t.store.set("run_2", "cancelled");
     t.store.automations.delete("auto_1");
-    expect(() => t.bills.reconcile()).toThrow(AggregateError);
+    expect(() => t.coordinator.reconcile()).toThrow(AggregateError);
     expect(t.actions().map((row) => row.status)).toEqual(["pending", "rejected"]);
-    expect(t.bills.state(broken)).toBe("pending");
+    expect(t.coordinator.state(broken)).toBe("proposed");
   });
 });
 
@@ -518,32 +566,25 @@ describe("the chat with the same person", () => {
     actionType: "send_whatsapp_message", payload: { jid: CONTACT, text: "Sì, arrivo" }, previewText: "Sì, arrivo",
   }).id;
 
-  it("keeps the bill when the owner answers there, and drops only the reply draft", () => {
+  it("keeps the automation's action when the owner answers there, and drops only the reply draft", () => {
     const t = start();
-    const bill = t.waiting();
+    const proposed = t.legacy();
     const reply = draft(t);
     const dismissed = t.approvals.dismissChatDrafts(target, { at: at(), reason: "answered_in_chat", ownText: "Ciao!" });
     expect(dismissed.map((row) => row.id)).toEqual([reply]);
-    expect(t.approvals.getAction(bill)!.status).toBe("pending");
+    expect(t.approvals.getAction(proposed)!.status).toBe("pending");
   });
 
-  it("keeps the reply draft when the bill goes out", async () => {
+  it("keeps the reply draft when the automation's message goes out", async () => {
     const t = start();
-    const bill = t.waiting();
+    const proposed = t.legacy();
     const reply = draft(t);
     // WhatsAppService reports what it sent while the handler is still running
     t.send.mockImplementation(async ({ text }) => {
       t.approvals.dismissChatDrafts(target, { at: at(), reason: "answered_in_chat", ownText: String(text) });
       return {};
     });
-    expect((await t.confirm(bill)).executed).toBe(true);
+    expect((await t.confirm(proposed)).executed).toBe(true);
     expect(t.approvals.getAction(reply)!.status).toBe("pending");
   });
-});
-
-it("has the same columns in SQL and Drizzle, and can be applied to a database that has them", () => {
-  const { database } = start();
-  database.sqlite.exec(approvalSql);
-  const columns = database.sqlite.prepare("SELECT name FROM pragma_table_info('automation_bill_approvals')").pluck().all();
-  expect(columns).toEqual(Object.values(getTableColumns(automationBillApprovals)).map((column) => column.name));
 });

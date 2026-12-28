@@ -408,25 +408,40 @@ describe("the portal's address", () => {
     await vi.waitFor(() => expect(d.browser.inputs).toHaveLength(1));
   });
 
-  test("a change ends the live view before its next picture and blocks the run until it is reviewed", async () => {
+  test("an unapproved drift ends the live view and closes the browser before the next picture or input", async () => {
     const d = await waiting();
     const peer = await d.pc.view("a");
     const seen = peer.frames.length;
     move(d.browser, MOVED);
     peer.send({ type: "text", text: "secret" });
     d.browser.show!(Buffer.concat([JPEG, JPEG]));
-    expect(await peer.closed).toEqual([4006, "origin_changed"]);
+    expect(await peer.closed).toEqual([4004, "browser_unavailable"]);
     expect(peer.frames).toHaveLength(seen);
     expect(d.browser.inputs).toEqual([]);
-    expect((await d.pc.get("/requests")).json().items).toMatchObject([{ origin: MOVED }]);
-    // Even a page that is signed in waits for the owner's look at the new address
-    d.browser.state = "signed_in";
-    await d.tick();
-    await d.tick();
+    await vi.waitFor(() => expect(d.browser.closed).toBe(true));
+    expect((await d.pc.get("/requests")).json().items).toMatchObject([{ origin: PORTAL }]);
     expect(d.store.resolved).toEqual([]);
-    expect((await d.pc.post("/requests/a/open", { origin: PORTAL, opening: peer.opening })).statusCode).toBe(409);
-    expect((await d.pc.post("/requests/a/open", { origin: PORTAL })).json()).toEqual({ error: "origin_changed", origin: MOVED });
-    expect((await d.pc.post("/requests/a/open", { origin: MOVED })).json()).toEqual({ resumed: true });
+  });
+
+  test("an approved origin change blocks the run until the owner reviews the new address", async () => {
+    const d = await waiting();
+    await d.broker.close();
+    d.f.restart(MOVED);
+    d.factory.mockImplementationOnce(async () => {
+      const browser = new (d.browser.constructor as new (state: "signed_in" | "login" | "mismatch", log: string[], origin: string) => typeof d.browser)("signed_in", d.log, MOVED);
+      d.browsers.push(browser);
+      return browser;
+    });
+    const next = desk(d.f);
+    const pc = await next.login();
+    await pc.get("/requests");
+    // The PC passes the stale address it remembered before the approved origin moved
+    expect((await pc.post("/requests/a/open", { origin: PORTAL })).json()).toEqual({ error: "origin_changed", origin: MOVED });
+    // Even though the reopened browser is signed in, it waits until the owner reviews MOVED
+    await next.tick();
+    await next.tick();
+    expect(d.store.resolved).toEqual([]);
+    expect((await pc.post("/requests/a/open", { origin: MOVED })).json()).toEqual({ resumed: true });
   });
 
   test("a change between the grant and the socket makes the grant worthless", async () => {
@@ -435,19 +450,29 @@ describe("the portal's address", () => {
     move(d.browser, MOVED);
     expect(await (await d.pc.redeem("a", opened)).closed).toEqual([1008, "grant_refused"]);
     expect(d.browser.views).toBe(0);
+    await vi.waitFor(() => expect(d.browser.closed).toBe(true));
   });
 
-  test("the phone reviews a new address as it always did", async () => {
+  test("the phone reviews a newly approved address before resuming", async () => {
     const d = await waiting();
-    move(d.browser, MOVED);
-    await d.tick();
-    d.browser.state = "signed_in";
+    await d.broker.close();
+    d.f.restart(MOVED);
+    d.factory.mockImplementationOnce(async () => {
+      const browser = new (d.browser.constructor as new (state: "signed_in" | "login" | "mismatch", log: string[], origin: string) => typeof d.browser)("signed_in", d.log, MOVED);
+      d.browsers.push(browser);
+      return browser;
+    });
+    const next = desk(d.f);
+    const pc = await next.login();
+    await pc.get("/requests");
+    // Marks the reopened browser as unreviewed when checked against the stale origin
+    expect((await pc.post("/requests/a/open", { origin: PORTAL })).json()).toEqual({ error: "origin_changed", origin: MOVED });
     // The app drops a grant whose address is not the one on its screen and shows the new one
-    expect((await d.phone.grant("a")).json()).toMatchObject({ grant: expect.any(String), origin: MOVED });
-    await d.tick();
+    expect((await next.phone.grant("a")).json()).toMatchObject({ grant: expect.any(String), origin: MOVED });
+    await next.tick();
     expect(d.store.resolved).toEqual([]);
-    await d.viewOnPhone("a", DEVICE);
-    await d.tick();
+    await next.viewOnPhone("a", DEVICE);
+    await next.tick();
     expect(d.store.resolved).toEqual(["a:queued:login_verified"]);
   });
 

@@ -10,6 +10,8 @@ import it.toro.app.core.chatgpt.CHATGPT_NOT_OPENED
 import it.toro.app.core.chatgpt.ChatgptKind
 import it.toro.app.core.chatgpt.ChatgptLink
 import it.toro.app.core.chatgpt.askChatgpt
+import it.toro.app.core.network.PrivateApi
+import it.toro.app.core.network.PrivateBlockedException
 import it.toro.app.data.*
 import it.toro.app.rows
 import java.time.Instant
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -56,6 +59,13 @@ data class TodayUiState(
         get() = openDecisions.count { it.isUrgent } + alerts.waiting.count { it.isUrgent }
     val badgeCount: Int
         get() = openDecisions.size + alerts.waiting.size + jobs.runs.asking.size
+
+    internal fun decisionsWithoutWorkflows(requests: Map<String, String>) =
+        openDecisions.filterNot { it.locked && it.id in requests.values }
+
+    internal fun badgeCountWith(requests: Map<String, String>) =
+        decisionsWithoutWorkflows(requests).size + alerts.waiting.size + requests.size +
+            jobs.runs.asking.count { it.id !in requests }
 }
 
 internal fun withoutAlertDrafts(decisions: List<DecisionItem>, alerts: AlertsSnapshot): List<DecisionItem> {
@@ -71,6 +81,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     val changes = _changes.asSharedFlow()
 
     private var refreshJob: Job? = null
+    private var decisionJob: Job? = null
     /** A change arrived while a refresh was already reading: read again once it ends */
     private var refreshAgain = false
     private var jobsJob: Job? = null
@@ -80,6 +91,17 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
 
     init {
         restoreCache()
+        viewModelScope.launch {
+            api.isConfigured.collect { connected ->
+                if (!connected) {
+                    decisionJob?.cancel()
+                    _state.value = _state.value.copy(
+                        decisions = _state.value.decisions.filterNot { it.locked },
+                        activeDecision = null,
+                    )
+                }
+            }
+        }
     }
 
     private fun restoreCache() {
@@ -87,7 +109,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
             val cached = withContext(Dispatchers.IO) {
                 val rawDec = runCatching { api.read("cache-today-decisions") }.getOrNull().orEmpty()
                 val dec = runCatching {
-                    JSONArray(rawDec).rows().map(DecisionItem::read)
+                    JSONArray(rawDec).rows().map(DecisionItem::read).filterNot { it.locked }
                 }.getOrDefault(emptyList())
                 val alt = runCatching {
                     AlertsSnapshot.read(JSONObject(api.read("cache-today-alerts").orEmpty()))
@@ -166,11 +188,16 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
                         throw IllegalStateException("offline")
                     }
 
-                    rawDec?.let { runCatching { api.write("cache-today-decisions", it) } }
+                    // Locked reviews are private and only valid against the current owner session.
+                    val decisionRows = rawDec?.let { JSONArray(it).rows() }
+                    decisionRows?.let { rows ->
+                        val cached = JSONArray(rows.filterNot { it.optBoolean("locked") })
+                        runCatching { api.write("cache-today-decisions", cached.toString()) }
+                    }
                     rawAlt?.let { runCatching { api.write("cache-today-alerts", it) } }
                     rawBrf?.let { runCatching { api.write("cache-today-briefing", it) } }
 
-                    val decisions = rawDec?.let { JSONArray(it).rows().map(DecisionItem::read) }
+                    val decisions = decisionRows?.map(DecisionItem::read)
                         ?: _state.value.decisions
                     val alerts = rawAlt?.let { AlertsSnapshot.read(JSONObject(it)) }
                         ?: _state.value.alerts
@@ -261,22 +288,27 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     // =========================================================================
 
     fun openDecision(id: String) {
+        if (!isOpaqueId(id) || !api.isConfigured.value) return
+        decisionJob?.cancel()
         val local = _state.value.decisions.firstOrNull { it.id == id }
-        if (local != null) {
+        if (local != null && !local.locked) {
             _state.value = _state.value.copy(activeDecision = local)
         }
-        viewModelScope.launch {
+        decisionJob = viewModelScope.launch {
             try {
-                val fresh = withContext(Dispatchers.IO) {
+                val fresh = if (local?.locked == true) {
+                    DecisionItem.read(deliveries.call { deliveries.request(id).get() })
+                } else withContext(Dispatchers.IO) {
                     DecisionItem.read(JSONObject(api.get("/api/mobile/decisions/${Uri.encode(id)}")))
                 }
+                if (fresh.id != id || !api.isConfigured.value) return@launch
                 _state.value = _state.value.copy(activeDecision = fresh)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiException) {
                 _state.value = _state.value.copy(notice = e.message)
             } catch (_: Exception) {
-                if (local == null) {
+                if (local == null || local.locked) {
                     _state.value = _state.value.copy(notice = "Impossibile caricare la proposta.")
                 }
             }
@@ -284,11 +316,12 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     }
 
     fun closeDecision() {
+        decisionJob?.cancel()
         _state.value = _state.value.copy(activeDecision = null)
     }
 
     fun saveDecisionEdit(decision: DecisionItem, text: String?, dueAt: String? = null, clearDue: Boolean = false) {
-        if (_state.value.isWorking) return
+        if (_state.value.isWorking || decision.locked) return
         viewModelScope.launch {
             _state.value = _state.value.copy(isWorking = true, notice = null)
             try {
@@ -315,7 +348,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     }
 
     fun restyleDecision(decision: DecisionItem) {
-        if (_state.value.isWorking || !decision.canRestyle) return
+        if (_state.value.isWorking || decision.locked || !decision.canRestyle) return
         viewModelScope.launch {
             _state.value = _state.value.copy(isWorking = true, notice = null)
             try {
@@ -339,8 +372,24 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
         }
     }
 
+    // Workflow deliveries may also be opened from a link to a single decision.
+    private val deliveries by lazy {
+        PrivateApi(api.client, api::currentBaseUrl, api::currentToken, Dns.SYSTEM,
+            "Per confermare l’invio", "api/mobile/decisions") { status, _, _ ->
+            ApiException(status, ToroApi.parseErrorMessage("", status))
+        }
+    }
+
+    private suspend fun decide(decision: DecisionItem, approve: Boolean, body: JSONObject): DecisionItem {
+        val op = if (approve) "approve" else "reject"
+        val row = if (decision.locked) deliveries.call {
+            deliveries.request(decision.id, op).post(deliveries.decision(JSONObject().put("version", decision.version)))
+        } else JSONObject(api.post("/api/mobile/decisions/${Uri.encode(decision.id)}/$op", body))
+        return DecisionItem.read(row)
+    }
+
     fun approveDecision(decision: DecisionItem, editedText: String? = null, editedDueAt: String? = null, clearDue: Boolean = false) {
-        if (_state.value.isWorking) return
+        if (_state.value.isWorking || !decision.canApprove || decision.locked && _state.value.activeDecision != decision) return
         viewModelScope.launch {
             _state.value = _state.value.copy(isWorking = true, notice = null)
             try {
@@ -352,15 +401,10 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
                     if (clearDue) body.put("dueAt", JSONObject.NULL)
                     else if (editedDueAt != null && editedDueAt != decision.dueAt) body.put("dueAt", editedDueAt)
                 }
-                val resolved = withContext(Dispatchers.IO) {
-                    DecisionItem.read(
-                        JSONObject(api.post("/api/mobile/decisions/${Uri.encode(decision.id)}/approve", body))
-                    )
-                }
+                val resolved = decide(decision, true, body)
                 val msg = when {
                     resolved.status == "executed" && resolved.isCodex -> "Codex avviato · sessione ${resolved.sessionId ?: ""}".trim()
-                    resolved.status == "executed" && resolved.isOutgoing -> "Inviato correttamente."
-                    resolved.status == "executed" -> "Confermato ed eseguito."
+                    resolved.status == "executed" -> resolved.executionLabel
                     resolved.status == "failed" -> "Esito incerto o non riuscito. Verifica prima di ritentare."
                     else -> "Stato: ${resolved.status}"
                 }
@@ -377,10 +421,13 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
                 throw e
             } catch (e: ApiException) {
                 handleDecisionConflict(decision.id, e)
+            } catch (e: PrivateBlockedException) {
+                _state.value = _state.value.copy(isWorking = false, activeDecision = null, notice = e.message)
             } catch (_: Exception) {
                 // Lost HTTP response: never resend automatically; re-read actual state from server!
                 _state.value = _state.value.copy(
                     isWorking = false,
+                    activeDecision = null,
                     notice = "Risposta persa: verifico lo stato sul server prima di procedere.",
                 )
                 openDecision(decision.id)
@@ -390,16 +437,11 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     }
 
     fun rejectDecision(decision: DecisionItem) {
-        if (_state.value.isWorking) return
+        if (_state.value.isWorking || !decision.isPending || decision.locked && _state.value.activeDecision != decision) return
         viewModelScope.launch {
             _state.value = _state.value.copy(isWorking = true, notice = null)
             try {
-                withContext(Dispatchers.IO) {
-                    api.post(
-                        "/api/mobile/decisions/${Uri.encode(decision.id)}/reject",
-                        JSONObject().put("version", decision.version)
-                    )
-                }
+                decide(decision, false, JSONObject().put("version", decision.version))
                 _state.value = _state.value.copy(
                     isWorking = false,
                     activeDecision = null,
@@ -411,15 +453,17 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
                 throw e
             } catch (e: ApiException) {
                 handleDecisionConflict(decision.id, e)
+            } catch (e: PrivateBlockedException) {
+                _state.value = _state.value.copy(isWorking = false, activeDecision = null, notice = e.message)
             } catch (_: Exception) {
-                _state.value = _state.value.copy(isWorking = false, notice = "Esito non confermato. Aggiorno l'elenco.")
+                _state.value = _state.value.copy(isWorking = false, activeDecision = null, notice = "Esito non confermato. Aggiorno l'elenco.")
                 refresh()
             }
         }
     }
 
     fun resolveGroup(groupId: String, items: List<DecisionItem>, approve: Boolean) {
-        if (_state.value.isWorking || items.isEmpty()) return
+        if (_state.value.isWorking || items.isEmpty() || items.any { it.locked }) return
         viewModelScope.launch {
             _state.value = _state.value.copy(isWorking = true, notice = null)
             try {
@@ -468,7 +512,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
         }.getOrNull()
         _state.value = _state.value.copy(
             isWorking = false,
-            activeDecision = fresh ?: _state.value.activeDecision,
+            activeDecision = fresh ?: _state.value.activeDecision?.takeUnless { it.locked },
             notice = message,
         )
         refresh()
@@ -539,7 +583,12 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
     fun askChatgpt(alert: AlertItem) = askChatgpt { api.askChatgpt(ChatgptKind.Alert, alert.id) }
 
     /** ChatGPT sees the draft as Toro has it: save what Edoardo changed first. */
-    fun askChatgpt(decision: DecisionItem, editedText: String?) = askChatgpt {
+    fun askChatgpt(decision: DecisionItem, editedText: String?) {
+        if (decision.locked) return
+        askChatgpt { decisionLink(decision, editedText) }
+    }
+
+    private suspend fun decisionLink(decision: DecisionItem, editedText: String?): ChatgptLink {
         if (editedText != null && editedText.isNotBlank() && editedText.trim() != decision.text.orEmpty().trim()) {
             val body = JSONObject().put("version", decision.version).put("text", editedText.trim())
             val saved = withContext(Dispatchers.IO) {
@@ -547,7 +596,7 @@ class TodayViewModel(private val api: ToroApi) : ViewModel() {
             }
             _state.value = _state.value.copy(activeDecision = saved)
         }
-        api.askChatgpt(ChatgptKind.Decision, decision.id)
+        return api.askChatgpt(ChatgptKind.Decision, decision.id)
     }
 
     private fun askChatgpt(request: suspend () -> ChatgptLink) {

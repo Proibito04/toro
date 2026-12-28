@@ -2,6 +2,7 @@ package it.toro.app.feature.login
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.view.Window
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
@@ -42,6 +43,7 @@ import it.toro.app.core.theme.ToroThemeTokens
 import it.toro.app.core.ui.*
 import it.toro.app.data.LoginRequest
 import it.toro.app.data.ViewerInput
+import java.util.WeakHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -70,13 +72,23 @@ fun LoginScreen(model: LoginViewModel, onDone: () -> Unit) {
     }
 }
 
+// Login, supervision and the underlying checklist can overlap during navigation.
+private val protectedScreens = WeakHashMap<Window, Int>()
+
 /** No screenshots, recordings or preview among the recent apps while this is on screen */
 @Composable
 internal fun SecureWindow() {
-    val window = LocalActivity.current?.window
+    val window = LocalActivity.current?.window ?: return
     DisposableEffect(window) {
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+        protectedScreens[window] = (protectedScreens[window] ?: 0) + 1
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            val remaining = protectedScreens.getValue(window) - 1
+            if (remaining > 0) protectedScreens[window] = remaining else {
+                protectedScreens.remove(window)
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
     }
 }
 

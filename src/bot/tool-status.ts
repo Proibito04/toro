@@ -7,6 +7,9 @@
  *   🧠 Searching memories…
  */
 
+import { clip } from "../utils/text.js";
+import { escapeHtml } from "./rich.js";
+
 /** [in progress, done] */
 const VERBS: Record<string, [string, string]> = {
   add: ["Adding", "Added"],
@@ -98,15 +101,11 @@ const ICONS: Array<[string, string]> = [
 const DEFAULT_ICON = "⚙️";
 const EXTERNAL_ICON = "🧩";
 
-function escapeHtml(input: string): string {
-  return input.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
 function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-export interface ToolDescription {
+interface ToolDescription {
   icon: string;
   active: string;
   done: string;
@@ -138,33 +137,7 @@ export function describeTool(fullName: string): ToolDescription {
   return { icon, active: label, done: label, server };
 }
 
-function formatStep(toolNames: string[], state: "active" | "done"): string[] {
-  const counts = new Map<string, number>();
-  for (const n of toolNames) counts.set(n, (counts.get(n) ?? 0) + 1);
-
-  return [...counts].map(([name, count]) => {
-    const d = describeTool(name);
-    const times = count > 1 ? ` ×${count}` : "";
-    const server = d.server ? ` <i>(${escapeHtml(d.server)})</i>` : "";
-    return state === "done"
-      ? `✓ ${escapeHtml(d.done)}${times}${server}`
-      : `${d.icon} ${escapeHtml(d.active)}${times}${server}…`;
-  });
-}
-
-/**
- * Renders the progress of a brain turn as Telegram HTML. `steps` holds the tool
- * names of each step in order; the last step is the one currently running.
- */
-export function formatToolProgress(steps: string[][]): string {
-  const lines: string[] = [];
-  steps.forEach((step, i) => {
-    lines.push(...formatStep(step, i === steps.length - 1 ? "active" : "done"));
-  });
-  return lines.join("\n");
-}
-
-export interface TurnToolStep {
+interface TurnToolStep {
   toolName: string;
   target?: string;
   status: "running" | "done" | "failed";
@@ -184,9 +157,11 @@ export interface TurnProgressState {
 
 const TARGET_KEYS = [
   "chat_query",
+  "projectSlug",
   "project_slug",
   "project_query",
   "query",
+  "q",
   "account_slug",
   "session_id",
   "title",
@@ -195,11 +170,6 @@ const TARGET_KEYS = [
   "external_chat_id",
   "jid",
 ];
-
-function clipInline(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
-}
 
 function formatShortElapsed(ms: number): string {
   const secs = Math.max(0, Math.floor(ms / 1000));
@@ -216,7 +186,7 @@ export function extractToolTarget(args: unknown): string | undefined {
   for (const key of TARGET_KEYS) {
     const val = record[key];
     if (typeof val === "string" && val.trim()) {
-      return clipInline(val, 36);
+      return clip(val, 36, { whitespace: "collapse" });
     }
   }
   return undefined;
@@ -275,7 +245,7 @@ export function formatTurnStatus(state: TurnProgressState, now: number = Date.no
         `<li><input type="checkbox" checked>${escapeHtml(d.done)}${target}${server}${durTag}</li>`
       );
     } else {
-      const errNote = step.error ? ` — <i>${escapeHtml(clipInline(step.error, 60))}</i>` : "";
+      const errNote = step.error ? ` — <i>${escapeHtml(clip(step.error, 60, { whitespace: "collapse" }))}</i>` : "";
       items.push(`<li>❌ ${escapeHtml(d.done)}${target}${server}${errNote}</li>`);
     }
   }

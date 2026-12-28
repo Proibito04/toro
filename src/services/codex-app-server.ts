@@ -42,12 +42,13 @@ export interface TurnSummary {
 }
 
 function summarizeTurn(turn: Turn): TurnSummary {
-  const prompt = turn.items
+  const items = Array.isArray(turn.items) ? turn.items : [];
+  const prompt = items
     .filter((i) => i.type === "userMessage")
     .flatMap((i) => i.content ?? [])
     .map((c) => c.type === "text" ? c.text : "[" + c.type + "]")
     .join("\n");
-  const answer = turn.items.findLast((i) => i.type === "agentMessage")?.text;
+  const answer = items.findLast((i) => i.type === "agentMessage")?.text;
   return {
     id: turn.id,
     status: turn.status,
@@ -63,6 +64,7 @@ export class CodexAppServer {
   private readonly pending = new Map<number, (error: Error | null, result?: unknown) => void>();
   private onNotification?: (event: Notification) => void;
   private onDisconnect?: (error: Error) => void;
+  private isDisconnected = false;
 
   private constructor(private readonly socket: WebSocket) {
     socket.on("message", (data: RawData) => {
@@ -80,17 +82,21 @@ export class CodexAppServer {
         if (message.id == null) this.onNotification?.(message);
         return;
       }
-      this.pending.get(message.id)?.(
-        message.error ? new Error(message.error.message) : null,
-        message.result
-      );
+      const rpcError = message.error
+        ? new Error(typeof message.error.message === "string" ? message.error.message : JSON.stringify(message.error))
+        : null;
+      this.pending.get(message.id)?.(rpcError, message.result);
     });
     socket.on("error", (error) => this.disconnected(error));
     socket.on("close", () => this.disconnected(new Error("Codex app server disconnected")));
   }
 
   private disconnected(error: Error): void {
-    for (const finish of this.pending.values()) finish(error);
+    if (this.isDisconnected) return;
+    this.isDisconnected = true;
+    const inflight = [...this.pending.values()];
+    this.pending.clear();
+    for (const finish of inflight) finish(error);
     this.onDisconnect?.(error);
   }
 
@@ -112,7 +118,8 @@ export class CodexAppServer {
   }
 
   close(): void {
-    this.socket.close();
+    if (this.socket.readyState === WebSocket.OPEN) this.socket.close();
+    else if (this.socket.readyState === WebSocket.CONNECTING) this.socket.terminate();
   }
 
   private request<T>(method: string, params: object): Promise<T> {
@@ -121,17 +128,22 @@ export class CodexAppServer {
     }
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => finish(new Error(`Codex ${method} timed out`)), 15000);
       const finish = (error: Error | null, result?: unknown) => {
         clearTimeout(timer);
         this.pending.delete(id);
         if (error) reject(error);
         else resolve(result as T);
       };
+      const timer = setTimeout(() => finish(new Error(`Codex ${method} timed out`)), 15000);
+      timer.unref?.();
       this.pending.set(id, finish);
-      this.socket.send(JSON.stringify({ id, method, params }), (err) => {
-        if (err) finish(err);
-      });
+      try {
+        this.socket.send(JSON.stringify({ id, method, params }), (err) => {
+          if (err) finish(err);
+        });
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -202,53 +214,78 @@ export class CodexAppServer {
   }): Promise<string> {
     const { threadId, signal } = options;
     signal.throwIfAborted();
-    // Notifications can arrive in the same socket read as the turn/start response.
-    const queued: Notification[] = [];
-    this.onNotification = (event) => {
-      if (event.params?.threadId === threadId && ["item/completed", "turn/completed"].includes(event.method)) {
-        queued.push(event);
-      }
-    };
-    const { turn } = await this.request<{ turn: Turn }>("turn/start", {
-      threadId, model: options.model,
-      input: [
-        ...options.images.map((path) => ({ type: "localImage", path })),
-        { type: "text", text: options.prompt, text_elements: [] },
-      ],
-    });
-
-    let answer = "";
     let cancel: (() => void) | undefined;
     try {
+      // Notifications can arrive in the same socket read as the turn/start response.
+      const queued: Notification[] = [];
+      this.onNotification = (event) => {
+        if (event.params?.threadId === threadId && ["item/completed", "turn/completed"].includes(event.method)) {
+          queued.push(event);
+        }
+      };
+      const { turn } = await this.request<{ turn: Turn }>("turn/start", {
+        threadId, model: options.model,
+        input: [
+          ...options.images.map((path) => ({ type: "localImage", path })),
+          { type: "text", text: options.prompt, text_elements: [] },
+        ],
+      });
+
+      let answer = "";
       return await new Promise<string>((resolve, reject) => {
-        const finish = (completed: Turn) => {
-          if (completed.id !== turn.id) return;
-          if (completed.status === "completed") {
-            resolve(summarizeTurn(completed).responseText || answer);
-          } else {
-            reject(new Error(completed.error?.message ?? `Codex turn ${completed.status}`));
+        let settled = false;
+        const settleResolve = (value: string) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        const settleReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
+        const emitProgress = (text: string) => {
+          if (settled) return;
+          try {
+            options.onProgress(text);
+          } catch {
+            // Never let a progress listener break the WebSocket reader loop.
           }
         };
-        this.onDisconnect = reject;
+        const finish = (completed: Turn) => {
+          if (settled || completed.id !== turn.id) return;
+          if (completed.status === "completed") {
+            settleResolve(summarizeTurn(completed).responseText || answer);
+          } else {
+            settleReject(new Error(completed.error?.message ?? `Codex turn ${completed.status}`));
+          }
+        };
+        this.onDisconnect = settleReject;
         this.onNotification = ({ method, params }) => {
-          if (params?.threadId !== threadId) return;
+          if (settled || params?.threadId !== threadId) return;
           if (method === "turn/completed" && params.turn) return finish(params.turn);
           if (method !== "item/completed" || params.turnId !== turn.id) return;
           const item = params.item;
           if (item?.type === "agentMessage" && item.text) answer = item.text;
           if (item?.type === "commandExecution" && item.command) {
-            options.onProgress(`cmd: ${item.command.slice(0, 120)}`);
+            emitProgress(`cmd: ${item.command.slice(0, 120)}`);
           }
-          if (item?.type === "fileChange") options.onProgress("Editing files…");
+          if (item?.type === "fileChange") emitProgress("Editing files…");
         };
         cancel = () => {
-          void this.interrupt(threadId, turn.id).then(() => reject(signal.reason), reject);
+          if (settled) return;
+          void this.interrupt(threadId, turn.id).then(() => settleReject(signal.reason), settleReject);
         };
         if (signal.aborted) cancel();
         else signal.addEventListener("abort", cancel, { once: true });
-        for (const event of queued) this.onNotification(event);
-        if (turn.status !== "inProgress") finish(turn);
-        if (this.socket.readyState !== WebSocket.OPEN) reject(new Error("Codex app server disconnected"));
+        for (const event of queued) {
+          if (settled) break;
+          this.onNotification(event);
+        }
+        if (!settled && turn.status !== "inProgress") finish(turn);
+        if (!settled && this.socket.readyState !== WebSocket.OPEN) {
+          settleReject(new Error("Codex app server disconnected"));
+        }
       });
     } finally {
       if (cancel) signal.removeEventListener("abort", cancel);

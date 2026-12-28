@@ -1,5 +1,6 @@
 import { Keyboard } from "grammy";
 import type { TelegramTopicRow } from "../db/schema.js";
+import { clip } from "../utils/text.js";
 
 /** Telegram Bot API limits `input_field_placeholder` to 1-64 characters. */
 const MAX_PLACEHOLDER_LENGTH = 64;
@@ -23,7 +24,7 @@ export const TOPIC_BUTTONS = {
   clear: "🧹 Clear",
 } as const;
 
-export type TopicShortcut =
+type TopicShortcut =
   | "projects"
   | "briefing"
   | "jobs"
@@ -36,12 +37,6 @@ export type TopicShortcut =
   | "sessions"
   | "clear";
 
-function clipPlaceholder(text: string): string {
-  return text.length <= MAX_PLACEHOLDER_LENGTH
-    ? text
-    : `${text.slice(0, MAX_PLACEHOLDER_LENGTH - 1)}…`;
-}
-
 export function buildGeneralTopicKeyboard(): Keyboard {
   return new Keyboard()
     .text(TOPIC_BUTTONS.projects)
@@ -49,7 +44,7 @@ export function buildGeneralTopicKeyboard(): Keyboard {
     .text(TOPIC_BUTTONS.briefing)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder("💬 Generale · chiedi qualsiasi cosa a Toro"));
+    .placeholder(clip("💬 Generale · chiedi qualsiasi cosa a Toro", MAX_PLACEHOLDER_LENGTH));
 }
 
 export function buildRemindersTopicKeyboard(): Keyboard {
@@ -59,7 +54,7 @@ export function buildRemindersTopicKeyboard(): Keyboard {
     .text(TOPIC_BUTTONS.briefing)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder("⏰ Scrivi un TODO · es. chiamare Rossi domani 15"));
+    .placeholder(clip("⏰ Scrivi un TODO · es. chiamare Rossi domani 15", MAX_PLACEHOLDER_LENGTH));
 }
 
 export function buildAlertsTopicKeyboard(): Keyboard {
@@ -69,7 +64,7 @@ export function buildAlertsTopicKeyboard(): Keyboard {
     .text(TOPIC_BUTTONS.briefing)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder("🔔 Alerts · messaggi in attesa di risposta"));
+    .placeholder(clip("🔔 Alerts · messaggi in attesa di risposta", MAX_PLACEHOLDER_LENGTH));
 }
 
 export function buildJobsTopicKeyboard(): Keyboard {
@@ -79,7 +74,7 @@ export function buildJobsTopicKeyboard(): Keyboard {
     .text(TOPIC_BUTTONS.clear)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder("⚙️ Jobs · controlla job attivi e pending"));
+    .placeholder(clip("⚙️ Jobs · controlla job attivi e pending", MAX_PLACEHOLDER_LENGTH));
 }
 
 export function buildProjectTopicKeyboard(projectSlug: string, branch?: string | null): Keyboard {
@@ -92,7 +87,7 @@ export function buildProjectTopicKeyboard(projectSlug: string, branch?: string |
     .text(TOPIC_BUTTONS.clear)
     .resized()
     .persistent()
-    .placeholder(clipPlaceholder(`📂 Scrivi cosa ti serve · ${name}`));
+    .placeholder(clip(`📂 Scrivi cosa ti serve · ${name}`, MAX_PLACEHOLDER_LENGTH));
 }
 
 export function buildKeyboardForTopic(

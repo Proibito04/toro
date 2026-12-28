@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { BrowserSession } from "../src/automations/contracts.js";
 import { maskAccount } from "../src/automations/login/index.js";
-import { cleanUp, DEVICE, FakeBrowser, fixture, PDF, serve } from "./automation-login-fixture.js";
+import { cleanUp, DEVICE, FakeBrowser, fixture, PDF, PORTAL_ORIGIN, serve, SITE_ID } from "./automation-login-fixture.js";
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
@@ -34,7 +34,7 @@ test("the run waits without a worker and continues once in the same browser", as
   expect(await f.work("a")).toBe("waiting_for_login");
   await f.tick();
   expect(f.broker.list()).toEqual([{
-    runId: "a", provider: "fixture", origin: "https://portal.fixture.test", maskedAccount: "••••1902", job: "Bill a",
+    runId: "a", provider: SITE_ID, origin: PORTAL_ORIGIN, maskedAccount: "••••1902", job: "Sync a",
   }]);
   expect(changed).toHaveBeenCalledTimes(1);
 
@@ -67,7 +67,8 @@ test("the browser does not follow the finished attempt's signal", async () => {
 test("nothing is listed or torn down until the worker has stored the wait", async () => {
   const f = fixture();
   f.store.add("a");
-  await f.broker.open(f.execution("a"));
+  const ctx = f.execution("a");
+  await f.broker.open(ctx, f.site("a"), (s) => s.download!(ctx.signal));
   await f.tick();
   expect(f.broker.list()).toEqual([]);
   expect(f.browsers[0].closed).toBe(false);
@@ -168,7 +169,7 @@ test("a restart keeps the request and nothing else", async () => {
   expect(f.browsers[0].closed).toBe(true);
 
   f.database.sqlite.prepare("UPDATE automation_logins SET origin = ?").run("http://127.0.0.1:4567");
-  const origin = "https://portal.fixture.test";
+  const origin = PORTAL_ORIGIN;
   const broker = f.restart(origin);
   const changed = vi.fn();
   broker.onChange(changed);
@@ -417,4 +418,73 @@ test.each([
   ["a@example.com", "•••@example.com"],
 ])("masks %s", (account, masked) => {
   expect(maskAccount(account)).toBe(masked);
+});
+
+test("cleans up site overrides when open() fails without parking and avoids unhandled rejections on aborted work", async () => {
+  const f = fixture();
+  f.store.add("fail");
+  f.factory.mockRejectedValueOnce(new Error("launch_failed"));
+  const ctx = f.execution("fail");
+  await expect(f.broker.open(ctx, f.site("fail"), async () => PDF)).rejects.toThrow("launch_failed");
+  expect((f.broker as unknown as { siteOverrides: Map<string, unknown> }).siteOverrides.has("fail")).toBe(false);
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    f.store.add("late");
+    f.first.push("signed_in");
+    const abort = new AbortController();
+    const runCtx = f.execution("late", abort.signal);
+    let rejectLate!: (err: Error) => void;
+    const pending = f.broker.open(runCtx, f.site("late"), () => new Promise<Buffer>((_, reject) => {
+      rejectLate = reject;
+    }));
+    await vi.waitFor(() => expect(rejectLate).toBeTypeOf("function"));
+    abort.abort(new Error("cancelled"));
+    await expect(pending).rejects.toThrow("cancelled");
+    rejectLate(new Error("late failure after abort"));
+    await Promise.resolve();
+    expect(unhandled).toEqual([]);
+    expect((f.broker as unknown as { siteOverrides: Map<string, unknown> }).siteOverrides.has("late")).toBe(false);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("a failed cleanup lookup cannot keep a failed browser session alive", async () => {
+  const f = fixture();
+  f.store.add("a");
+  f.first.push("signed_in");
+  const ctx = f.execution("a");
+  const lookup = vi.spyOn(f.database.db, "select");
+  try {
+    await expect(f.broker.open(ctx, f.site("a"), async () => {
+      lookup.mockImplementationOnce(() => { throw new Error("busy"); });
+      throw new Error("download failed");
+    })).rejects.toThrow("download failed");
+    expect(f.browsers[0].closed).toBe(true);
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
+test("a transient store failure leaves deferred sign-ins resumable", async () => {
+  const f = fixture();
+  f.store.add("a");
+  f.store.add("b");
+  await f.work("a");
+  await f.work("b");
+  const before = rows(f);
+  const original = f.store.run.bind(f.store);
+  const lookup = vi.spyOn(f.store, "run").mockImplementation((id) => {
+    if (id === "b") throw new Error("busy");
+    return original(id);
+  });
+  try {
+    await f.tick();
+    expect(rows(f)).toEqual(before);
+  } finally {
+    lookup.mockRestore();
+  }
 });

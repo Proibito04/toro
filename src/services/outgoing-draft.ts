@@ -1,4 +1,5 @@
 import type { PendingActionRow } from "../db/schema.js";
+import { clip } from "../utils/text.js";
 import type { ConversationService } from "./conversation.service.js";
 import type { MessageHumanizerService } from "./style/message-humanizer.service.js";
 import type { StylePlatform, StyleRegister } from "./style/types.js";
@@ -23,7 +24,7 @@ export function outgoingPreview(action: PendingActionRow, payload: Record<string
     const body = lines.indexOf("Body:");
     const headers = body >= 0 ? lines.slice(0, body + 1)
       : [`Send email to ${String(payload.to ?? "")}`, `Subject: ${String(payload.subject ?? "")}`, "Body:"];
-    return [...headers, text.length > 600 ? text.slice(0, 600) + "…" : text].join("\n");
+    return [...headers, clip(text, 600, { append: "ellipsis" })].join("\n");
   }
   return `${lines[0]}\n"${text}"`;
 }

@@ -1,7 +1,7 @@
 import type { RunChange, RunSource } from "../../services/job-tracker.service.js";
 
 /** `reset` = load the snapshot again, because some changes are unknown here. */
-export type RunUpdate = RunChange | { reset: true };
+type RunUpdate = RunChange | { reset: true };
 
 /**
  * Sends each change of a run once, also those that a reader missed while it was away. `after` is the

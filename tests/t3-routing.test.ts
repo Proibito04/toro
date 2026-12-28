@@ -17,6 +17,7 @@ import { TriageQueueStore } from "../src/services/triage-queue.js";
 import { TriageService, type TriageNotification } from "../src/services/triage.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 let database: ToroDatabase;
 afterEach(() => database?.close());
@@ -64,9 +65,9 @@ function setup(inUse = true) {
   triage.setT3(t3);
   const notifications: TriageNotification[] = [];
   triage.setNotifier(async (n) => { notifications.push(n); });
-  const registry = new ToolRegistry({
+  const registry = new ToolRegistry(withOperations({
     conversationService: conversations, memoryService: memory, emailService: email, codexService: codex, approvalService: approvals, t3Service: t3,
-  });
+  }));
   const brain = new BrainService(config, ai, registry, conversations, memory, email, codex, approvals, logger);
 
   async function propose(next = false) {
@@ -172,4 +173,18 @@ it("a later message keeps the first origin unless it answers a new chat request"
   expect(origin()).toBe("act_1");
   watcher.track("thr", "act_2", true);
   expect(origin()).toBe("act_2");
+});
+
+it("fetches minimal thread metadata for needs_input and handles unlabeled questions", async () => {
+  const t = setup();
+  t.mock.listQuestions.mockResolvedValueOnce([{ requestId: "q2", questions: [{}] }]);
+  const updates: T3Update[] = [];
+  const report = createT3Reporter({
+    t3: t.t3, approvalService: t.approvals, triageService: t.triage, logger: t.logger,
+    notify: async (u) => { updates.push(u); return 1; },
+    suggestReply: async () => undefined,
+  });
+  await report({ threadId: "thr", origin: "conv_1", runId: "r1", type: "needs_input", status: "waiting" });
+  expect(t.mock.getThread).toHaveBeenCalledWith("thr", { limit: 1, maxChars: 1 });
+  expect(updates[0].text).toBe("request_id `q2`\n**Question**");
 });

@@ -1,3 +1,4 @@
+import { siteAccountOf } from "../navigation/owner.js";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
@@ -44,9 +45,6 @@ const MAX_CHANGES = 100;
 const MAX_ACTIVE = 50;
 const MAX_HISTORY = 20;
 const MAX_EVENTS = 1_000;
-/** Runs whose owner answers on a page of their own, if this server has it */
-const TASK_HANDLER = "browser_task";
-const REQUEST_PATH = "/richieste";
 /** Old problems stay in the history without asking for attention again */
 const ATTENTION_MS = 3 * 24 * 60 * 60_000;
 
@@ -60,16 +58,14 @@ export interface SupervisionOptions {
   deadlines?: Partial<Deadlines>;
   /** Reviewed names of pages. Undefined = show only the origin. */
   pageLabel?: PageLabel;
-  /** A safe short name for one run. Default: the name of its automation. */
-  goal?: (runId: string, handler: string) => string | undefined;
   usesBrowser?: (handler: string) => boolean;
 }
 
 type ViewMode = "watch" | "control";
 interface OpenView { viewer: Viewer; mode: ViewMode; client: string; live: LiveBrowser; until: number }
-export interface Grant { runId: string; revision: number; mode: ViewMode; client: string; live: LiveBrowser; expiresAt: number }
+interface Grant { runId: string; revision: number; mode: ViewMode; client: string; live: LiveBrowser; expiresAt: number }
 
-export interface RunList { active: RunCard[]; history: RunCard[]; cursor: number; at: string; degraded: boolean }
+interface RunList { active: RunCard[]; history: RunCard[]; cursor: number; at: string; degraded: boolean }
 
 const ROW_SQL = `
   SELECT r.id, r.automation_id AS automationId, r.revision AS runRevision, r.preview, r.while_disabled AS whileDisabled,
@@ -131,7 +127,6 @@ export class Supervision implements RunSource {
   private readonly timer: NodeJS.Timeout;
   private access?: OwnerAccess;
   private origin: string | null = null;
-  private app?: FastifyInstance;
   private announced: number;
   private prunedAt = 0;
   /** A hook could not store what it was told. The work goes on; the list says it may miss something. */
@@ -236,12 +231,13 @@ export class Supervision implements RunSource {
   /** Runs that need the owner and that nothing else announces. A key stays the same while its reason lasts. */
   attention(): { key: string; runId: string }[] {
     const since = this.now() - ATTENTION_MS;
+    const working = this.working();
     return this.rows(`WHERE ${ACTIVE_SQL} OR r.status IN ('uncertain', 'failed') ORDER BY r.updated_at DESC LIMIT ?`, MAX_ACTIVE)
       .filter((row) => !row.preview && Date.parse(row.updatedAt) > since)
       .flatMap((row) => {
-        const { state, control, need } = this.card(row);
-        // The sign-in and the approval of a bill have their own notice. Those of a task do not.
-        const elsewhere = row.handler !== TASK_HANDLER && (need?.kind === "login" || need?.kind === "approval");
+        const { state, control, need } = this.card(row, null, working);
+        // Sign-in and external-action approvals have their own notices.
+        const elsewhere = need?.kind === "login" || need?.kind === "approval";
         const asks = need && control.state === "toro" && !elsewhere;
         // A stop counts once tick() has written it down
         const reason = row.status === "running" ? row.alert : state === "unverified" ? state : asks ? need.kind : null;
@@ -262,7 +258,8 @@ export class Supervision implements RunSource {
 
   /** `client` = who asks, so the answer says what that phone or web session may do. */
   list(client: string | null = null): RunList {
-    const cards = (where: string, limit: number) => this.rows(where, limit).map((row) => this.card(row, client));
+    const working = this.working();
+    const cards = (where: string, limit: number) => this.rows(where, limit).map((row) => this.card(row, client, working));
     return {
       // A private handoff can keep Chromium open even after the worker has yielded its slot.
       active: cards(`WHERE ${ACTIVE_SQL} ORDER BY
@@ -283,7 +280,6 @@ export class Supervision implements RunSource {
 
   /** Adds the owner's API, the private page and the view socket. Call it before the server listens. */
   register(app: FastifyInstance, apiKey: string, privateUrl: string): void {
-    this.app = app;
     this.origin = URL.canParse(privateUrl) ? new URL(privateUrl).origin : null;
     this.access = new OwnerAccess(app, apiKey, privateUrl, (client) => {
       this.endViews((view) => view.client === client, VIEW_CLOSE.expired);
@@ -666,15 +662,15 @@ export class Supervision implements RunSource {
       const working = this.working();
       for (const id of this.heartbeats.keys()) if (!working.has(id)) this.heartbeats.delete(id);
       for (const id of working) this.heartbeats.set(id, this.iso());
-      for (const row of this.rows("WHERE r.status = 'running' LIMIT ?", MAX_ACTIVE)) this.watch(row);
+      for (const row of this.rows("WHERE r.status = 'running' LIMIT ?", MAX_ACTIVE)) this.watch(row, working);
       if (this.now() - this.prunedAt > 24 * 60 * 60_000) this.write(() => this.prune());
     });
     this.announce();
   }
 
   /** Writes down once that a run stopped moving, and once that it moves again. */
-  private watch(row: RunRow): void {
-    const view = this.card(row);
+  private watch(row: RunRow, working: ReadonlySet<string>): void {
+    const view = this.card(row, null, working);
     const alert = view.health.worker === "lost" ? "worker_lost" : view.state === "stalled" ? "stalled" : null;
     if (alert === row.alert) return;
     this.write(() => {
@@ -715,11 +711,11 @@ export class Supervision implements RunSource {
       closed_at AS closedAt, end_reason AS endReason FROM automation_browser_sessions
       WHERE run_id = ? AND closed_at IS NOT NULL ORDER BY opened_at DESC LIMIT 10`).all(runId) as Omit<SessionView, "tabs">[];
     const sessions = [...past.reverse().map((session) => ({ ...session, tabs: [] })), ...(current ? [current] : [])];
-    return detail(row, this.events(runId), this.around(row, client), sessions, budget);
+    return detail(row, this.events(row), this.around(row, client), sessions, budget);
   }
 
-  private card(row: RunRow, client: string | null = null): RunCard {
-    return card(row, this.events(row.id), this.around(row, client));
+  private card(row: RunRow, client: string | null = null, working?: ReadonlySet<string>): RunCard {
+    return card(row, this.events(row, true), this.around(row, client, working));
   }
 
   private shareable(row: RunRow, live: LiveBrowser | undefined): live is LiveBrowser {
@@ -732,28 +728,29 @@ export class Supervision implements RunSource {
       live.onOrigin() && !this.isPrivate(row.id);
   }
 
-  private around(row: RunRow, client: string | null): Surroundings {
+  private around(row: RunRow, client: string | null, working: ReadonlySet<string> = this.working()): Surroundings {
     const live = this.live.get(row.id);
     const ready = this.shareable(row, live);
-    const inUse = [...this.live.values()].filter((other) => other.runId !== row.id);
+    const waitsForBrowser = row.status === "waiting_for_login" || row.status === "waiting_for_approval";
     return {
       now: this.now(),
       deadlines: this.deadlines,
-      working: this.working().has(row.id),
+      working: working.has(row.id),
       heartbeatAt: this.heartbeats.get(row.id) ?? null,
       session: live?.view() ?? null,
       reachable: ready && !!live.session.check,
       watchable: ready && !!live.page,
-      browserLost: !live && this.get<string>(`SELECT end_reason FROM automation_browser_sessions WHERE run_id = ?
+      browserLost: !live && isActive(row.status) && this.get<string>(`SELECT end_reason FROM automation_browser_sessions WHERE run_id = ?
         ORDER BY opened_at DESC, rowid DESC LIMIT 1`, row.id)?.match(/disconnected|orphaned/) != null,
-      browserWait: inUse.some((other) => this.account(other.runId) === this.account(row.id)) ? "profile_lock" : "browser_slot",
+      browserWait: waitsForBrowser && [...this.live.keys()].some(id => id !== row.id && this.account(id) === this.account(row.id))
+        ? "profile_lock" : "browser_slot",
       otherRunning: row.status === "queued" &&
         this.get("SELECT 1 FROM automation_runs WHERE status = 'running' AND id <> ? LIMIT 1", row.id) !== undefined,
       client,
       link: this.origin && `${this.origin}/attivita#${encodeURIComponent(row.id)}`,
-      request: row.handler === TASK_HANDLER && this.app?.hasRoute({ method: "GET", url: REQUEST_PATH })
-        ? `${this.origin}${REQUEST_PATH}#${encodeURIComponent(row.id)}` : null,
-      usesBrowser: (this.options.usesBrowser ?? ((handler) => handler !== "heartbeat"))(row.handler),
+      usesBrowser: row.handler === "workflow"
+        ? Boolean(this.siteAccount(row.id))
+        : (this.options.usesBrowser ?? ((handler) => handler !== "heartbeat"))(row.handler),
     };
   }
 
@@ -764,32 +761,61 @@ export class Supervision implements RunSource {
     return !!last && last.outcome !== "verified" && last.outcome !== "blocked" && SENSITIVE_STEP.test(last.code);
   }
 
-  /** Provider and account, only to compare them. */
+  /** Site and account, only to compare them. */
   private account(runId: string): string {
-    return this.get<string>(`SELECT json_extract(v.parameters_json, '$.provider') || '/' || json_extract(v.parameters_json, '$.account')
-      FROM automation_runs r JOIN automation_revisions v ON v.automation_id = r.automation_id AND v.revision = r.revision
-      WHERE r.id = ?`, runId) ?? runId;
+    const ref = this.siteAccount(runId);
+    return ref ? JSON.stringify([ref.siteId, ref.account]) : runId;
+  }
+
+  private siteAccount(runId: string) {
+    const json = this.get<string>(`SELECT v.parameters_json FROM automation_runs r JOIN automation_revisions v
+      ON v.automation_id = r.automation_id AND v.revision = r.revision WHERE r.id = ?`, runId);
+    return json && siteAccountOf(JSON.parse(json));
   }
 
   private working(): Set<string> {
     return new Set(this.jobs.listActive().filter((job) => job.kind === "automation").map((job) => job.id));
   }
 
-  private events(runId: string): EventRow[] {
-    return (this.prepare(`${EVENT_SQL} WHERE run_id = ? ORDER BY seq DESC LIMIT ?`).all(runId, MAX_EVENTS) as EventRow[]).reverse();
+  private events(row: RunRow, summary = false): EventRow[] {
+    // These cards only display a checkpoint and the stream cursor. The latest
+    // event can be a status change or a browser event after that checkpoint.
+    const simple = row.status === "succeeded" || row.status === "queued" ||
+      row.status === "waiting_for_login" || row.status === "waiting_for_approval";
+    if (summary && simple && row.control === "toro") {
+      return this.prepare(`${EVENT_SQL} WHERE seq IN (
+        (SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id),
+        (SELECT MAX(seq) FROM automation_run_events WHERE @step <> '' AND run_id = @id
+          AND attempt = @attempt AND kind = 'step' AND code = @step)
+      ) ORDER BY seq`).all({ id: row.id, step: row.step, attempt: row.attempts }) as EventRow[];
+    }
+
+    const recent = (this.prepare(`${EVENT_SQL} WHERE run_id = ? ORDER BY seq DESC LIMIT ?`)
+      .all(row.id, MAX_EVENTS) as EventRow[]).reverse();
+    if (recent.length < MAX_EVENTS || row.status === "running") return recent;
+
+    // The timeline is bounded, but a long run must not lose evidence of an
+    // unconfirmed effect and become retryable. The last decisive outcome per
+    // code suffices for openEffect. Keep the last verification for partial
+    // success, even if a later attempt of that step failed.
+    const older = this.prepare(`${EVENT_SQL} WHERE seq IN (
+      SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id AND seq < @before
+        AND outcome IN ('attempted', 'blocked', 'verified') GROUP BY code
+      UNION ALL
+      SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id AND seq < @before AND outcome = 'verified'
+      UNION ALL
+      SELECT MAX(seq) FROM automation_run_events WHERE run_id = @id AND seq < @before
+        AND attempt = @attempt AND kind = 'step' AND code = @step
+    ) ORDER BY seq`).all({ id: row.id, before: recent[0].seq, step: row.step, attempt: row.attempts }) as EventRow[];
+    return older.concat(recent);
   }
 
   private rows(where: string, limit: number): RunRow[] {
-    return (this.prepare(`${ROW_SQL} ${where}`).all(limit) as RunRow[]).map((row) => this.named(row));
+    return this.prepare(`${ROW_SQL} ${where}`).all(limit) as RunRow[];
   }
 
   private row(runId: string): RunRow | undefined {
-    const row = this.prepare(`${ROW_SQL} WHERE r.id = ?`).get(runId) as RunRow | undefined;
-    return row && this.named(row);
-  }
-
-  private named(row: RunRow): RunRow {
-    return { ...row, goal: this.options.goal?.(row.id, row.handler) ?? row.goal };
+    return this.prepare(`${ROW_SQL} WHERE r.id = ?`).get(runId) as RunRow | undefined;
   }
 
   private require(runId: string): RunRow {

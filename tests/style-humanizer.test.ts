@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
@@ -28,10 +28,12 @@ import { StyleAnalyzerService } from "../src/services/style/style-analyzer.servi
 import { MessageHumanizerService } from "../src/services/style/message-humanizer.service.js";
 import {
   ensureStyleImportFolders,
+  exportStyleJsonl,
   importStyleFromDirectory,
   parseTelegramJsonExport,
   parseWhatsAppExport,
 } from "../src/services/style/style-importers.js";
+import { withOperations } from "./operations-fixture.js";
 
 describe("Personal Style Learning & Outgoing Message Humanizer", () => {
   let database: ToroDatabase;
@@ -91,6 +93,41 @@ describe("Personal Style Learning & Outgoing Message Humanizer", () => {
     expect(dropped.ok).toBe(false);
     expect(dropped.missing).toContain("https://example.com/pr/42");
     expect(dropped.missing).toContain("18:30");
+  });
+
+  it("sees a number that became another number", () => {
+    const ok = (original: string, rewritten: string) => checkEntityPreservation(original, rewritten).ok;
+    expect(ok("Ci vediamo alle 15", "dai alle 15:30")).toBe(false);
+    expect(ok("Ti devo 15 euro", "ti devo 150 euro")).toBe(false);
+    expect(ok("Ti devo 15 euro", "ti devo 1,15 euro")).toBe(false);
+    expect(ok("Ci vediamo alle 15:00", "dai alle 15:30")).toBe(false);
+    expect(ok("Ci vediamo il 19/12", "ci vediamo il 19/12/2027")).toBe(false);
+    expect(ok("Ci vediamo alle 15", "dai alle 15:00!")).toBe(true);
+    expect(ok("Ci vediamo alle 15:00", "dai alle 15.")).toBe(true);
+    expect(ok("Sono 20 euro, alle 18:30", "20€ alle 18:30, ok")).toBe(true);
+  });
+
+  it("exports every example and correction, not only the latest", () => {
+    database = createDatabase(":memory:");
+    const store = new StyleStoreService(database);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-export-"));
+    try {
+      const at = "2026-12-01T10:00:00.000Z";
+      const insert = database.sqlite.prepare(`
+        INSERT INTO style_examples (id, content_hash, platform, register, my_reply, language, origin, sent_at, created_at)
+        VALUES (?, ?, 'whatsapp', 'casual_dm', 'ok dai', 'it', 'test', ?, ?)`);
+      database.sqlite.transaction(() => {
+        for (let i = 0; i < 2100; i++) insert.run(`ex_${i}`, `hash_${i}`, at, at);
+      })();
+      for (let i = 0; i < 510; i++) {
+        store.recordCorrection({ platform: "whatsapp", register: "casual_dm", rawDraft: "Ciao", humanizedDraft: `Ciao ${i}`, finalText: `we ${i}` });
+      }
+      const file = path.join(dir, "style.jsonl");
+      expect(exportStyleJsonl(store, file)).toEqual({ examples: 2100, corrections: 510 });
+      expect(fs.readFileSync(file, "utf8").trim().split("\n")).toHaveLength(2610);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("parses Android/iOS WhatsApp exports, Telegram JSON, and .eml/.mbox directories idempotently", async () => {
@@ -242,6 +279,47 @@ describe("Personal Style Learning & Outgoing Message Humanizer", () => {
     expect(store.getStats().totalExamples).toBe(1);
   });
 
+  it("keeps the example hash consistent when a conversation changes register twice", () => {
+    database = createDatabase(":memory:");
+    const store = new StyleStoreService(database);
+    const chat = new ConversationService(database).getOrCreateConversation({
+      source: "whatsapp", externalId: "1@s.whatsapp.net", chatType: "dm", title: "Luca",
+    });
+    const reply = {
+      platform: "whatsapp", register: "casual_dm", conversationId: chat.id, chatTitle: "Luca",
+      myReply: "Ciao, ci vediamo al bar", contextText: "A dopo", origin: "db_harvest",
+      sentAt: "2026-10-10T12:00:00.000Z",
+    } as const;
+    const initial = store.addExample(reply).example;
+    const work = store.addExample({ ...reply, register: "work_dm", contextText: "" }).example;
+    expect(work.contentHash).not.toBe(initial.contentHash);
+    expect(store.addExample(reply)).toEqual({ inserted: false, example: initial });
+    expect(store.listExamples()).toEqual([initial]);
+  });
+
+  it("harvests long replies behind many short ones, and each reply once", () => {
+    database = createDatabase(":memory:");
+    const conversations = new ConversationService(database);
+    const store = new StyleStoreService(database);
+    const T = Date.parse("2026-12-01T08:00:00.000Z");
+    const chat = conversations.getOrCreateConversation({ source: "whatsapp", externalId: "1@s.whatsapp.net", chatType: "dm", title: "Luca" });
+    const say = (role: "user" | "member", content: string, minutes: number) => conversations.appendMessage({
+      conversationId: chat.id, role, senderName: role === "user" ? "Me" : "Luca", content, sentAt: new Date(T + minutes * 60_000).toISOString(),
+    }).message;
+    const question = say("member", "allora com'è andata?", 0);
+    say("user", "bene dai, ti racconto tutto stasera", 1);
+    for (let i = 0; i < 900; i++) say("user", "ok", 10 + i * 2);
+
+    expect(store.harvestFromDatabase(conversations)).toMatchObject({ chatInserted: 1 });
+    // Retention deleted the question, and the chat now belongs to a project
+    database.sqlite.prepare("DELETE FROM messages WHERE id = ?").run(question.id);
+    vi.spyOn(store, "classifyChatRegister").mockReturnValue("work_dm");
+    expect(store.harvestFromDatabase(conversations)).toMatchObject({ chatInserted: 0, chatSkipped: 1 });
+    expect(store.listExamples()).toEqual([
+      expect.objectContaining({ myReply: "bene dai, ti racconto tutto stasera", register: "work_dm", contextText: "Luca: allora com'è andata?" }),
+    ]);
+  });
+
   it("humanizes propose_send_*, AttentionService.draftReply, enforces entity guardrails, learns from edits, and exposes MCP style tools", async () => {
     database = createDatabase(":memory:");
     const config = loadConfig({ TORO_DB_PATH: ":memory:", STYLE_HUMANIZER_ENABLED: "true" });
@@ -360,14 +438,14 @@ describe("Personal Style Learning & Outgoing Message Humanizer", () => {
     expect(pref).toContain("under 10 words");
 
     // Wire into ToolRegistry & MCP
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
       messageHumanizer: humanizer,
-    });
+    }));
 
     // 1. propose_send_whatsapp_message runs humanizer before creating PendingAction
     const propCtx = { source: "brain" as const, createdPendingActions: [] as never[], spawnedCodexTasks: [] };
@@ -546,5 +624,88 @@ describe("Personal Style Learning & Outgoing Message Humanizer", () => {
     expect(capturedUser).toContain("Draft language: en");
     expect(capturedUser).toContain("English note:");
     expect(capturedUser).toContain("check the deploy tomorrow morning");
+  });
+
+  function analyzerWith(completeStructured: AiProvider["completeStructured"], platform: "whatsapp" | "email" = "whatsapp") {
+    database = createDatabase(":memory:");
+    const store = new StyleStoreService(database);
+    store.addExamples(["ci vediamo alle otto in piazza", "arrivo tra poco, sono in tram", "va bene, ti scrivo domani mattina"].map((myReply) => ({
+      platform, register: platform === "email" ? "email_informal" as const : "casual_dm" as const, chatTitle: "Vale", myReply,
+      origin: platform === "email" ? "email_export" as const : "whatsapp_export" as const, sentAt: "2026-12-18T10:00:00.000Z",
+    })));
+    const provider: AiProvider = { name: "mock", healthCheck: async () => ({ ok: true, details: "" }), completeStructured };
+    return { store, analyzer: new StyleAnalyzerService(store, provider, createLogger("silent")) };
+  }
+
+  it.each([false, true])("keeps a profile Edoardo wrote while the analysis was running (force: %s)", async (force) => {
+    const scope = { scopeType: "global" as const, scopeId: "default" };
+    let edit = () => { store.upsertProfile({ ...scope, profileText: "Written by hand.", manualOverride: true }); };
+    const { store, analyzer } = analyzerWith((async () => {
+      edit();
+      return { profile_text: "Generated." };
+    }) as unknown as AiProvider["completeStructured"]);
+    const res = await analyzer.analyzeScope({ ...scope, force });
+    expect(res).toMatchObject({ skippedManualOverride: true, profile: { profileText: "Written by hand.", manualOverride: true, sampleCount: 3 } });
+    // Asked to replace it afterwards, it still does
+    edit = () => undefined;
+    expect((await analyzer.analyzeScope({ ...scope, force: true })).profile).toMatchObject({ profileText: "Generated.", manualOverride: false });
+  });
+
+  it("learns from emails without giving the model any tool", async () => {
+    const untrusted: Array<boolean | undefined> = [];
+    const answer = (async (params: { untrusted?: boolean }) => {
+      untrusted.push(params.untrusted);
+      return { profile_text: "x", preference: "x", neutral_draft: "x" };
+    }) as unknown as AiProvider["completeStructured"];
+    for (const platform of ["whatsapp", "email"] as const) {
+      const { store, analyzer } = analyzerWith(answer, platform);
+      const register = platform === "email" ? "email_informal" as const : "casual_dm" as const;
+      await analyzer.analyzeScope({ scopeType: "register", scopeId: register });
+      const row = store.recordCorrection({ platform, register, rawDraft: "a", humanizedDraft: "a", finalText: "b" });
+      await analyzer.inferCorrectionPreference(row.id);
+      await analyzer.evaluateHoldout(async ({ text }) => ({ text }), { register, count: 1 });
+      if (platform === "whatsapp") database.close();
+    }
+    expect(untrusted).toEqual([false, false, false, true, true, true]);
+  });
+
+  it("survives a failed background harvest, and does not start one after it was stopped", async () => {
+    vi.useFakeTimers();
+    try {
+      const { store, analyzer } = analyzerWith(vi.fn() as unknown as AiProvider["completeStructured"]);
+      const config = loadConfig({ TORO_DB_PATH: ":memory:", STYLE_AUTO_HARVEST_ENABLED: "true" });
+      const logger = createLogger("silent");
+      const warn = vi.spyOn(logger, "warn");
+      const harvest = vi.spyOn(store, "harvestFromDatabase").mockImplementation(() => { throw new Error("database is locked"); });
+      const humanizer = new MessageHumanizerService(
+        config, store, analyzer, new ConversationService(database), {} as AiProvider, logger
+      );
+      humanizer.start();
+      humanizer.stop();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(harvest).not.toHaveBeenCalled();
+
+      humanizer.start();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(harvest).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+      humanizer.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("imports the good files next to an unreadable one, and tolerates a broken date", async () => {
+    database = createDatabase(":memory:");
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "toro-style-import-"));
+    const chat = (date: string) => JSON.stringify({ name: "Vale", messages: [{ type: "message", from: "Edoardo", date, text: "ci sentiamo domani mattina" }] });
+    fs.writeFileSync(path.join(tmpDir, "a-cut.json"), '{"messages": [');
+    fs.writeFileSync(path.join(tmpDir, "b-date.json"), chat("not a date"));
+    fs.writeFileSync(path.join(tmpDir, "c.txt"), "18/12/26, 10:00 - Edoardo: arrivo subito, dammi un minuto");
+    const report = await importStyleFromDirectory(new StyleStoreService(database), new ConversationService(database), {
+      importsDir: tmpDir, selfNames: ["Edoardo"],
+    });
+    expect(report).toMatchObject({ filesProcessed: 2, inserted: 2 });
+    expect(report.filesSkipped).toEqual([expect.stringMatching(/^a-cut\.json \(could not be read: /)]);
   });
 });

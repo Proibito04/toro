@@ -1,14 +1,17 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, vi } from "vitest";
-import { fixturePdf } from "../src/automations/billing/fixture.js";
+import { AutomationStore } from "../src/automations/store.js";
+import { createDatabase } from "../src/db/client.js";
+import { ApprovalService } from "../src/services/approval.service.js";
+import { messageStep } from "./automation-approvals-fixture.js";
 
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
@@ -93,39 +96,42 @@ test("the daemon alone runs the queue, honors manual request IDs and preserves h
   } finally { rmSync(root, { force: true, recursive: true }); }
 }, 90_000);
 
-test("an isolated CLI import reaches the real daemon and survives a restart with automations disabled", async () => {
-  const root = mkdtempSync(join(tmpdir(), "toro-cli-bill-"));
+/** Persist a workflow step awaiting a decision while the daemon is offline. */
+function proposeOffline(root: string, automationId: string, revision: number) {
+  const database = createDatabase(join(root, "toro.db"));
+  try {
+    const store = new AutomationStore(database);
+    const { request } = messageStep(database, store, new ApprovalService(database));
+    const run = store.admit(automationId, revision, "manual:proposal");
+    const claim = store.claim(store.due(1)[0], 60_000)!;
+    const proposal = request({
+      ...claim, signal: new AbortController().signal, guard: () => undefined, checkpoint: () => undefined,
+    }, { jid: "390000000001@s.whatsapp.net" });
+    if (proposal.kind !== "waiting") throw new Error("Missing workflow approval");
+    store.finish(claim, proposal.outcome);
+    return { runId: run.id, actionId: proposal.actionId };
+  } finally { database.close(); }
+}
+
+test("a proposal outlives a restart with automations disabled, and leaves with its cancelled run", async () => {
+  const root = mkdtempSync(join(tmpdir(), "toro-daemon-proposal-"));
   try {
     const first = await launch(root, true);
-    let actionId: string;
-    let runId: string;
+    let draft: { id: string; revision: number };
     try {
-      const draft = await (await first.api("", {
-        name: "Synthetic only", handler: "bill", version: 1, mode: "live", trigger: { kind: "manual" },
-        parameters: { provider: "fixture", account: "DEMO-001", recipient: "390000000001@s.whatsapp.net", shareBps: 5000 },
-      })).json();
+      const definition = { name: "Synthetic only", handler: "heartbeat", version: 1, mode: "live", trigger: { kind: "manual" }, parameters: {} };
+      expect((await first.api("", { ...definition, handler: "bill" })).status).toBe(400);
+      draft = await (await first.api("", definition)).json();
       expect(draft).toMatchObject({ enabled: false, mode: "live", revision: 1 });
       const { review } = await (await first.api("/" + draft.id)).json();
       expect((await first.api("/" + draft.id + "/resume", review)).ok).toBe(true);
-      const output = execFileSync(process.execPath, ["--import", loader, resolve("src/automations/import-cli.ts"), draft.id, "1"], {
-        cwd: root, input: fixturePdf(), timeout: 15_000, encoding: "utf8",
-        env: {
-          PATH: process.env.PATH, HOME: root, TORO_DB_PATH: join(root, "toro.db"),
-          TORO_AUTOMATIONS_ENABLED: "true", TORO_AUTOMATION_DIR: join(root, "private"),
-        },
-      });
-      runId = output.match(/Run (run_[a-f0-9]+) is queued/)![1];
-      await vi.waitFor(async () => expect(await (await first.api("/runs/" + runId)).json()).toMatchObject({
-        run: { status: "waiting_for_approval", attempts: 1 },
+      const { id } = await (await first.api("/" + draft.id + "/run", review)).json();
+      await vi.waitFor(async () => expect(await (await first.api("/runs/" + id)).json()).toMatchObject({
+        run: { status: "succeeded", result: "heartbeat_ok", preview: false, attempts: 1 },
       }), 10_000);
-      expect(readdirSync(join(root, "private", "archive"))).toHaveLength(1);
       expect(existsSync(join(root, "private", "profiles"))).toBe(false);
-      const pending = await (await first.request("actions/pending")).json();
-      expect(pending).toHaveLength(1);
-      actionId = pending[0].id;
-      expect(pending[0].previewText).toContain("EUR 41.70");
-      expect(await (await first.request("mobile/notifications")).json()).toEqual({ items: [] });
     } finally { await first.stop(); }
+    const { runId, actionId } = proposeOffline(root, draft.id, 1);
 
     const off = await launch(root, false);
     try {
@@ -136,7 +142,11 @@ test("an isolated CLI import reaches the real daemon and survives a restart with
 
     const next = await launch(root, true);
     try {
-      expect(await (await next.request("actions/pending")).json()).toMatchObject([{ id: actionId }]);
+      expect(await (await next.api("/runs/" + runId)).json()).toMatchObject({ run: { status: "waiting_for_approval", attempts: 1 } });
+      expect(await (await next.request("actions/pending")).json()).toMatchObject([{ id: actionId, requestedBy: "automation" }]);
+      expect(await (await next.request("mobile/notifications")).json()).toEqual({ items: [] });
+      // The ordinary route does not send it either while automations are on
+      expect(await (await next.request("actions/" + actionId + "/approve", {})).json()).toMatchObject({ executed: false });
       expect((await next.api("/runs/" + runId + "/cancel", {})).ok).toBe(true);
       await vi.waitFor(async () => expect(await (await next.request("actions/pending")).json()).toEqual([]), 5000);
       expect(await (await next.api("/runs/" + runId)).json()).toMatchObject({ run: { status: "cancelled" } });

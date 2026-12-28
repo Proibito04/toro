@@ -1,4 +1,4 @@
-import { and, asc, eq, gt } from "drizzle-orm";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { reminderSourceOfConversation } from "./reminder.service.js";
 import type { AppConfig } from "../config/env.js";
 import type { ToroDatabase } from "../db/client.js";
@@ -11,17 +11,18 @@ import {
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import { formatDuration } from "../utils/time.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttentionService } from "./attention.service.js";
-import type { ConversationService, ConversationSource } from "./conversation.service.js";
+import type { ConversationService, ContextListOptions } from "./conversation.service.js";
 import type { ImportanceRulesStore } from "./importance-rules.js";
-import { sourceLabel, TRACKED_SOURCES } from "./link.service.js";
+import { sourceLabel } from "./link.service.js";
 import type { TelegramUserService } from "./telegram-user.service.js";
 import { mentionsMe } from "./triage.service.js";
 import { senderLabel, type ChatMessage, type SenderContact } from "./sender-contact.service.js";
 
-export interface ContextAlert {
+interface ContextAlert {
   text: string;
   needsReply: boolean;
   message: ChatMessage;
@@ -55,7 +56,7 @@ export interface ChatContextView {
   newMessages: number;
 }
 
-export interface RefreshChatOptions {
+interface RefreshChatOptions {
   /** Pull latest messages from personal Telegram first when connected (default: true). */
   syncLatest?: boolean;
   /** Max Telegram messages to sync when syncLatest is true (default: 50). */
@@ -78,7 +79,8 @@ export interface UpdateChatContextInput extends RefreshChatOptions {
 /** Builds a consistent ChatContextView from a conversation row and its stored messages. */
 export function buildChatContextView(
   conversationService: ConversationService,
-  conversation: ConversationRow
+  conversation: ConversationRow,
+  newMessages = conversationService.countFreshContextMessages(conversation.id, conversation.summaryUntil)
 ): ChatContextView {
   const contact = conversationService.directContact(conversation);
   return {
@@ -91,11 +93,14 @@ export function buildChatContextView(
     context: conversation.summary,
     updatedAt: conversation.summaryUpdatedAt,
     coversUntil: conversation.summaryUntil,
-    newMessages: conversationService.countFreshContextMessages(
-      conversation.id,
-      conversation.summaryUntil
-    ),
+    newMessages,
   };
+}
+
+/** The REST endpoint also works without the background summarizer. */
+export function listStoredContexts(service: ConversationService, options?: ContextListOptions, now = Date.now()): ChatContextView[] {
+  return service.listContextRows(options, now)
+    .map(({ conversation, fresh }) => buildChatContextView(service, conversation, fresh));
 }
 
 interface DueChat {
@@ -177,10 +182,6 @@ const MAX_CALLS_PER_SWEEP = 3;
 const MAX_CONTEXT_CHARS = 1500;
 /** Old messages (history sync, first run) update the context but never ping */
 const ALERT_MAX_AGE_MS = 12 * 3600_000;
-
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-}
 
 /**
  * Keeps a short running context of every tracked Telegram/WhatsApp chat (not blacklisted),
@@ -276,7 +277,9 @@ export class ChatContextService {
       force: options?.force,
       instructions: options?.instructions,
     });
-    if (due) await this.updateBatch([due]);
+    if (due && (await this.updateBatch([due])) === null) {
+      throw Object.assign(new Error("Chat context refresh failed."), { statusCode: 502 });
+    }
     return this.getContext(conversationId);
   }
 
@@ -328,33 +331,8 @@ export class ChatContextService {
     return buildChatContextView(this.conversationService, c);
   }
 
-  listContexts(options?: {
-    source?: ConversationSource;
-    sinceHours?: number;
-    limit?: number;
-    includeEmpty?: boolean;
-  }): ChatContextView[] {
-    const sinceIso =
-      options?.sinceHours !== undefined
-        ? new Date(this.now() - options.sinceHours * 3600_000).toISOString()
-        : null;
-    const rows = this.conversationService
-      .listConversations({ source: options?.source, limit: 5000 })
-      .filter((c) => {
-        if (!options?.source && !TRACKED_SOURCES.includes(c.source)) return false;
-        if (this.conversationService.isExcluded(c.source, c.externalId)) return false;
-        if (!options?.includeEmpty && !c.summary) return false;
-        if (sinceIso && (c.summaryUpdatedAt ?? "") < sinceIso) return false;
-        return true;
-      })
-      .sort((a, b) =>
-        (b.summaryUntil ?? b.summaryUpdatedAt ?? "").localeCompare(
-          a.summaryUntil ?? a.summaryUpdatedAt ?? ""
-        )
-      )
-      .slice(0, options?.limit ?? 20);
-
-    return rows.map((c) => buildChatContextView(this.conversationService, c));
+  listContexts(options?: ContextListOptions): ChatContextView[] {
+    return listStoredContexts(this.conversationService, options, this.now());
   }
 
   // ---------------------------------------------------------------------------
@@ -366,7 +344,7 @@ export class ChatContextService {
       const batches = this.toBatches(due).slice(0, MAX_CALLS_PER_SWEEP);
       let updated = 0;
       for (const batch of batches) {
-        updated += await this.updateBatch(batch);
+        updated += (await this.updateBatch(batch)) ?? 0;
       }
       return updated;
     } catch (err) {
@@ -399,41 +377,29 @@ export class ChatContextService {
         !r.updatedAt || now - Date.parse(r.updatedAt) >= this.config.CONTEXT_MIN_INTERVAL_MS;
       if (!(quiet || busy) || !intervalOk) continue;
       const conversation = this.conversationService.getConversationById(r.id);
-      const chat = conversation ? this.loadChat(conversation) : null;
+      const chat = conversation ? this.loadChat(conversation, { freshCount: r.fresh }) : null;
       if (chat) due.push(chat);
+      if (due.length === MAX_CHATS_PER_CALL * MAX_CALLS_PER_SWEEP) break;
     }
     return due;
   }
 
   private loadChat(
     conversation: ConversationRow,
-    options?: { force?: boolean; instructions?: string }
+    options?: { force?: boolean; instructions?: string; freshCount?: number }
   ): DueChat | null {
     const previousSummaryUntil = conversation.summaryUntil ?? null;
-    const newOnly = this.database.db
-      .select()
-      .from(messages)
-      .where(
-        and(
-          eq(messages.conversationId, conversation.id),
-          gt(messages.sentAt, previousSummaryUntil ?? "")
-        )
-      )
-      .orderBy(asc(messages.sentAt), asc(messages.createdAt))
-      .all();
-
-    let all = newOnly;
-    let suppressFindings = false;
-    if (options?.force) {
-      const recent = this.conversationService.getMessages(conversation.id, MAX_MESSAGES_PER_CHAT);
-      if (recent.length === 0) return null;
-      all = recent;
-      suppressFindings = newOnly.length === 0;
-    } else if (all.length === 0) {
-      return null;
-    }
-
-    const omitted = options?.force ? 0 : Math.max(0, all.length - MAX_MESSAGES_PER_CHAT);
+    const freshCount = options?.freshCount ??
+      this.conversationService.countFreshContextMessages(conversation.id, previousSummaryUntil);
+    if (!freshCount && !options?.force) return null;
+    // Do not materialize a chat's entire history just to keep the last 80 rows.
+    const all = this.database.db.select().from(messages)
+      .where(and(eq(messages.conversationId, conversation.id),
+        options?.force ? undefined : gt(messages.sentAt, previousSummaryUntil ?? "")))
+      .orderBy(desc(messages.sentAt), desc(messages.createdAt), sql`rowid DESC`)
+      .limit(MAX_MESSAGES_PER_CHAT).all().reverse();
+    if (!all.length) return null;
+    const omitted = options?.force ? 0 : Math.max(0, freshCount - all.length);
     const newestSentAt = all[all.length - 1].sentAt;
     const until =
       previousSummaryUntil && previousSummaryUntil > newestSentAt
@@ -441,14 +407,14 @@ export class ChatContextService {
         : newestSentAt;
     return {
       conversation,
-      fresh: this.conversationService.withContacts(conversation.source, all.slice(omitted)),
+      fresh: this.conversationService.withContacts(conversation.source, all),
       omitted,
       until,
       monitored: this.conversationService
         .getLinkedProjectsForConversation(conversation.id)
         .some((l) => l.link.autoTriage),
       previousSummaryUntil,
-      suppressFindings,
+      suppressFindings: freshCount === 0,
       instructions: options?.instructions?.trim() || undefined,
     };
   }
@@ -510,7 +476,7 @@ export class ChatContextService {
     }>;
     return rows.map(
       (r) =>
-        `- ${r.summary || clip(`${r.sender ?? "?"}: ${r.content ?? ""}`, 160)}${r.status === "answered" ? " (answered)" : ""}`
+        `- ${r.summary || clip(`${r.sender ?? "?"}: ${r.content ?? ""}`, 160, { append: "ellipsis" })}${r.status === "answered" ? " (answered)" : ""}`
     );
   }
 
@@ -521,7 +487,7 @@ export class ChatContextService {
     const lines = chat.fresh.map((m, i) => {
       const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "member");
       const tag = mentionsMe(m) ? " [tags Edoardo]" : "";
-      return `#${i + 1} [${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS)}`;
+      return `#${i + 1} [${this.formatTime(m.sentAt)}] ${who}${tag}: ${clip(m.content, MAX_MESSAGE_CHARS, { append: "ellipsis" })}`;
     });
     return [
       `=== ${code}: ${this.platformName(c)} ${kind} "${c.title}"${chat.monitored ? " [monitored: context only]" : ""} ===`,
@@ -533,8 +499,12 @@ export class ChatContextService {
     ].join("\n");
   }
 
-  /** One AI call for a few chats. Returns how many chats got a new context. */
-  private async updateBatch(batch: DueChat[]): Promise<number> {
+  /** Count saved contexts. Null means the AI returned no usable result. Zero can mean a concurrent edit won. */
+  private async updateBatch(batch: DueChat[]): Promise<number | null> {
+    // A previous batch may have taken minutes. Never submit a cleared chat.
+    batch = batch.filter(chat => this.database.db.select({ id: conversations.id }).from(conversations)
+      .where(this.currentContext(chat)).get());
+    if (!batch.length) return 0;
     const codes = new Map(batch.map((chat, i) => [`C${i + 1}`, chat]));
     this.logger.info(
       `[context] updating ${batch.length} chat(s) in one AI call: ${batch.map((b) => `"${b.conversation.title}" (${b.fresh.length + b.omitted} new)`).join(", ")}`
@@ -570,9 +540,9 @@ export class ChatContextService {
       results = out.chats ?? [];
     } catch (err) {
       // Back off: these chats wait CONTEXT_MIN_INTERVAL_MS before the next try.
-      for (const chat of batch) this.touch(chat.conversation.id);
+      for (const chat of batch) this.touch(chat);
       this.logger.error({ err }, `[context] AI update failed for ${batch.length} chat(s); retrying later`);
-      return 0;
+      return null;
     }
 
     let updated = 0;
@@ -582,22 +552,23 @@ export class ChatContextService {
       if (!chat || seen.has(r.chat.trim())) continue;
       seen.add(r.chat.trim());
       const ts = new Date(this.now()).toISOString();
-      this.database.db
+      const saved = this.database.db
         .update(conversations)
         .set({
-          summary: clip(r.context.trim(), MAX_CONTEXT_CHARS) || chat.conversation.summary,
+          summary: clip(r.context.trim(), MAX_CONTEXT_CHARS, { append: "ellipsis" }) || chat.conversation.summary,
           summaryUntil: chat.until,
           summaryUpdatedAt: ts,
         })
-        .where(eq(conversations.id, chat.conversation.id))
+        .where(this.currentContext(chat))
         .run();
+      if (!saved.changes) continue;
       updated++;
       if (!chat.monitored && !chat.suppressFindings) await this.handleFindings(chat, r);
     }
     for (const [code, chat] of codes) {
-      if (!seen.has(code)) this.touch(chat.conversation.id); // skipped by the AI: retry later
+      if (!seen.has(code)) this.touch(chat); // skipped by the AI: retry later
     }
-    return updated;
+    return seen.size ? updated : null;
   }
 
   private async handleFindings(chat: DueChat, r: RawChatResult): Promise<void> {
@@ -605,11 +576,16 @@ export class ChatContextService {
     const muted = this.attention?.isMuted(chat.conversation) ?? false;
     const alerts: ContextAlert[] = [];
     const used = new Set<string>();
+    // A rebuild also reads messages that an earlier update already covered
+    const covered = (message: ChatMessage | undefined) =>
+      Boolean(message && chat.previousSummaryUntil && message.sentAt <= chat.previousSummaryUntil);
+    // He wrote in the chat while the AI was reading it
+    const answered = this.conversationService.hasOwnMessageAfter(chat.conversation.id, chat.fresh[chat.fresh.length - 1].sentAt);
     if (!muted) {
       for (const a of r.alerts ?? []) {
         const message = chat.fresh[a.message_number - 1];
         if (!message || message.role === "user" || used.has(message.id)) continue;
-        if (chat.previousSummaryUntil && message.sentAt <= chat.previousSummaryUntil) continue;
+        if (covered(message) || (a.needs_reply && answered)) continue;
         if (now - Date.parse(message.sentAt) > ALERT_MAX_AGE_MS) continue; // history, not news
         used.add(message.id);
         alerts.push({ text: a.text.trim(), needsReply: a.needs_reply, message });
@@ -618,7 +594,7 @@ export class ChatContextService {
 
     const reminders = (r.reminders ?? []).filter((rem) => {
       const due = Date.parse(rem.due_at);
-      return rem.title.trim() && Number.isFinite(due) && due > now;
+      return rem.title.trim() && Number.isFinite(due) && due > now && !covered(chat.fresh[rem.message_number - 1]);
     });
 
     const title = chat.conversation.title;
@@ -668,22 +644,38 @@ export class ChatContextService {
       `[context] "${title}": ${alerts.length} alert(s), ${actions.length} reminder proposal(s), notifying you`
     );
     if (this.notifier) {
-      await this.notifier({
-        conversation: chat.conversation,
-        platform: this.platformName(chat.conversation),
-        alerts,
-        actions,
-        groupId,
-        attentionItemId,
-      });
+      try {
+        await this.notifier({
+          conversation: chat.conversation,
+          platform: this.platformName(chat.conversation),
+          alerts,
+          actions,
+          groupId,
+          attentionItemId,
+        });
+      } catch (err) {
+        // The context is saved and delivery may have succeeded. Continue with the next chat.
+        this.logger.error({ err, conversationId: chat.conversation.id }, "[context] notification failed");
+      }
     }
   }
 
-  private touch(conversationId: string): void {
+  /** A delayed model response must not recreate cleared context or overwrite a manual edit. */
+  private currentContext({ conversation, fresh }: DueChat) {
+    return and(
+      eq(conversations.id, conversation.id),
+      sql`${conversations.summaryUpdatedAt} IS ${conversation.summaryUpdatedAt}`,
+      sql`${conversations.summary} IS ${conversation.summary}`,
+      sql`${conversations.summaryUntil} IS ${conversation.summaryUntil}`,
+      sql`EXISTS (SELECT 1 FROM messages WHERE id = ${fresh[0].id})`
+    );
+  }
+
+  private touch(chat: DueChat): void {
     this.database.db
       .update(conversations)
       .set({ summaryUpdatedAt: new Date(this.now()).toISOString() })
-      .where(eq(conversations.id, conversationId))
+      .where(this.currentContext(chat))
       .run();
   }
 }

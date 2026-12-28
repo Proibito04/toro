@@ -1,7 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, desc, eq, inArray, isNotNull, lte, sql, type SQL } from "drizzle-orm";
+import { reminderRecurrence, type ReminderRecurrence } from "../contracts/reminder.js";
 import type { ToroDatabase } from "../db/client.js";
-import { chatExclusions, conversations, messages, reminders, type ReminderRow } from "../db/schema.js";
-import { categoryKey, selectCategories } from "./categories.js";
+import { chatExclusions, conversations, goals, messages, projects, reminders, type ReminderRow } from "../db/schema.js";
+import { categoryKey, normalizeCategories, selectCategories } from "./categories.js";
+import { AppError, InvalidInputError, NotFoundError } from "../utils/errors.js";
 import { newId, nowIso } from "../utils/ids.js";
 import { senderLabel, type ChatMessage, type SenderContactService } from "./sender-contact.service.js";
 import type { ConversationService } from "./conversation.service.js";
@@ -13,17 +16,17 @@ import type { ConversationService } from "./conversation.service.js";
  * (the board redraws, the CalDAV sync pushes it to the phone).
  */
 
-export type ReminderStatus = "pending" | "notified" | "done" | "cancelled";
-export type ReminderRecurrence = "none" | "daily" | "weekly" | "monthly";
+type ReminderStatus = "pending" | "notified" | "done" | "cancelled";
+export type { ReminderRecurrence };
 /** me = Edoardo in a Telegram chat with Toro · app = his phone's task app · toro = proposed by Toro */
 export type ReminderSource = "me" | "app" | "toro" | "whatsapp" | "telegram" | "email" | "api" | "mcp";
 /** "open" = pending or notified (not done, not deleted) */
 export type ReminderStatusFilter = ReminderStatus | "open" | "all";
 
-export const REMINDER_RECURRENCES: readonly ReminderRecurrence[] = ["none", "daily", "weekly", "monthly"];
-const OPEN_STATUSES: ReminderStatus[] = ["pending", "notified"];
+export const REMINDER_RECURRENCES: readonly ReminderRecurrence[] = reminderRecurrence.options;
+export const OPEN_STATUSES: ReminderStatus[] = ["pending", "notified"];
 
-export interface ReminderInput {
+interface ReminderInput {
   title: string;
   /** ISO-8601; null/undefined = no date */
   dueAt?: string | null;
@@ -41,7 +44,7 @@ export interface ReminderInput {
   contactId?: string | null;
 }
 
-export interface ReminderPatch {
+interface ReminderPatch {
   title?: string;
   /** null removes the date */
   dueAt?: string | null;
@@ -50,9 +53,10 @@ export interface ReminderPatch {
   categories?: string[];
   listSlug?: string | null;
   projectId?: string | null;
+  goalId?: string | null;
 }
 
-export interface ReminderFilter {
+interface ReminderFilter {
   status?: ReminderStatusFilter;
   contactId?: string;
   category?: string | null;
@@ -67,7 +71,7 @@ export interface ReminderFilter {
   limit?: number;
 }
 
-export type ReminderChangeKind = "created" | "updated" | "completed" | "reopened" | "deleted" | "restored" | "notified" | "external";
+type ReminderChangeKind = "created" | "updated" | "completed" | "reopened" | "deleted" | "restored" | "notified" | "external";
 
 export interface ReminderChange {
   kind: ReminderChangeKind;
@@ -76,13 +80,10 @@ export interface ReminderChange {
   origin: "local" | "sync";
 }
 
-/** Bad input (empty title, unreadable date): a 400 over the API */
-export class ReminderInputError extends Error {
-  readonly statusCode = 400;
-}
+/** Bad input (empty title, unreadable date, unknown project or goal): a 400 over the API */
+export class ReminderInputError extends InvalidInputError {}
 
-export class ReminderNotFoundError extends Error {
-  readonly statusCode = 404;
+class ReminderNotFoundError extends NotFoundError {
   constructor(id: string) {
     super(`Reminder not found: ${id}`);
   }
@@ -97,18 +98,42 @@ export function normalizeDueAt(value: string | null | undefined): string | null 
 }
 
 export function advanceRecurrence(isoDate: string, recurrence: ReminderRecurrence, after = Date.now()): string | null {
+  return nextOccurrence(isoDate, recurrence, after, null)?.dueAt ?? null;
+}
+
+// Count local calendar days so a change of UTC offset doesn't shift the reminder's wall time.
+function localDay(date: Date): number {
+  return Math.floor((date.getTime() - date.getTimezoneOffset() * 60_000) / 86_400_000);
+}
+
+function nextOccurrence(isoDate: string, recurrence: ReminderRecurrence, after: number, anchor: number | null) {
   if (recurrence === "none") return null;
-  const d = new Date(isoDate);
-  if (Number.isNaN(d.getTime())) return null;
-  // Step at least once, then until the next occurrence is in the future (an overdue daily
-  // reminder completed three days late goes to tomorrow, not to yesterday)
-  for (let i = 0; i < 1000; i++) {
-    if (recurrence === "daily") d.setDate(d.getDate() + 1);
-    else if (recurrence === "weekly") d.setDate(d.getDate() + 7);
-    else d.setMonth(d.getMonth() + 1);
-    if (d.getTime() > after) break;
-  }
-  return d.toISOString();
+  const start = new Date(isoDate);
+  const reference = new Date(after);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(reference.getTime())) return null;
+
+  // Jump directly to the current period, always advancing at least once for early completions.
+  const day = recurrence === "monthly" ? anchor ?? start.getDate() : null;
+  const interval = recurrence === "weekly" ? 7 : 1;
+  const elapsed = day !== null
+    ? (reference.getFullYear() - start.getFullYear()) * 12 + reference.getMonth() - start.getMonth()
+    : Math.floor((localDay(reference) - localDay(start)) / interval);
+  const occurrence = (period: number) => {
+    const date = new Date(start);
+    if (day !== null) {
+      const month = start.getMonth() + period;
+      const end = new Date(start);
+      end.setMonth(month + 1, 0);
+      date.setMonth(month, Math.min(day, end.getDate()));
+    } else {
+      date.setDate(start.getDate() + period * interval);
+    }
+    return date;
+  };
+  const period = Math.max(1, elapsed);
+  let next = occurrence(period);
+  if (next.getTime() <= after) next = occurrence(period + 1);
+  return { dueAt: next.toISOString(), anchor: day !== null && day > next.getDate() ? day : null };
 }
 
 export function isOpenReminder(r: Pick<ReminderRow, "status">): boolean {
@@ -180,6 +205,13 @@ export function reminderInputFromPayload(payload: Record<string, unknown>): Remi
   };
 }
 
+/** What the owner reads before he approves a proposed reminder. */
+export function reminderProposalPreview(payload: Record<string, unknown>): string {
+  const { dueAt, recurrence } = reminderInputFromPayload(payload);
+  const when = [dueAt, recurrence !== "none" && `repeats ${recurrence}`].filter(Boolean).join(", ");
+  return `TODO${when ? ` (${when})` : ""}: ${String(payload.title)}`;
+}
+
 export class ReminderService {
   private readonly listeners = new Set<(change: ReminderChange) => void>();
 
@@ -209,6 +241,11 @@ export class ReminderService {
       { categories: input.categories, slug: input.listSlug, projectId: input.projectId },
       current && { categories: current.categories, slug: current.listSlug, projectId: current.projectId }
     );
+    // Clearing the project of a saved reminder means no project. A category that is also the name of another
+    // project stays a category. A new reminder has nothing to clear, so its categories can still choose one.
+    if (current && input.projectId === null) {
+      return { categories, listSlug: categories[0] ? categoryKey(categories[0]) : null, projectId: null };
+    }
     return { categories, listSlug: slug, projectId };
   }
 
@@ -260,9 +297,44 @@ export class ReminderService {
     return row;
   }
 
+  /**
+   * A project can be removed while a chat, the board or a waiting proposal still holds its id. The reminder
+   * would then lose its project without anyone noticing.
+   */
+  requireProject(id: string): void {
+    if (!this.database.db.select({ id: projects.id }).from(projects).where(eq(projects.id, id)).get()) {
+      throw new ReminderInputError("Unknown project. It may have been removed.");
+    }
+  }
+
+  /** Without this check SQLite answers "FOREIGN KEY constraint failed". */
+  private checkGoal(id: string | null | undefined): void {
+    if (id == null) return;
+    if (!this.database.db.select({ id: goals.id }).from(goals).where(eq(goals.id, id)).get()) {
+      throw new ReminderInputError("Unknown goal. Use an id from list_goals.");
+    }
+  }
+
+  /**
+   * Refuses a contact id that nobody knows. Contacts live in the address book, not in this database, and its
+   * cached copy can miss a new one: it is read again before refusing. A contact that a saved reminder carries
+   * needs no address book, so it stays valid after its card is deleted and while the server is offline.
+   */
+  async requireContact(id: string): Promise<void> {
+    const known = () => this.senders?.has(id) ||
+      this.database.db.select({ id: reminders.id }).from(reminders).where(eq(reminders.contactId, id)).get() !== undefined;
+    if (known()) return;
+    const answered = await this.senders?.refresh();
+    if (known()) return;
+    if (!answered) throw new AppError("The address book cannot be reached, so this contact cannot be checked.", 503);
+    throw new ReminderInputError("Unknown contact. Use an id from search_contacts.");
+  }
+
   create(input: ReminderInput, origin: ReminderChange["origin"] = "local"): ReminderRow {
     const title = input.title.trim();
     if (!title) throw new ReminderInputError("A reminder needs a title");
+    if (input.projectId != null) this.requireProject(input.projectId);
+    this.checkGoal(input.goalId);
     const ts = nowIso();
     // A proposal can outlive its message (retention or ignoring a chat).
     const source = input.sourceMessageId && input.sourceConversationId
@@ -300,6 +372,8 @@ export class ReminderService {
   }
 
   list(filter: ReminderFilter = {}): ReminderRow[] {
+    // An unknown project is an error (D2), not a project without reminders
+    if (filter.projectId !== undefined) this.requireProject(filter.projectId);
     const conditions: SQL[] = [];
     const status = filter.status ?? "all";
     if (status === "open") conditions.push(inArray(reminders.status, OPEN_STATUSES));
@@ -307,7 +381,7 @@ export class ReminderService {
     const category = filter.category !== undefined ? filter.category : projectSlugOfList(filter.listSlug) ?? filter.listSlug;
     if (category === null || category === "") conditions.push(sql`json_array_length(${reminders.categories}) = 0`);
     else if (category) conditions.push(sql`EXISTS (SELECT 1 FROM json_each(${reminders.categories}) WHERE category_key(value) = ${categoryKey(category)})`);
-    if (filter.projectId) conditions.push(eq(reminders.projectId, filter.projectId));
+    if (filter.projectId !== undefined) conditions.push(eq(reminders.projectId, filter.projectId));
     if (filter.contactId) conditions.push(sql`(${reminders.sourceConversationId} IS NOT NULL OR ${reminders.contactId} IS NOT NULL)`);
     if (filter.dueBefore) conditions.push(lte(reminders.dueAt, normalizeDueAt(filter.dueBefore)!));
     if (filter.dated === true) conditions.push(isNotNull(reminders.dueAt));
@@ -339,20 +413,24 @@ export class ReminderService {
       .all());
   }
 
-  markNotified(id: string): ReminderRow | null {
+  markNotified(id: string, expectedDueAt?: string): ReminderRow | null {
     const ts = nowIso();
-    this.database.db
+    // Earlier deliveries can take longer than a poll interval. Claim only the
+    // occurrence we selected, even when another process has edited it.
+    const row = this.database.db
       .update(reminders)
       .set({ status: "notified", notifiedAt: ts, updatedAt: ts })
-      .where(eq(reminders.id, id))
-      .run();
-    const row = this.get(id);
-    if (row) this.notify({ kind: "notified", reminderId: id, origin: "local" });
-    return row;
+      .where(and(eq(reminders.id, id), eq(reminders.status, "pending"),
+        expectedDueAt === undefined ? undefined : eq(reminders.dueAt, expectedDueAt)))
+      .returning().get();
+    if (!row) return null;
+    this.notify({ kind: "notified", reminderId: id, origin: "local" });
+    return this.withSenders([row])[0];
   }
 
   update(id: string, patch: ReminderPatch, origin: ReminderChange["origin"] = "local"): ReminderRow {
     const existing = this.require(id);
+    if (patch.projectId != null) this.requireProject(patch.projectId);
     const set: Partial<ReminderRow> = { updatedAt: nowIso() };
     if (patch.title !== undefined) {
       const title = patch.title.trim();
@@ -361,7 +439,14 @@ export class ReminderService {
     }
     if (patch.notes !== undefined) set.notes = patch.notes.trim();
     if (patch.recurrence !== undefined) set.recurrence = patch.recurrence;
-    if (patch.categories !== undefined || patch.listSlug !== undefined || patch.projectId !== undefined) {
+    if (patch.goalId !== undefined) {
+      this.checkGoal(patch.goalId);
+      set.goalId = patch.goalId;
+    }
+    // The sync sends the categories with every edit. The same ones must not link a project that was cleared.
+    const sameCategories = origin === "sync" && patch.categories !== undefined &&
+      isDeepStrictEqual(normalizeCategories(patch.categories), existing.categories);
+    if ((patch.categories !== undefined && !sameCategories) || patch.listSlug !== undefined || patch.projectId !== undefined) {
       Object.assign(set, this.classification(patch, existing));
     }
     if (patch.dueAt !== undefined) {
@@ -383,24 +468,35 @@ export class ReminderService {
    * reminder, which takes over the phone task (one repeating task on the phone).
    */
   complete(id: string, origin: ReminderChange["origin"] = "local"): { completed: ReminderRow; nextReminder: ReminderRow | null } {
-    const existing = this.require(id);
-    if (existing.status === "done") return { completed: existing, nextReminder: null };
+    // Completing a recurring task and handing off its DAV identity are one write.
+    const result = this.database.sqlite.transaction(() => {
+      const existing = this.require(id);
+      if (existing.status === "done") return { completed: existing, nextReminder: null, changed: false };
+      const nextReminder = this.finishOccurrence(existing);
+      return { completed: this.require(id), nextReminder, changed: true };
+    }).immediate();
+    if (result.changed) this.notify({ kind: "completed", reminderId: id, origin });
+    return { completed: result.completed, nextReminder: result.nextReminder };
+  }
+
+  private finishOccurrence(existing: ReminderRow): ReminderRow | null {
+    const { id } = existing;
     const ts = nowIso();
-    this.database.db
+    const { anchor } = this.database.db
       .update(reminders)
       .set({ status: "done", completedAt: ts, updatedAt: ts })
       .where(eq(reminders.id, id))
-      .run();
+      .returning({ anchor: sql<number | null>`monthly_anchor_day`.mapWith(Number) }).get()!;
 
     let nextReminder: ReminderRow | null = null;
-    const nextDue = existing.dueAt
-      ? advanceRecurrence(existing.dueAt, existing.recurrence as ReminderRecurrence)
+    const occurrence = existing.dueAt
+      ? nextOccurrence(existing.dueAt, existing.recurrence as ReminderRecurrence, Date.now(), anchor)
       : null;
-    if (nextDue) {
+    if (occurrence) {
       const next: ReminderRow = {
         ...existing,
         id: newId("rem"),
-        dueAt: nextDue,
+        dueAt: occurrence.dueAt,
         status: "pending",
         notifiedAt: null,
         completedAt: null,
@@ -408,6 +504,10 @@ export class ReminderService {
         updatedAt: ts,
       };
       this.database.db.insert(reminders).values(next).run();
+      if (occurrence.anchor !== null) {
+        this.database.sqlite.prepare("UPDATE reminders SET monthly_anchor_day = ? WHERE id = ?")
+          .run(occurrence.anchor, next.id);
+      }
       if (existing.taskHref) {
         this.database.db
           .update(reminders)
@@ -417,8 +517,7 @@ export class ReminderService {
       }
       nextReminder = this.require(next.id);
     }
-    this.notify({ kind: "completed", reminderId: id, origin });
-    return { completed: this.require(id), nextReminder };
+    return nextReminder;
   }
 
   reopen(id: string, origin: ReminderChange["origin"] = "local"): ReminderRow {

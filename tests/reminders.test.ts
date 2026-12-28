@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { Context, InlineKeyboard } from "grammy";
+import { GrammyError, type Context, type InlineKeyboard } from "grammy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ReminderBoardController, splitTodoLines, type ReminderBoardPort } from "../src/bot/reminder-board.js";
 import { datePresets, formatDue, renderBoard } from "../src/bot/reminder-board.view.js";
@@ -13,13 +13,17 @@ import { CodexService } from "../src/services/codex.service.js";
 import { ConversationService } from "../src/services/conversation.service.js";
 import { MemoryService } from "../src/services/memory.service.js";
 import { ReminderListCatalog } from "../src/services/reminder-lists.js";
+import { ReminderReaderService } from "../src/services/reminder-reader.service.js";
+import { fieldsOfReminder, hashFields } from "../src/services/reminder-task-sync.service.js";
+import { SchedulerService } from "../src/services/scheduler.service.js";
 import {
   ReminderInputError,
   reminderInputFromPayload,
   type ReminderChange,
 } from "../src/services/reminder.service.js";
-import { buildReminderTools } from "../src/tools/reminder.tools.js";
+import { toTools } from "../src/tools/operations.adapter.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 
@@ -32,7 +36,7 @@ describe("ReminderService (TODOs)", () => {
     const conv = new ConversationService(database);
     const codex = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
     const memory = new MemoryService(database);
-    return { reminders: memory.reminders, codex };
+    return { reminders: memory.reminders, codex, goals: (title: string) => memory.createGoal({ title }) };
   }
 
   it("keeps TODOs with and without a date, ordered dated first", () => {
@@ -47,6 +51,41 @@ describe("ReminderService (TODOs)", () => {
     expect(later.status).toBe("pending");
     expect(() => reminders.create({ title: "  " })).toThrow(ReminderInputError);
     expect(() => reminders.create({ title: "x", dueAt: "not a date" })).toThrow(ReminderInputError);
+    expect(() => reminders.list({ dueBefore: "not-a-date" })).toThrow(ReminderInputError);
+  });
+
+  it("saves, changes and clears the goal, and refuses an unknown one without changing anything", () => {
+    const { reminders, goals } = setup();
+    const goal = goals("Move house");
+    const other = goals("Save money");
+    expect(() => reminders.create({ title: "x", goalId: "goal_missing" })).toThrow(ReminderInputError);
+    expect(reminders.list()).toEqual([]);
+
+    const r = reminders.create({ title: "Pack boxes", goalId: goal.id });
+    const phoneFields = hashFields(fieldsOfReminder(r));
+    expect(() => reminders.update(r.id, { title: "Changed", goalId: "goal_missing" }))
+      .toThrow("Unknown goal. Use an id from list_goals.");
+    expect(reminders.require(r.id)).toEqual(r);
+    expect(reminders.update(r.id, { title: "Pack all boxes" }).goalId).toBe(goal.id);
+    expect(reminders.update(r.id, { title: "Pack boxes", goalId: other.id }).goalId).toBe(other.id);
+    expect(reminders.update(r.id, { goalId: null }).goalId).toBeNull();
+    // The phone has no goals: changing one must not look like a change to send
+    expect(hashFields(fieldsOfReminder(reminders.require(r.id)))).toBe(phoneFields);
+  });
+
+  it("refuses to list the TODOs of a project that does not exist (D2)", () => {
+    const { reminders, codex } = setup();
+    const project = codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    expect(reminders.list({ projectId: project.id })).toEqual([]);
+    const r = reminders.create({ title: "Fix checkout", projectId: project.id });
+    expect(reminders.list({ projectId: project.id }).map((x) => x.id)).toEqual([r.id]);
+    codex.removeProject("shop");
+    for (const projectId of [project.id, "typo", ""]) {
+      expect(() => reminders.list({ projectId })).toThrow(ReminderInputError);
+      expect(() => reminders.list({ projectId, status: "done" })).toThrow("Unknown project. It may have been removed.");
+    }
+    // Without a project filter, the reminder that lost its project is still there
+    expect(reminders.list().map((x) => [x.id, x.projectId])).toEqual([[r.id, null]]);
   });
 
   it("puts a project's TODOs in its list and announces every change", () => {
@@ -87,6 +126,45 @@ describe("ReminderService (TODOs)", () => {
     const moved = reminders.update(pinged.id, { dueAt: new Date(Date.now() + 3600_000).toISOString() });
     expect(moved.status).toBe("pending");
     expect(reminders.update(pinged.id, { dueAt: null }).dueAt).toBeNull();
+  });
+
+  it("rolls back completion when the next occurrence cannot be stored", () => {
+    const { reminders } = setup();
+    const task = reminders.create({ title: "Standup", dueAt: "2030-01-01T10:00Z", recurrence: "daily" });
+    database!.sqlite.exec(`
+      CREATE TRIGGER reject_insert BEFORE INSERT ON reminders
+      BEGIN SELECT RAISE(ABORT, 'no room'); END;
+    `);
+    const changed = vi.fn();
+    reminders.onChange(changed);
+    expect(() => reminders.complete(task.id)).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: "no room" }) }));
+    expect(reminders.require(task.id)).toEqual(task);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("claims a due occurrence only once, without undoing edits during another delivery", async () => {
+    database = createDatabase(":memory:");
+    const memory = new MemoryService(database);
+    const tasks = memory.reminders;
+    const [first, done, removed, later, last] = ["first", "done", "removed", "later", "last"].map(
+      (title, i) => tasks.create({ title, dueAt: new Date(Date.now() - 60_000 + i * 1000).toISOString() })
+    );
+    const sent: string[] = [];
+    const scheduler = new SchedulerService(loadConfig({ TORO_DB_PATH: ":memory:" }), memory,
+      new ApprovalService(database), async (row) => {
+        sent.push(row.title);
+        if (row.id === first.id) {
+          tasks.complete(done.id);
+          tasks.delete(removed.id);
+          tasks.snooze(later.id, 30);
+          tasks.update(last.id, { title: "edited" });
+          await scheduler.tick();
+        }
+      }, logger);
+    await scheduler.tick();
+    expect(sent).toEqual(["first", "edited"]);
+    expect([done, removed, later, last].map(r => tasks.require(r.id).status))
+      .toEqual(["done", "cancelled", "pending", "notified"]);
   });
 
   it("builds TODO proposals from chat payloads with their source", () => {
@@ -151,7 +229,7 @@ describe("Reminders board (Telegram, no AI)", () => {
   let database: ToroDatabase | undefined;
   afterEach(() => database?.close());
 
-  function setup() {
+  function setup(log = logger) {
     database = createDatabase(":memory:");
     const conv = new ConversationService(database);
     const codex = new CodexService(database, conv, loadConfig({ TORO_DB_PATH: ":memory:" }), logger);
@@ -189,15 +267,15 @@ describe("Reminders board (Telegram, no AI)", () => {
       askText: vi.fn(async () => ++nextId),
       projectOfThread: () => null,
     };
-    const board = new ReminderBoardController({
+    const board = new ReminderBoardController(withOperations({
       reminderService: memory.reminders,
       conversationService: conv,
       reminderLists: lists,
       approvalService: approvals,
       codexService: codex,
-      logger,
+      logger: log,
       port,
-    });
+    }));
 
     const tap = async (messageId: number, data: string) => {
       const answer = vi.fn(async () => true);
@@ -334,6 +412,80 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(t.memory.reminders.update(r.id, { categories: ["Urgente", "Shop"] }, "sync").projectId).toBe(project.id);
   });
 
+  it("says that the project of an open board was removed, and adds nothing outside it", async () => {
+    const t = setup();
+    const project = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    await t.board.sendProjectView(42, project, 7);
+    await t.tap(t.sent.at(-1)!.messageId, "rb:new");
+    t.codex.removeProject("shop");
+    await t.board.consumeInput(42, 7, "Test checkout");
+    expect(t.sent.at(-1)!.html).toBe("<p>⚠️ Unknown project. It may have been removed.</p>");
+    expect(t.memory.reminders.list()).toEqual([]);
+  });
+
+  it("an open board says that its project was removed, and the other boards stay up to date", async () => {
+    const t = setup();
+    const shop = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const demo = t.codex.registerProject({ slug: "demo", rootPath: os.tmpdir() });
+    const todo = t.memory.reminders.create({ title: "Fix checkout", projectId: shop.id });
+    const open = async (project: typeof shop) => {
+      await t.board.sendProjectView(42, project, 7);
+      return t.sent.at(-1)!.messageId;
+    };
+    const [stale, onItem, live] = [await open(shop), await open(shop), await open(demo)];
+    await t.tap(onItem, `ri:o:${todo.id}`);
+    t.codex.removeProject("shop");
+    t.memory.reminders.create({ title: "Write docs", projectId: demo.id });
+
+    await t.board.syncBoards();
+    const notice = "<p>This project was removed.</p>";
+    expect(t.edits.get(stale)!.html).toBe(notice);
+    expect(buttons(t.edits.get(stale)!.keyboard)).toEqual([]);
+    expect(t.edits.get(live)!.html).toContain("Write docs");
+    for (const button of ["rb:r", "rb:done", "rb:b"]) {
+      t.edits.delete(stale);
+      // The button itself is answered as usual, without an error
+      expect(await t.tap(stale, button)).toHaveBeenCalledExactlyOnceWith(undefined);
+      expect(t.edits.get(stale)!.html).toBe(notice);
+    }
+    // The TODO exists without its project: its own buttons still work
+    await t.tap(onItem, `ri:d:${todo.id}`);
+    expect(t.memory.reminders.require(todo.id).status).toBe("done");
+    expect(t.edits.get(onItem)!.html).toBe(notice);
+  });
+
+  it("a new title or a category that it already has does not bring back a cleared project", async () => {
+    const t = setup();
+    const demo = t.codex.registerProject({ slug: "demo", rootPath: os.tmpdir() });
+    const shop = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const { id } = t.memory.reminders.create({ title: "Domain", projectId: demo.id, categories: ["Demo", "Shop"] });
+    t.memory.reminders.update(id, { projectId: null });
+    const cleared = { projectId: null, listSlug: "shop", categories: ["Shop"] };
+    const type = async (button: string, text: string) => {
+      await t.tap(5, `ri:${button}:${id}`);
+      expect(await t.board.consumeInput(42, 7, text)).toBe(true);
+      return t.memory.reminders.require(id);
+    };
+    expect(await type("e", "Renew the domain")).toMatchObject({ ...cleared, title: "Renew the domain" });
+    expect(await type("e", "Renew domain #shop")).toMatchObject({ ...cleared, title: "Renew domain" });
+    expect(await type("Ln", "#shop, SHOP")).toMatchObject({ ...cleared, title: "Renew domain" });
+    // A new category is a choice of its own, and can still name the project
+    expect(await type("e", "Renew #home")).toMatchObject({ title: "Renew", projectId: shop.id, categories: ["Shop", "Home"] });
+    t.memory.reminders.update(id, { projectId: null, categories: [] });
+    expect(await type("Ln", "#shop")).toMatchObject({ title: "Renew", projectId: shop.id, categories: ["Shop"] });
+  });
+
+  it("shows and keeps an older recurrence when another field changes", async () => {
+    const t = setup();
+    const [r] = await t.board.quickAdd(42, 7, "bollo auto domani alle 9");
+    database.sqlite.prepare("UPDATE reminders SET recurrence = 'yearly' WHERE id = ?").run(r.id);
+    const cardId = t.sent.at(-1)!.messageId;
+    await t.tap(cardId, `ri:e:${r.id}`);
+    await t.board.consumeInput(42, 7, "bollo moto");
+    expect(t.memory.reminders.require(r.id)).toMatchObject({ title: "bollo moto", recurrence: "yearly" });
+    expect(t.edits.get(cardId)!.html).toContain("🔁 yearly");
+  });
+
   it("renames, notes and re-dates through typed answers, and undoes a delete", async () => {
     const t = setup();
     const [r] = await t.board.quickAdd(42, 7, "comprare latte");
@@ -341,8 +493,9 @@ describe("Reminders board (Telegram, no AI)", () => {
 
     await t.tap(cardId, `ri:e:${r.id}`);
     expect(t.port.askText).toHaveBeenCalled();
-    expect(t.board.hasPendingInput(42, 7)).toBe(true);
+    expect(await t.board.consumeInput(42, 8, "wrong topic")).toBe(false);
     expect(await t.board.consumeInput(42, 7, "comprare latte e pane #spesa #urgente")).toBe(true);
+    expect(await t.board.consumeInput(42, 7, "already answered")).toBe(false);
     expect(t.memory.reminders.require(r.id).categories).toEqual(["Spesa", "Urgente"]);
     expect(t.memory.reminders.require(r.id).title).toBe("comprare latte e pane");
     expect(t.edits.get(cardId)!.html).toContain("comprare latte e pane");
@@ -361,6 +514,88 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(await t.board.consumeInput(42, 7, "ciao")).toBe(false);
   });
 
+  it("changes only what a button or a typed answer is about, with the limits of the shared contract", async () => {
+    const t = setup();
+    const project = t.codex.registerProject({ slug: "shop", rootPath: os.tmpdir() });
+    const before = t.memory.reminders.create({
+      title: "Stock", notes: "old", dueAt: "2030-01-10T10:00:00Z", projectId: project.id, sourceLabel: "Me",
+    });
+    const now = () => t.memory.reminders.require(before.id);
+    const updatedAt = expect.any(String);
+    await t.tap(5, `ri:p:${before.id}`);
+    expect(now()).toEqual({ ...before, recurrence: "daily", updatedAt });
+    await t.tap(5, `ri:z:${before.id}:30`);
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: "2030-01-10T10:30:00.000Z", updatedAt });
+    await t.tap(5, `ri:T:${before.id}:none`);
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: null, updatedAt });
+    await t.tap(5, `ri:n:${before.id}`);
+    await t.board.consumeInput(42, 7, "two boxes");
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: null, notes: "two boxes", updatedAt });
+    await t.tap(5, `ri:n:${before.id}`);
+    await t.board.consumeInput(42, 7, "-");
+    expect(now()).toEqual({ ...before, recurrence: "daily", dueAt: null, notes: "", updatedAt });
+
+    const same = now();
+    const refused = await t.tap(5, `ri:z:${before.id}:999999`);
+    expect(refused).toHaveBeenCalledExactlyOnceWith({ text: expect.stringMatching(/^⚠️ minutes: .*525600/) });
+    expect(now()).toEqual(same);
+  });
+
+  it("keeps the original message out of the log when Telegram refuses its preview (E5)", async () => {
+    const lines: string[] = [];
+    const t = setup(createLogger("debug", { write: (line) => void lines.push(line) }));
+    const chat = t.conv.getOrCreateConversation({ source: "telegram_user", externalId: "123" });
+    const { message } = t.conv.appendMessage({ conversationId: chat.id, role: "member", senderName: "Vale", content: "The PIN is 4821" });
+    const reminder = t.memory.reminders.create({ title: "Call", sourceConversationId: chat.id, sourceMessageId: message.id });
+    const answer = vi.fn(async (other: { text: string; show_alert?: boolean }) => {
+      if (!other.show_alert) return true;
+      const refused = { ok: false as const, error_code: 400, description: `Bad Request: cannot show "${message.content}"` };
+      throw new GrammyError("Call to 'answerCallbackQuery' failed!", refused, "answerCallbackQuery", other);
+    });
+    await t.board.handleCallback({
+      callbackQuery: { data: `ri:msg:${reminder.id}`, message: { message_id: 5 } }, chat: { id: 42 }, answerCallbackQuery: answer,
+    } as unknown as Context, 7);
+    expect(answer.mock.calls[0][0].text).toContain("4821");
+    expect(answer).toHaveBeenLastCalledWith({ text: "⚠️ Something went wrong. Please try again." });
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]).err).toMatchObject({ type: "GrammyError", method: "answerCallbackQuery", error_code: 400 });
+    expect(lines[0]).not.toMatch(/4821|PIN|Vale/);
+  });
+
+  it("shows an expected problem, but logs an unexpected one and keeps it private (B3)", async () => {
+    const t = setup();
+    const log = vi.spyOn(logger, "error");
+    const { id } = t.memory.reminders.create({ title: "Pay rent", dueAt: "2030-01-10T10:00:00Z" });
+    const type = async (button: string, text: string) => {
+      await t.tap(5, `ri:${button}:${id}`);
+      await t.board.consumeInput(42, 7, text);
+      return t.sent.at(-1)!.html;
+    };
+    try {
+      const failure = new Error("SQLITE_BUSY in /home/me/toro.db");
+      const update = vi.spyOn(t.memory.reminders, "update").mockImplementation(() => { throw failure; });
+      const general = "⚠️ Something went wrong. Please try again.";
+      expect(await type("e", "Pay the rent")).toBe(`<p>${general}</p>`);
+      expect(await t.tap(5, `ri:p:${id}`)).toHaveBeenCalledExactlyOnceWith({ text: general });
+      const logged = { err: { type: "Error", stack: expect.stringMatching(/^ +at .*reminders\.test/) } };
+      expect(log.mock.calls.map(([fields]) => fields)).toEqual([logged, logged]);
+      expect(JSON.stringify(log.mock.calls)).not.toContain("toro.db");
+      update.mockRestore();
+      log.mockClear();
+
+      const unreadable = await type("k", "boh, il PIN è 4821");
+      expect(unreadable).toBe("<p>I could not read a date in your answer. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.</p>");
+      expect(unreadable).not.toMatch(/boh|PIN|4821/);
+      await t.tap(5, `ri:e:${id}`);
+      database!.sqlite.prepare("DELETE FROM reminders").run();
+      await t.board.consumeInput(42, 7, "Pay the rent");
+      expect(t.sent.at(-1)!.html).toBe(`<p>⚠️ Reminder not found: ${id}</p>`);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("adds one TODO per line of a pasted list", async () => {
     const t = setup();
     expect(splitTodoLines("- latte\n* pane\n1. uova\n[ ] caffè\n\n")).toEqual(["latte", "pane", "uova", "caffè"]);
@@ -368,6 +603,32 @@ describe("Reminders board (Telegram, no AI)", () => {
     expect(created.map((r) => r.title)).toEqual(["latte", "pane", "chiamare mamma"]);
     expect(created.filter((r) => r.listSlug === "spesa")).toHaveLength(2);
     expect(t.sent.at(-1)!.html).toContain("Added 3 TODOs");
+  });
+
+  it("shows that a proposal repeats on its card, on the board and after every edit", async () => {
+    const t = setup();
+    const propose = (title: string, recurrence?: string) => t.approvals.createPendingAction({
+      actionType: "create_reminder", payload: { title, dueAt: null, recurrence, source: "toro" }, previewText: `TODO: ${title}`,
+    });
+    const action = propose("Pagare affitto", "monthly");
+    propose("Comprare latte");
+    await t.board.sendProposalCard(action);
+    const card = t.sent.at(-1)!;
+    expect(card.html).toContain("🔁 every month");
+    await t.board.syncBoards();
+    const board = t.sent.at(-1)!.html;
+    expect(board).toMatch(/Pagare affitto · <i>🔁 every month/);
+    expect(board.match(/🔁/g)).toHaveLength(1);
+
+    const preview = () => t.approvals.getAction(action.id)!.previewText;
+    await t.tap(card.messageId, `rp:T:${action.id}:mon`);
+    expect(preview()).toMatch(/^TODO \(.+Z, repeats monthly\): Pagare affitto$/);
+    await t.tap(card.messageId, `rp:e:${action.id}`);
+    await t.board.consumeInput(42, 7, "Pagare affitto casa");
+    expect(preview()).toMatch(/^TODO \(.+Z, repeats monthly\): Pagare affitto casa$/);
+    expect(t.edits.get(card.messageId)!.html).toContain("🔁 every month");
+    await t.tap(card.messageId, `rp:T:${action.id}:none`);
+    expect(preview()).toBe("TODO (repeats monthly): Pagare affitto casa");
   });
 
   it("shows TODO proposals to approve, with their date adjustable before adding", async () => {
@@ -461,8 +722,10 @@ describe("reminder tools (MCP and brain)", () => {
     const memory = new MemoryService(database);
     const approvalService = new ApprovalService(database);
     const reminderLists = new ReminderListCatalog(memory.reminders);
+    const reminderReader = new ReminderReaderService(database);
     const tools = new Map(
-      buildReminderTools({ reminderService: memory.reminders, reminderLists, approvalService, codexService }).map((t) => [t.name, t])
+      toTools(withOperations({ memoryService: memory, reminderReader, reminderLists, approvalService, codexService }).reminderOperations)
+        .map((t) => [t.name, t])
     );
     expect(tools.has("create_task")).toBe(false);
     const ctx = { source: "mcp" as const, createdPendingActions: [], spawnedCodexTasks: [] };
@@ -470,24 +733,24 @@ describe("reminder tools (MCP and brain)", () => {
 
     const latte = (await call("create_reminder", { title: "Latte", list: "Spesa" })) as { id: string; list: string; due: null; source: string };
     expect(latte).toMatchObject({ list: "Spesa", due: null, source: "mcp" });
-    await call("create_reminder", { title: "Dentista", due_at: "2030-01-10T10:00:00+01:00" });
+    await call("create_reminder", { title: "Dentista", dueAt: "2030-01-10T10:00:00+01:00" });
 
     expect(((await call("list_reminders", {})) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Dentista", "Latte"]);
-    expect(((await call("list_reminders", { list: "spesa" })) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Latte"]);
+    expect(((await call("list_reminders", { where: { categories: { hasSome: ["spesa"] } } })) as Array<{ title: string }>).map((r) => r.title)).toEqual(["Latte"]);
     expect(await call("list_reminder_lists", {})).toEqual(
       expect.arrayContaining([expect.objectContaining({ slug: "spesa", open: 1 })])
     );
 
-    await call("update_reminder", { reminder_id: latte.id, due_at: "2030-01-01T09:00:00Z", title: "Latte e pane" });
+    await call("update_reminder", { id: latte.id, dueAt: "2030-01-01T09:00:00Z", title: "Latte e pane" });
     expect(memory.reminders.require(latte.id)).toMatchObject({ title: "Latte e pane", dueAt: "2030-01-01T09:00:00.000Z" });
-    await call("update_reminder", { reminder_id: latte.id, due_at: null });
+    await call("update_reminder", { id: latte.id, dueAt: null });
     expect(memory.reminders.require(latte.id).dueAt).toBeNull();
 
-    await call("complete_reminder", { reminder_id: latte.id });
-    expect(((await call("list_reminders", { status: "done" })) as unknown[])).toHaveLength(1);
-    await call("reopen_reminder", { reminder_id: latte.id });
-    await call("delete_reminder", { reminder_id: latte.id });
-    expect(((await call("list_reminders", { status: "deleted" })) as unknown[])).toHaveLength(1);
+    await call("complete_reminder", { id: latte.id });
+    expect(((await call("list_reminders", { where: { status: ["done"] } })) as unknown[])).toHaveLength(1);
+    await call("reopen_reminder", { id: latte.id });
+    await call("delete_reminder", { id: latte.id });
+    expect(((await call("list_reminders", { where: { status: ["cancelled"] } })) as unknown[])).toHaveLength(1);
 
     const project = codexService.registerProject({ slug: "demo", rootPath: os.tmpdir() });
     const chat = { ...ctx, source: "brain" as const, projectScope: { id: project.id, slug: project.slug, rootPath: project.rootPath } };

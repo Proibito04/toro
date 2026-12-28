@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { childEnvironment } from "../utils/child-env.js";
+import { errorMessage } from "../utils/text.js";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/env.js";
 import type { McpHubService } from "../mcp/hub.service.js";
@@ -114,7 +115,7 @@ export class ServiceStatusService {
     try {
       return { name, group, ...(await Promise.race([check(), timeout])) };
     } catch (err) {
-      return { name, group, ...down(err instanceof Error ? err.message : String(err)) };
+      return { name, group, ...down(errorMessage(err)) };
     } finally {
       clearTimeout(timer);
     }
@@ -145,7 +146,7 @@ export class ServiceStatusService {
       login = await this.deps.emailService.testAccount(slug);
     } catch (err) {
       // Nothing was tried: the stored password itself cannot be read
-      return { ...down(err instanceof Error ? err.message : String(err)), passwordAccountId: accountId };
+      return { ...down(errorMessage(err)), passwordAccountId: accountId };
     }
     if (login.imapOk && login.smtpOk) return ok("Reads and sends");
     if (login.loginRefused) {

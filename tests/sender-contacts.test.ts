@@ -12,6 +12,7 @@ import { ConversationService } from "../src/services/conversation.service.js";
 import { EmailService } from "../src/services/email.service.js";
 import { ImportanceRulesStore } from "../src/services/importance-rules.js";
 import { MemoryService } from "../src/services/memory.service.js";
+import { ReminderReaderService } from "../src/services/reminder-reader.service.js";
 import { SenderContactService } from "../src/services/sender-contact.service.js";
 import { TelegramUserService } from "../src/services/telegram-user.service.js";
 import { TriageQueueStore } from "../src/services/triage-queue.js";
@@ -19,6 +20,7 @@ import { TriageService } from "../src/services/triage.service.js";
 import { WhatsAppService } from "../src/services/whatsapp.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createLogger } from "../src/utils/logger.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 const alice = {
@@ -64,10 +66,10 @@ async function setup(vip = "") {
   const wa = new WhatsAppService(config, conversations, triage, logger, attention);
   const tg = new TelegramUserService(config, db, conversations, triage, logger, attention);
   const context = new ChatContextService(config, db, conversations, ai, approval, new ImportanceRulesStore(db), logger, attention, () => clock);
-  const registry = new ToolRegistry({
+  const registry = new ToolRegistry(withOperations({
     conversationService: conversations, approvalService: approval, memoryService: memory,
-    codexService: codex, emailService: new EmailService(db, approval, logger),
-  });
+    codexService: codex, emailService: new EmailService(db, approval, logger), reminderReader: new ReminderReaderService(db),
+  }));
   const call = (name: string, args: Record<string, unknown>) => registry.invoke(name, args,
     { source: "mcp", createdPendingActions: [], spawnedCodexTasks: [] });
   const tick = async (ms: number) => { clock = start + ms; await attention.tick(); };
@@ -305,8 +307,10 @@ describe("contact context in alerts and reminders", () => {
         sourceLabel: "WhatsApp · Team", sourceMessageId: null, contactId: null,
       });
     }
-    const match = await call("list_reminders", { contact_id: alice.id });
-    expect(match).toMatchObject({ data: [{ sourceConversationId: chat.id, sourceMessageId: one.id, contactId: alice.id }] });
+    const match = await call("list_reminders", { contactId: alice.id });
+    expect(match).toMatchObject({ ok: true, type: "reminder_list", data: [{ title: "Task 1" }] });
+    expect(match).not.toHaveProperty("data.0.source");
+    expect(match).not.toHaveProperty("data.0.sourceLabel");
     expect(JSON.stringify(match)).not.toContain("Message 1");
     expect(await call("get_conversation_messages", { conversation_id: chat.id, message_id: one.id })).toMatchObject({ data: [{ content: "Message 1" }] });
     conversations.excludeChat(chat.id);
@@ -346,13 +350,56 @@ describe("contact context in alerts and reminders", () => {
     });
   });
 
+  it("knows a contact from the address book, a new card or a saved reminder, and refuses any other id", async () => {
+    const { memory, senders, cards } = await setup();
+    const carol = { ...alice, id: "/book/c.vcf", uid: "c", fullName: "Carol", phones: [] };
+    const { reminders } = memory;
+    await reminders.requireContact(alice.id);
+    expect(cards).toHaveBeenCalledTimes(1);
+
+    // Added a moment ago: the cached address book does not have it yet
+    cards.mockResolvedValue([alice, bob, carol]);
+    await reminders.requireContact(carol.id);
+    await expect(reminders.requireContact("/book/typo.vcf"))
+      .rejects.toMatchObject({ statusCode: 400, message: "Unknown contact. Use an id from search_contacts." });
+
+    // Deleted from the address book, but a reminder still carries it
+    reminders.create({ title: "Call Bob", contactId: bob.id });
+    cards.mockResolvedValue([alice]);
+    await senders.refresh();
+    await reminders.requireContact(bob.id);
+    await expect(reminders.requireContact(carol.id)).rejects.toMatchObject({ statusCode: 400 });
+
+    // Offline: contacts from the last answer still count, but another id could be a card added since
+    cards.mockRejectedValue(new Error("offline"));
+    await reminders.requireContact(alice.id);
+    await expect(reminders.requireContact(carol.id)).rejects.toMatchObject({
+      statusCode: 503, message: "The address book cannot be reached, so this contact cannot be checked.",
+    });
+  });
+
+  it("cannot check a contact before the address book answers, but knows the saved ones", async () => {
+    const cards = vi.fn(async (): Promise<ContactItem[]> => { throw new Error("offline"); });
+    const senders = new SenderContactService(db, { allContacts: cards }, logger);
+    const { reminders } = new MemoryService(db, senders);
+    reminders.create({ title: "Call Bob", contactId: bob.id });
+    await reminders.requireContact(bob.id);
+    expect(cards).not.toHaveBeenCalled();
+    await expect(reminders.requireContact(alice.id)).rejects.toMatchObject({ statusCode: 503 });
+    expect(cards).toHaveBeenCalledTimes(1);
+    // The same without an address book in the settings
+    const { reminders: withoutBook } = new MemoryService(db);
+    await withoutBook.requireContact(bob.id);
+    await expect(withoutBook.requireContact(alice.id)).rejects.toMatchObject({ statusCode: 503 });
+  });
+
   it("uses validated source IDs for user-requested tasks and proposals and carries them across recurrences", async () => {
     const { conversations, call, memory, approval } = await setup();
     const chat = conversations.getOrCreateConversation({ source: "whatsapp", externalId: phoneJid, title: "Ali" });
     const row = conversations.appendMessage({ ...member(phoneJid), conversationId: chat.id, content: "Send me the report" }).message;
-    const input = { title: "Send report", source_message_id: row.id };
-    expect((await call("create_reminder", { ...input, source_message_id: "missing" })).ok).toBe(false);
-    expect(await call("create_reminder", { ...input, due_at: "2030-01-01T10:00Z", recurrence: "daily" }))
+    const input = { title: "Send report", sourceMessageId: row.id };
+    expect((await call("create_reminder", { ...input, sourceMessageId: "missing" })).ok).toBe(false);
+    expect(await call("create_reminder", { ...input, dueAt: "2030-01-01T10:00Z", recurrence: "daily" }))
       .toMatchObject({ ok: true, data: { contactId: alice.id, source: "WhatsApp · Alice Rossi (Studio)" } });
     const next = memory.reminders.complete(memory.reminders.list()[0].id).nextReminder;
     expect(next).toMatchObject({ sourceMessageId: row.id, contactId: alice.id });

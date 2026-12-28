@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import { escapeRichHtml } from "../bot/rich.js";
+import { clip, errorMessage } from "../utils/text.js";
 
-export type JobKind = "brain" | "codex" | "triage" | "email" | "automation";
-export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+type JobKind = "brain" | "codex" | "triage" | "email" | "automation";
+type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
-export interface JobStep {
+interface JobStep {
   label: string;
   status: "running" | "done" | "failed";
   startedAt: number;
@@ -12,7 +13,7 @@ export interface JobStep {
   detail?: string;
 }
 
-export interface JobMeta {
+interface JobMeta {
   chatId?: string;
   projectSlug?: string;
   sessionId?: string;
@@ -36,7 +37,7 @@ export interface TrackedJob {
   canCancel: boolean;
 }
 
-export interface StartJobInput {
+interface StartJobInput {
   id?: string;
   kind: JobKind;
   title: string;
@@ -68,7 +69,7 @@ export interface PendingTriageWindowSummary {
   nextCheckAt: string | null;
 }
 
-export interface PendingApprovalSummary {
+interface PendingApprovalSummary {
   id: string;
   actionType: string;
   previewText: string;
@@ -120,10 +121,12 @@ export interface RunSource {
 interface InternalJob {
   data: TrackedJob;
   cancelFn: (() => void) | null;
+  finish: (status: "completed" | "failed" | "cancelled", opts?: { summary?: string; error?: string }) => void;
 }
 
 const MAX_STEPS_PER_JOB = 12;
 const MAX_RECENT_JOBS = 20;
+const SINGLE_LINE = { whitespace: "collapse" } as const;
 
 const KIND_ICON: Record<JobKind, string> = {
   brain: "🧠",
@@ -138,7 +141,7 @@ function shortJobId(): string {
 }
 
 export function formatDuration(ms: number): string {
-  const safe = Math.max(0, Math.floor(ms / 1000));
+  const safe = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : 0;
   if (safe < 60) return `${safe}s`;
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
@@ -150,9 +153,9 @@ export function formatDuration(ms: number): string {
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
-function clip(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+/** The Jobs table only has room for a one-line summary. */
+export function jobsApprovalPreview(text: string): string {
+  return clip(text.replace(/\n+/g, " · "), 75, SINGLE_LINE);
 }
 
 function cloneJob(job: TrackedJob): TrackedJob {
@@ -206,29 +209,12 @@ export class JobTrackerService {
 
   startJob(input: StartJobInput): JobHandle {
     const now = Date.now();
-    const id = input.id?.trim() || shortJobId();
-    const internal: InternalJob = {
-      data: {
-        id,
-        kind: input.kind,
-        title: clip(input.title, 100),
-        status: input.status ?? "running",
-        phase: clip(input.phase, 140),
-        steps: [],
-        startedAt: now,
-        phaseStartedAt: now,
-        updatedAt: now,
-        meta: input.meta ? { ...input.meta } : undefined,
-        canCancel: Boolean(input.cancel),
-      },
-      cancelFn: input.cancel ?? null,
-    };
-
-    this.active.set(id, internal);
-    this.emitChange();
-
-    const isActive = () => this.active.get(id) === internal;
-
+    let id = input.id?.trim();
+    if (!id) {
+      do {
+        id = shortJobId();
+      } while (this.active.has(id));
+    }
     const finish = (status: "completed" | "failed" | "cancelled", opts?: { summary?: string; error?: string }) => {
       if (!isActive()) return;
       const doneAt = Date.now();
@@ -243,8 +229,8 @@ export class JobTrackerService {
       internal.data.finishedAt = doneAt;
       internal.data.canCancel = false;
       internal.cancelFn = null;
-      if (opts?.summary) internal.data.summary = clip(opts.summary, 160);
-      if (opts?.error) internal.data.error = clip(opts.error, 200);
+      if (opts?.summary) internal.data.summary = clip(opts.summary, 160, SINGLE_LINE);
+      if (opts?.error) internal.data.error = clip(opts.error, 200, SINGLE_LINE);
       if (status === "completed") internal.data.phase = "Done";
       else if (status === "cancelled") internal.data.phase = "Cancelled";
       else internal.data.phase = "Failed";
@@ -256,13 +242,49 @@ export class JobTrackerService {
       }
       this.emitChange();
     };
+    const internal: InternalJob = {
+      data: {
+        id,
+        kind: input.kind,
+        title: clip(input.title, 100, SINGLE_LINE),
+        status: input.status ?? "running",
+        phase: clip(input.phase, 140, SINGLE_LINE),
+        steps: [],
+        startedAt: now,
+        phaseStartedAt: now,
+        updatedAt: now,
+        meta: input.meta ? { ...input.meta } : undefined,
+        canCancel: Boolean(input.cancel),
+      },
+      cancelFn: input.cancel ?? null,
+      finish,
+    };
+
+    const isActive = () => this.active.get(id) === internal;
+    this.active.set(id, internal);
+    this.emitChange();
+
+    // Handles outlive their positions in the rolling history.
+    let firstStep = 0;
+    const appendStep = (step: JobStep) => {
+      const { steps } = internal.data;
+      const handle = firstStep + steps.length;
+      steps.push(step);
+      if (steps.length > MAX_STEPS_PER_JOB) {
+        steps.shift();
+        firstStep++;
+      }
+      internal.data.updatedAt = step.startedAt;
+      this.emitChange();
+      return handle;
+    };
 
     return {
       id,
       setPhase: (phase, status) => {
         if (!isActive()) return;
         const ts = Date.now();
-        const nextPhase = clip(phase, 140);
+        const nextPhase = clip(phase, 140, SINGLE_LINE);
         const changed = nextPhase !== internal.data.phase || (status !== undefined && status !== internal.data.status);
         if (nextPhase !== internal.data.phase) {
           internal.data.phase = nextPhase;
@@ -274,49 +296,39 @@ export class JobTrackerService {
       },
       startStep: (label) => {
         if (!isActive()) return -1;
-        const ts = Date.now();
-        internal.data.steps.push({
-          label: clip(label, 120),
-          status: "running",
-          startedAt: ts,
-        });
-        if (internal.data.steps.length > MAX_STEPS_PER_JOB) {
-          internal.data.steps.splice(0, internal.data.steps.length - MAX_STEPS_PER_JOB);
-        }
-        internal.data.updatedAt = ts;
-        this.emitChange();
-        return internal.data.steps.length - 1;
+        return appendStep({ label: clip(label, 120, SINGLE_LINE), status: "running", startedAt: Date.now() });
       },
       finishStep: (index, status, detail) => {
         if (!isActive()) return;
-        const step = internal.data.steps[index];
+        const step = internal.data.steps[index - firstStep];
         if (!step) return;
         step.status = status;
         step.finishedAt = Date.now();
-        if (detail) step.detail = clip(detail, 120);
+        if (detail) step.detail = clip(detail, 120, SINGLE_LINE);
         internal.data.updatedAt = step.finishedAt;
         this.emitChange();
       },
       addMilestone: (label, status = "done", detail) => {
         if (!isActive()) return;
         const ts = Date.now();
-        internal.data.steps.push({
-          label: clip(label, 120),
+        appendStep({
+          label: clip(label, 120, SINGLE_LINE),
           status,
           startedAt: ts,
           finishedAt: ts,
-          ...(detail ? { detail: clip(detail, 120) } : {}),
+          ...(detail ? { detail: clip(detail, 120, SINGLE_LINE) } : {}),
         });
-        if (internal.data.steps.length > MAX_STEPS_PER_JOB) {
-          internal.data.steps.splice(0, internal.data.steps.length - MAX_STEPS_PER_JOB);
-        }
-        internal.data.updatedAt = ts;
-        this.emitChange();
       },
       setCancel: (fn) => {
         if (!isActive()) return;
+        const nextCanCancel = Boolean(fn);
+        const changed = nextCanCancel !== internal.data.canCancel;
         internal.cancelFn = fn;
-        internal.data.canCancel = Boolean(fn);
+        internal.data.canCancel = nextCanCancel;
+        if (changed) {
+          internal.data.updatedAt = Date.now();
+          this.emitChange();
+        }
       },
       setMeta: (patch) => {
         if (!isActive()) return;
@@ -357,7 +369,7 @@ export class JobTrackerService {
         try {
           this.source.cancel(id);
         } catch (err) {
-          return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+          return { ok: false, reason: errorMessage(err) };
         }
         return { ok: true, job: this.getJob(id) ?? undefined };
       }
@@ -372,6 +384,7 @@ export class JobTrackerService {
     }
 
     const cancelFn = entry.cancelFn;
+    const prevPhase = entry.data.phase;
     entry.cancelFn = null;
     entry.data.canCancel = false;
     entry.data.phase = "Cancelling…";
@@ -380,26 +393,22 @@ export class JobTrackerService {
     try {
       cancelFn();
     } catch (err) {
+      if (this.active.get(id) === entry) {
+        entry.cancelFn = cancelFn;
+        entry.data.canCancel = true;
+        entry.data.phase = prevPhase;
+        entry.data.updatedAt = Date.now();
+      }
       return {
         ok: false,
         job: cloneJob(entry.data),
-        reason: err instanceof Error ? err.message : String(err),
+        reason: errorMessage(err),
       };
     }
 
     // If the cancel callback did not synchronously finalize the job, finalize it now.
-    if (this.active.has(id)) {
-      const doneAt = Date.now();
-      entry.data.status = "cancelled";
-      entry.data.phase = "Cancelled";
-      entry.data.updatedAt = doneAt;
-      entry.data.finishedAt = doneAt;
-      this.active.delete(id);
-      this.recent.unshift(cloneJob(entry.data));
-      if (this.recent.length > MAX_RECENT_JOBS) {
-        this.recent.length = MAX_RECENT_JOBS;
-      }
-      this.emitChange();
+    if (this.active.get(id) === entry) {
+      entry.finish("cancelled");
     }
 
     return { ok: true, job: this.getJob(id) ?? cloneJob(entry.data) };
@@ -442,7 +451,7 @@ export function formatJobsReport(input: {
       const phaseSuffix = phaseElapsed >= 3000 ? ` <i>(${formatDuration(phaseElapsed)})</i>` : "";
       const stateTag = job.status === "queued" ? " <i>(queued)</i>" : "";
       blocks.push(
-        `<p>${icon} <b>${esc(clip(job.title, 120))}</b>${stateTag}<br>` +
+        `<p>${icon} <b>${esc(clip(job.title, 120, SINGLE_LINE))}</b>${stateTag}<br>` +
           `<code>${esc(job.id)}</code> · ${formatDuration(now - job.startedAt)}<br>` +
           `↳ ${esc(job.phase)}${phaseSuffix}</p>`
       );
@@ -455,7 +464,7 @@ export function formatJobsReport(input: {
             step.finishedAt && step.finishedAt - step.startedAt >= 1000
               ? ` <i>(${formatDuration(step.finishedAt - step.startedAt)})</i>`
               : "";
-          const det = step.detail ? ` — ${esc(clip(step.detail, 100))}` : "";
+          const det = step.detail ? ` — ${esc(clip(step.detail, 100, SINGLE_LINE))}` : "";
           return step.status === "done"
             ? `<li><input type="checkbox" checked>${esc(step.label)}${dur}${det}</li>`
             : `<li>❌ ${esc(step.label)}${dur}${det}</li>`;
@@ -475,7 +484,7 @@ export function formatJobsReport(input: {
     blocks.push(`<h4>⏳ Pending approval · ${pendingApprovals}</h4>`);
     const rows = shownPending.map((act, idx) => {
       const label = formatActionTypeLabel(act.actionType);
-      const preview = clip(act.previewText.replace(/\n+/g, " · "), 75);
+      const preview = jobsApprovalPreview(act.previewText);
       return `<tr><td>${idx + 1}</td><td><b>${esc(label)}</b></td><td>${esc(preview)}</td></tr>`;
     });
     blocks.push(
@@ -496,7 +505,7 @@ export function formatJobsReport(input: {
       }
       const plat = w.platform ? `${esc(w.platform)} · ` : "";
       return (
-        `<tr><td><b>${esc(w.projectSlug)}</b></td><td>${plat}${esc(clip(w.chatTitle, 40))}</td>` +
+        `<tr><td><b>${esc(w.projectSlug)}</b></td><td>${plat}${esc(clip(w.chatTitle, 40, SINGLE_LINE))}</td>` +
         `<td align="right">${w.messageCount}</td><td align="right">${timing}</td></tr>`
       );
     });
@@ -516,14 +525,14 @@ export function formatJobsReport(input: {
       const ago = job.finishedAt ? `${formatDuration(now - job.finishedAt)} ago` : "";
       const note =
         job.status === "failed" && job.error
-          ? ` — <i>${esc(clip(job.error, 80))}</i>`
+          ? ` — <i>${esc(clip(job.error, 80, SINGLE_LINE))}</i>`
           : job.status === "cancelled"
             ? " — <i>cancelled</i>"
             : held
-              ? ` — <i>${esc(clip(held, 80))}</i>`
+              ? ` — <i>${esc(clip(held, 80, SINGLE_LINE))}</i>`
               : "";
       return (
-        `<tr><td>${mark}</td><td>${esc(clip(job.title, 60))}${note}</td>` +
+        `<tr><td>${mark}</td><td>${esc(clip(job.title, 60, SINGLE_LINE))}${note}</td>` +
         `<td align="right">${dur}</td><td align="right">${ago}</td></tr>`
       );
     });

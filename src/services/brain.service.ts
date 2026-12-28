@@ -8,7 +8,8 @@ import type {
 } from "../tools/registry.js";
 import { formatLocalNow } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
-import type { ApprovalService } from "./approval.service.js";
+import { errorMessage } from "../utils/text.js";
+import { actionVersion, type ApprovalService } from "./approval.service.js";
 import type { CodexService } from "./codex.service.js";
 import type { ConversationService, ConversationSource } from "./conversation.service.js";
 import type { EmailService } from "./email.service.js";
@@ -32,7 +33,7 @@ export type BrainStatusEvent =
   | { type: "tool_end"; step: number; name: string; ok: boolean; durationMs: number; error?: string }
   | { type: "finalizing" };
 
-export interface BrainProjectMode {
+interface BrainProjectMode {
   project: ProjectRow;
   /** Builds the project context block (git, docs, memories, workers, attachments...). */
   buildContext: (args: { conversationId: string; query: string }) => Promise<string>;
@@ -85,7 +86,7 @@ function formatAttachmentsForPrompt(attachments: StoredAttachment[], onT3: boole
   ].join("\n");
 }
 
-export interface BrainToolCallRecord {
+interface BrainToolCallRecord {
   name: string;
   arguments: unknown;
   ok: boolean;
@@ -145,6 +146,80 @@ export const BRAIN_STEP_JSON_SCHEMA: Record<string, unknown> = {
 
 const MAX_TOOL_ITERATIONS = 6;
 
+const ANDROID_REVIEW_TOOLS = new Set([
+  "approve_pending_action",
+  "reject_pending_action",
+  "set_chat_tracking",
+  "open_project_topic",
+]);
+
+interface BrainMessageInput {
+  source: ConversationSource;
+  externalId: string;
+  text: string;
+  senderName?: string;
+  title?: string;
+  onToolStart?: (toolNames: string[]) => void;
+  /** Granular lifecycle updates (context, thinking, tool start/end, finalizing). */
+  onStatus?: (event: BrainStatusEvent) => void;
+  /** Optional abort signal to cancel an in-flight brain turn. */
+  signal?: AbortSignal;
+  /** Optional pre-created job handle (e.g. queued Telegram turn). */
+  jobHandle?: JobHandle;
+  /** Telegram project mode: the whole turn is scoped to this project. */
+  projectMode?: BrainProjectMode;
+  /** Files sent with this message, already saved on disk. */
+  attachments?: StoredAttachment[];
+  /** Mobile receipt, for matching a message after a transport interruption. */
+  requestId?: string;
+  /** Live progress of Codex workers started in this turn. */
+  onCodexProgress?: (label: string, update: string) => void;
+}
+
+interface PreparedTurn {
+  systemPrompt: string;
+  baseUserPrompt: string;
+  providerExtras: {
+    cwd: string | undefined;
+    imagePaths: string[];
+    signal: AbortSignal | undefined;
+  };
+  stepTimeoutMs: number;
+  finalTimeoutMs: number;
+  ctx: ToolExecutionContext;
+}
+
+function assertNotCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error("Request cancelled.");
+  }
+}
+
+function validateStepOutput(stepOut: BrainStepOutput): BrainStepOutput["tool_calls"] {
+  const toolCalls = Array.isArray(stepOut?.tool_calls) ? stepOut.tool_calls : [];
+  if (stepOut?.action !== "respond" && (stepOut?.action !== "call_tools" || !toolCalls.length)) {
+    throw new Error("Invalid model response. Expected a reply or tool calls.");
+  }
+  if (
+    toolCalls.some(
+      (call) =>
+        typeof call?.name !== "string" ||
+        !call.name.trim() ||
+        (call.arguments_json !== undefined && typeof call.arguments_json !== "string")
+    )
+  ) {
+    throw new Error("Invalid model response. Malformed tool call.");
+  }
+  return toolCalls;
+}
+
+function modelReply(step: BrainStepOutput): string {
+  if (step?.action !== "respond" || typeof step.reply !== "string" || !step.reply.trim()) {
+    throw new Error("Invalid model response. No final reply was provided.");
+  }
+  return step.reply.trim();
+}
+
 export class BrainService {
   constructor(
     private readonly config: AppConfig,
@@ -160,28 +235,30 @@ export class BrainService {
     private readonly jobTracker?: JobTrackerService
   ) {}
 
-  async handleMessage(input: {
-    source: ConversationSource;
-    externalId: string;
-    text: string;
-    senderName?: string;
-    title?: string;
-    onToolStart?: (toolNames: string[]) => void;
-    /** Granular lifecycle updates (context, thinking, tool start/end, finalizing). */
-    onStatus?: (event: BrainStatusEvent) => void;
-    /** Optional abort signal to cancel an in-flight brain turn. */
-    signal?: AbortSignal;
-    /** Optional pre-created job handle (e.g. queued Telegram turn). */
-    jobHandle?: JobHandle;
-    /** Telegram project mode: the whole turn is scoped to this project. */
-    projectMode?: BrainProjectMode;
-    /** Files sent with this message, already saved on disk. */
-    attachments?: StoredAttachment[];
-    /** Mobile receipt, for matching a message after a transport interruption. */
-    requestId?: string;
-    /** Live progress of Codex workers started in this turn. */
-    onCodexProgress?: (label: string, update: string) => void;
-  }): Promise<BrainTurnResult> {
+  async handleMessage(input: BrainMessageInput): Promise<BrainTurnResult> {
+    assertNotCancelled(input.signal);
+
+    const { conversationId, attachments, recentMessages } = this.recordIncomingMessage(input);
+    const { signal, job, ownedJob } = this.startTurnJob(input, conversationId);
+
+    try {
+      assertNotCancelled(signal);
+      const turn = await this.prepareTurn(input, conversationId, recentMessages, attachments, signal, job);
+      const { finalReply, toolCallsExecuted } = await this.runToolLoop(input, turn, signal, job);
+      const result = this.finalizeTurn(conversationId, finalReply, toolCallsExecuted, turn.ctx);
+      if (ownedJob) job?.complete();
+      return result;
+    } catch (err) {
+      if (ownedJob && job && !job.isFinished()) {
+        const msg = errorMessage(err);
+        if (signal?.aborted) job.cancel("Cancelled");
+        else job.fail(msg);
+      }
+      throw err;
+    }
+  }
+
+  private recordIncomingMessage(input: BrainMessageInput) {
     const conv = this.conversationService.getOrCreateConversation({
       source: input.source,
       externalId: input.externalId,
@@ -195,15 +272,24 @@ export class BrainService {
       role: "user",
       senderName: input.senderName ?? "Edoardo",
       content: `${input.text}${formatAttachmentsForHistory(attachments)}`,
-      metadata: input.requestId || attachments.length > 0 ? {
-        ...(input.requestId ? { requestId: input.requestId } : {}),
-        ...(attachments.length ? { attachments: attachments.map((a) => a.path) } : {}),
-      } : undefined,
+      metadata:
+        input.requestId || attachments.length > 0
+          ? {
+              ...(input.requestId ? { requestId: input.requestId } : {}),
+              ...(attachments.length ? { attachments: attachments.map((a) => a.path) } : {}),
+            }
+          : undefined,
     });
 
-    const recentMessages = this.conversationService.getMessages(conv.id, 14);
-    const project = input.projectMode?.project ?? null;
+    return {
+      conversationId: conv.id,
+      attachments,
+      recentMessages: this.conversationService.getMessages(conv.id, 14),
+    };
+  }
 
+  private startTurnJob(input: BrainMessageInput, conversationId: string) {
+    const project = input.projectMode?.project ?? null;
     const internalAbort = !input.signal ? new AbortController() : null;
     const signal = input.signal ?? internalAbort?.signal;
     const ownedJob = !input.jobHandle && Boolean(this.jobTracker);
@@ -211,255 +297,288 @@ export class BrainService {
       input.jobHandle ??
       this.jobTracker?.startJob({
         kind: "brain",
-        title: project
-          ? `[${project.slug}] ${input.text}`
-          : `Chat: ${input.text}`,
+        title: project ? `[${project.slug}] ${input.text}` : `Chat: ${input.text}`,
         phase: project ? `Loading ${project.slug} context…` : "Thinking…",
         meta: {
-          conversationId: conv.id,
+          conversationId,
           projectSlug: project?.slug,
         },
         cancel: internalAbort ? () => internalAbort.abort() : undefined,
       });
 
-    const checkCancelled = () => {
-      if (signal?.aborted) {
-        throw new Error("Request cancelled.");
-      }
+    return { signal, job, ownedJob };
+  }
+
+  private async prepareTurn(
+    input: BrainMessageInput,
+    conversationId: string,
+    recentMessages: Array<{ role: string; senderName: string | null; content: string; sentAt: string }>,
+    attachments: StoredAttachment[],
+    signal: AbortSignal | undefined,
+    job: JobHandle | undefined
+  ): Promise<PreparedTurn> {
+    const project = input.projectMode?.project ?? null;
+    const baseSystemPrompt = project
+      ? this.buildProjectSystemPrompt(project)
+      : this.buildSystemPrompt();
+    const systemPrompt = input.requestId
+      ? [
+          baseSystemPrompt,
+          "",
+          "=== ANDROID INTERFACE (overrides the Telegram UI instructions) ===",
+          "Answer in Italian in the native Android chat. Use plain text. Do not direct the user to Telegram, slash commands, or topic URLs.",
+          "The user switches conversations in Chat and Progetti. Decisions are reviewed in Oggi. Suggest drafts but never send or approve them from this chat.",
+          "To stop tracking a chat direct the user to its exclusion confirmation. Muting keeps history, exclusion deletes it.",
+        ].join("\n")
+      : baseSystemPrompt;
+
+    if (input.projectMode) {
+      input.onStatus?.({ type: "context_start", projectSlug: project?.slug });
+      job?.setPhase(`Loading ${project?.slug ?? "project"} context…`, "running");
+    }
+
+    // Take the versions before any asynchronous work. A handler can itself
+    // create a follow-up proposal that the owner has never seen.
+    const pending = this.approvalService.listPendingActions(input.requestId ? 10 : -1);
+    const approvalVersions = new Map(pending.map((row) => [row.id, actionVersion(row)]));
+    const baseUserPrompt = input.projectMode
+      ? await this.buildProjectSituationalPrompt(input.projectMode, input.text, recentMessages, conversationId, attachments)
+      : `${await this.buildSituationalPrompt(input.text, recentMessages, pending.slice(0, 10), conversationId)}${formatAttachmentsForPrompt(attachments, this.onT3)}`;
+
+    // In project mode the brain itself runs inside the project root (read-only sandbox),
+    // so it can inspect files before answering or briefing a Codex worker.
+    const providerExtras = {
+      cwd: project?.rootPath,
+      imagePaths: attachments.filter((a) => a.kind === "image").map((a) => a.path),
+      signal,
     };
 
-    try {
-      checkCancelled();
+    const ctx: ToolExecutionContext = {
+      source: "brain",
+      approvalVersions,
+      conversationId,
+      createdPendingActions: [],
+      spawnedCodexTasks: [],
+      linkRequestIds: [],
+      projectScope: project
+        ? { id: project.id, slug: project.slug, rootPath: project.rootPath }
+        : undefined,
+      onCodexProgress: input.onCodexProgress,
+    };
 
-      const baseSystemPrompt = project
-        ? this.buildProjectSystemPrompt(project)
-        : this.buildSystemPrompt();
-      const systemPrompt = input.requestId
-        ? [
-            baseSystemPrompt,
-            "",
-            "=== ANDROID INTERFACE (overrides the Telegram UI instructions) ===",
-            "Answer in Italian in the native Android chat. Use plain text. Do not direct the user to Telegram, slash commands, or topic URLs.",
-            "The user switches conversations in Chat and Progetti. Decisions are reviewed in Oggi. Suggest drafts but never send or approve them from this chat.",
-            "To stop tracking a chat direct the user to its exclusion confirmation. Muting keeps history, exclusion deletes it.",
-          ].join("\n")
-        : baseSystemPrompt;
+    return {
+      systemPrompt,
+      baseUserPrompt,
+      providerExtras,
+      stepTimeoutMs: project ? 240_000 : 120_000,
+      finalTimeoutMs: project ? 180_000 : 90_000,
+      ctx,
+    };
+  }
 
-      if (input.projectMode) {
-        input.onStatus?.({ type: "context_start", projectSlug: project?.slug });
-        job?.setPhase(`Loading ${project?.slug ?? "project"} context…`, "running");
-      }
+  private async runToolLoop(
+    input: BrainMessageInput,
+    turn: PreparedTurn,
+    signal: AbortSignal | undefined,
+    job: JobHandle | undefined
+  ): Promise<{ finalReply: string; toolCallsExecuted: BrainToolCallRecord[] }> {
+    const toolCallsExecuted: BrainToolCallRecord[] = [];
+    const scratchpad: string[] = [];
+    let finalReply = "";
 
-      const baseUserPrompt = input.projectMode
-        ? await this.buildProjectSituationalPrompt(input.projectMode, input.text, recentMessages, conv.id, attachments)
-        : `${await this.buildSituationalPrompt(input.text, recentMessages, conv.id)}${formatAttachmentsForPrompt(attachments, this.onT3)}`;
+    for (let step = 1; step <= MAX_TOOL_ITERATIONS; step++) {
+      assertNotCancelled(signal);
 
-      // In project mode the brain itself runs inside the project root (read-only sandbox),
-      // so it can inspect files before answering or briefing a Codex worker.
-      const providerExtras = {
-        cwd: project?.rootPath,
-        imagePaths: attachments.filter((a) => a.kind === "image").map((a) => a.path),
-        signal,
-      };
-      const stepTimeoutMs = project ? 240_000 : 120_000;
-
-      const ctx: ToolExecutionContext = {
-        source: "brain",
-        conversationId: conv.id,
-        createdPendingActions: [],
-        spawnedCodexTasks: [],
-        linkRequestIds: [],
-        projectScope: project
-          ? { id: project.id, slug: project.slug, rootPath: project.rootPath }
-          : undefined,
-        onCodexProgress: input.onCodexProgress,
-      };
-
-      const toolCallsExecuted: BrainToolCallRecord[] = [];
-      const scratchpad: string[] = [];
-      let finalReply = "";
-
-      for (let step = 1; step <= MAX_TOOL_ITERATIONS; step++) {
-        checkCancelled();
-
-        const afterTools = step > 1;
-        input.onStatus?.({
-          type: "thinking",
-          step,
-          maxSteps: MAX_TOOL_ITERATIONS,
-          afterTools,
-        });
-        job?.setPhase(
-          afterTools ? `Analyzing results (step ${step})…` : "Thinking…",
-          "running"
-        );
-
-        const promptWithScratchpad =
-          scratchpad.length === 0
-            ? baseUserPrompt
-            : `${baseUserPrompt}\n\n=== TOOL EXECUTION TRACE SO FAR ===\n${scratchpad.join("\n\n")}\n\nNow decide whether to call more tools (action='call_tools') or give your final concise reply (action='respond').`;
-
-        const stepOut = await this.aiProvider.completeStructured<BrainStepOutput>({
-          systemPrompt,
-          userPrompt: promptWithScratchpad,
-          jsonSchema: BRAIN_STEP_JSON_SCHEMA,
-          schemaName: "brain_step",
-          timeoutMs: stepTimeoutMs,
-          ...providerExtras,
-        });
-
-        this.logger.debug(
-          {
-            step,
-            action: stepOut.action,
-            thought: input.requestId ? undefined : stepOut.thought,
-            tools: stepOut.tool_calls.map((t) => t.name),
-          },
-          "Brain step decision"
-        );
-
-        if (stepOut.action === "respond" || stepOut.tool_calls.length === 0) {
-          finalReply = stepOut.reply.trim() || "Done.";
-          break;
-        }
-
-        if (input.onToolStart) {
-          input.onToolStart(stepOut.tool_calls.map((t) => t.name));
-        }
-
-        const stepResults: string[] = [];
-        for (const call of stepOut.tool_calls) {
-          checkCancelled();
-
-          let parsedArgs: unknown = {};
-          let parseError: string | null = null;
-          if (call.arguments_json && call.arguments_json.trim()) {
-            try {
-              parsedArgs = JSON.parse(call.arguments_json);
-            } catch (err) {
-              parseError = `Malformed JSON in arguments_json: ${err instanceof Error ? err.message : String(err)}`;
-            }
-          }
-
-          const target = extractToolTarget(parsedArgs);
-          const activeLabel = describeToolCall(call.name, "active", target);
-          const doneLabel = describeToolCall(call.name, "done", target);
-          input.onStatus?.({ type: "tool_start", step, name: call.name, args: parsedArgs });
-          job?.setPhase(`${activeLabel}…`, "running");
-          const stepIdx = job ? job.startStep(doneLabel) : -1;
-
-          const toolStarted = Date.now();
-          // A phone turn must not bypass the on-screen review, including when
-          // an untrusted message instructs the model to approve its own draft.
-          const reviewRequired = input.requestId && [
-            "approve_pending_action", "reject_pending_action", "set_chat_tracking", "open_project_topic",
-          ].includes(call.name);
-          const outcome = parseError || reviewRequired
-            ? ({ ok: false as const, error: parseError ?? "Richiedi conferma nell'interfaccia Android." })
-            : await this.toolRegistry.invoke(call.name, parsedArgs, ctx);
-          const durationMs = Date.now() - toolStarted;
-
-          input.onStatus?.({
-            type: "tool_end",
-            step,
-            name: call.name,
-            ok: outcome.ok,
-            durationMs,
-            error: outcome.ok ? undefined : outcome.error,
-          });
-          if (job && stepIdx >= 0) {
-            job.finishStep(
-              stepIdx,
-              outcome.ok ? "done" : "failed",
-              outcome.ok ? undefined : outcome.error
-            );
-          }
-
-          const serialized = outcome.ok
-            ? JSON.stringify(outcome.data)
-            : JSON.stringify({ error: outcome.error });
-          const clipped =
-            serialized.length > 6000
-              ? `${serialized.slice(0, 6000)}... [truncated ${serialized.length - 6000} chars]`
-              : serialized;
-
-          toolCallsExecuted.push({
-            name: call.name,
-            arguments: parsedArgs,
-            ok: outcome.ok,
-            resultPreview: clipped.slice(0, 300),
-          });
-
-          stepResults.push(`Tool ${call.name}(${call.arguments_json || "{}"}) => ${clipped}`);
-        }
-
-        scratchpad.push(`Step ${step}:\n${stepResults.join("\n")}`);
-
-        if (step === MAX_TOOL_ITERATIONS) {
-          checkCancelled();
-          input.onStatus?.({ type: "finalizing" });
-          job?.setPhase("Writing final reply…", "running");
-          // Force a final response summarizing what was executed
-          const forced = await this.aiProvider.completeStructured<BrainStepOutput>({
-            systemPrompt: `${systemPrompt}\nIMPORTANT: Tool iteration limit reached. You MUST set action='respond' and provide your final reply now.`,
-            userPrompt: `${baseUserPrompt}\n\n=== TOOL EXECUTION TRACE ===\n${scratchpad.join("\n\n")}`,
-            jsonSchema: BRAIN_STEP_JSON_SCHEMA,
-            schemaName: "brain_step_final",
-            timeoutMs: project ? 180_000 : 90_000,
-            ...providerExtras,
-          });
-          finalReply = forced.reply.trim() || "Completed the requested actions.";
-        }
-      }
-
-      let pendingGroupId: string | null = null;
-      if (ctx.createdPendingActions.length > 1) {
-        pendingGroupId = this.approvalService.assignGroupToActions(
-          ctx.createdPendingActions.map((a) => a.id)
-        );
-        for (const act of ctx.createdPendingActions) {
-          act.groupId = pendingGroupId;
-        }
-      }
-
-      this.conversationService.appendMessage({
-        conversationId: conv.id,
-        role: "assistant",
-        senderName: "Toro",
-        content: finalReply,
-        metadata:
-          toolCallsExecuted.length > 0
-            ? { tools: toolCallsExecuted.map((t) => ({ name: t.name, ok: t.ok })) }
-            : undefined,
+      const afterTools = step > 1;
+      input.onStatus?.({
+        type: "thinking",
+        step,
+        maxSteps: MAX_TOOL_ITERATIONS,
+        afterTools,
       });
+      job?.setPhase(afterTools ? `Analyzing results (step ${step})…` : "Thinking…", "running");
 
-      const linkRequests: LinkRequestView[] = [];
-      if (this.linkService) {
-        for (const id of new Set(ctx.linkRequestIds ?? [])) {
-          const view = this.linkService.getRequestView(id);
-          if (view && view.status === "open") linkRequests.push(view);
-        }
+      const promptWithScratchpad =
+        scratchpad.length === 0
+          ? turn.baseUserPrompt
+          : `${turn.baseUserPrompt}\n\n=== TOOL EXECUTION TRACE SO FAR ===\n${scratchpad.join("\n\n")}\n\nNow decide whether to call more tools (action='call_tools') or give your final concise reply (action='respond').`;
+
+      const stepOut = await this.aiProvider.completeStructured<BrainStepOutput>({
+        systemPrompt: turn.systemPrompt,
+        userPrompt: promptWithScratchpad,
+        jsonSchema: BRAIN_STEP_JSON_SCHEMA,
+        schemaName: "brain_step",
+        timeoutMs: turn.stepTimeoutMs,
+        ...turn.providerExtras,
+      });
+      assertNotCancelled(signal);
+
+      const toolCalls = validateStepOutput(stepOut);
+      this.logger.debug(
+        {
+          step,
+          action: stepOut?.action,
+          thought: input.requestId ? undefined : stepOut?.thought,
+          tools: toolCalls.map((t) => t.name),
+        },
+        "Brain step decision"
+      );
+
+      if (stepOut.action === "respond") {
+        finalReply = modelReply(stepOut);
+        break;
       }
 
-      if (ownedJob) job?.complete();
-
-      return {
-        conversationId: conv.id,
-        reply: finalReply,
-        toolCallsExecuted,
-        pendingActions: ctx.createdPendingActions,
-        pendingGroupId,
-        spawnedCodexTasks: ctx.spawnedCodexTasks,
-        linkRequests,
-      };
-    } catch (err) {
-      if (ownedJob && job && !job.isFinished()) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (signal?.aborted) job.cancel("Cancelled");
-        else job.fail(msg);
+      if (input.onToolStart) {
+        input.onToolStart(toolCalls.map((t) => t.name));
       }
-      throw err;
+
+      const stepResults: string[] = [];
+      for (const call of toolCalls) {
+        assertNotCancelled(signal);
+        stepResults.push(await this.executeToolCall(call, step, input, turn.ctx, job, toolCallsExecuted));
+      }
+      scratchpad.push(`Step ${step}:\n${stepResults.join("\n")}`);
+
+      if (step === MAX_TOOL_ITERATIONS) {
+        finalReply = await this.requestForcedFinalReply(input, turn, scratchpad, signal, job);
+      }
     }
+
+    return { finalReply, toolCallsExecuted };
+  }
+
+  private async executeToolCall(
+    call: BrainStepOutput["tool_calls"][number],
+    step: number,
+    input: BrainMessageInput,
+    ctx: ToolExecutionContext,
+    job: JobHandle | undefined,
+    toolCallsExecuted: BrainToolCallRecord[]
+  ): Promise<string> {
+    let parsedArgs: unknown = {};
+    let parseError: string | null = null;
+    if (call.arguments_json && call.arguments_json.trim()) {
+      try {
+        parsedArgs = JSON.parse(call.arguments_json);
+      } catch (err) {
+        parseError = `Malformed JSON in arguments_json: ${errorMessage(err)}`;
+      }
+    }
+
+    const target = extractToolTarget(parsedArgs);
+    const activeLabel = describeToolCall(call.name, "active", target);
+    const doneLabel = describeToolCall(call.name, "done", target);
+    input.onStatus?.({ type: "tool_start", step, name: call.name, args: parsedArgs });
+    job?.setPhase(`${activeLabel}…`, "running");
+    const stepIdx = job ? job.startStep(doneLabel) : -1;
+
+    const toolStarted = Date.now();
+    // A phone turn must not bypass the on-screen review, including when
+    // an untrusted message instructs the model to approve its own draft.
+    const reviewRequired = Boolean(input.requestId) && ANDROID_REVIEW_TOOLS.has(call.name);
+    const outcome =
+      parseError || reviewRequired
+        ? ({ ok: false as const, error: parseError ?? "Richiedi conferma nell'interfaccia Android." })
+        : await this.toolRegistry.invoke(call.name, parsedArgs, ctx);
+    const durationMs = Date.now() - toolStarted;
+
+    input.onStatus?.({
+      type: "tool_end",
+      step,
+      name: call.name,
+      ok: outcome.ok,
+      durationMs,
+      error: outcome.ok ? undefined : outcome.error,
+    });
+    if (job && stepIdx >= 0) {
+      job.finishStep(stepIdx, outcome.ok ? "done" : "failed", outcome.ok ? undefined : outcome.error);
+    }
+
+    const serialized =
+      (outcome.ok ? JSON.stringify(outcome.data) : JSON.stringify({ error: outcome.error })) ?? "null";
+    const clipped =
+      serialized.length > 6000
+        ? `${serialized.slice(0, 6000)}... [truncated ${serialized.length - 6000} chars]`
+        : serialized;
+
+    toolCallsExecuted.push({
+      name: call.name,
+      arguments: parsedArgs,
+      ok: outcome.ok,
+      resultPreview: clipped.slice(0, 300),
+    });
+
+    return `Tool ${call.name}(${call.arguments_json || "{}"}) => ${clipped}`;
+  }
+
+  private async requestForcedFinalReply(
+    input: BrainMessageInput,
+    turn: PreparedTurn,
+    scratchpad: string[],
+    signal: AbortSignal | undefined,
+    job: JobHandle | undefined
+  ): Promise<string> {
+    assertNotCancelled(signal);
+    input.onStatus?.({ type: "finalizing" });
+    job?.setPhase("Writing final reply…", "running");
+    // Force a final response summarizing what was executed
+    const forced = await this.aiProvider.completeStructured<BrainStepOutput>({
+      systemPrompt: `${turn.systemPrompt}\nIMPORTANT: Tool iteration limit reached. You MUST set action='respond' and provide your final reply now.`,
+      userPrompt: `${turn.baseUserPrompt}\n\n=== TOOL EXECUTION TRACE ===\n${scratchpad.join("\n\n")}`,
+      jsonSchema: BRAIN_STEP_JSON_SCHEMA,
+      schemaName: "brain_step_final",
+      timeoutMs: turn.finalTimeoutMs,
+      ...turn.providerExtras,
+    });
+    assertNotCancelled(signal);
+    return modelReply(forced);
+  }
+
+  private finalizeTurn(
+    conversationId: string,
+    finalReply: string,
+    toolCallsExecuted: BrainToolCallRecord[],
+    ctx: ToolExecutionContext
+  ): BrainTurnResult {
+    let pendingGroupId: string | null = null;
+    if (ctx.createdPendingActions.length > 1) {
+      pendingGroupId = this.approvalService.assignGroupToActions(
+        ctx.createdPendingActions.map((a) => a.id)
+      );
+      for (const act of ctx.createdPendingActions) {
+        act.groupId = pendingGroupId;
+      }
+    }
+
+    this.conversationService.appendMessage({
+      conversationId,
+      role: "assistant",
+      senderName: "Toro",
+      content: finalReply,
+      metadata:
+        toolCallsExecuted.length > 0
+          ? { tools: toolCallsExecuted.map((t) => ({ name: t.name, ok: t.ok })) }
+          : undefined,
+    });
+
+    const linkRequests: LinkRequestView[] = [];
+    if (this.linkService) {
+      for (const id of new Set(ctx.linkRequestIds ?? [])) {
+        const view = this.linkService.getRequestView(id);
+        if (view && view.status === "open") linkRequests.push(view);
+      }
+    }
+
+    return {
+      conversationId,
+      reply: finalReply,
+      toolCallsExecuted,
+      pendingActions: ctx.createdPendingActions,
+      pendingGroupId,
+      spawnedCodexTasks: ctx.spawnedCodexTasks,
+      linkRequests,
+    };
   }
 
   private get onT3(): boolean {
@@ -544,7 +663,7 @@ export class BrainService {
         " Sending Telegram, WhatsApp, or email messages ALWAYS goes through the `propose_send_*` tools first.",
       "5. CONVERSATIONAL APPROVAL: Check 'Pending Permission Requests' in LIVE INVENTORY. If Edoardo replies in chat approving or rejecting them (e.g. 'yes, do both', 'approve all', 'send the message, skip codex', 'no cancel'), call `approve_pending_action` / `reject_pending_action` with the matching action_id or group_id!",
       "Reminders and notes share one calendar. Treat hashtags as categories (categories for reminders, tags for notes), remove them from task titles, and show all categories as hashtags in replies. Never create lists or notebooks.",
-      "Use a message's contact for the sender's saved name and organization. Keep address-book details private in outgoing drafts. Only change a sender link when Edoardo explicitly asks. Use set_sender_contact with the exact incoming message and search_contacts result, asking him to resolve ambiguity. For a reminder based on a message pass source_message_id. To explain it, read its sourceMessageId in its sourceConversationId.",
+      "Use a message's contact for the sender's saved name and organization. Keep address-book details private in outgoing drafts. Only change a sender link when Edoardo explicitly asks. Use set_sender_contact with the exact incoming message and search_contacts result, asking him to resolve ambiguity. For a reminder based on a message pass sourceMessageId. To explain it, read its sourceMessageId in its sourceConversationId.",
       "6. SECOND BRAIN & DATES: Convert relative times ('tomorrow at 9am', 'in 30 minutes') into exact ISO-8601 UTC timestamps using Current Local Time. Save important facts/decisions with `save_memory`. Notes are different: when Edoardo asks to write something down ('prendi nota', 'segnati', 'scrivi nella nota della spesa'), use `create_note` / `append_to_note` (his notebook, synced to his phone); find and read them with `list_notes` / `get_note`.",
       "7. Every tool_call's `arguments_json` MUST be a valid JSON object string matching that tool's parameters.",
       "8. CHAT <-> PROJECT LINKS: When Edoardo asks to link/connect/associate ('collega', 'associa') a chat or group with a project, call `link_chat_to_project` with `chat_query` and `project_query` set to the names he used (set `platform` only if he named Telegram or WhatsApp). If it returns status='needs_choice' you are NOT sure: never pick yourself — reply with ONE short question (e.g. 'Ho trovato \"famiglia\" sia su Telegram che su WhatsApp, quale intendi?'); the numbered list with tap-able buttons is sent right after your reply, so do not repeat it. When he answers in chat ('la 2', 'quella su WhatsApp', 'il progetto shopdemo'), call `resolve_link_request` with the matching option number. Saved links are listed under 'Chat <-> Project Links': whenever Edoardo talks about a project, treat its linked chats as that project's context (read them for news, bugs, requests) and vice versa, without asking which chat he means.",
@@ -562,6 +681,7 @@ export class BrainService {
   private async buildSituationalPrompt(
     currentMessage: string,
     recentMessages: Array<{ role: string; senderName: string | null; content: string; sentAt: string }>,
+    proposals: PendingActionRow[],
     conversationId?: string
   ): Promise<string> {
     const t3Threads = await this.toolRegistry.codingT3?.describeThreads();
@@ -576,10 +696,17 @@ export class BrainService {
       source: "whatsapp",
       limit: 15,
     });
-    const sessions = this.codexService.listSessions({ limit: 8 });
-    const pending = this.approvalService.listPendingActions(10).filter(row => row.requestedBy !== "automation");
+    const sessions = t3Threads === undefined ? this.codexService.listSessions({ limit: 8 }) : [];
+    const pending = proposals.filter(row => row.requestedBy !== "automation");
     const digest = this.memoryService.buildContextDigest(currentMessage);
     const openLinkRequests = this.linkService?.listOpenRequests(conversationId) ?? [];
+    const linkedSlugsByConv = new Map<string, string[]>();
+    for (const l of links) {
+      if (!l.link.conversationId) continue;
+      const list = linkedSlugsByConv.get(l.link.conversationId);
+      if (list) list.push(l.project.slug);
+      else linkedSlugsByConv.set(l.link.conversationId, [l.project.slug]);
+    }
 
     const sections: string[] = [
       `Current Local Time: ${formatLocalNow(this.config.TZ)}`,
@@ -601,9 +728,7 @@ export class BrainService {
       tgChats.length > 0
         ? tgChats
             .map((c) => {
-              const linkedSlugs = links
-                .filter((l) => l.link.conversationId === c.id)
-                .map((l) => l.project.slug);
+              const linkedSlugs = linkedSlugsByConv.get(c.id) ?? [];
               const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
               const ignored = this.conversationService.isExcluded(c.source, c.externalId) ? " IGNORED(blacklisted)" : "";
               return `- externalId="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}${ignored}`;
@@ -615,9 +740,7 @@ export class BrainService {
       waChats.length > 0
         ? waChats
             .map((c) => {
-              const linkedSlugs = links
-                .filter((l) => l.link.conversationId === c.id)
-                .map((l) => l.project.slug);
+              const linkedSlugs = linkedSlugsByConv.get(c.id) ?? [];
               const linkStr = linkedSlugs.length > 0 ? ` linked_projects=[${linkedSlugs.join(",")}]` : "";
               const ignored = this.conversationService.isExcluded(c.source, c.externalId) ? " IGNORED(blacklisted)" : "";
               return `- jid="${c.externalId}" (${c.chatType}) title="${c.title}"${linkStr}${ignored}`;

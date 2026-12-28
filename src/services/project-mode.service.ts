@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { childEnvironment } from "../utils/child-env.js";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { AppConfig } from "../config/env.js";
@@ -8,6 +9,7 @@ import type { ToroDatabase } from "../db/client.js";
 import type { CodexSessionRow, ProjectRow } from "../db/schema.js";
 import { nowIso } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip, errorMessage } from "../utils/text.js";
 import type { ApprovalService } from "./approval.service.js";
 import type { AttachmentService } from "./attachment.service.js";
 import type { CodexService } from "./codex.service.js";
@@ -38,14 +40,15 @@ const SKIPPED_TOP_LEVEL = new Set([
 ]);
 
 const DOC_CANDIDATES = ["AGENTS.md", "CLAUDE.md", "README.md", "readme.md", "README"];
+const EXCERPT = { whitespace: "trim", append: "count" } as const;
 
-export interface ProjectModeState {
+interface ProjectModeState {
   projectSlug: string;
   enteredAt: string;
   pinnedMessageId?: number;
 }
 
-export interface ProjectStatusSnapshot {
+interface ProjectStatusSnapshot {
   project: ProjectRow;
   git: {
     branch: string;
@@ -59,7 +62,7 @@ export interface ProjectStatusSnapshot {
   waitingAttachments: number;
 }
 
-export interface ProjectOption {
+interface ProjectOption {
   registered: boolean;
   slug: string;
   name: string;
@@ -67,12 +70,12 @@ export interface ProjectOption {
   description: string;
 }
 
-export type ResolveProjectResult =
+type ResolveProjectResult =
   | { status: "found"; project: ProjectRow; newlyRegistered: boolean }
   | { status: "ambiguous"; options: ProjectOption[] }
   | { status: "not_found"; options: ProjectOption[] };
 
-export function slugifyProjectName(input: string): string {
+function slugifyProjectName(input: string): string {
   return input
     .trim()
     .toLowerCase()
@@ -80,11 +83,6 @@ export function slugifyProjectName(input: string): string {
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
-}
-
-function clip(text: string, max: number): string {
-  const t = text.trim();
-  return t.length > max ? `${t.slice(0, max)}… [+${t.length - max} chars]` : t;
 }
 
 /**
@@ -188,12 +186,14 @@ export class ProjectModeService {
       }
       for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
         if (!e.isDirectory() || e.name.startsWith(".") || e.name === "node_modules") continue;
-        const full = path.join(dir, e.name);
+        const full = path.resolve(dir, e.name);
         if (seenPaths.has(full)) continue;
+        const slug = slugifyProjectName(e.name);
+        if (!slug) continue;
         seenPaths.add(full);
         out.push({
           registered: false,
-          slug: slugifyProjectName(e.name),
+          slug,
           name: e.name,
           rootPath: full,
           description: "",
@@ -212,14 +212,16 @@ export class ProjectModeService {
     const slug = slugifyProjectName(q);
 
     if (explicitPath) {
-      const existed = this.deps.codexService.getProjectBySlug(slug);
+      const existed = slug ? this.deps.codexService.getProjectBySlug(slug) : null;
       const project = this.deps.codexService.registerProject({
         slug,
         name: existed?.name ?? q,
-        rootPath: explicitPath.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"),
+        rootPath: explicitPath.replace(/^~(?=$|\/)/, process.env.HOME || os.homedir()),
       });
       return { status: "found", project, newlyRegistered: !existed };
     }
+
+    if (!slug) return { status: "not_found", options: this.listOptions() };
 
     const bySlug = this.deps.codexService.getProjectBySlug(slug);
     if (bySlug) return { status: "found", project: bySlug, newlyRegistered: false };
@@ -272,9 +274,9 @@ export class ProjectModeService {
     status: string;
     log: string;
   } | null> {
-    const git = async (args: string[]) => {
+    const git = async (args: string[], preserveLeadingSpace = false) => {
       const { stdout } = await execFileAsync("git", args, { cwd: rootPath, env: childEnvironment(), timeout: 5000 });
-      return stdout.trim();
+      return preserveLeadingSpace ? stdout.trimEnd() : stdout.trim();
     };
     try {
       if ((await git(["rev-parse", "--is-inside-work-tree"])) !== "true") return null;
@@ -283,7 +285,7 @@ export class ProjectModeService {
     }
     const [branch, status, log] = await Promise.all([
       git(["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "?"),
-      git(["status", "--short"]).catch(() => ""),
+      git(["status", "--short"], true).catch(() => ""),
       git(["log", "--oneline", "-8"]).catch(() => ""),
     ]);
     return { branch, status, log };
@@ -294,8 +296,10 @@ export class ProjectModeService {
     project: ProjectRow,
     opts: { waitingAttachments?: number } = {}
   ): Promise<ProjectStatusSnapshot> {
-    const git = await this.getGitSnapshot(project.rootPath);
-    const allRecent = await this.deps.codexService.listSharedSessions({ projectSlug: project.slug, limit: 10 });
+    const [git, allRecent] = await Promise.all([
+      this.getGitSnapshot(project.rootPath),
+      this.deps.codexService.listSharedSessions({ projectSlug: project.slug, limit: 10 }),
+    ]);
     const runningWorkers = allRecent.filter((s) => s.status === "running").length;
     const links = this.deps.conversationService
       .listProjectLinks()
@@ -345,8 +349,12 @@ export class ProjectModeService {
       inTopic?: boolean;
     } = {}
   ): Promise<string> {
-    const snapshot =
-      opts.snapshot ?? (await this.getStatusSnapshot(project, { waitingAttachments: opts.waitingAttachments }));
+    const [snapshot, threads] = await Promise.all([
+      opts.snapshot
+        ? Promise.resolve(opts.snapshot)
+        : this.getStatusSnapshot(project, { waitingAttachments: opts.waitingAttachments }),
+      this.latestThreads(project.slug),
+    ]);
 
     // First what to type, then the work in progress, then the details
     const lines = [
@@ -360,7 +368,6 @@ export class ProjectModeService {
       lines.push("", ...opts.notes);
     }
 
-    const threads = await this.latestThreads(project.slug);
     if (threads.length > 0) {
       lines.push("", "**Work in T3**");
       for (const t of threads) {
@@ -398,6 +405,7 @@ export class ProjectModeService {
         t3.listThreads({ projectSlug, limit: 3 }).then((page) => page.threads),
         new Promise<T3ThreadView[]>((resolve) => {
           timer = setTimeout(() => resolve([]), T3_STATUS_WAIT_MS);
+          timer.unref?.();
         }),
       ]);
     } catch {
@@ -412,6 +420,12 @@ export class ProjectModeService {
     project: ProjectRow,
     opts: { query: string; conversationId: string; attachmentScope?: string }
   ): Promise<string> {
+    const [git, t3Threads, sessions] = await Promise.all([
+      this.getGitSnapshot(project.rootPath),
+      this.deps.t3Service?.inUse ? this.deps.t3Service.describeThreads(project.slug) : Promise.resolve(null),
+      this.deps.codexService.listSharedSessions({ projectSlug: project.slug, limit: 6 }),
+    ]);
+
     const sections: string[] = [];
 
     sections.push(
@@ -422,13 +436,12 @@ export class ProjectModeService {
       project.description ? `description: ${project.description}` : "description: (none)"
     );
 
-    const git = await this.getGitSnapshot(project.rootPath);
     sections.push("", "=== GIT ===");
     if (git) {
       sections.push(
         `branch: ${git.branch}`,
         "status --short:",
-        git.status ? clip(git.status.split("\n").slice(0, 40).join("\n"), 2500) : "(clean)",
+        git.status ? clip(git.status.split("\n").slice(0, 40).join("\n"), 2500, EXCERPT) : "(clean)",
         "recent commits:",
         git.log || "(none)"
       );
@@ -447,11 +460,10 @@ export class ProjectModeService {
       this.deps.memoryService.buildContextDigest(opts.query, project.id) || "(nothing saved yet)"
     );
 
-    if (this.deps.t3Service?.inUse) {
+    if (t3Threads !== null) {
       sections.push("", "=== T3 THREADS ON THIS PROJECT (newest first; read one with get_t3_thread) ===");
-      sections.push(await this.deps.t3Service.describeThreads(project.slug));
+      sections.push(t3Threads);
     }
-    const sessions = await this.deps.codexService.listSharedSessions({ projectSlug: project.slug, limit: 6 });
     sections.push("", "=== CODEX WORKERS ON THIS PROJECT (newest first) ===");
     if (sessions.length === 0) {
       sections.push("- (none yet)");
@@ -461,7 +473,7 @@ export class ProjectModeService {
           `- session_id="${s.id}" status="${s.status}" updated="${s.updatedAt}" title="${s.title}"${s.worktreePath ? ` worktree="${s.worktreePath}"` : ""}`
         );
         if (s.lastResponse) {
-          sections.push(`  last result: ${clip(s.lastResponse.replace(/\n+/g, " "), idx === 0 ? 1500 : 300)}`);
+          sections.push(`  last result: ${clip(s.lastResponse.replace(/\n+/g, " "), idx === 0 ? 1500 : 300, EXCERPT)}`);
         }
       });
     }
@@ -520,11 +532,17 @@ export class ProjectModeService {
       if (entries.length > 60) names.push(`… (+${entries.length - 60} more)`);
       return names.join("  ") || "(empty)";
     } catch (err) {
-      return `(cannot read: ${err instanceof Error ? err.message : String(err)})`;
+      return `(cannot read: ${errorMessage(err)})`;
     }
   }
 
   private readDocs(rootPath: string): string {
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(rootPath);
+    } catch {
+      return "";
+    }
     const out: string[] = [];
     const seen = new Set<string>();
     for (const name of DOC_CANDIDATES) {
@@ -532,13 +550,36 @@ export class ProjectModeService {
       const full = path.join(rootPath, name);
       try {
         const real = fs.realpathSync(full);
-        if (seen.has(real.toLowerCase()) || !fs.statSync(real).isFile()) continue;
+        const rel = path.relative(realRoot, real);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        const stat = fs.statSync(real);
+        if (seen.has(real.toLowerCase()) || !stat.isFile()) continue;
         seen.add(real.toLowerCase());
-        out.push(`--- ${name} ---\n${clip(fs.readFileSync(real, "utf8"), 2200)}`);
+        const text = readDocExcerpt(real, stat.size, 2200);
+        out.push(`--- ${name} ---\n${text}`);
       } catch {
         // missing doc file
       }
     }
     return out.join("\n\n");
+  }
+}
+
+const MAX_FULL_DOC_BYTES = 65_536;
+const LARGE_DOC_READ_BYTES = 16_384;
+
+function readDocExcerpt(filePath: string, sizeBytes: number, maxChars: number): string {
+  if (sizeBytes <= MAX_FULL_DOC_BYTES) {
+    return clip(fs.readFileSync(filePath, "utf8"), maxChars, EXCERPT);
+  }
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.alloc(Math.min(sizeBytes, LARGE_DOC_READ_BYTES));
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    const prefix = buf.subarray(0, bytesRead).toString("utf8").trim();
+    const shown = prefix.length > maxChars ? prefix.slice(0, maxChars) : prefix;
+    return `${shown}… [truncated from ${sizeBytes}B]`;
+  } finally {
+    fs.closeSync(fd);
   }
 }

@@ -1,20 +1,25 @@
 import type { Context, InlineKeyboard } from "grammy";
 import type { PendingActionRow, ProjectRow, ReminderRow } from "../db/schema.js";
+import type { ReminderOperations } from "../operations/reminders.js";
 import type { ApprovalService } from "../services/approval.service.js";
 import type { CodexService } from "../services/codex.service.js";
 import type { ConversationService } from "../services/conversation.service.js";
 import { senderLabel } from "../services/sender-contact.service.js";
 import type { ReminderListCatalog } from "../services/reminder-lists.js";
-import { categoryKey, categoryLabel, normalizeCategories, taggedTitle } from "../services/categories.js";
+import { addedCategories, categoryKey, categoryLabel, normalizeCategories, taggedTitle } from "../services/categories.js";
 import { parseQuickReminder } from "../services/reminder-time.js";
 import {
   isOpenReminder,
   reminderInputFromPayload,
   REMINDER_RECURRENCES,
+  reminderProposalPreview,
   type ReminderRecurrence,
   type ReminderService,
 } from "../services/reminder.service.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
+import type { BoardPort } from "./board-port.js";
+import { ownerErrorMessage, runOperation } from "./operations.js";
 import {
   categoryToken,
   formatCategories,
@@ -32,6 +37,7 @@ import {
   type BoardProposal,
   type CardKind,
 } from "./reminder-board.view.js";
+import { escapeHtml as escapeText } from "./rich.js";
 
 /**
  * The ⏰ Reminders experience in Telegram, without AI in the loop:
@@ -39,22 +45,14 @@ import {
  * - writing in the topic adds a TODO ("chiamare Rossi domani 15 #lavoro");
  * - due pings, "added" confirmations and TODO proposals are cards with buttons;
  * - every message redraws in place (open a TODO, pick a date or categories, go back).
- * All writes go through ReminderService, like the tools and the REST API.
+ * Changes run the same operations as the tools and the REST API. Quick add and the board's own reads hold an
+ * internal project id and category key, so they call ReminderService directly.
  */
 
 /** What the bot lends the board: sending, editing, pinning, the Reminders topic. */
-export interface ReminderBoardPort {
-  ownerChatId(): string | null;
+export interface ReminderBoardPort extends BoardPort {
   /** Sends rich HTML into the Reminders topic (creating it if needed) */
   sendToReminders(html: string, keyboard?: InlineKeyboard): Promise<{ messageId: number | null; threadId?: number }>;
-  sendHtml(chatId: number | string, html: string, keyboard?: InlineKeyboard, threadId?: number): Promise<number | null>;
-  editHtml(chatId: number | string, messageId: number, html: string, keyboard?: InlineKeyboard): Promise<boolean>;
-  deleteMessage(chatId: number | string, messageId: number): Promise<void>;
-  pin(chatId: number | string, messageId: number, previousId?: number): Promise<boolean>;
-  getPinnedBoardId(chatId: number | string): number | null;
-  setPinnedBoardId(chatId: number | string, messageId: number): void;
-  /** Opens Telegram's reply box with a prompt; returns the prompt's message id */
-  askText(chatId: number | string, threadId: number | undefined, prompt: string, placeholder: string): Promise<number | null>;
   projectOfThread(chatId: number | string, threadId: number | undefined): ProjectRow | null;
 }
 
@@ -89,6 +87,8 @@ interface PendingInputEntry {
 const MAX_STATES = 400;
 const INPUT_TTL_MS = 15 * 60_000;
 
+class UnreadableDate extends Error {}
+
 export class ReminderBoardController {
   private readonly states = new Map<string, MessageState>();
   private readonly inputs = new Map<string, PendingInputEntry>();
@@ -96,10 +96,12 @@ export class ReminderBoardController {
   private syncDueAt = 0;
   private tickTimer: NodeJS.Timeout | null = null;
   private unsubscribers: Array<() => void> = [];
+  private readonly ops: ReminderOperations;
 
   constructor(
     private readonly deps: {
       reminderService: ReminderService;
+      reminderOperations: ReminderOperations;
       conversationService?: ConversationService;
       reminderLists: ReminderListCatalog;
       approvalService: ApprovalService;
@@ -108,7 +110,9 @@ export class ReminderBoardController {
       port: ReminderBoardPort;
       now?: () => Date;
     }
-  ) {}
+  ) {
+    this.ops = deps.reminderOperations;
+  }
 
   private now(): Date {
     return this.deps.now?.() ?? new Date();
@@ -184,6 +188,7 @@ export class ReminderBoardController {
       id: action.id,
       title: String(p.title ?? "TODO"),
       dueAt: typeof p.dueAt === "string" && p.dueAt ? p.dueAt : null,
+      recurrence: input.recurrence,
       sourceLabel: typeof p.sourceLabel === "string" ? p.sourceLabel : null,
       sourceMessageId: input.sourceMessageId,
       notes: typeof p.notes === "string" ? p.notes : "",
@@ -235,6 +240,9 @@ export class ReminderBoardController {
         return item;
       }
       state.mode = "list";
+    }
+    if (state.projectId && !this.deps.codexService.getProjectById(state.projectId)) {
+      return { html: "<p>This project was removed.</p>" };
     }
     const selection = { category: state.filter, projectId: state.projectId };
     if (state.mode === "done") {
@@ -434,13 +442,14 @@ export class ReminderBoardController {
     this.inputs.set(this.inputKey(chatId, threadId), { input, target, promptMessageId, expiresAt: Date.now() + INPUT_TTL_MS });
   }
 
-  hasPendingInput(chatId: number | string, threadId?: number): boolean {
-    const entry = this.inputs.get(this.inputKey(chatId, threadId));
-    return Boolean(entry && entry.expiresAt > Date.now());
-  }
-
   cancelInput(chatId: number | string, threadId?: number): void {
     this.inputs.delete(this.inputKey(chatId, threadId));
+  }
+
+  private typedDate(text: string): string {
+    const { dueAt } = parseQuickReminder(text, this.now());
+    if (!dueAt) throw new UnreadableDate();
+    return dueAt;
   }
 
   /** The text Edoardo typed after a ✏️ / 📝 / ⌨️ / ➕ button. True when it was for the board. */
@@ -461,21 +470,19 @@ export class ReminderBoardController {
       }
       if (input.kind === "rename") {
         const current = reminders.require(input.reminderId);
-        reminders.update(current.id, taggedTitle(text, current.categories));
+        const { title, categories } = taggedTitle(text);
+        await runOperation(this.ops.update, { id: current.id, title, categories: addedCategories(current.categories, categories) });
       }
-      if (input.kind === "notes") reminders.update(input.reminderId, { notes: text === "-" ? "" : text });
+      if (input.kind === "notes") {
+        await runOperation(this.ops.update, { id: input.reminderId, notes: text === "-" ? "" : text });
+      }
       if (input.kind === "due") {
-        const parsed = parseQuickReminder(text, this.now());
-        if (!parsed.dueAt) {
-          await this.deps.port.sendHtml(chatId, `<p>I could not read a date in “${escapeText(text)}”. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>.</p>`, undefined, threadId);
-          return true;
-        }
-        reminders.update(input.reminderId, { dueAt: parsed.dueAt });
+        await runOperation(this.ops.update, { id: input.reminderId, dueAt: this.typedDate(text) });
       }
       if (input.kind === "newlist") {
         const added = normalizeCategories(text.split(/[,\n]|\s+(?=#)/u)).map(categoryLabel);
         const current = reminders.require(input.reminderId);
-        reminders.update(current.id, { categories: [...current.categories, ...added] });
+        await runOperation(this.ops.update, { id: current.id, categories: addedCategories(current.categories, added) });
       }
       if (input.kind === "prop_title" || input.kind === "prop_due") {
         const action = this.deps.approvalService.getAction(input.actionId);
@@ -484,15 +491,16 @@ export class ReminderBoardController {
           if (input.kind === "prop_title") {
             Object.assign(payload, taggedTitle(text, reminderInputFromPayload(payload).categories));
           } else {
-            const parsed = parseQuickReminder(text, this.now());
-            if (parsed.dueAt) payload.dueAt = parsed.dueAt;
+            payload.dueAt = this.typedDate(text);
           }
-          const due = typeof payload.dueAt === "string" && payload.dueAt ? ` (${payload.dueAt})` : "";
-          this.deps.approvalService.updatePendingAction(action.id, payload, `TODO${due}: ${String(payload.title)}`);
+          this.deps.approvalService.updatePendingAction(action.id, payload, reminderProposalPreview(payload));
         }
       }
     } catch (err) {
-      await this.deps.port.sendHtml(chatId, `<p>⚠️ ${escapeText(err instanceof Error ? err.message : String(err))}</p>`, undefined, threadId);
+      const problem = err instanceof UnreadableDate
+        ? "I could not read a date in your answer. Try e.g. <code>ven 15:30</code> or <code>20/12 9</code>."
+        : `⚠️ ${escapeText(ownerErrorMessage(err, this.deps.logger))}`;
+      await this.deps.port.sendHtml(chatId, `<p>${problem}</p>`, undefined, threadId);
       return true;
     }
 
@@ -533,14 +541,14 @@ export class ReminderBoardController {
         } else {
           const who = senderLabel(message)?.slice(0, 60) || "Message";
           const preview = `${who} · ${formatDue(message.sentAt, this.now())}\n${message.content}`;
-          const text = preview.length > 200 ? `${preview.slice(0, 199)}…` : preview;
+          const text = clip(preview, 200);
           await ctx.answerCallbackQuery({ text, show_alert: true });
         }
       } else if (prefix === "rb") await this.onBoardButton(chatId, messageId, threadId, act ?? "", id, toast);
       else if (prefix === "ri") await this.onReminderButton(chatId, messageId, threadId, act ?? "", id ?? "", arg, toast);
       else await this.onProposalButton(chatId, messageId, threadId, act ?? "", id ?? "", arg, toast);
     } catch (err) {
-      await toast(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+      await toast(`⚠️ ${ownerErrorMessage(err, this.deps.logger)}`);
     }
     return true;
   }
@@ -634,24 +642,24 @@ export class ReminderBoardController {
         await toast();
         break;
       case "d": {
-        const res = reminders.complete(reminderId);
+        const res = await runOperation(this.ops.complete, { id: reminderId });
         await toast(res.nextReminder?.dueAt ? `✅ Done · next ${formatDue(res.nextReminder.dueAt, this.now())}` : "✅ Done");
         if (res.nextReminder && state.type === "card") state.reminderId = res.nextReminder.id;
         afterChange();
         break;
       }
       case "u":
-        reminders.reopen(reminderId);
+        await runOperation(this.ops.reopen, { id: reminderId });
         await toast("↩ Back on the list");
         afterChange();
         break;
       case "x":
-        reminders.delete(reminderId);
+        await runOperation(this.ops.delete, { id: reminderId });
         await toast("🗑 Deleted");
         afterChange();
         break;
       case "z": {
-        const updated = reminders.snooze(reminderId, Number(arg) || 60);
+        const updated = await runOperation(this.ops.snooze, { id: reminderId, minutes: Number(arg) || 60 });
         await toast(`⏰ ${formatDue(updated.dueAt!, this.now())}`);
         afterChange();
         break;
@@ -669,7 +677,7 @@ export class ReminderBoardController {
           await toast("That option expired, pick again");
           break;
         }
-        const updated = reminders.update(reminderId, { dueAt: preset.iso });
+        const updated = await runOperation(this.ops.update, { id: reminderId, dueAt: preset.iso });
         await toast(updated.dueAt ? `📅 ${formatDue(updated.dueAt, this.now())}` : "📅 No date");
         if (state.type === "board") state.mode = "item";
         else afterChange();
@@ -694,7 +702,7 @@ export class ReminderBoardController {
         const categories = choice.slug === null ? [] : remove
           ? current.categories.filter((v) => categoryKey(v) !== choice.slug)
           : [...current.categories, choice.name];
-        reminders.update(reminderId, { categories });
+        await runOperation(this.ops.update, { id: reminderId, categories });
         if (state.type === "board" || state.type === "card") state.mode = "listpick";
         if (state.type === "board") state.itemId = reminderId;
         await toast(choice.slug === null ? "Senza categoria" : `${remove ? "−" : "+"} ${choice.name}`);
@@ -716,7 +724,7 @@ export class ReminderBoardController {
           await toast("Give it a date first");
           break;
         }
-        reminders.update(reminderId, { recurrence: next });
+        await runOperation(this.ops.update, { id: reminderId, recurrence: next });
         await toast(next === "none" ? "🔁 Does not repeat" : `🔁 ${next}`);
         showItem();
         break;
@@ -780,8 +788,12 @@ export class ReminderBoardController {
       case "T": {
         const payload = JSON.parse(action.payloadJson) as Record<string, unknown>;
         const preset = presetIso(arg ?? "", this.now(), typeof payload.dueAt === "string" ? payload.dueAt : null);
+        if (!preset.found) {
+          await toast("That option expired, pick again");
+          break;
+        }
         payload.dueAt = preset.iso;
-        approvals.updatePendingAction(actionId, payload, `TODO${preset.iso ? ` (${preset.iso})` : ""}: ${String(payload.title)}`);
+        approvals.updatePendingAction(actionId, payload, reminderProposalPreview(payload));
         await toast(preset.iso ? `📅 ${formatDue(preset.iso, this.now())}` : "📅 No date");
         if (state.type === "proposal") state.mode = "card";
         break;
@@ -811,8 +823,4 @@ export function splitTodoLines(text: string): string[] {
     .map((l) => l.replace(/^\s*(?:[-*•·]|\d+[.)]|\[[ xX]?\])\s+/, "").trim())
     .filter((l) => l.length > 0)
     .slice(0, 30);
-}
-
-function escapeText(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }

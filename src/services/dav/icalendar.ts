@@ -9,10 +9,11 @@ import ICAL from "ical.js";
 
 type Component = InstanceType<typeof ICAL.Component>;
 type Time = InstanceType<typeof ICAL.Time>;
+type Timezone = InstanceType<typeof ICAL.Timezone>;
 
 const PRODID = "-//Toro//Personal assistant//IT";
 
-export type TaskStatus = "open" | "completed" | "cancelled";
+type TaskStatus = "open" | "completed" | "cancelled";
 export type SimpleRecurrence = "none" | "daily" | "weekly" | "monthly";
 
 export interface TaskData {
@@ -22,6 +23,8 @@ export interface TaskData {
   /** ISO-8601; for a date-only DUE, 09:00 local time of that day */
   due: string | null;
   /** DUE is a date without time (all-day task) */
+  /** A present but unreadable DUE must never clear a linked local date. */
+  invalidDue?: true;
   dueIsDate: boolean;
   /** Date-only DUE as YYYY-MM-DD */
   dueDate: string | null;
@@ -77,7 +80,7 @@ export interface EventChanges {
   recurrence?: SimpleRecurrence;
 }
 
-export interface ContactValue {
+interface ContactValue {
   value: string;
   types: string[];
 }
@@ -115,6 +118,7 @@ export interface JournalData {
   categories: string[];
   /** DTSTART: YYYY-MM-DD for a date, ISO-8601 for a date-time; null = a plain note */
   date: string | null;
+  invalidDate?: true;
   /** DRAFT / FINAL / CANCELLED, or null when unset */
   status: "draft" | "final" | "cancelled" | null;
   createdAt: string | null;
@@ -123,7 +127,7 @@ export interface JournalData {
   toroNoteId: string | null;
 }
 
-export interface JournalChanges {
+interface JournalChanges {
   title?: string;
   body?: string;
   categories?: string[];
@@ -155,9 +159,14 @@ function stringValue(comp: Component, name: string): string {
   return v === null || v === undefined ? "" : String(v);
 }
 
+/** Null for a date nobody can read, too: one broken item must not stop a sync or a list. */
 function timeValue(comp: Component, name: string): Time | null {
-  const v = comp.getFirstPropertyValue(name);
-  return v instanceof ICAL.Time ? v : null;
+  try {
+    const v = comp.getFirstPropertyValue(name);
+    return v instanceof ICAL.Time ? v : null;
+  } catch {
+    return null;
+  }
 }
 
 function pad(n: number): string {
@@ -199,16 +208,16 @@ function setText(comp: Component, name: string, value: string | undefined): void
   else comp.updatePropertyWithValue(name, value);
 }
 
-function simpleRecurrence(rrule: InstanceType<typeof ICAL.Recur> | null): SimpleRecurrence {
-  if (!rrule) return "none";
-  const interval = rrule.interval ?? 1;
-  const parts = rrule.toString().split(";").map((p) => p.split("=")[0]);
-  const plain = parts.every((p) => ["FREQ", "INTERVAL", "WKST"].includes(p ?? ""));
-  if (interval !== 1 || !plain) return "none";
-  if (rrule.freq === "DAILY") return "daily";
-  if (rrule.freq === "WEEKLY") return "weekly";
-  if (rrule.freq === "MONTHLY") return "monthly";
-  return "none";
+/** The frequency of a rule that says nothing else: "yearly" for FREQ=YEARLY, null for "every 2 weeks". */
+export function plainFrequency(rrule: string | null): string | null {
+  const parts = rrule?.split(";") ?? [];
+  if (!parts.every((p) => /^(FREQ|WKST)=|^INTERVAL=1$/.test(p))) return null;
+  return parts.find((p) => p.startsWith("FREQ="))?.slice("FREQ=".length).toLowerCase() ?? null;
+}
+
+function simpleRecurrence(rrule: string | null): SimpleRecurrence {
+  const frequency = plainFrequency(rrule);
+  return frequency === "daily" || frequency === "weekly" || frequency === "monthly" ? frequency : "none";
 }
 
 function setRecurrence(comp: Component, recurrence: SimpleRecurrence | undefined): void {
@@ -249,7 +258,12 @@ export function objectFileName(uid: string, extension: "ics" | "vcf"): string {
 // ---------------------------------------------------------------- tasks
 
 export function parseTask(text: string): TaskData | null {
-  const calendar = parseComponent(text);
+  let calendar: Component;
+  try {
+    calendar = parseComponent(text);
+  } catch {
+    return null;
+  }
   registerTimezones(calendar);
   const todo = masterOf(calendar, "vtodo");
   if (!todo) return null;
@@ -264,7 +278,7 @@ export function parseTask(text: string): TaskData | null {
         ? "cancelled"
         : "open";
   const rruleValue = todo.getFirstPropertyValue("rrule");
-  const rrule = rruleValue instanceof ICAL.Recur ? rruleValue : null;
+  const rrule = rruleValue instanceof ICAL.Recur ? rruleValue.toString() : null;
   const priorityRaw = Number(todo.getFirstPropertyValue("priority") ?? 0);
   const lastModified = timeValue(todo, "last-modified") ?? timeValue(todo, "dtstamp");
 
@@ -273,13 +287,14 @@ export function parseTask(text: string): TaskData | null {
     title: stringValue(todo, "summary"),
     notes: stringValue(todo, "description"),
     due: due ? (due.isDate ? morningOf(due) : toIso(due)) : null,
+    ...(!due && todo.hasProperty("due") ? { invalidDue: true as const } : {}),
     dueIsDate: Boolean(due?.isDate),
     dueDate: due?.isDate ? dateString(due) : null,
     status,
     completedAt: completed ? toIso(completed) : null,
     priority: Number.isFinite(priorityRaw) && priorityRaw > 0 ? priorityRaw : null,
     recurrence: simpleRecurrence(rrule),
-    rrule: rrule ? rrule.toString() : null,
+    rrule,
     categories: todo
       .getAllProperties("categories")
       .flatMap((p) => p.getValues().map(String))
@@ -307,14 +322,17 @@ export function buildTask(existing: string | null, uid: string, changes: TaskCha
     const current = timeValue(todo, "due");
     if (changes.due === null) {
       todo.removeAllProperties("due");
-    } else if (current?.isDate && !DATE_ONLY.test(changes.due) && morningOf(current) === new Date(changes.due).toISOString()) {
-      // Unchanged all-day task: keep it date-only instead of turning it into 09:00
     } else {
-      todo.removeAllProperties("due");
-      todo.addPropertyWithValue("due", timeFromInput(changes.due));
-      // DTSTART after DUE is invalid: drop a stale one
-      const start = timeValue(todo, "dtstart");
-      if (start && start.compare(timeFromInput(changes.due)) > 0) todo.removeAllProperties("dtstart");
+      const nextDue = timeFromInput(changes.due);
+      if (current?.isDate && !DATE_ONLY.test(changes.due) && morningOf(current) === toIso(nextDue)) {
+        // Unchanged all-day task: keep it date-only instead of turning it into 09:00
+      } else {
+        todo.removeAllProperties("due");
+        todo.addPropertyWithValue("due", nextDue);
+        // DTSTART after DUE is invalid: drop a stale one
+        const start = timeValue(todo, "dtstart");
+        if (start && start.compare(nextDue) > 0) todo.removeAllProperties("dtstart");
+      }
     }
   }
 
@@ -395,6 +413,7 @@ export function parseJournal(text: string): JournalData | null {
   if (!journal) return null;
 
   const statusRaw = stringValue(journal, "status").toUpperCase();
+  const date = journalDateOf(journal);
   const created = timeValue(journal, "created");
   const lastModified = timeValue(journal, "last-modified") ?? timeValue(journal, "dtstamp");
   return {
@@ -406,7 +425,8 @@ export function parseJournal(text: string): JournalData | null {
       .filter((d) => d.trim() !== "")
       .join("\n\n"),
     categories: categoriesOf(journal),
-    date: journalDateOf(journal),
+    date,
+    ...(!date && journal.hasProperty("dtstart") ? { invalidDate: true as const } : {}),
     status: statusRaw === "DRAFT" ? "draft" : statusRaw === "FINAL" ? "final" : statusRaw === "CANCELLED" ? "cancelled" : null,
     createdAt: created ? toIso(created) : null,
     lastModified: lastModified ? toIso(lastModified) : null,
@@ -487,14 +507,28 @@ function occurrenceFrom(
 
 /** Occurrences of the events of one calendar object that overlap [rangeStart, rangeEnd). */
 export function expandEvents(text: string, rangeStart: Date, rangeEnd: Date, maxOccurrences = 500): EventOccurrence[] {
-  const calendar = parseComponent(text);
+  const out: EventOccurrence[] = [];
+  try {
+    collectOccurrences(parseComponent(text), rangeStart, rangeEnd, maxOccurrences, out);
+  } catch {
+    // An event nobody can read must not hide the others of the list
+  }
+  return out;
+}
+
+function collectOccurrences(
+  calendar: Component, rangeStart: Date, rangeEnd: Date, maxOccurrences: number, out: EventOccurrence[]
+): void {
   registerTimezones(calendar);
   const vevents = calendar.getAllSubcomponents("vevent");
   const master = vevents.find((c) => !c.hasProperty("recurrence-id"));
-  const out: EventOccurrence[] = [];
   const startMs = rangeStart.getTime();
   const endMs = rangeEnd.getTime();
-  const overlaps = (s: Time, e: Time) => s.toJSDate().getTime() < endMs && e.toJSDate().getTime() > startMs;
+  // The second half also takes an event without a duration that is exactly at the start
+  const overlaps = (s: Time, e: Time) => {
+    const from = s.toJSDate().getTime();
+    return from < endMs && (from >= startMs || e.toJSDate().getTime() > startMs);
+  };
 
   if (!master) {
     // Only overridden instances were returned
@@ -502,18 +536,17 @@ export function expandEvents(text: string, rangeStart: Date, rangeEnd: Date, max
       const ev = new ICAL.Event(comp);
       if (overlaps(ev.startDate, ev.endDate)) out.push(occurrenceFrom(ev, ev.startDate, ev.endDate, true, null));
     }
-    return out;
+    return;
   }
 
   const event = new ICAL.Event(master);
-  for (const comp of vevents) {
-    if (comp !== master) event.relateException(comp);
-  }
+  const moved = vevents.filter((comp) => comp !== master).map((comp) => new ICAL.Event(comp));
+  for (const exception of moved) event.relateException(exception);
 
   if (!event.isRecurring()) {
     const end = event.endDate ?? event.startDate;
     if (overlaps(event.startDate, end)) out.push(occurrenceFrom(event, event.startDate, end, false, null));
-    return out;
+    return;
   }
 
   const rruleValue = master.getFirstPropertyValue("rrule");
@@ -526,15 +559,92 @@ export function expandEvents(text: string, rangeStart: Date, rangeEnd: Date, max
     const details = event.getOccurrenceDetails(next);
     if (overlaps(details.startDate, details.endDate)) {
       out.push(occurrenceFrom(details.item, details.startDate, details.endDate, true, rrule));
-      if (out.length >= maxOccurrences) break;
+      if (out.length >= maxOccurrences) return;
     }
   }
-  return out;
+  // Occurrences brought forward into the range: the rule has them after its end, where the loop stopped
+  for (const exception of moved) {
+    if (out.length >= maxOccurrences) return;
+    if (exception.recurrenceId.toJSDate().getTime() < endMs || !overlaps(exception.startDate, exception.endDate)) continue;
+    out.push(occurrenceFrom(exception, exception.startDate, exception.endDate, true, rrule));
+  }
+}
+
+const WEEKDAYS = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+
+interface ClockChange {
+  /** Local time before the change */
+  month: number;
+  weekday: number;
+  /** 1 = the first of the month, -1 = the last */
+  week: number;
+  hour: number;
+  minute: number;
+  /** Minutes east of UTC */
+  from: number;
+  to: number;
+}
+
+function clockChanges(year: number): ClockChange[] {
+  const offset = (at: number) => -new Date(at).getTimezoneOffset();
+  const found: ClockChange[] = [];
+  let to = offset(Date.UTC(year, 0, 1));
+  for (let at = Date.UTC(year, 0, 1); at < Date.UTC(year + 1, 0, 1); at += 1800_000) {
+    const from = to;
+    to = offset(at);
+    if (from === to) continue;
+    const local = new Date(at + from * 60_000);
+    const day = local.getUTCDate();
+    const daysInMonth = new Date(Date.UTC(year, local.getUTCMonth() + 1, 0)).getUTCDate();
+    found.push({
+      month: local.getUTCMonth() + 1, weekday: local.getUTCDay(), week: day + 7 > daysInMonth ? -1 : Math.ceil(day / 7),
+      hour: local.getUTCHours(), minute: local.getUTCMinutes(), from, to,
+    });
+  }
+  return found;
+}
+
+let localZone: { name: string; zone: Timezone | null } | null = null;
+
+/** The server's zone, when its clocks change by a yearly rule. Null = UTC keeps the local hour, or no simple rule. */
+function localTimezone(): Timezone | null {
+  const name = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (localZone?.name !== name) localZone = { name, zone: buildTimezone(name) };
+  return localZone.zone;
+}
+
+function buildTimezone(name: string): Timezone | null {
+  const year = new Date().getFullYear();
+  const changes = clockChanges(year);
+  const rule = JSON.stringify(changes);
+  if (changes.length === 0 || [1, 2, 3, 4, 5].some((ahead) => JSON.stringify(clockChanges(year + ahead)) !== rule)) return null;
+
+  const lines = changes.flatMap(({ month, weekday, week, hour, minute, from, to }) => {
+    // The rule counts from 1970, as phones and servers write it
+    const edge = new Date(Date.UTC(1970, week < 0 ? month : month - 1, week < 0 ? 0 : 1 + 7 * (week - 1)));
+    const shift = week < 0 ? -((edge.getUTCDay() - weekday + 7) % 7) : (weekday - edge.getUTCDay() + 7) % 7;
+    const kind = to > from ? "DAYLIGHT" : "STANDARD";
+    const utcOffset = (min: number) => `${min < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(min) / 60))}${pad(Math.abs(min) % 60)}`;
+    return [
+      `BEGIN:${kind}`, `DTSTART:1970${pad(month)}${pad(edge.getUTCDate() + shift)}T${pad(hour)}${pad(minute)}00`,
+      `TZOFFSETFROM:${utcOffset(from)}`, `TZOFFSETTO:${utcOffset(to)}`,
+      `RRULE:FREQ=YEARLY;BYMONTH=${month};BYDAY=${week}${WEEKDAYS[weekday]}`, `END:${kind}`,
+    ];
+  });
+  return new ICAL.Timezone(parseComponent(["BEGIN:VTIMEZONE", `TZID:${name}`, ...lines, "END:VTIMEZONE"].join("\r\n")));
+}
+
+function setEventTime(vevent: Component, name: "dtstart" | "dtend", time: Time, zone: Timezone | null): void {
+  vevent.removeAllProperties(name);
+  const local = zone && !time.isDate ? time.convertToZone(zone) : null;
+  const property = vevent.addPropertyWithValue(name, local ?? time);
+  if (local) property.setParameter("tzid", zone!.tzid);
 }
 
 export function buildEvent(existing: string | null, uid: string, changes: EventChanges): string {
   const calendar = existing ? parseComponent(existing) : newCalendar();
   let vevent = masterOf(calendar, "vevent");
+  const wasRecurring = vevent?.hasProperty("rrule");
   if (!vevent) {
     if (!changes.start) throw new Error("A new event needs a start");
     vevent = new ICAL.Component("vevent");
@@ -566,16 +676,32 @@ export function buildEvent(existing: string | null, uid: string, changes: EventC
     }
     if (start.isDate !== end.isDate) throw new Error("Start and end must both be dates (all-day) or both date-times");
     if (end.compare(start) <= 0) throw new Error("The event must end after it starts");
-    vevent.removeAllProperties("dtstart");
-    vevent.removeAllProperties("dtend");
     vevent.removeAllProperties("duration");
-    vevent.addPropertyWithValue("dtstart", start);
-    vevent.addPropertyWithValue("dtend", end);
+    // The zone the phone gave it stays
+    const zone = oldStart?.zone && oldStart.zone !== ICAL.Timezone.utcTimezone && oldStart.zone !== ICAL.Timezone.localTimezone
+      ? oldStart.zone : null;
+    setEventTime(vevent, "dtstart", start, zone);
+    setEventTime(vevent, "dtend", end, zone);
   }
 
   setRecurrence(vevent, changes.recurrence);
+  // Existing series keep their time basis so EXDATE and RECURRENCE-ID still match.
+  if (!wasRecurring && vevent.hasProperty("rrule")) keepLocalHour(calendar, vevent);
   touch(vevent);
   return calendar.toString() + "\r\n";
+}
+
+/** Repeated in UTC, a weekly 19:00 becomes 18:00 when the clocks change: it repeats in the server's zone. */
+function keepLocalHour(calendar: Component, vevent: Component): void {
+  const start = timeValue(vevent, "dtstart");
+  const zone = start && !start.isDate && start.zone === ICAL.Timezone.utcTimezone ? localTimezone() : null;
+  if (!start || !zone) return;
+  const end = timeValue(vevent, "dtend");
+  if (!calendar.getAllSubcomponents("vtimezone").some((c) => c.getFirstPropertyValue("tzid") === zone.tzid)) {
+    calendar.addSubcomponent(parseComponent(zone.component.toString()));
+  }
+  setEventTime(vevent, "dtstart", start, zone);
+  if (end) setEventTime(vevent, "dtend", end, zone);
 }
 
 // ---------------------------------------------------------------- contacts
@@ -642,6 +768,7 @@ export function buildContact(existing: string | null, uid: string, changes: Cont
     card.updatePropertyWithValue("uid", uid);
   }
 
+  let nameParts: string[] | null = null;
   if (changes.givenName !== undefined || changes.familyName !== undefined || !card.hasProperty("n")) {
     const current = card.getFirstPropertyValue("n");
     const parts = Array.isArray(current) ? current.map((p) => String(p ?? "")) : ["", "", "", "", ""];
@@ -653,6 +780,7 @@ export function buildContact(existing: string | null, uid: string, changes: Cont
       parts[1] = words.slice(0, -1).join(" ") || words[0] || "";
       parts[0] = words.length > 1 ? words[words.length - 1]! : "";
     }
+    nameParts = parts;
     card.removeAllProperties("n");
     const prop = new ICAL.Property("n", card);
     prop.setValue(parts as unknown as string);
@@ -662,7 +790,7 @@ export function buildContact(existing: string | null, uid: string, changes: Cont
   const fullName =
     changes.fullName ??
     (changes.givenName !== undefined || changes.familyName !== undefined
-      ? [changes.givenName, changes.familyName].filter(Boolean).join(" ")
+      ? [nameParts?.[1], nameParts?.[0]].filter(Boolean).join(" ")
       : undefined);
   if (fullName !== undefined && fullName.trim()) card.updatePropertyWithValue("fn", fullName.trim());
   if (!card.hasProperty("fn")) card.updatePropertyWithValue("fn", "(senza nome)");

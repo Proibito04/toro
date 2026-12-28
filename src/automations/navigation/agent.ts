@@ -7,6 +7,8 @@ import { z } from "zod";
 import type { BrowserSession, Execution } from "../contracts.js";
 import { isOwnerPause } from "../dispatcher.js";
 import { BrowserError } from "../browser/errors.js";
+import { PARAMS, type Param } from "../learning/workflow.js";
+import { siteAccountOf } from "./owner.js";
 import { NavigationBudget, NavigationStop, accountKey, type Mode } from "./budget.js";
 
 export type Control = {
@@ -14,7 +16,7 @@ export type Control = {
   role: string;
   name: string;
   action: string;
-  input?: "billingPeriod" | "invoiceNumber";
+  input?: Param;
 };
 export interface Recovery {
   mode: Mode;
@@ -35,7 +37,7 @@ const proposal = z
   .object({
     action: z.enum(["navigate", "click", "fill", "select", "scroll", "wait", "download", "request_login", "close"]),
     ref: z.string().uuid().optional(),
-    input: z.enum(["billingPeriod", "invoiceNumber"]).optional(),
+    input: z.enum(PARAMS).optional(),
     tokens: z.number().int().min(0).max(1_000_000).optional(),
   })
   .strict();
@@ -52,12 +54,18 @@ const safeLabel = (label: string) =>
   /^[\p{L} '’_-]{1,60}$/u.test(label) &&
   !/password|otp|codice|secret|token|cookie|ignore|prompt|credenzial|accesso/i.test(label);
 
+function siteAccountScope(parameters: Record<string, unknown>): string {
+  const ref = siteAccountOf(parameters);
+  if (!ref) throw new NavigationStop("blocked");
+  return accountKey(ref.siteId, ref.account);
+}
+
 /** A private MCP server for one worker claim. The linked transport is the caller capability.
  * There is no bearer string in any prompt and no bridge to general Toro tools or stdio. */
 export async function connectRecovery(grant: Grant, budget: NavigationBudget, now = Date.now) {
   const { ctx, session, request } = grant;
   const id = ctx.run.id;
-  const scope = accountKey(String(ctx.config.parameters.provider), String(ctx.config.parameters.account));
+  const scope = siteAccountScope(ctx.config.parameters);
   const origin = session.origin;
   const epoch = grant.epoch?.();
   let expires = now() + 60_000;
@@ -78,7 +86,7 @@ export async function connectRecovery(grant: Grant, budget: NavigationBudget, no
       now() >= expires ||
       ctx.run.id !== id ||
       session.origin !== origin ||
-      scope !== accountKey(String(ctx.config.parameters.provider), String(ctx.config.parameters.account))
+      scope !== siteAccountScope(ctx.config.parameters)
     ) {
       revoke();
       throw new NavigationStop("blocked");
@@ -126,10 +134,10 @@ export async function connectRecovery(grant: Grant, budget: NavigationBudget, no
               !targetRequired(control.action)
             )
               continue;
+            const { name, role, action, input } = control;
+            if (input !== undefined && !PARAMS.includes(input)) continue;
             const ref = randomUUID();
             refs.set(ref, { control, state: snapshot.state });
-            const { name, role, action, input } = control;
-            if (input !== undefined && input !== "invoiceNumber" && input !== "billingPeriod") continue;
             controls.push({ ref, name, role, action, ...(input && { input }) });
           }
           return { controls };
@@ -181,7 +189,7 @@ export async function connectRecovery(grant: Grant, budget: NavigationBudget, no
         properties: targetRequired(action)
           ? {
               ref: { type: "string" },
-              ...(["select", "fill"].includes(action) ? { input: { enum: ["billingPeriod", "invoiceNumber"] } } : {}),
+              ...(["select", "fill"].includes(action) ? { input: { enum: [...PARAMS] } } : {}),
             }
           : {},
         required: targetRequired(action) ? ["ref"] : [],
@@ -232,7 +240,7 @@ export async function connectRecovery(grant: Grant, budget: NavigationBudget, no
 export async function recover(grant: Grant, budget: NavigationBudget, agent?: Navigator) {
   const { ctx, request } = grant;
   const id = ctx.run.id;
-  const scope = accountKey(String(ctx.config.parameters.provider), String(ctx.config.parameters.account));
+  const scope = siteAccountScope(ctx.config.parameters);
   if (!agent) throw new NavigationStop("agent_unavailable");
   if (request.mode === "repair" && budget.suspended(scope)) throw new NavigationStop("repair_suspended");
   const release = budget.acquire(id, request.mode, ctx.token);

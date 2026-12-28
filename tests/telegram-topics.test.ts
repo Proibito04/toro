@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Bot } from "grammy";
+import { Bot, HttpError } from "grammy";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
 import type { PendingActionRow } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
@@ -13,6 +13,9 @@ import { ApprovalService } from "../src/services/approval.service.js";
 import { EmailPasswordLinks } from "../src/services/email-password-links.js";
 import { EmailService, type EmailTransportAdapter } from "../src/services/email.service.js";
 import { CodexService } from "../src/services/codex.service.js";
+import { ChatContextService } from "../src/services/chat-context.service.js";
+import { ImportanceRulesStore } from "../src/services/importance-rules.js";
+import { LinkService } from "../src/services/link.service.js";
 import { AttachmentService } from "../src/services/attachment.service.js";
 import { ProjectModeService } from "../src/services/project-mode.service.js";
 import {
@@ -25,11 +28,13 @@ import {
   projectTopicKey,
   type TelegramTopicsApi,
 } from "../src/services/telegram-topics.service.js";
-import { TelegramBotService } from "../src/bot/telegram.bot.js";
+import { TelegramBotService, type TelegramBotDeps } from "../src/bot/telegram.bot.js";
+import { createWorkerProgressReporter, downloadTelegramFile } from "../src/bot/project-mode.helpers.js";
 import { TOPIC_BUTTONS } from "../src/bot/topic-keyboards.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import type { BrainService } from "../src/services/brain.service.js";
 import type { TelegramUserService } from "../src/services/telegram-user.service.js";
+import { withOperations } from "./operations-fixture.js";
 
 interface ApiCall {
   method: string;
@@ -262,18 +267,18 @@ describe("TelegramTopicsService", () => {
     expect(buildTelegramTopicLink("@toro_bot", 54)).toBe("https://t.me/toro_bot/54");
 
     // Recreate replaces stale thread ID
-    const fresh = await service.recreateRemindersTopic(api, 42);
+    const fresh = await service.recreateFixedTopic(api, 42, "reminders");
     expect(fresh.created).toBe(true);
     expect(fresh.topic.threadId).toBe(56);
-    expect(service.getRemindersTopic(42)?.threadId).toBe(56);
+    expect(service.getTopicByKey(42, "reminders")?.threadId).toBe(56);
     expect(service.getTopicByThreadId(42, 51)).toBeNull();
-    expect(service.getRemindersTopic(42)?.name).toBe(REMINDERS_TOPIC_NAME);
+    expect(service.getTopicByKey(42, "reminders")?.name).toBe(REMINDERS_TOPIC_NAME);
 
     // Explicit delete removes both Telegram topic and DB row
     const deleted = await service.deleteTopic(api, 42, projectTopicKey("shop-app"));
     expect(deleted?.projectSlug).toBe("shop-app");
     expect(deleteForumTopic).toHaveBeenCalledWith(42, 55);
-    expect(service.getProjectTopic(42, "shop-app")).toBeNull();
+    expect(service.getTopicByKey(42, projectTopicKey("shop-app"))).toBeNull();
   });
 });
 
@@ -341,7 +346,7 @@ describe("TelegramBotService subtopics integration", () => {
           linkRequests: [],
         };
       }),
-    } as unknown as BrainService;
+    };
 
     const telegramUserService = {
       setIgnoredBotUserId: vi.fn(),
@@ -350,11 +355,11 @@ describe("TelegramBotService subtopics integration", () => {
     } as unknown as TelegramUserService;
 
     const { bot, calls } = createMockBot(opts);
-    const botService = new TelegramBotService({
+    const botService = new TelegramBotService(withOperations({
       config,
       database,
       logger,
-      brainService,
+      brainService: brainService as unknown as BrainService,
       conversationService,
       memoryService,
       emailService,
@@ -365,7 +370,7 @@ describe("TelegramBotService subtopics integration", () => {
       attachmentService,
       topicsService,
       createBot: () => bot,
-    });
+    }));
 
     conversationService.setOnProjectLinked((projectId) => {
       void botService.ensureProjectTopicById(projectId);
@@ -380,6 +385,7 @@ describe("TelegramBotService subtopics integration", () => {
       codexService,
       projectModeService,
       topicsService,
+      brainService,
       brainCalls,
       bot,
       calls,
@@ -388,6 +394,53 @@ describe("TelegramBotService subtopics integration", () => {
       otherRoot,
     };
   }
+
+  it("prj opens the topic, prj_exit keeps it open, top_sync lists it and top_del closes it", async () => {
+    const s = setupBot();
+    s.codexService.registerProject({ slug: "shop", rootPath: s.shopRoot });
+    await s.botService.start();
+    await flushAsync();
+    const press = async (data: string, threadId?: number) => {
+      s.calls.length = 0;
+      await s.bot.handleUpdate({ update_id: 1, callback_query: {
+        id: "cb", chat_instance: "x", data, from: { id: 42, is_bot: false, first_name: "Test" },
+        message: { message_id: 789, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Projects",
+          ...(threadId && { is_topic_message: true, message_thread_id: threadId }) },
+      } } as never);
+      return s.calls.filter(c => c.method === "answerCallbackQuery").map(c => c.payload.text);
+    };
+    const projectTopic = () => s.topicsService.getTopicByKey(42, projectTopicKey("shop"));
+    expect(await press("prj:shop")).toEqual([undefined]);
+    expect(s.calls[0].method).toBe("answerCallbackQuery");
+    const { threadId } = projectTopic()!;
+    expect(await press("prj_exit", threadId)).toEqual([undefined]);
+    const reply = s.calls.find(isSendCall)!;
+    expect(reply.payload.message_thread_id).toBe(threadId);
+    expect(callText(reply)).toContain("subtopic stays open for **shop**");
+
+    const view = vi.spyOn(s.codexService, "getSessionWithRuns").mockResolvedValue(null);
+    const cancel = vi.spyOn(s.codexService, "cancelSession").mockResolvedValue(true);
+    for (const prefix of ["cx_more", "cx_stop", "cx_show"]) {
+      expect(await press(`${prefix}:foreign:turn`, threadId)).toEqual(["Codex session not found in this project."]);
+      expect(s.calls.some(isSendCall)).toBe(false);
+    }
+    expect(view).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+
+    expect(await press("top_sync")).toEqual(["Syncing topics…"]);
+    expect(s.calls[0].method).toBe("answerCallbackQuery");
+    const card = () => s.calls.find(c => c.method === "editMessageText" && c.payload.message_id === 789)!;
+    expect(JSON.stringify(card().payload.reply_markup)).toContain("top_del:shop");
+    expect(await press("top_del:shop")).toEqual(["Closed shop"]);
+    expect(s.calls.findIndex(c => c.method === "deleteForumTopic")).toBeLessThan(
+      s.calls.findIndex(c => c.method === "answerCallbackQuery")
+    );
+    expect(s.calls.find(c => c.method === "deleteForumTopic")?.payload.message_thread_id).toBe(threadId);
+    expect(projectTopic()).toBeNull();
+    expect(JSON.stringify(card().payload.reply_markup)).not.toContain("top_del:shop");
+    expect(await press("top_del:shop")).toEqual(["Already closed"]);
+    await s.botService.stop();
+  });
 
   it("shows the service status and hands out the password page, never asking for it in the chat", async () => {
     const s = setupBot();
@@ -665,12 +718,12 @@ describe("TelegramBotService subtopics integration", () => {
       },
     });
     for (const slug of ["one", "two", "three", "four", "fifth"]) {
-      s.emailService.addAccount({
+      const account = s.emailService.addAccount({
         slug, emailAddress: slug + "@example.test", username: slug,
         imapHost: "imap.example.test", smtpHost: "smtp.example.test", password: "fixture",
       });
+      if (slug === "fifth") s.database.setSetting(`email_triage:${account.id}`, "[]");
     }
-    s.emailService.setBriefingTriage("fifth", true);
     await s.botService.start();
     await flushAsync();
     s.calls.length = 0;
@@ -728,11 +781,11 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     // The pinned banner waits for the Git snapshot and the project's session list.
     await vi.waitFor(() => {
-      expect(s.topicsService.getProjectTopic(42, "shop-app")?.pinnedMessageId).toBeTruthy();
+      expect(s.topicsService.getTopicByKey(42, projectTopicKey("shop-app"))?.pinnedMessageId).toBeTruthy();
     });
 
     // Auto-enabled via setMySettings with sidebar enabled & allows_users_to_create_topics: false
-    expect(s.botService.isTopicsEnabled()).toBe(true);
+    expect(await s.botService.openProjectTopicForOwner(shop)).toMatchObject({ created: false, topicName: "📂 Shop App" });
     expect(
       s.calls.some(
         (c) =>
@@ -743,10 +796,10 @@ describe("TelegramBotService subtopics integration", () => {
       )
     ).toBe(true);
     const generalTopic = s.topicsService.getGeneralTopic(42)!;
-    const remindersTopic = s.topicsService.getRemindersTopic(42)!;
-    const alertsTopic = s.topicsService.getAlertsTopic(42)!;
-    const jobsTopic = s.topicsService.getJobsTopic(42)!;
-    const shopTopic = s.topicsService.getProjectTopic(42, "shop-app")!;
+    const remindersTopic = s.topicsService.getTopicByKey(42, "reminders")!;
+    const alertsTopic = s.topicsService.getTopicByKey(42, "alerts")!;
+    const jobsTopic = s.topicsService.getTopicByKey(42, "jobs")!;
+    const shopTopic = s.topicsService.getTopicByKey(42, projectTopicKey("shop-app"))!;
     expect(generalTopic).not.toBeNull();
     expect(remindersTopic).not.toBeNull();
     expect(jobsTopic).not.toBeNull();
@@ -776,7 +829,7 @@ describe("TelegramBotService subtopics integration", () => {
       conversationId: waConv.id,
     });
     await flushAsync();
-    const otherTopic = s.topicsService.getProjectTopic(42, "other-app")!;
+    const otherTopic = s.topicsService.getTopicByKey(42, projectTopicKey("other-app"))!;
     expect(otherTopic).not.toBeNull();
     expect(otherTopic.name).toBe("📂 Other App");
 
@@ -950,7 +1003,7 @@ describe("TelegramBotService subtopics integration", () => {
       },
     });
     await flushAsync();
-    expect(s.topicsService.getProjectTopic(42, "shop-app")).not.toBeNull();
+    expect(s.topicsService.getTopicByKey(42, projectTopicKey("shop-app"))).not.toBeNull();
     const exitReply = s.calls.find(
       (c) => isSendCall(c) && callText(c).includes("stays open")
     );
@@ -1057,7 +1110,7 @@ describe("TelegramBotService subtopics integration", () => {
     expect(s.conversationService.getMessages(projConv.id)).toHaveLength(0);
 
     // 12. Brain tool `open_project_topic` opens a project's subtopic directly from natural language
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: s.conversationService,
       memoryService: s.memoryService,
       emailService: new EmailService(s.database, new ApprovalService(s.database), createLogger("silent")),
@@ -1065,7 +1118,7 @@ describe("TelegramBotService subtopics integration", () => {
       approvalService: new ApprovalService(s.database),
       projectModeService: s.projectModeService,
       openProjectTopic: (project) => s.botService.openProjectTopicForOwner(project),
-    });
+    }));
     const opened = (await registry.invoke(
       "open_project_topic",
       { project: "shop-app" },
@@ -1083,7 +1136,7 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     await flushAsync();
 
-    const original = s.topicsService.getRemindersTopic(42)!;
+    const original = s.topicsService.getTopicByKey(42, "reminders")!;
     expect(original).not.toBeNull();
 
     // Simulate Edoardo manually deleting the Reminders topic in Telegram
@@ -1096,7 +1149,7 @@ describe("TelegramBotService subtopics integration", () => {
     });
     await s.botService.sendReminderAlert(reminder);
 
-    const recreated = s.topicsService.getRemindersTopic(42)!;
+    const recreated = s.topicsService.getTopicByKey(42, "reminders")!;
     expect(recreated.threadId).not.toBe(original.threadId);
     const delivered = s.calls.find(
       (c) =>
@@ -1113,7 +1166,7 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     await flushAsync();
 
-    const jobsTopic = s.topicsService.getJobsTopic(42)!;
+    const jobsTopic = s.topicsService.getTopicByKey(42, "jobs")!;
     expect(jobsTopic).not.toBeNull();
     expect(jobsTopic.pinnedMessageId).not.toBeNull();
 
@@ -1221,7 +1274,9 @@ describe("TelegramBotService subtopics integration", () => {
     await s.botService.start();
     await flushAsync();
 
-    expect(s.botService.isTopicsEnabled()).toBe(false);
+    expect(await s.botService.syncOwnerTopics()).toEqual({
+      general: null, reminders: null, alerts: null, jobs: null, projects: [],
+    });
     expect(s.topicsService.listTopics(42)).toEqual([]);
 
     s.calls.length = 0;
@@ -1236,5 +1291,316 @@ describe("TelegramBotService subtopics integration", () => {
     );
     expect(sent).toBeDefined();
     expect(sent?.payload.message_thread_id).toBeUndefined();
+  });
+
+  /** Started bot whose API refuses every message that `refuse` matches. `errors` is what Toro logged. */
+  async function botRefusing(refuse: RegExp) {
+    const s = setupBot();
+    const errors: string[] = [];
+    const { logger } = (s.botService as unknown as { deps: { logger: { error: (...args: unknown[]) => void } } }).deps;
+    logger.error = (_data, message) => { errors.push(String(message)); };
+    s.bot.api.config.use(async (prev, method, payload, signal) =>
+      isSendCall({ method, payload: payload as never }) && refuse.test(callText({ method, payload: payload as never }))
+        ? { ok: false, error_code: 403, description: "Forbidden" } as never
+        : prev(method, payload, signal));
+    await s.botService.start();
+    await flushAsync();
+    s.calls.length = 0;
+    let update = 0;
+    const write = async (text: string, threadId?: number) => {
+      await s.bot.handleUpdate({ update_id: ++update, message: {
+        message_id: update, date: 1, text, from: { id: 42, is_bot: false, first_name: "Test" }, chat: { id: 42, type: "private", first_name: "Test" },
+        entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(/\s/)[0].length }] : [],
+        ...(threadId !== undefined ? { message_thread_id: threadId, is_topic_message: true as const } : {}),
+      } });
+      await flushAsync();
+    };
+    return { ...s, errors, write };
+  }
+
+  it.each(["/context", "ctx_view", "ctx_refresh"])("reports a failed context refresh once via %s", async (entry) => {
+    const s = await botRefusing(/never/);
+    const deps = (s.botService as unknown as { deps: TelegramBotDeps }).deps;
+    const completeStructured = vi.fn().mockRejectedValue(new Error("private provider details"));
+    deps.linkService = new LinkService(s.database, s.conversationService, s.codexService);
+    deps.chatContextService = new ChatContextService(
+      deps.config, s.database, s.conversationService,
+      { name: "test", healthCheck: vi.fn(), completeStructured },
+      s.approvalService, new ImportanceRulesStore(s.database), deps.logger
+    );
+    const { id } = s.conversationService.getOrCreateConversation({
+      source: "telegram_user", externalId: "555", title: "Launch", chatType: "group",
+    });
+    s.conversationService.setConversationContext(id, { context: "Stale summary" });
+    s.conversationService.appendMessage({ conversationId: id, role: "member", content: "News" });
+
+    if (entry === "/context") {
+      await s.write("/context Launch", 17);
+    } else {
+      await s.bot.handleUpdate({ update_id: 1, callback_query: {
+        id: "cb", from: { id: 42, is_bot: false, first_name: "Test" }, chat_instance: "x", data: `${entry}:${id}`,
+        message: { message_id: 5, date: 1, chat: { id: 42, type: "private", first_name: "Test" }, text: "Context" },
+      } } as never);
+    }
+
+    expect(completeStructured).toHaveBeenCalledOnce();
+    const replies = s.calls.filter(isSendCall);
+    expect(replies.map(callText)).toEqual([
+      entry === "/context" ? "Chat context refresh failed." : "Action error: Chat context refresh failed.",
+    ]);
+    if (entry === "/context") expect(replies[0].payload.message_thread_id).toBe(17);
+    expect(JSON.stringify(replies)).not.toMatch(/Stale summary|private provider details/);
+  });
+
+  it("logs a Codex or mail outcome it cannot deliver, instead of stopping Toro", async () => {
+    const s = await botRefusing(/error/i);
+    vi.spyOn(s.codexService, "startSession").mockRejectedValue(new Error("no such folder"));
+    vi.spyOn(s.codexService, "continueSession").mockRejectedValue(new Error("no such session"));
+    vi.spyOn(s.emailService, "syncAllAccounts").mockRejectedValue(new Error("offline"));
+    await s.write("/codex host hello");
+    await s.write("/reply cdx_1 go on");
+    await s.write("/emails");
+    expect(s.errors).toEqual([
+      "Could not report a Codex run in Telegram", "Could not report a Codex run in Telegram", "Could not show the synced emails",
+    ]);
+  });
+
+  it("does not call a finished Codex run failed when its result cannot be delivered", async () => {
+    const s = await botRefusing(/Codex finished/);
+    const finished = Promise.resolve({ session: { id: "cdx_1" }, exitCode: 0, responseText: "done", gitDiffStat: null });
+    s.brainService.handleMessage.mockResolvedValueOnce({
+      conversationId: "conv_mock", reply: "Started", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
+      spawnedCodexTasks: [{ label: "host: hello", promise: finished }], linkRequests: [],
+    } as never);
+    await s.write("start it");
+    expect(s.errors).toEqual(["Could not report a Codex run in Telegram"]);
+    expect(s.calls.filter(isSendCall).map(callText).join()).not.toContain("failed");
+  });
+
+  it("asks Telegram for messages again after it was refused, until it is stopped", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const s = setupBot({ initialTopicsEnabled: false, allowSetMySettings: false });
+      const start = vi.mocked(s.bot.start).mockRejectedValue(new Error("409: Conflict: terminated by other getUpdates request"));
+      await s.botService.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(start).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(start).toHaveBeenCalledTimes(2);
+      await s.botService.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(start).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tells how a Codex run ended also when the reply that announced it was lost", async () => {
+    const s = await botRefusing(/^Started$/);
+    const finished = Promise.resolve({ session: { id: "cdx_1" }, exitCode: 0, responseText: "all green", gitDiffStat: null });
+    s.brainService.handleMessage.mockResolvedValueOnce({
+      conversationId: "conv_mock", reply: "Started", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
+      spawnedCodexTasks: [{ label: "host: hello", promise: finished }], linkRequests: [],
+    } as never);
+    await s.write("start it");
+    expect(s.calls.filter(isSendCall).map(callText).join("\n")).toContain("all green");
+  });
+
+  it.each(["brain", "send"])("restores attachments only after a brain failure (%s fails)", async (failure) => {
+    const s = await botRefusing(failure === "send" ? /^Handled: process/ : /never/);
+    if (failure === "brain") s.brainService.handleMessage.mockRejectedValueOnce(new Error("brain offline"));
+    s.bot.api.config.use(async (prev, method, payload, signal) =>
+      method === "getFile" ? { ok: true, result: { file_path: "documents/test.txt" } } as never
+        : prev(method, payload, signal));
+    const upload = (id: number, caption?: string) => s.bot.handleUpdate({
+      update_id: id, message: {
+        message_id: id, date: 1, caption, from: { id: 42, is_bot: false, first_name: "Test" },
+        chat: { id: 42, type: "private", first_name: "Test" },
+        document: { file_id: String(id), file_unique_id: String(id), file_name: `${id}.txt` },
+      },
+    });
+    vi.stubGlobal("fetch", async () => new Response("test file"));
+    try {
+      await upload(10);
+      await upload(11, "process");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    await vi.waitFor(() => expect(s.errors).toContain("Failed handling Telegram text message"));
+    await s.write("next");
+    const calls = s.brainService.handleMessage.mock.calls;
+    expect(calls).toHaveLength(2);
+    const attachments = calls[0][0].attachments;
+    expect(attachments?.map(a => a.fileName)).toEqual([
+      expect.stringMatching(/^\d{8}-\d{6}-10\.txt$/), expect.stringMatching(/^\d{8}-\d{6}-11\.txt$/),
+    ]);
+    expect(calls[1][0].attachments).toEqual(failure === "brain" ? attachments : []);
+  });
+
+  it("runs topics independently and restores a cancelled queued upload only to its own topic", async () => {
+    const s = await botRefusing(/never/);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    s.brainService.handleMessage.mockImplementationOnce(async input => {
+      input.onStatus?.({ type: "tool_start", step: 1, name: "read_messages", args: { query: "Test chat" } });
+      input.onStatus?.({ type: "tool_end", step: 1, name: "read_messages", ok: true, durationMs: 1 });
+      await gate;
+      return { conversationId: "c", reply: "Finished", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null,
+        spawnedCodexTasks: [], linkRequests: [] };
+    });
+    const texts = () => s.brainService.handleMessage.mock.calls.map(([input]) => input.text);
+    try {
+      await s.write("Hold", 7);
+      const edits = s.calls.filter(c => c.method === "editMessageText" && callText(c).includes("Test chat"));
+      expect(edits.map(callText)).toEqual([expect.stringContaining("Reading messages"), expect.stringContaining("Read messages")]);
+      expect(edits[0].payload.message_id).toBe(edits[1].payload.message_id);
+      s.bot.api.config.use(async (prev, method, payload, signal) =>
+        method === "getFile" ? { ok: true, result: { file_path: "documents/test.txt" } } as never
+          : prev(method, payload, signal));
+      vi.stubGlobal("fetch", async () => new Response("test file"));
+      await s.bot.handleUpdate({ update_id: 50, message: {
+        message_id: 50, date: 1, caption: "Queued file", is_topic_message: true, message_thread_id: 7,
+        chat: { id: 42, type: "private", first_name: "Test" }, from: { id: 42, is_bot: false, first_name: "Test" },
+        document: { file_id: "file", file_unique_id: "file", file_name: "test.txt" },
+      } });
+      await s.write("/jobs", 7);
+      const jobs = s.calls.filter(isSendCall).at(-1)!;
+      const keys = jobs.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+      const cancel = keys.inline_keyboard.flat().find(b => b.text.includes("Queued file"))!;
+      expect(cancel.callback_data).toMatch(/^jobs:cancel:job_/);
+      await s.write(`/cancel ${cancel.callback_data.split(":")[2]}`, 7);
+      await s.write("Next", 7);
+      await s.write("Independent", 8);
+      expect(texts()).toEqual(["Hold", "Independent"]);
+      expect(s.brainCalls[0].attachments).toEqual([]);
+      expect(s.calls.find(c => callText(c) === "Handled: Independent")?.payload.message_thread_id).toBe(8);
+    } finally {
+      vi.unstubAllGlobals();
+      release();
+      await flushAsync();
+      await s.botService.stop();
+    }
+    expect(texts()).toEqual(["Hold", "Independent", "Next"]);
+    expect(s.brainCalls[1].attachments?.map(a => a.fileName)).toEqual([expect.stringMatching(/-test\.txt$/)]);
+    expect(s.calls.find(c => callText(c) === "Handled: Next")?.payload.message_thread_id).toBe(7);
+    expect(s.errors).toEqual([]);
+  });
+
+  it("goes on with the next message after one that could not even start", async () => {
+    const s = await botRefusing(/never/);
+    const inner = s.botService as unknown as { brainTurnTarget: () => unknown };
+    vi.spyOn(inner, "brainTurnTarget").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    let release = () => {};
+    s.brainService.handleMessage.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return { conversationId: "c", reply: "second", toolCallsExecuted: [], pendingActions: [], pendingGroupId: null, spawnedCodexTasks: [], linkRequests: [] };
+    });
+    await s.write("first");
+    expect(s.errors).toEqual(["A Telegram request could not start"]);
+    expect(s.calls.filter(isSendCall).map(callText).join("\n")).toContain("database is locked");
+    await s.write("second");
+    release();
+    await flushAsync();
+    expect(s.calls.filter(isSendCall).map(callText)).toContain("second");
+  });
+
+  it("takes a Codex prompt that starts on its own line", async () => {
+    const s = await botRefusing(/never/);
+    const start = vi.spyOn(s.codexService, "startSession").mockRejectedValue(new Error("not in a test"));
+    const resume = vi.spyOn(s.codexService, "continueSession").mockRejectedValue(new Error("not in a test"));
+    await s.write("/codex host\nFix the login\nand the tests");
+    await s.write("/reply cdx_1\nGo on");
+    await s.write("/codex host");
+    expect(start.mock.calls).toEqual([[{ projectSlug: "host", prompt: "Fix the login\nand the tests" }]]);
+    expect(resume.mock.calls).toEqual([[{ sessionId: "cdx_1", prompt: "Go on" }]]);
+  });
+
+  it("lists more projects than fit in one message", async () => {
+    const s = await botRefusing(/never/);
+    for (let i = 0; i < 60; i++) s.codexService.registerProject({ slug: `project-${i}`, rootPath: s.shopRoot });
+    s.calls.length = 0;
+    await s.write("/projects");
+    const sent = s.calls.filter(isSendCall).map(callText);
+    expect(sent.every((text) => text.length <= 4096)).toBe(true);
+    for (let i = 0; i < 60; i++) expect(sent.join("\n")).toContain(`- project-${i} (`);
+  });
+
+  it("clears the alerts chat with all the others, and stays in it on /exit", async () => {
+    const s = await botRefusing(/never/);
+    const alerts = s.conversationService.getOrCreateConversation({
+      source: "telegram_bot", externalId: "42:topic:alerts", chatType: "bot", title: "Alerts",
+    });
+    s.conversationService.appendMessage({ conversationId: alerts.id, role: "user", content: "who is waiting?" });
+    const topic = (await s.topicsService.ensureAlertsTopic(s.bot.api, 42))!.topic;
+    s.calls.length = 0;
+    await s.write("/exit", topic.threadId);
+    expect(s.calls.filter(isSendCall).map(callText).join()).toContain("fixed **🔔 Alerts** subtopic");
+    expect(JSON.stringify(s.calls)).not.toContain("remove_keyboard");
+    await s.write("/clear all");
+    expect(s.conversationService.getMessages(alerts.id, 5)).toEqual([]);
+  });
+
+  describe("without a network when Toro starts", () => {
+    const offline = () => new HttpError("Network request for 'getMe' failed!", new Error("ENOTFOUND"));
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("connects by itself once Telegram answers", async () => {
+      const s = setupBot();
+      const getMe = vi.spyOn(s.bot.api, "getMe").mockRejectedValueOnce(offline()).mockRejectedValueOnce(offline());
+      expect(await s.botService.start()).toBe(true);
+      expect(s.botService.isReady()).toBe(false);
+      expect(s.bot.start).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(s.bot.start).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(s.bot.start).toHaveBeenCalledTimes(1);
+      expect(s.botService.isReady()).toBe(true);
+      const asked = getMe.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(getMe).toHaveBeenCalledTimes(asked);
+      await s.botService.stop();
+    });
+
+    it("does not come back after it was stopped", async () => {
+      const s = setupBot();
+      const getMe = vi.spyOn(s.bot.api, "getMe").mockRejectedValue(offline());
+      await s.botService.start();
+      await s.botService.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(getMe).toHaveBeenCalledTimes(1);
+    });
+
+    it("still reports a token that Telegram refuses", async () => {
+      const s = setupBot();
+      vi.spyOn(s.bot.api, "getMe").mockRejectedValue(new Error("401: Unauthorized"));
+      await expect(s.botService.start()).rejects.toThrow("Unauthorized");
+    });
+  });
+});
+
+describe("files and progress of a project chat", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("gives up on a download that stalls", async () => {
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason as Error));
+    }));
+    const api = { getFile: async () => ({ file_path: "documents/a.pdf" }) };
+    await expect(downloadTelegramFile(api as never, "123:TEST", "file", 20)).rejects.toThrow(/timeout/i);
+  });
+
+  it("shows the last five steps of a worker", async () => {
+    const edits: string[] = [];
+    const api = {
+      sendMessage: async () => ({ message_id: 1 }),
+      editMessageText: async (_chat: number, _id: number, text: string) => { edits.push(text); },
+      deleteMessage: async () => true,
+    };
+    const progress = createWorkerProgressReporter(api as never, 42, { minEditIntervalMs: 0 });
+    for (let i = 1; i <= 8; i++) progress.update("host: hello", `step ${i}`);
+    await vi.waitFor(() => expect(edits).toHaveLength(1));
+    expect(edits[0].match(/step \d/g)).toEqual(["step 4", "step 5", "step 6", "step 7", "step 8"]);
+    await progress.finish("host: hello");
   });
 });

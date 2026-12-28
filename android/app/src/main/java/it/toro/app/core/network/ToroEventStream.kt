@@ -25,7 +25,8 @@ enum class LiveTopic {
     Alerts,
     Logins,
     Reminders,
-    Runs;
+    Runs,
+    Workflows;
 
     companion object {
         fun fromEventName(name: String?): LiveTopic? = when (name) {
@@ -36,6 +37,7 @@ enum class LiveTopic {
             "logins" -> Logins
             "reminders" -> Reminders
             "runs" -> Runs
+            "workflows" -> Workflows
             else -> null
         }
     }

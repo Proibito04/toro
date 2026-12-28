@@ -3,11 +3,12 @@ import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import { reminders, type ReminderRow } from "../db/schema.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { assertCalendarLinks, type CalendarService } from "./calendar.service.js";
-import { DavError, sameHref, type DavCollection, type DavObject } from "./dav/dav-client.js";
-import type { DavStorageWatcher } from "./dav/storage-watcher.js";
-import { buildTask, objectFileName, parseTask, type TaskData } from "./dav/icalendar.js";
-import { isOpenReminder, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
+import { DavError, hrefKey, indexResources, parsedOnce, type DavCollection, type DavObject } from "./dav/dav-client.js";
+import { buildTask, objectFileName, parseTask, plainFrequency, type TaskData } from "./dav/icalendar.js";
+import { PhoneSyncLoop, type PhoneSyncOptions } from "./phone-sync-loop.js";
+import { isOpenReminder, REMINDER_RECURRENCES, type ReminderRecurrence, type ReminderService } from "./reminder.service.js";
 
 /** Two-way VTODO sync. Categories are fields on the task, including its project. */
 interface SyncedFields {
@@ -19,7 +20,7 @@ interface SyncedFields {
   recurrence: ReminderRecurrence;
 }
 
-export interface ReminderTaskSyncReport {
+interface ReminderTaskSyncReport {
   skipped: boolean;
   pulled: number;
   imported: number;
@@ -32,6 +33,7 @@ export interface ReminderTaskSyncReport {
 
 interface RemoteTask extends DavObject {
   list: DavCollection;
+  readonly task: TaskData | null;
 }
 
 function isoSeconds(value: string | null): string {
@@ -41,6 +43,9 @@ function isoSeconds(value: string | null): string {
   d.setUTCMilliseconds(0);
   return d.toISOString();
 }
+
+/** Nobody can choose such a value, for example "yearly", in Toro now. Another rule on its task comes from the phone. */
+const isOlderRecurrence = (r: ReminderRow) => !REMINDER_RECURRENCES.includes(r.recurrence as ReminderRecurrence);
 
 export function fieldsOfReminder(r: ReminderRow): SyncedFields {
   return {
@@ -72,100 +77,35 @@ function emptyReport(skipped = false): ReminderTaskSyncReport {
   return { skipped, pulled: 0, imported: 0, cancelled: 0, pushed: 0, created: 0, deleted: 0, errors: [] };
 }
 
-function changedCount(r: ReminderTaskSyncReport): number {
-  return r.pulled + r.imported + r.cancelled + r.pushed + r.created + r.deleted;
-}
+type ReminderTaskSyncOptions = PhoneSyncOptions;
 
-export interface ReminderTaskSyncOptions {
-  intervalMs: number;
-  /** Watches Radicale's storage folder for instant phone changes (optional) */
-  watcher?: DavStorageWatcher;
-}
-
-export class ReminderTaskSyncService {
-  private timer: NodeJS.Timeout | null = null;
-  private unwatch: (() => void) | null = null;
-  private running: Promise<ReminderTaskSyncReport> | null = null;
-  private again = false;
-  private dirty = true;
-  private lastError: string | null = null;
+export class ReminderTaskSyncService extends PhoneSyncLoop<ReminderTaskSyncReport> {
   private lastCtag: string | null = null;
   private lastLocalStamp: string | null = null;
-  private unsubscribe: (() => void) | null = null;
 
   constructor(
     private readonly database: ToroDatabase,
     private readonly reminderService: ReminderService,
     private readonly calendarService: CalendarService,
-    private readonly logger: Logger,
-    private readonly options: ReminderTaskSyncOptions
-  ) {}
+    logger: Logger,
+    options: ReminderTaskSyncOptions
+  ) {
+    super(logger, options, {
+      started: "[tasks] Reminder <-> phone task sync started",
+      recovered: "[tasks] Phone sync working again",
+      done: "[tasks] Reminder sync done",
+      failed: "[tasks] Reminder sync failed",
+    });
+  }
 
-  start(): void {
-    if (this.timer) return;
-    // Local edits (Telegram buttons, tools, API) go to the phone right away
-    this.unsubscribe = this.reminderService.onChange((change) => {
+  protected subscribeLocalChanges(): () => void {
+    return this.reminderService.onChange((change) => {
       if (change.origin === "local" && change.kind !== "notified") this.requestSync();
     });
-    this.timer = setInterval(() => void this.syncNow().catch(() => undefined), this.options.intervalMs);
-    this.unwatch = this.options.watcher?.onChange(() => this.requestSync()) ?? null;
-    void this.syncNow({ force: true }).catch(() => undefined);
-    this.logger.info(
-      { intervalMs: this.options.intervalMs, watch: this.options.watcher?.dir ?? null },
-      "[tasks] Reminder <-> phone task sync started"
-    );
   }
 
-  stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    this.unwatch?.();
-    this.unwatch = null;
-    this.unsubscribe?.();
-    this.unsubscribe = null;
-  }
-
-  /** Sync soon (something changed); coalesces with a running sync. */
-  requestSync(): void {
-    this.dirty = true;
-    if (this.running) {
-      this.again = true;
-      return;
-    }
-    setTimeout(() => void this.syncNow().catch(() => undefined), 300);
-  }
-
-  async syncNow(options: { force?: boolean } = {}): Promise<ReminderTaskSyncReport> {
-    if (options.force) this.dirty = true;
-    if (this.running) {
-      this.again = true;
-      return this.running;
-    }
-    this.running = this.runSync()
-      .then((report) => {
-        if (this.lastError) this.logger.info("[tasks] Phone sync working again");
-        this.lastError = null;
-        if (changedCount(report) > 0 || report.errors.length > 0) {
-          this.logger.info({ report }, "[tasks] Reminder sync done");
-        }
-        return report;
-      })
-      .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
-        // Log a failing server once, not every check
-        if (message !== this.lastError) this.logger.warn({ err: message }, "[tasks] Reminder sync failed");
-        this.lastError = message;
-        this.dirty = true;
-        throw err;
-      })
-      .finally(() => {
-        this.running = null;
-        if (this.again) {
-          this.again = false;
-          this.requestSync();
-        }
-      });
-    return this.running;
+  protected changedCount(r: ReminderTaskSyncReport): number {
+    return r.pulled + r.imported + r.cancelled + r.pushed + r.created + r.deleted;
   }
 
   private setLink(id: string, link: { taskHref?: string | null; taskEtag?: string | null; taskSyncedHash?: string | null }): void {
@@ -176,7 +116,7 @@ export class ReminderTaskSyncService {
     this.setLink(id, { taskHref: null, taskEtag: null, taskSyncedHash: null });
   }
 
-  private async runSync(): Promise<ReminderTaskSyncReport> {
+  protected async runSync(): Promise<ReminderTaskSyncReport> {
     const calendar = await this.calendarService.primaryCalendar(true);
     const localStamp = this.reminderService.lastUpdatedAt();
     if (!this.dirty && calendar.ctag && calendar.ctag === this.lastCtag && localStamp === this.lastLocalStamp) return emptyReport(true);
@@ -184,30 +124,53 @@ export class ReminderTaskSyncService {
     this.dirty = false;
 
     const report = emptyReport();
-    const remote: RemoteTask[] = (await this.calendarService.listTaskObjects(calendar)).map((obj) => ({ ...obj, list: calendar }));
-    const findRemote = (href: string) => remote.find((o) => sameHref(o.href, href));
+    const remote: RemoteTask[] = (await this.calendarService.listTaskObjects(calendar)).map((obj) => {
+      const task = parsedOnce(() => parseTask(obj.data));
+      return { ...obj, list: calendar, get task() { return task(); } };
+    });
+    const findRemote = indexResources(remote);
     const linked = this.database.db.select().from(reminders).where(isNotNull(reminders.taskHref)).all();
     assertCalendarLinks(calendar, linked.map((r) => r.taskHref));
 
     // ---- 1. Pull what changed on the phone
+    const linkedKeys = new Set(linked.map(row => hrefKey(row.taskHref!)));
+    const claimed = new Set<string>();
     for (const r of linked) {
       try {
-        this.pullOne(r, findRemote(r.taskHref!), report);
+        let obj = findRemote(r.taskHref!);
+        if (!obj) {
+          // A phone app may rename the resource while keeping X-TORO-REMINDER-ID
+          obj = remote.find(
+            (o) => !claimed.has(o.href) && !linkedKeys.has(hrefKey(o.href)) && o.task?.toroReminderId === r.id
+          );
+          if (obj) {
+            claimed.add(obj.href);
+            this.setLink(r.id, { taskHref: obj.href, taskEtag: null });
+            this.pullOne(this.reminderService.require(r.id), obj, report);
+            continue;
+          }
+        }
+        this.pullOne(r, obj, report);
       } catch (err) {
-        report.errors.push(`pull ${r.id}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`pull ${r.id}: ${errorMessage(err)}`);
       }
     }
 
     // ---- 2. Tasks added on the phone become reminders
-    const linkedNow = this.database.db.select().from(reminders).where(isNotNull(reminders.taskHref)).all();
+    linkedKeys.clear();
+    const linkedNow = this.database.db.select({ href: reminders.taskHref }).from(reminders).where(isNotNull(reminders.taskHref)).all();
+    for (const row of linkedNow) linkedKeys.add(hrefKey(row.href!));
     for (const obj of remote) {
-      if (linkedNow.some((r) => sameHref(r.taskHref!, obj.href))) continue;
+      if (claimed.has(obj.href) || linkedKeys.has(hrefKey(obj.href))) continue;
       try {
         this.importOne(obj, report);
       } catch (err) {
-        report.errors.push(`import ${obj.href}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`import ${obj.href}: ${errorMessage(err)}`);
       }
     }
+
+    // Snapshot after synchronous pull/import so external edits arriving during async pushes are not missed
+    const syncedLocalStamp = this.reminderService.lastUpdatedAt();
 
     // ---- 3. Push what changed in Toro
     for (const r of this.database.db.select().from(reminders).where(isNotNull(reminders.taskHref)).all()) {
@@ -215,7 +178,7 @@ export class ReminderTaskSyncService {
         const obj = findRemote(r.taskHref!);
         await this.pushOne(r, obj, report);
       } catch (err) {
-        report.errors.push(`push ${r.id}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`push ${r.id}: ${errorMessage(err)}`);
       }
     }
     const unlinkedOpen = this.database.db
@@ -227,13 +190,13 @@ export class ReminderTaskSyncService {
       try {
         await this.createRemote(r, calendar, report);
       } catch (err) {
-        report.errors.push(`create ${r.id}: ${err instanceof Error ? err.message : String(err)}`);
+        report.errors.push(`create ${r.id}: ${errorMessage(err)}`);
       }
     }
 
     // A concurrent phone edit during a PUT must be seen at the next check.
     this.lastCtag = report.errors.length ? null : calendar.ctag;
-    this.lastLocalStamp = this.reminderService.lastUpdatedAt();
+    this.lastLocalStamp = syncedLocalStamp;
     if (externalLocalChange || report.pulled + report.imported + report.cancelled > 0) {
       // Rows changed outside this process's events (phone, stdio MCP): let the board redraw
       this.reminderService.notify({ kind: "external", reminderId: null, origin: "sync" });
@@ -257,8 +220,9 @@ export class ReminderTaskSyncService {
     }
     if (obj.etag && obj.etag === r.taskEtag) return;
 
-    const task = parseTask(obj.data);
+    const task = obj.task;
     if (!task) return;
+    if (task.invalidDue) throw new Error("Unreadable task due date");
 
     // Deleted in Toro: the push step removes the task, whatever changed on it
     if (r.status === "cancelled") {
@@ -266,11 +230,14 @@ export class ReminderTaskSyncService {
       return;
     }
 
+    // A value that Toro no longer offers, such as "yearly", reads as "none". Keep it while the task says the same
+    const recurrence = plainFrequency(task.rrule) === r.recurrence.toLowerCase() ? undefined : task.recurrence;
     const localChanged = Boolean(r.taskSyncedHash) && hashFields(fieldsOfReminder(r)) !== r.taskSyncedHash;
     if (localChanged) {
       const remoteTime = task.lastModified ? Date.parse(task.lastModified) : 0;
       if (Date.parse(r.updatedAt) > remoteTime) {
-        // Toro's edit is newer: keep it, the push step overwrites the task
+        // Toro's edit is newer: keep it, the push step overwrites the task. It cannot have chosen an older repetition
+        if (recurrence && isOlderRecurrence(r)) this.reminderService.update(r.id, { recurrence }, "sync");
         this.setLink(r.id, { taskEtag: obj.etag });
         return;
       }
@@ -287,8 +254,11 @@ export class ReminderTaskSyncService {
     }
 
     if (task.status === "completed") {
-      // Update the categories before copying the next occurrence of a recurring task.
-      this.reminderService.update(r.id, { categories: task.categories }, "sync");
+      // What he changed before completing it, also for the next occurrence of a recurring task. The date
+      // and the repetition stay: the next occurrence is counted from them.
+      this.reminderService.update(
+        r.id, { title: task.title || r.title, notes: task.notes, categories: task.categories }, "sync"
+      );
       if (isOpenReminder(r)) {
         const res = this.reminderService.complete(r.id, "sync");
         // Recurring: the next occurrence now owns the task and gets pushed with its new due time
@@ -308,7 +278,7 @@ export class ReminderTaskSyncService {
         title: task.title || r.title,
         notes: task.notes,
         dueAt: task.due,
-        recurrence: task.recurrence,
+        recurrence,
         categories: task.categories,
       },
       "sync"
@@ -321,7 +291,7 @@ export class ReminderTaskSyncService {
   }
 
   private importOne(obj: RemoteTask, report: ReminderTaskSyncReport): void {
-    const task = parseTask(obj.data);
+    const task = obj.task;
     if (!task || task.status === "cancelled") return;
 
     // The task still names its reminder (e.g. the link was lost): link them again
@@ -365,7 +335,7 @@ export class ReminderTaskSyncService {
       status: remoteTask && (remoteTask.status === "completed") === local.done
         ? undefined : local.done ? ("completed" as const) : ("open" as const),
       // Leave a repetition Toro cannot express (e.g. every 2 weeks) alone unless Toro's changed
-      recurrence: remoteTask && remoteTask.recurrence === local.recurrence ? undefined : local.recurrence,
+      recurrence: remoteTask && (isOlderRecurrence(r) || remoteTask.recurrence === local.recurrence) ? undefined : local.recurrence,
       toroReminderId: r.id,
     };
   }
@@ -376,7 +346,10 @@ export class ReminderTaskSyncService {
       try {
         await this.calendarService.client.deleteObject(r.taskHref!, r.taskEtag ?? obj.etag ?? "*");
       } catch (err) {
-        if (err instanceof DavError && err.status === 412) return;
+        if (err instanceof DavError && err.status === 412) {
+          this.dirty = true;
+          return;
+        }
         throw err;
       }
       this.clearLink(r.id);
@@ -387,7 +360,8 @@ export class ReminderTaskSyncService {
     const localHash = hashFields(fieldsOfReminder(r));
     if (localHash === r.taskSyncedHash) return;
 
-    const remoteTask = parseTask(obj.data);
+    const remoteTask = obj.task;
+    if (remoteTask?.invalidDue) return;
     const data = buildTask(obj.data, remoteTask?.uid ?? r.id, this.taskChanges(r, remoteTask));
     try {
       const etag = await this.calendarService.client.putObject(r.taskHref!, data, "text/calendar", {
@@ -396,7 +370,10 @@ export class ReminderTaskSyncService {
       this.setLink(r.id, { taskEtag: etag, taskSyncedHash: localHash });
       report.pushed++;
     } catch (err) {
-      if (err instanceof DavError && err.status === 412) return; // edited on the phone meanwhile: next sync
+      if (err instanceof DavError && err.status === 412) {
+        this.dirty = true;
+        return; // edited on the phone meanwhile: next sync
+      }
       if (err instanceof DavError && err.status === 404) {
         this.clearLink(r.id);
         return;

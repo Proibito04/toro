@@ -19,11 +19,27 @@ Mostra il motivo in `summary` e `reason`, il mittente in `sender`, il canale in 
 
 Per le richieste Codex usa `projectSlug`, `previewText` e il prompt completo in `text`. Dopo l’avvio conserva il riferimento a `sessionId`. `ackActionId` apre la bozza del primo riscontro. Quando il lavoro termina, rileggi la proposta per ottenere `replyActionId`. Su ogni bozza `phase` vale `ack` oppure `reply`. Entrambe hanno un proprio consenso e riportano `proposalId` e `sessionId`.
 
+Per un promemoria `text` è il solo titolo, che si può modificare. Prima della conferma mostra anche `previewText` così com’è, se è diverso dal titolo: contiene la ripetizione, sulla prima riga, e le note.
+
 Prima di ogni invio mostra `recipient`, `channel`, il testo integrale, tutti i nomi e le dimensioni disponibili in `attachments`. Per le email aggiungi `accountSlug` e `subject`. Nell’anteprima del destinatario della posta sono incluse le copie conoscenza.
 
 Una bozza che risponde a un avviso compare nell’avviso come `draftActionId` e resta anche nell’elenco delle decisioni. Mostrala una volta sola, dall’avviso.
 
 Se `originalMessage` è lungo, come in molte email, ripiegalo sulle prime righe con un comando per leggerlo tutto: il testo da inviare deve essere visibile insieme al pulsante che lo invia.
+
+## Automazioni
+
+Le proposte con `locked: true` sono di sola lettura. Il dettaglio mostra destinatario, testo o didascalia e, per ogni allegato, nome completo, dimensione e tipo se disponibili e impronta SHA-256. Per queste proposte le rotte di conferma e rifiuto delle decisioni accettano solo `{"version":"…"}`. Quando Toro autorizza un’azione `workflow_step`, il processo sul server riprende dalla coda. Verifica nella checklist l’esito dell’operazione.
+
+| Operazione nella checklist | Richiesta del proprietario |
+| --- | --- |
+| Elenco e cronologia | `GET /api/automations`, `GET /api/automations/:id/history` |
+| Stato e richiesta corrente | `GET /api/automations/runs/:runId/checklist` |
+| Risposta libera o scelta | `POST /api/automations/runs/:runId/answer` con `{"id":"…","answer":"…"}` |
+| Autorizzazione o rifiuto | `POST /api/automations/runs/:runId/approve` o `/reject` con `{"id":"…","version":"…"}` |
+| Pausa, ripresa o annullamento | `POST /api/automations/runs/:runId/pause`, `/resume` o `/cancel` |
+
+L’app invia una sola richiesta alla volta e rilegge lo stato dopo un conflitto o una risposta persa. La notifica `workflow:<runId>:<requestId>` non contiene il testo da approvare. Un esito incerto richiede una verifica sul servizio di destinazione.
 
 ## Chiedi a ChatGPT
 

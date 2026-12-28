@@ -30,6 +30,7 @@ import {
   hrZoneMinutes,
   simplifyTrack,
   trackPoints,
+  type TrackPoint,
 } from "../src/services/garmin/fit.js";
 import { GarminService, createGarminService } from "../src/services/garmin/garmin.service.js";
 import { activityRow, dailySummaryRow, massKg, plannedWorkouts, sleepRow } from "../src/services/garmin/transform.js";
@@ -50,6 +51,7 @@ import {
   zipOf,
   type Route,
 } from "./garmin-fixture.js";
+import { withOperations } from "./operations-fixture.js";
 
 const logger = createLogger("silent");
 const TZ = "Europe/Rome";
@@ -228,6 +230,39 @@ describe("GarminClient", () => {
     await expect(c.getJson("/forbidden")).rejects.toMatchObject({ code: "forbidden" });
     await expect(c.getJson("/missing")).rejects.toMatchObject({ code: "not_found", status: 404 });
   });
+
+  it("blocks cross-origin paths, deduplicates concurrent 401 refreshes, and bounds streamed downloads", async () => {
+    const fake = fakeGarmin({ "/a": () => ({ ok: 1 }) });
+    const c = client(fake.fetchImpl);
+    await expect(c.getJson("//evil.test/steal")).rejects.toMatchObject({ code: "bad_request" });
+    await expect(c.getJson("https://evil.test/steal")).rejects.toMatchObject({ code: "bad_request" });
+    expect(fake.requests).toHaveLength(0);
+
+    // Concurrent 401s on the same revoked token trigger only one extra token exchange
+    let callsA = 0;
+    let callsB = 0;
+    const conc = fakeGarmin({
+      "/a": () => (++callsA === 1 ? new Response("revoked", { status: 401 }) : { a: 1 }),
+      "/b": () => (++callsB === 1 ? new Response("revoked", { status: 401 }) : { b: 2 }),
+    });
+    const c2 = client(conc.fetchImpl, { maxConcurrency: 2 });
+    const [resA, resB] = await Promise.all([c2.getJson("/a"), c2.getJson("/b")]);
+    expect([resA, resB]).toEqual([{ a: 1 }, { b: 2 }]);
+    expect(conc.tokenCount()).toBe(2);
+
+    // Oversized streamed binary download without Content-Length is rejected mid-stream
+    const bigStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 65; i++) controller.enqueue(new Uint8Array(1024 * 1024));
+        controller.close();
+      },
+    });
+    const streamFake = fakeGarmin({
+      "/download-service/files/activity/99": () => new Response(bigStream, { status: 200 }),
+    });
+    const c3 = client(streamFake.fetchImpl);
+    await expect(c3.getBytes("/download-service/files/activity/99")).rejects.toMatchObject({ code: "invalid_response" });
+  });
 });
 
 // ====================================================================== transforms
@@ -272,6 +307,20 @@ describe("Garmin transforms", () => {
       { step: 0, intensity: "active", duration: "10:00", target: { type: "heart_rate", low: "150 bpm", high: "162 bpm" } },
       { step: 1, intensity: "active", duration: "1 km", target: { type: "power", low: "250 W", high: "300 W" } },
       { step: 2, repeat_from_step: 0, repeat_times: 4 },
+    ]);
+
+    // Pace targets round cleanly (never "4:60/km") and ignore non-positive speed bounds
+    const [paceWorkout] = plannedWorkouts([
+      {
+        workoutName: "Pace",
+        sport: "RUNNING",
+        steps: [
+          { stepIndex: 0, durationType: "TIME", durationValue: 300, targetType: "PACE", targetValueLow: 0, targetValueHigh: 1000 / 299.6 },
+        ],
+      },
+    ]);
+    expect(paceWorkout.steps).toEqual([
+      { step: 0, duration: "5:00", target: { type: "pace", high: "5:00/km" } },
     ]);
   });
 });
@@ -323,6 +372,25 @@ describe("Garmin FIT processing", () => {
     expect(track[0].lat).toBeCloseTo(45, 4);
   });
 
+  it("keeps the whole route of a run made of equal laps", () => {
+    const run = (laps: number, lap: number, at: (part: number) => { lat: number; lon: number }) =>
+      Array.from({ length: laps * lap + 1 }, (_, t): TrackPoint => ({ ...at((t % lap) / lap), t }));
+    const ring = run(20, 100, (part) => ({
+      lat: 45 + 0.0004 * Math.sin(2 * Math.PI * part), lon: 9 + 0.0009 * Math.cos(2 * Math.PI * part),
+    }));
+    const hill = run(8, 300, (part) => {
+      const up = 0.01 * (1 - Math.abs(2 * part - 1));
+      return { lat: 45 + up, lon: 9 + up + 0.00002 * Math.sin(40 * part) };
+    });
+    for (const [track, max, laps, lap] of [[ring, 300, 20, 100], [hill, 100, 8, 300]] as const) {
+      const kept = simplifyTrack(track, max);
+      expect(kept).toHaveLength(max);
+      expect([kept[0], kept.at(-1)]).toEqual([track[0], track.at(-1)]);
+      expect(kept.map((p) => p.t)).toEqual(kept.map((p) => p.t).sort((a, b) => a - b));
+      for (let n = 0; n < laps; n++) expect(kept.filter((p) => Math.floor(p.t / lap) === n).length).toBeGreaterThan(0);
+    }
+  });
+
   it("encodes polylines like Google's reference implementation", () => {
     expect(
       encodePolyline([
@@ -331,6 +399,32 @@ describe("Garmin FIT processing", () => {
         { lat: 43.252, lon: -126.453 },
       ])
     ).toBe("_p~iF~ps|U_ulLnnqC_mqNvxq`@");
+  });
+
+  it("rejects malformed ZIP bounds cleanly and preserves final partial splits across trailing NaN distance", () => {
+    // Corrupt ZIP with localHeaderOffset pointing past EOF
+    const badZip = zipOf("1_ACTIVITY.fit", fit).slice();
+    const view = new DataView(badZip.buffer, badZip.byteOffset, badZip.byteLength);
+    let cd = -1;
+    for (let i = 0; i <= badZip.length - 4; i++) {
+      if (view.getUint32(i, true) === 0x02014b50) { cd = i; break; }
+    }
+    view.setUint32(cd + 42, badZip.length + 100, true);
+    expect(() => extractActivityFile(badZip)).toThrow(/Corrupt ZIP archive/);
+
+    // Trailing NaN distance sample must not drop the final partial split
+    const t0 = Date.parse("2026-12-16T06:30:00Z");
+    const splits = distanceSplits(
+      {
+        t: new Float64Array([t0, t0 + 5000, t0 + 10_000, t0 + 15_000]),
+        cols: { dist_m: new Float64Array([0, 1000, 1500, Number.NaN]) },
+        length: 4,
+      },
+      1000,
+      "run"
+    );
+    expect(splits).toHaveLength(2);
+    expect(splits[1]).toMatchObject({ split: 2, distance_km: 0.5, partial: true });
   });
 });
 
@@ -609,7 +703,7 @@ describe("Garmin integration with Toro", () => {
     const approvalService = new ApprovalService(database);
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
-    const toolRegistry = new ToolRegistry({ conversationService, memoryService, emailService, codexService, approvalService, garminService });
+    const toolRegistry = new ToolRegistry(withOperations({ conversationService, memoryService, emailService, codexService, approvalService, garminService }));
     return { toolRegistry, conversationService, memoryService, emailService, codexService };
   }
 

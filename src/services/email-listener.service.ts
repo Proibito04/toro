@@ -5,6 +5,7 @@ import type { ConversationRow, EmailCacheRow, EmailIntakeRow, MessageRow, Pendin
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow, safeJsonParse } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/text.js";
 import { proposeAlertReply } from "./alert-reply.js";
 import type { ApprovalService } from "./approval.service.js";
 import { MAX_SENDER_CONTEXT_CHARS, SENDER_CONTEXT_RULE, type AttentionService } from "./attention.service.js";
@@ -94,7 +95,8 @@ interface AccountWatch {
  */
 export class EmailListenerService {
   private timer: NodeJS.Timeout | null = null;
-  private stopped = true;
+  // Manual checks work before start. stop() also interrupts a manual drain.
+  private stopped = false;
   private readonly accounts = new Map<string, AccountWatch>();
   private readonly checking = new Map<string, { again: boolean; done: Promise<void> }>();
   private readonly settle = new Map<string, NodeJS.Timeout>();
@@ -148,7 +150,7 @@ export class EmailListenerService {
   /** Turns an account on or off and applies it right away. */
   setListening(slug: string, enabled: boolean): void {
     this.emailService.setListening(slug, enabled);
-    if (!this.stopped) void this.tick();
+    if (this.timer) void this.tick();
   }
 
   /** One line per listened account, plus what happened to the emails of the last 24 hours. */
@@ -175,10 +177,15 @@ export class EmailListenerService {
   // ------------------------------------------------------------------ connections
 
   private async tick(): Promise<void> {
-    if (this.stopped) return;
+    if (!this.timer) return;
     const wanted = new Set(this.emailService.listListening().map((a) => a.slug));
     for (const [slug, account] of this.accounts) {
       if (wanted.has(slug)) continue;
+      const pendingSettle = this.settle.get(slug);
+      if (pendingSettle) {
+        clearTimeout(pendingSettle);
+        this.settle.delete(slug);
+      }
       account.watch?.close();
       this.accounts.delete(slug);
     }
@@ -214,7 +221,7 @@ export class EmailListenerService {
         this.recordOwnReply(row, mail.headers ?? {}, this.notInFuture(mail.receivedAt ?? row.sentAt));
       }
     } catch (err) {
-      this.logger.warn({ slug, error: err instanceof Error ? err.message : String(err) }, "[email] could not check the Sent folder");
+      this.logger.warn({ slug, error: errorMessage(err) }, "[email] could not check the Sent folder");
     }
   }
 
@@ -232,7 +239,7 @@ export class EmailListenerService {
     try {
       const watch = await this.emailService.watchInbox(slug, () => this.mailArrived(slug));
       // Turned off, or shut down, while connecting
-      if (this.stopped || this.accounts.get(slug) !== account) return watch.close();
+      if (!this.timer || this.accounts.get(slug) !== account) return watch.close();
       account.watch = watch;
       account.lastError = null;
       this.logger.info(`[email] watching the inbox of "${slug}"`);
@@ -245,7 +252,7 @@ export class EmailListenerService {
       });
       this.mailArrived(slug); // what came in while disconnected
     } catch (err) {
-      account.lastError = err instanceof Error ? err.message : String(err);
+      account.lastError = errorMessage(err);
       this.backOff(account);
       this.logger.warn({ slug, error: account.lastError }, "[email] cannot watch the inbox, retrying later");
     } finally {
@@ -259,7 +266,7 @@ export class EmailListenerService {
   }
 
   private mailArrived(slug: string): void {
-    if (this.stopped || this.settle.has(slug)) return;
+    if (!this.timer || this.settle.has(slug)) return;
     const timer = setTimeout(() => {
       this.settle.delete(slug);
       void this.checkAccount(slug);
@@ -281,7 +288,7 @@ export class EmailListenerService {
       do {
         check.again = false;
         await this.runCheck(slug);
-      } while (check.again);
+      } while (check.again && !this.stopped);
     })().finally(() => this.checking.delete(slug));
     return check.done;
   }
@@ -296,7 +303,7 @@ export class EmailListenerService {
       }
       if (account.watch) account.lastError = null;
     } catch (err) {
-      account.lastError = err instanceof Error ? err.message : String(err);
+      account.lastError = errorMessage(err);
       this.logger.warn({ slug, error: account.lastError }, "[email] check failed, retrying later");
     }
     await this.processQueue();
@@ -357,7 +364,7 @@ export class EmailListenerService {
 
     for (const [from, items] of bySender) {
       for (let i = 0; i < items.length; i += MAX_EMAILS_PER_CALL) {
-        if (this.stopped && this.timer) return;
+        if (this.stopped) return;
         if (!this.maySort()) {
           this.logger.warn("[email] hourly limit reached: the remaining emails wait");
           return;
@@ -389,7 +396,7 @@ export class EmailListenerService {
   }
 
   private retryLater(from: string, items: QueuedEmail[], err: unknown): void {
-    const error = err instanceof Error ? err.message : String(err);
+    const error = errorMessage(err);
     const old = items.filter((i) => this.now() - Date.parse(i.intake.receivedAt) > NEWS_MS);
     const retry = items.filter((i) => !old.includes(i));
     this.emailService.updateIntake(old.map((i) => i.mail.id), { status: "failed", outcome: "", nextTryAt: null });
@@ -507,7 +514,7 @@ export class EmailListenerService {
       this.finish(items, "drafted");
     } catch (err) {
       // The alert is already there, with its own Draft button
-      this.logger.warn({ error: err instanceof Error ? err.message : String(err) }, "[email] could not prepare a reply");
+      this.logger.warn({ error: errorMessage(err) }, "[email] could not prepare a reply");
     }
   }
 

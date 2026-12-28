@@ -54,17 +54,17 @@ class LoginEndpointTest {
 
     @Test
     fun readsTheListAsksForAGrantAndCancels() = runBlocking {
-        toro.enqueue(MockResponse().setBody("""{"items":[{"runId":"run-1","provider":"Luce","origin":"https://luce.test","maskedAccount":"e•••@example.test","job":"Bolletta"},{"runId":".."},{"provider":"senza id"}]}"""))
-        assertEquals(listOf(LoginRequest("run-1", "Luce", "https://luce.test", "e•••@example.test", "Bolletta")), endpoint().pending())
+        toro.enqueue(MockResponse().setBody("""{"items":[{"runId":"run-1","provider":"Portale","origin":"https://portale.esempio.test","maskedAccount":"e•••@example.test","job":"Recupero documento"},{"runId":".."},{"provider":"senza id"}]}"""))
+        assertEquals(listOf(LoginRequest("run-1", "Portale", "https://portale.esempio.test", "e•••@example.test", "Recupero documento")), endpoint().pending())
         toro.takeRequest().let {
             assertEquals("GET /api/automations/logins HTTP/1.1", it.requestLine)
             assertEquals("Bearer test-key", it.getHeader("Authorization"))
         }
 
-        toro.enqueue(MockResponse().setBody("""{"grant":"g-1","origin":"https://luce.test","expiresAt":"2026-12-23T10:00:00Z"}"""))
+        toro.enqueue(MockResponse().setBody("""{"grant":"g-1","origin":"https://portale.esempio.test","expiresAt":"2026-12-23T10:00:00Z"}"""))
         val grant = endpoint().grant("a/../b?c") as LoginGrant.Viewer
         assertEquals("g-1", grant.code)
-        assertEquals("https://luce.test", grant.origin)
+        assertEquals("https://portale.esempio.test", grant.origin)
         toro.takeRequest().let {
             // The id stays one segment, whatever is in it
             assertEquals("POST /api/automations/logins/a%2F..%2Fb%3Fc/grant HTTP/1.1", it.requestLine)
@@ -106,7 +106,7 @@ class LoginEndpointTest {
                 received += text
             }
         }))
-        val viewer = endpoint().connect("run-1", LoginGrant.Viewer("secret-grant", "https://luce.test"))
+        val viewer = endpoint().connect("run-1", LoginGrant.Viewer("secret-grant", "https://portale.esempio.test"))
         toro.takeRequest().let {
             assertEquals("GET /api/automations/viewer HTTP/1.1", it.requestLine)
             assertEquals("Bearer test-key", it.getHeader("Authorization"))
@@ -146,7 +146,7 @@ class LoginEndpointTest {
                     webSocket.close(code, null)
                 }
             }))
-            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
+            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g", "https://portale.esempio.test"))
             assertEquals("$code", end, withTimeout(5_000) { viewer.end.await() })
         }
     }
@@ -166,7 +166,7 @@ class LoginEndpointTest {
     @Test
     fun aRefusedCodeOrADroppedLineIsNotAGoodbye() = runBlocking {
         toro.enqueue(MockResponse().setResponseCode(410))
-        val refused = endpoint().connect("run-1", LoginGrant.Viewer("used", "https://luce.test"))
+        val refused = endpoint().connect("run-1", LoginGrant.Viewer("used", "https://portale.esempio.test"))
         assertEquals(ViewerEnd.Lost, withTimeout(5_000) { refused.end.await() })
     }
 
@@ -186,9 +186,9 @@ class LoginEndpointTest {
         }
         blocked(endpoint(names = publicName))
         assertThrows(LoginBlockedException::class.java) {
-            endpoint(server = "http://localhost").connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
+            endpoint(server = "http://localhost").connect("run-1", LoginGrant.Viewer("g", "https://portale.esempio.test"))
         }
-        val viewer = endpoint(names = publicName).connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
+        val viewer = endpoint(names = publicName).connect("run-1", LoginGrant.Viewer("g", "https://portale.esempio.test"))
         assertEquals(ViewerEnd.Lost, runBlocking { withTimeout(5_000) { viewer.end.await() } })
         assertEquals(0, toro.requestCount)
     }
@@ -202,7 +202,7 @@ class LoginEndpointTest {
             assertThrows(LoginBlockedException::class.java) { runBlocking { endpoint().pending() } }
             assertThrows(LoginBlockedException::class.java) { runBlocking { endpoint().grant("run-1") } }
             assertThrows(LoginBlockedException::class.java) { runBlocking { endpoint().cancel("run-1") } }
-            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g", "https://luce.test"))
+            val viewer = endpoint().connect("run-1", LoginGrant.Viewer("g", "https://portale.esempio.test"))
             assertEquals(ViewerEnd.Lost, runBlocking { withTimeout(5_000) { viewer.end.await() } })
             assertEquals(4, toro.requestCount)
             assertEquals(0, other.requestCount)
@@ -220,12 +220,12 @@ class LoginEndpointTest {
     @Test
     fun theLockScreenSaysNothingAboutTheSite() {
         val item = PhoneNotification.read(
-            JSONObject("""{"key":"login:run-1","kind":"login","id":"run-1","ring":true,"title":"Luce","body":"e•••@example.test"}""")
+            JSONObject("""{"key":"login:run-1","kind":"login","id":"run-1","ring":true,"title":"Portale","body":"e•••@example.test"}""")
         )
         assertEquals(listOf("login:run-1", "login", "run-1"), listOf(item.key, item.kind, item.id))
         assertTrue(item.ring)
         assertEquals("Accesso richiesto", item.title)
-        assertFalse(item.body.contains("example") || item.body.contains("Luce"))
+        assertFalse(item.body.contains("example") || item.body.contains("Portale"))
     }
 
     @Test
@@ -237,7 +237,7 @@ class LoginEndpointTest {
         // A character made of two halves is never cut
         assertEquals(listOf("x".repeat(63), "😀"), sent("x".repeat(63) + "😀"))
         assertFalse(ViewerInput.typed("segreto").single().toString().contains("segreto"))
-        assertFalse(LoginGrant.Viewer("segreto", "https://luce.test").toString().contains("segreto"))
+        assertFalse(LoginGrant.Viewer("segreto", "https://portale.esempio.test").toString().contains("segreto"))
     }
 
     @Test

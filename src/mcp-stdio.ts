@@ -1,19 +1,10 @@
 import { automationClient } from "./automations/client.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config/env.js";
+import { createCore, startServices, stopServices, type RunningService } from "./core.js";
+import { createStyleServices } from "./services/core.js";
 import { createDatabase } from "./db/client.js";
 import { createLogger } from "./utils/logger.js";
-import { CodexCliProvider } from "./providers/codex-cli-provider.js";
-import { resolveStyleAiProvider } from "./providers/openai-compatible-provider.js";
-import { ConversationService } from "./services/conversation.service.js";
-import { StyleStoreService } from "./services/style/style-store.service.js";
-import { StyleAnalyzerService } from "./services/style/style-analyzer.service.js";
-import { MessageHumanizerService } from "./services/style/message-humanizer.service.js";
-import { SenderContactService } from "./services/sender-contact.service.js";
-import { MemoryService } from "./services/memory.service.js";
-import { ApprovalService } from "./services/approval.service.js";
-import { EmailService } from "./services/email.service.js";
-import { CodexService } from "./services/codex.service.js";
 import { LinkService } from "./services/link.service.js";
 import { TriageQueueStore } from "./services/triage-queue.js";
 import { ImportanceRulesStore } from "./services/importance-rules.js";
@@ -21,15 +12,14 @@ import { ChatContextService } from "./services/chat-context.service.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { McpHubService } from "./mcp/hub.service.js";
 import { createToroMcpServer } from "./mcp/server.js";
-import { createPersonalDataServices } from "./services/personal-data.js";
-import { NoteService } from "./services/note.service.js";
 import { ChatgptRequestService } from "./services/chatgpt-request.service.js";
-import { ReminderListCatalog } from "./services/reminder-lists.js";
-import { NotebookCatalog } from "./services/notebooks.js";
 import { createGarminService } from "./services/garmin/garmin.service.js";
 import { createT3Service } from "./services/t3/t3.service.js";
 import { attachmentDirectory, AttachmentService } from "./services/attachment.service.js";
 import { WhatsAppMediaService } from "./services/whatsapp-media.service.js";
+
+/** Kept as it was. M2 asks for the reverse of the start order: see decision 1 in docs/core-migration.md. */
+const STOP_ORDER = ["senderContacts", "server", "hub", "database"] as const;
 
 async function main() {
   const config = loadConfig();
@@ -37,17 +27,25 @@ async function main() {
   const logger = createLogger(config.LOG_LEVEL, process.stderr);
   const database = createDatabase(config.resolvedDbPath);
 
-  const aiProvider = new CodexCliProvider(config, logger);
-  const approvalService = new ApprovalService(database);
-  const { calendarService, contactService } = createPersonalDataServices(config, approvalService);
-  const senderContacts = contactService && new SenderContactService(database, contactService, logger);
-  senderContacts?.start();
-  const conversationService = new ConversationService(database, senderContacts);
-  const memoryService = new MemoryService(database, senderContacts);
-  const emailService = new EmailService(database, approvalService, logger, undefined, {
-    retentionDays: config.RETENTION_DAYS,
-  });
-  const codexService = new CodexService(database, conversationService, config, logger);
+  const core = createCore(config, database, { logger });
+  const {
+    aiProvider, approvalService, calendarService, contactService, senderContacts,
+    conversationService, memoryService, emailService, codexService,
+    // Notes are written to the shared database; the daemon's sync notices them and pushes them to the phone
+    noteService, reminderOperations, noteOperations,
+  } = core;
+
+  /** Everything that runs until the client disconnects, in the order in which it starts (M2). */
+  const services: RunningService<(typeof STOP_ORDER)[number]>[] = [
+    // createDatabase opened it
+    { name: "database", stop: () => database.close() },
+    { name: "senderContacts", start: () => senderContacts?.start(), stop: () => senderContacts?.stop() },
+    { name: "hub", waits: true, start: () => mcpHub.start(), stop: () => mcpHub.stop() },
+    { name: "server", waits: true, start: () => mcpServer.connect(transport), stop: () => mcpServer.close() },
+  ];
+  // Before anything else is built
+  await startServices(services, { until: "hub" });
+
   const importanceRules = new ImportanceRulesStore(database);
   const chatContextService = new ChatContextService(
     config,
@@ -60,33 +58,16 @@ async function main() {
   );
 
   const mcpHub = new McpHubService(config.resolvedMcpServersPath, logger, approvalService);
-  await mcpHub.start();
+  await startServices(services, { from: "hub", until: "server" });
 
   const linkService = new LinkService(database, conversationService, codexService, {
     projectsDirs: config.resolvedProjectsDirs,
   });
 
-  // Notes are written to the shared database; the daemon's sync notices them and pushes them to the phone
-  const noteService = new NoteService(database);
-  const notebooks = new NotebookCatalog(noteService);
-
-  const styleAiProvider = resolveStyleAiProvider(config, aiProvider, logger);
-  const styleStore = new StyleStoreService(database);
-  const styleAnalyzer = new StyleAnalyzerService(styleStore, styleAiProvider, logger, config.STYLE_MODEL);
-  const messageHumanizer = new MessageHumanizerService(
-    config,
-    styleStore,
-    styleAnalyzer,
-    conversationService,
-    styleAiProvider,
-    logger,
-    emailService
-  );
+  const { messageHumanizer } = createStyleServices(config, core);
 
   const toolRegistry = new ToolRegistry({
-    automations: config.TORO_AUTOMATIONS_ENABLED ? automationClient(database, {
-      billSchedules: config.TORO_AUTOMATION_BROWSER && config.TORO_AUTOMATION_LEARNING,
-    }) : undefined,
+    automations: config.TORO_AUTOMATIONS_ENABLED ? automationClient(database) : undefined,
     conversationService,
     memoryService,
     emailService,
@@ -107,9 +88,8 @@ async function main() {
     chatContextService,
     calendarService,
     contactService,
-    reminderLists: new ReminderListCatalog(memoryService.reminders),
-    noteService,
-    notebooks,
+    reminderOperations,
+    noteOperations,
     messageHumanizer,
     // Garmin Connect (read-only health/training data); absent without GARMIN_PERSONAL_API_KEY
     garminService: createGarminService(config, logger),
@@ -128,18 +108,21 @@ async function main() {
   });
 
   const transport = new StdioServerTransport();
-  await mcpServer.connect(transport);
-  logger.info({ db: config.resolvedDbPath }, "Toro MCP stdio server ready");
-
+  let stopping = false;
   const shutdown = async () => {
-    senderContacts?.stop();
-    await mcpServer.close().catch(() => undefined);
-    await mcpHub.stop().catch(() => undefined);
-    database.close();
-    process.exit(0);
+    if (stopping) return;
+    stopping = true;
+    const clean = await stopServices(services, logger, STOP_ORDER);
+    process.exit(clean ? 0 : 1);
   };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  // A client normally closes its pipe without sending a signal. Upstream
+  // stdio servers can otherwise keep Toro and its database open indefinitely.
+  process.stdin.once("end", shutdown);
+  process.stdin.once("error", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  await startServices(services, { from: "server" });
+  logger.info({ db: config.resolvedDbPath }, "Toro MCP stdio server ready");
 }
 
 main().catch((err) => {

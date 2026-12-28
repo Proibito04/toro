@@ -18,6 +18,63 @@ describe("Smart Triage & Permission Queue", () => {
     database?.close();
   });
 
+  it("publishes each proposal batch once, only after every item and attachment commits", () => {
+    database = createDatabase(":memory:");
+    const approvals = new ApprovalService(database);
+    const seen: string[][] = [];
+    approvals.onChange(() => seen.push(approvals.listPendingActions().map(row => row.previewText).sort()));
+    const note = { actionType: "save_memory", payload: {}, previewText: "Note" } as const;
+    expect(() => approvals.createActionBatch([
+      note, { ...note, projectId: "missing" },
+    ])).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: expect.stringMatching(/foreign key/i) }) }));
+    expect(approvals.listPendingActions()).toEqual([]);
+    expect(seen).toEqual([]);
+    const { actions } = approvals.createActionBatch([note, { ...note, previewText: "Other" }]);
+    expect(seen).toEqual([["Note", "Other"]]);
+    expect(approvals.listGroupActions(actions[0].groupId!)).toHaveLength(2);
+  });
+
+  it("publishes T3 proposals after the in-memory preview is available", () => {
+    database = createDatabase(":memory:");
+    const approvals = new ApprovalService(database);
+    const seen: string[] = [];
+    approvals.onChange(() => seen.push(...approvals.listPendingActions().map(row => row.previewText)));
+    const row = approvals.proposeT3Thread({
+      actionType: "start_t3_thread", payload: {}, previewText: "Reviewed prompt",
+    }, async () => {});
+    approvals.rejectAction(row.id);
+    expect(seen).toEqual(["Reviewed prompt"]);
+    expect(approvals.getAction(row.id)?.previewText).not.toContain("Reviewed prompt");
+  });
+
+  it("releases in-memory T3 proposal timers as soon as each decision settles", async () => {
+    database = createDatabase(":memory:");
+    const approvals = new ApprovalService(database);
+    vi.useFakeTimers();
+    try {
+      const run = vi.fn(async () => "ok");
+      const propose = () => approvals.proposeT3Thread({
+        actionType: "start_t3_thread", groupId: "group", payload: {}, previewText: "private",
+      }, run);
+      const approved = propose();
+      const rejected = propose();
+      const grouped = propose();
+      expect(vi.getTimerCount()).toBe(3);
+      expect((await approvals.approveAction(approved.id)).executed).toBe(true);
+      approvals.rejectAction(rejected.id);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(approvals.rejectGroup("group")).toBe(1);
+      expect(approvals.getAction(grouped.id)?.status).toBe("rejected");
+      expect(vi.getTimerCount()).toBe(0);
+      const expired = propose();
+      expect(approvals.expireStaleActions(expired.expiresAt)).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("debounces bursts, proposes info + Codex actions, and respects selective approval", async () => {
     database = createDatabase(":memory:");
     const config = loadConfig({ TORO_DB_PATH: ":memory:", TRIAGE_WINDOW_MS: "500" });

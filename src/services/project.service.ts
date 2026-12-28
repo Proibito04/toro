@@ -25,6 +25,9 @@ export class ProjectService {
 
   registerProject(input: RegisterProjectInput): ProjectRow {
     const slug = input.slug.trim().toLowerCase();
+    if (!slug) {
+      throw new Error("Project slug is required");
+    }
     const resolvedPath = path.resolve(input.rootPath);
     if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory()) {
       throw new Error(`Project directory does not exist: ${resolvedPath}`);

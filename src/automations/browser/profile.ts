@@ -6,7 +6,7 @@ import path from "node:path";
 import { BrowserError } from "./errors.js";
 import { browserGroup, killGroup } from "./processes.js";
 
-export interface Profile {
+interface Profile {
   /** Persistent Chromium data for one provider account. */
   data: string;
   /** Recreated for each browser. Holds the display key and a home directory for child processes. */

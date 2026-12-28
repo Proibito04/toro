@@ -1,4 +1,5 @@
 import type { JobHandle, JobTrackerService } from "../services/job-tracker.service.js";
+import { unwrapQueryError } from "../utils/errors.js";
 import type {
   Claim, DeliveryQueue, Dispatch, Execution, Handler, Outcome, Registry, Run, RunStore,
 } from "./contracts.js";
@@ -41,7 +42,7 @@ const CODE = /^(?!.*\d{4})[a-z][a-z0-9_.:-]{0,63}$/i;
 const isCode = (value: unknown): value is string => typeof value === "string" && CODE.test(value);
 
 export function errorCode(error: unknown): string {
-  const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
+  const { code, name } = (unwrapQueryError(error) ?? {}) as { code?: unknown; name?: unknown };
   return [code, name].find(isCode) ?? "unknown";
 }
 
@@ -153,12 +154,23 @@ export class Dispatcher {
     }
   }
 
+  private usesBrowser(name: string, version: number, parameters: Claim["config"]["parameters"]): boolean {
+    if (name === "workflow" && Array.isArray(parameters.checklist)) {
+      return parameters.checklist.some(step => typeof step?.action === "string" && step.action.startsWith("browser."));
+    }
+    try {
+      return this.registry.get(name, version).usesBrowser === true;
+    } catch {
+      return false;
+    }
+  }
+
   private async deliver(item: Dispatch, shutdown: AbortSignal): Promise<void> {
     let claim: Claim | null;
     try {
       const { leaseMs, browserTimeoutMs, graceMs } = this.options;
       const browserLeaseMs = browserTimeoutMs && Math.max(leaseMs, browserTimeoutMs + graceMs + 60_000);
-      claim = this.store.claim(item, leaseMs, browserLeaseMs);
+      claim = this.store.claim(item, leaseMs, browserLeaseMs, (handler, version, params) => this.usesBrowser(handler, version, params));
     } catch (error) {
       this.report("claim", error);
       return;
@@ -180,7 +192,7 @@ export class Dispatcher {
   /** Always ends within timeout and grace. Null means this process has nothing to record. */
   private async execute(claim: Claim, shutdown: AbortSignal, job?: JobHandle): Promise<Outcome | null> {
     const { graceMs, ownershipMs } = this.options;
-    const timeoutMs = ["bill", "browser_task"].includes(claim.config.handler)
+    const timeoutMs = this.usesBrowser(claim.config.handler, claim.config.version, claim.config.parameters)
       ? this.options.browserTimeoutMs ?? this.options.timeoutMs : this.options.timeoutMs;
     const controller = new AbortController();
     const { signal } = controller;
@@ -297,7 +309,18 @@ export class Dispatcher {
 
   /** Tries again to store the outcomes in `unrecorded`, before their lease ends and recovery queues the runs. */
   private recordUncertain(): void {
-    for (const { claim, outcome } of this.unrecorded.values()) this.settle(claim, outcome);
+    for (const [runId, { claim, outcome }] of [...this.unrecorded]) {
+      this.settle(claim, outcome);
+      if (!this.unrecorded.has(runId)) continue;
+      try {
+        const status = this.store.run(runId)?.status;
+        if (status && status !== "queued" && status !== "running" && !REPEATABLE[status]) {
+          this.unrecorded.delete(runId);
+        }
+      } catch {
+        // Keep the entry while the store is unavailable.
+      }
+    }
   }
 
   private settle(claim: Claim, outcome: Outcome | null, job?: JobHandle): void {

@@ -13,6 +13,7 @@ import { OAuthService } from "../src/services/oauth.service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { createApiServer } from "../src/api/server.js";
 import type { AiProvider } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 function makePkce() {
   const verifier = crypto.randomBytes(32).toString("base64url");
@@ -58,13 +59,13 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
     const emailService = new EmailService(database, approvalService, logger);
     const codexService = new CodexService(database, conversationService, config, logger);
     const oauthService = new OAuthService(database, config, logger);
-    const toolRegistry = new ToolRegistry({
+    const toolRegistry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
       codexService,
       approvalService,
-    });
+    }));
     const brainService = new BrainService(
       config,
       aiProvider,
@@ -77,7 +78,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       logger
     );
 
-    const app = createApiServer({
+    const app = createApiServer(withOperations({
       config,
       logger,
       aiProvider,
@@ -89,7 +90,7 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       brainService,
       toolRegistry,
       oauthService,
-    });
+    }));
 
     return { app, oauthService };
   }
@@ -187,6 +188,8 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       }),
     });
     expect(denied.statusCode).toBe(302);
+    expect(denied.headers["cache-control"]).toBe("no-store");
+    expect(denied.headers["referrer-policy"]).toBe("no-referrer");
     expect(denied.headers.location).toContain("error=access_denied");
     expect(denied.headers.location).toContain("state=xyz123");
 
@@ -208,6 +211,8 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
       }),
     });
     expect(approved.statusCode).toBe(302);
+    expect(approved.headers["cache-control"]).toBe("no-store");
+    expect(approved.headers["referrer-policy"]).toBe("no-referrer");
     const redirected = new URL(String(approved.headers.location));
     expect(redirected.searchParams.get("state")).toBe("xyz123");
     const authCode = redirected.searchParams.get("code")!;
@@ -300,6 +305,53 @@ describe("OAuth 2.1 Authorization Server (MCP Spec: RFC 9728, 8414, 7591, PKCE S
     expect(revokedAfterReplay.statusCode).toBe(401);
 
     await app.close();
+  });
+
+  it("keeps the approved grant on storage failure and never broadens it during rotation", async () => {
+    const { app, oauthService } = setupApp();
+    try {
+      const redirectUri = "https://client.test/callback";
+      const resource = publicOrigin + "/mcp";
+      const { client_id } = oauthService.registerClient({ redirect_uris: [redirectUri] });
+      const pkce = makePkce();
+      const code = oauthService.issueAuthorizationCode({
+        client: oauthService.getClient(client_id)!, redirectUri, resource,
+        codeChallenge: pkce.challenge, scope: "mcp:read",
+      });
+      const initial = { client_id, code, redirect_uri: redirectUri, code_verifier: pkce.verifier, grant_type: "authorization_code" };
+      const failInsert = () => database.sqlite.exec(`
+        CREATE TRIGGER reject_token BEFORE INSERT ON oauth_tokens
+        BEGIN SELECT RAISE(ABORT, 'no room'); END;
+      `);
+      const resume = () => database.sqlite.exec("DROP TRIGGER reject_token");
+      failInsert();
+      await expect(oauthService.exchangeToken(initial)).rejects.toMatchObject({ cause: { message: "no room" } });
+      resume();
+      expect(oauthService.listClients()[0].activeTokens).toBe(0);
+      const pair = await oauthService.exchangeToken(initial);
+      const refresh = { client_id, grant_type: "refresh_token", refresh_token: pair.refresh_token };
+      await expect(oauthService.exchangeToken({ ...refresh, scope: "mcp:write" })).rejects.toMatchObject({ oauthError: "invalid_scope" });
+      await expect(oauthService.exchangeToken({ ...refresh, resource: "https://other.test/mcp" })).rejects.toMatchObject({ oauthError: "invalid_grant" });
+      failInsert();
+      await expect(oauthService.exchangeToken(refresh)).rejects.toMatchObject({ cause: { message: "no room" } });
+      resume();
+      expect(oauthService.listClients()[0].activeTokens).toBe(2);
+      const rotated = await oauthService.exchangeToken(refresh);
+      expect(oauthService.validateAccessToken(rotated.access_token)).toMatchObject({ scope: "mcp:read", resource });
+      expect(oauthService.listClients()[0].activeTokens).toBe(3);
+      database.sqlite.exec(`
+        CREATE TRIGGER reject_delete BEFORE DELETE ON oauth_clients
+        BEGIN SELECT RAISE(ABORT, 'delete failed'); END;
+      `);
+      expect(() => oauthService.revokeClient(client_id)).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: "delete failed" }) }));
+      expect(oauthService.listClients()[0].activeTokens).toBe(3);
+      database.sqlite.exec("DROP TRIGGER reject_delete");
+      expect(oauthService.revokeClient(client_id)).toBe(true);
+      expect(database.sqlite.prepare("SELECT 1 FROM oauth_tokens WHERE client_id = ?").get(client_id)).toBeUndefined();
+      expect(oauthService.revokeClient(client_id)).toBe(false);
+    } finally {
+      await app.close();
+    }
   });
 
   it("rotates refresh tokens, detects refresh reuse, and supports RFC 7009 revocation", async () => {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Definition, Handler, Registry } from "./contracts.js";
 import { mailFilter } from "./mail-filter.js";
+import { extractWorkflowPayload, toAutomationDefinition, validateWorkflowSecurity } from "./workflow/schema.js";
 
 const identifier = z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/);
 
@@ -81,11 +82,6 @@ const definition = z.object({
   parameters: z.record(z.unknown()).default({}),
   trigger: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("manual") }).strict(),
-    z.object({
-      kind: z.literal("email"),
-      account: mailbox,
-      provider: identifier,
-    }).strict(),
     z.object({ kind: z.literal("mail"), account: mailbox, filter: mailFilter.optional() }).strict(),
     z.object({
       kind: z.literal("cron"),
@@ -119,6 +115,14 @@ export class HandlerRegistry implements Registry {
   }
 
   validate(input: unknown): Definition {
+    // Workflow plans have their own bounded, nested schema and allow multiline instructions.
+    if (input && typeof input === "object" && "handler" in input && input.handler === "workflow") {
+      const security = validateWorkflowSecurity(input);
+      if (!security.valid) throw new Error(security.issues[0].message);
+      const plan = extractWorkflowPayload(input as Record<string, unknown>);
+      this.get(plan.handler, plan.version);
+      return toAutomationDefinition(plan);
+    }
     checkSettings(input);
     const parsed = definition.safeParse(input);
     if (!parsed.success) {
@@ -136,9 +140,6 @@ export class HandlerRegistry implements Registry {
     if (!parameters || typeof parameters !== "object" || Array.isArray(parameters) ||
       Object.keys(def.parameters).some(key => !Object.hasOwn(parameters, key))) {
       throw new Error("Unexpected automation parameter");
-    }
-    if (def.trigger.kind === "email" && def.trigger.provider !== parameters.provider) {
-      throw new Error("Provider must match the email trigger");
     }
     return { ...def, parameters };
   }

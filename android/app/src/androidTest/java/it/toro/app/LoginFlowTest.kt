@@ -97,8 +97,8 @@ private class FakeToro(val ca: HeldCertificate = authority(), signer: HeldCertif
 
     private fun answer(request: RecordedRequest): MockResponse {
         if (request.getHeader("Authorization") != "Bearer $KEY") return MockResponse().setResponseCode(401)
-        val item = JSONObject().put("runId", RUN).put("provider", "Luce Prova").put("origin", "https://portale.luce.test")
-            .put("maskedAccount", "e•••@example.test").put("job", "Bolletta di dicembre")
+        val item = JSONObject().put("runId", RUN).put("provider", "Portale Esempio").put("origin", "https://portale.esempio.test")
+            .put("maskedAccount", "e•••@example.test").put("job", "Documento di dicembre")
         val login = JSONObject().put("key", "login:$RUN").put("kind", "login").put("id", RUN).put("ring", true)
         fun list(entry: JSONObject) = json(JSONObject().put("items", JSONArray().apply { if (waiting) put(entry) }))
         return when (request.path) {
@@ -169,7 +169,7 @@ private class FakeToro(val ca: HeldCertificate = authority(), signer: HeldCertif
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 28f }
             Canvas(bitmap).apply {
                 drawColor(Color.WHITE)
-                drawText("Luce Prova", 40f, 120f, paint)
+                drawText("Portale Esempio", 40f, 120f, paint)
                 paint.color = Color.LTGRAY
                 drawRect(40f, 360f, 360f, 420f, paint)
                 drawRect(40f, 560f, 360f, 620f, paint)
@@ -281,21 +281,21 @@ class LoginFlowTest {
         runBlocking { ToroNotifications.sync(context, api) }
         waitFor("the notification") { notified() != null }
         val texts = notified()!!.extras.run { "${getCharSequence(Notification.EXTRA_TITLE)} ${getCharSequence(Notification.EXTRA_TEXT)}" }
-        listOf("Luce", "luce.test", "example", "Bolletta", RUN).forEach { assertFalse(texts, it in texts) }
+        listOf("Portale", "esempio.test", "example", "Documento", RUN).forEach { assertFalse(texts, it in texts) }
 
         // No screen of the app is open: the tap has to start it
         device.pressHome()
         device.openNotification()
         device.wait(Until.findObject(By.text("Accesso richiesto")), 10_000).click()
-        waitForText("Luce Prova")
-        listOf("https://portale.luce.test", "e•••@example.test", "Bolletta di dicembre").forEach { compose.onNodeWithText(it).assertIsDisplayed() }
+        waitForText("Portale Esempio")
+        listOf("https://portale.esempio.test", "e•••@example.test", "Documento di dicembre").forEach { compose.onNodeWithText(it).assertIsDisplayed() }
         assertTrue(secure())
         compose.waitForIdle()
         assertEquals(0, toro.grants)
 
         tapAccedi()
         waitForPage(1)
-        compose.onNodeWithTag("loginOrigin").assertTextEquals("https://portale.luce.test")
+        compose.onNodeWithTag("loginOrigin").assertTextEquals("https://portale.esempio.test")
         assertTrue(secure())
 
         compose.onNodeWithTag("loginViewer").performTouchInput { click(center) }
@@ -474,7 +474,7 @@ class LoginFlowTest {
         tapAccedi()
         waitForPage(1)
         val view = pageView()
-        assertTrue("Luce Prova" in view.contentDescription)
+        assertTrue("Portale Esempio" in view.contentDescription)
         val info = EditorInfo()
         instrumentation.runOnMainSync {
             val keyboard = view.onCreateInputConnection(info)

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseQuickReminder } from "../src/services/reminder-time.js";
+import { advanceRecurrence } from "../src/services/reminder.service.js";
 
 // Thursday 17 Dec 2026, 14:20 local time
 const NOW = new Date(2026, 11, 17, 14, 20);
@@ -64,5 +65,22 @@ describe("quick-add parser (no AI)", () => {
     expect(it1.dueAt).toBe(at(2026, 12, 18, 10));
     expect(parseQuickReminder("remind me to buy milk", NOW).title).toBe("buy milk");
     expect(parseQuickReminder("todo: rinnovare dominio", NOW).title).toBe("rinnovare dominio");
+  });
+
+  it("never lands in the next month when the day does not exist", () => {
+    const november = new Date(2026, 10, 10, 12, 0);
+    expect(parseQuickReminder("affitto il 31", november).dueAt).toBe(at(2026, 12, 31, 9));
+    expect(parseQuickReminder("affitto il 31", new Date(2027, 0, 31, 12, 0)).dueAt).toBe(at(2027, 1, 31, 18));
+    expect(parseQuickReminder("affitto il 30", new Date(2027, 0, 31, 12, 0)).dueAt).toBe(at(2027, 3, 30, 9));
+    expect(parseQuickReminder("dichiarazione 31/04", november).dueAt).toBe(at(2027, 4, 30, 9));
+    expect(parseQuickReminder("tagliando 29 febbraio", november).dueAt).toBe(at(2027, 2, 28, 9));
+    expect(parseQuickReminder("tagliando 29/02/2028", november).dueAt).toBe(at(2028, 2, 29, 9));
+  });
+
+  it("repeats every month without skipping the short ones", () => {
+    const next = (from: string, after: string) => advanceRecurrence(from, "monthly", Date.parse(after));
+    expect(next(at(2027, 1, 31, 9), at(2027, 1, 31, 10))).toBe(at(2027, 2, 28, 9));
+    expect(next(at(2027, 1, 31, 9), at(2027, 3, 5, 10))).toBe(at(2027, 3, 31, 9));
+    expect(next(at(2026, 12, 15, 9), at(2026, 12, 15, 10))).toBe(at(2027, 1, 15, 9));
   });
 });

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
+import { whatsAppMediaDirectory } from "../src/services/whatsapp-media.js";
 import type { WAMessage } from "@whiskeysockets/baileys";
 import { createDatabase, type ToroDatabase } from "../src/db/client.js";
+import { attentionItems } from "../src/db/schema.js";
 import { loadConfig } from "../src/config/env.js";
 import { createLogger } from "../src/utils/logger.js";
 import { ConversationService } from "../src/services/conversation.service.js";
@@ -19,6 +23,7 @@ import { TriageQueueStore } from "../src/services/triage-queue.js";
 import { WhatsAppService } from "../src/services/whatsapp.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import type { AiProvider, StructuredCompletionParams } from "../src/providers/ai-provider.js";
+import { withOperations } from "./operations-fixture.js";
 
 const START = Date.parse("2026-12-16T10:00:00.000Z");
 const MIN = 60_000;
@@ -125,6 +130,32 @@ describe("Blacklist", () => {
   let database: ToroDatabase;
   afterEach(() => database?.close());
 
+  it("keeps downloads if disabling a project link rolls back the exclusion", ({ onTestFinished }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "toro-exclusion-"));
+    onTestFinished(() => fs.rmSync(root, { force: true, recursive: true }));
+    database = createDatabase(path.join(root, "fixture.db"));
+    const t = setup(database);
+    const group = t.chat("whatsapp", "group", "Team");
+    const project = t.codexSvc.registerProject({ slug: "demo", rootPath: root });
+    t.convSvc.linkConversationToProject({ projectId: project.id, conversationId: group.id });
+    const dir = whatsAppMediaDirectory(database.sqlite.name);
+    fs.mkdirSync(dir, { recursive: true });
+    const savedPath = path.join(dir, "attachment.txt");
+    fs.writeFileSync(savedPath, "test");
+    t.convSvc.appendMessage({ conversationId: group.id, role: "member", content: "file",
+      metadata: { media: { type: "documentMessage", mediaKey: "test", savedPath } } });
+    database.sqlite.exec(`
+      CREATE TRIGGER reject_unlink BEFORE UPDATE ON project_links
+      BEGIN SELECT RAISE(ABORT, 'link failed'); END;
+    `);
+    expect(() => t.convSvc.excludeChat(group.id)).toThrow(expect.objectContaining({ cause: expect.objectContaining({ message: "link failed" }) }));
+    expect(t.convSvc.getMessages(group.id)).toHaveLength(1);
+    expect(fs.readFileSync(savedPath, "utf8")).toBe("test");
+    database.sqlite.exec("DROP TRIGGER reject_unlink");
+    t.convSvc.excludeChat(group.id);
+    expect(fs.existsSync(savedPath)).toBe(false);
+  });
+
   it("forgets a blacklisted chat, stops storing it, and can track it again", () => {
     database = createDatabase(":memory:");
     const t = setup(database);
@@ -141,12 +172,14 @@ describe("Blacklist", () => {
       mentionsMe: true,
       monitored: false,
     });
-    expect(t.attention.listActive()).toHaveLength(1);
+    expect(database.db.select().from(attentionItems).all()).toMatchObject([
+      { conversationId: group.id, status: "pending" },
+    ]);
 
     const res = t.convSvc.excludeChat(group.id);
     expect(res).toMatchObject({ alreadyExcluded: false, deletedMessages: 2, monitoringStopped: ["toro"] });
     expect(t.convSvc.getMessages(group.id)).toHaveLength(0);
-    expect(t.attention.listActive()).toHaveLength(0);
+    expect(database.db.select().from(attentionItems).all()).toHaveLength(0);
     expect(t.convSvc.listProjectLinks()[0].link.autoTriage).toBe(false);
     expect(t.convSvc.excludeChat(group.id).alreadyExcluded).toBe(true);
 
@@ -219,6 +252,27 @@ describe("Chat context for every tracked chat", () => {
   let database: ToroDatabase;
   afterEach(() => database?.close());
 
+  it("drops delayed context and findings after a chat is ignored or manually edited", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const first = t.chat("whatsapp", "dm", "First");
+    const other = t.chat("telegram_user", "dm", "Second");
+    t.say(first, "old", -30 * MIN);
+    t.say(other, "also old", -31 * MIN);
+    t.setReply(async () => {
+      t.convSvc.excludeChat(first.id);
+      await t.context.updateChatContext(other.id, { context: "edited" });
+      return { chats: ["C1", "C2"].map(chat => ({ chat, context: "stale", alerts: [],
+        reminders: [{ title: "stale", notes: "", due_at: new Date(START + HOUR).toISOString() }] })) };
+    });
+    expect(await t.context.sweep()).toBe(0);
+    expect(t.calls).toHaveLength(1);
+    expect(t.context.getContext(first.id)?.context).toBeNull();
+    expect(t.context.listContexts().map(c => [c.context, c.newMessages])).toEqual([["edited", 0]]);
+    expect(t.notes).toEqual([]);
+    expect(t.approvalSvc.listPendingActions()).toEqual([]);
+  });
+
   it("updates quiet or busy chats together in one AI call, then only with what is new", async () => {
     database = createDatabase(":memory:");
     const t = setup(database);
@@ -260,6 +314,34 @@ describe("Chat context for every tracked chat", () => {
     expect(second).not.toContain("partiamo il 3 gennaio");
   });
 
+  it("keeps updating and notifying the other chats when one notification fails", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const first = t.chat("whatsapp", "dm", "First");
+    const second = t.chat("telegram_user", "dm", "Second");
+    t.say(first, "one", -30 * MIN);
+    t.say(second, "two", -31 * MIN);
+    t.setReply(() => ({
+      chats: ["C1", "C2"].map(chat => ({
+        chat, context: `Summary ${chat}`, reminders: [],
+        alerts: [{ message_number: 1, needs_reply: false, text: "News" }],
+      })),
+    }));
+    t.context.setNotifier(async notification => {
+      t.notes.push(notification);
+      if (notification.conversation.id === first.id) throw new Error("Telegram unavailable");
+    });
+
+    expect(await t.context.sweep()).toBe(2);
+    expect(t.calls).toHaveLength(1);
+    expect(t.notes.map(n => n.conversation.id)).toEqual([first.id, second.id]);
+    expect(t.context.getContext(first.id)).toMatchObject({ context: "Summary C1", newMessages: 0 });
+    expect(t.context.getContext(second.id)).toMatchObject({ context: "Summary C2", newMessages: 0 });
+    t.setClock(2 * HOUR);
+    expect(await t.context.sweep()).toBe(0);
+    expect(t.notes).toHaveLength(2);
+  });
+
   it("alerts by the rule, proposes future reminders and arms the 1h follow-up", async () => {
     database = createDatabase(":memory:");
     const t = setup(database);
@@ -299,7 +381,36 @@ describe("Chat context for every tracked chat", () => {
 
     // The alert that needs an answer gets the 1h reminder
     expect(t.notes[0].attentionItemId).toBeTruthy();
-    expect(t.attention.listActive()[0]).toMatchObject({ reason: "context", status: "open" });
+    expect(t.attention.getItem(t.notes[0].attentionItemId!)).toMatchObject({ reason: "context", status: "open" });
+  });
+
+  it("does not ask for an answer he gave while the AI was reading, nor repeat old reminders on a rebuild", async () => {
+    database = createDatabase(":memory:");
+    const t = setup(database);
+    const luca = t.chat("whatsapp", "dm", "Luca");
+    t.say(luca, "mi confermi la cena?", -25 * MIN, "Luca");
+    const finding = (message_number: number, title: string) => ({ title, notes: "", message_number,
+      due_at: new Date(START + 48 * HOUR).toISOString() });
+    t.setReply(() => {
+      t.say(luca, "confermo!", 0, "Me", "user");
+      return { chats: [{ chat: "C1", context: "Cena", reminders: [finding(1, "Cena")], alerts: [
+        { message_number: 1, needs_reply: true, text: "Conferma la cena" },
+      ] }] };
+    });
+    await t.context.sweep();
+    expect(t.notes).toHaveLength(1);
+    expect(t.notes[0]).toMatchObject({ alerts: [], attentionItemId: null });
+    expect(t.notes[0].actions).toHaveLength(1);
+    expect(database.db.select().from(attentionItems).all()).toEqual([]);
+
+    // A rebuild reads the covered messages again: only the new one can bring a reminder
+    t.say(luca, "e domenica pranzo da me", 5 * MIN, "Luca");
+    t.setClock(10 * MIN);
+    t.setReply(() => ({ chats: [{ chat: "C1", context: "Cena e pranzo", alerts: [],
+      reminders: [finding(1, "Cena"), finding(3, "Pranzo")] }] }));
+    await t.context.refreshChat(luca.id, { force: true });
+    expect(t.calls.at(-1)?.userPrompt).toContain("mi confermi la cena?");
+    expect(t.notes.at(-1)?.actions.map((a) => JSON.parse(a.payloadJson).title)).toEqual(["Pranzo"]);
   });
 
   it("monitored chats only get their context here, and a failed call backs off", async () => {
@@ -339,7 +450,7 @@ describe("Tools: blacklist, contexts, importance rule", () => {
     // list_chat_contexts checks the last 24 hours against Date.now().
     const clock = vi.spyOn(Date, "now").mockImplementation(t.now);
     onTestFinished(() => clock.mockRestore());
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService: t.convSvc,
       memoryService: t.memSvc,
       emailService: new EmailService(database, t.approvalSvc, createLogger("silent")),
@@ -348,7 +459,7 @@ describe("Tools: blacklist, contexts, importance rule", () => {
       linkService: new LinkService(database, t.convSvc, t.codexSvc),
       importanceRules: t.rules,
       chatContextService: t.context,
-    });
+    }));
     const ctx: ToolExecutionContext = { source: "brain", createdPendingActions: [], spawnedCodexTasks: [] };
     const r6 = t.chat("whatsapp", "group", "GAMES CLUB");
     t.chat("telegram_user", "group", "Calcetto Martedì");

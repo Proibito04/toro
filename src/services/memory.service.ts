@@ -1,12 +1,10 @@
-import { and, asc, desc, eq, lte } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { ToroDatabase } from "../db/client.js";
 import {
   goals,
   memories,
-  reminders,
   type GoalRow,
   type MemoryRow,
-  type ReminderRow,
 } from "../db/schema.js";
 import { toSafeFtsQuery } from "../db/fts.js";
 import { ReminderService } from "./reminder.service.js";
@@ -17,7 +15,7 @@ export type MemoryCategory = "fact" | "preference" | "context" | "decision" | "p
 export type GoalStatus = "active" | "paused" | "completed" | "archived";
 export type GoalPriority = "low" | "medium" | "high";
 
-export interface MemoryItem extends Omit<MemoryRow, "tagsJson"> {
+interface MemoryItem extends Omit<MemoryRow, "tagsJson"> {
   tags: string[];
 }
 

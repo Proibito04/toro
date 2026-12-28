@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../utils/logger.js";
+import { errorMessage } from "../../utils/text.js";
 
 /**
  * Garmin Connect Personal API client (official API, https://developer.garmin.com/gc-developer-program/personal/).
@@ -17,9 +18,9 @@ import type { Logger } from "../../utils/logger.js";
  */
 
 export const GARMIN_KEY_SETTINGS_URL = "https://connect.garmin.com/app/settings/personalApiToken";
-export const GARMIN_TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
+const GARMIN_TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
 
-export type GarminErrorCode =
+type GarminErrorCode =
   | "auth"
   | "forbidden"
   | "not_found"
@@ -55,7 +56,7 @@ export function newFetchStats(): FetchStats {
 
 export type QueryValue = string | number | boolean | undefined | null | Array<string | number>;
 
-export interface GetOptions {
+interface GetOptions {
   params?: Record<string, QueryValue>;
   /** Cache lifetime; 0/undefined = not cached */
   ttlMs?: number;
@@ -64,7 +65,7 @@ export interface GetOptions {
   stats?: FetchStats;
 }
 
-export interface GarminClientOptions {
+interface GarminClientOptions {
   apiKey: string;
   baseUrl: string;
   timeoutMs?: number;
@@ -219,7 +220,14 @@ export class GarminClient {
     if (!pending) {
       pending = (async () => {
         const res = await this.request(key, "application/json");
-        const text = res ? await res.text() : "";
+        let text = "";
+        if (res) {
+          try {
+            text = await res.text();
+          } catch (err) {
+            throw this.fail(this.networkError(err, pathname));
+          }
+        }
         const fetchedAt = this.now();
         let value: unknown = null;
         if (text.trim()) {
@@ -248,24 +256,61 @@ export class GarminClient {
     );
     if (!res) throw new GarminApiError(`Garmin returned no file for ${pathname}.`, "not_found", 204);
     const length = Number(res.headers.get("content-length") ?? 0);
-    if (length > MAX_BINARY_BYTES) {
-      throw new GarminApiError(`The file at ${pathname} is too large (${length} bytes).`, "invalid_response", res.status);
+    if (Number.isFinite(length) && length > MAX_BINARY_BYTES) {
+      await res.body?.cancel().catch(() => undefined);
+      throw this.fail(new GarminApiError(`The file at ${pathname} is too large (${length} bytes).`, "invalid_response", res.status));
     }
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    const bytes = await this.readBytesBounded(res, pathname);
     if (bytes.byteLength === 0) throw new GarminApiError(`Garmin returned an empty file for ${pathname}.`, "not_found", res.status);
     this.note(options.stats, this.now(), false);
     return bytes;
+  }
+
+  private async readBytesBounded(res: Response, pathname: string): Promise<Uint8Array> {
+    if (!res.body) {
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await res.arrayBuffer());
+      } catch (err) {
+        throw this.fail(this.networkError(err, pathname));
+      }
+      if (bytes.byteLength > MAX_BINARY_BYTES) {
+        throw this.fail(new GarminApiError(`The file at ${pathname} is too large (${bytes.byteLength} bytes).`, "invalid_response", res.status));
+      }
+      return bytes;
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_BINARY_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw this.fail(new GarminApiError(`The file at ${pathname} exceeds ${MAX_BINARY_BYTES} bytes.`, "invalid_response", res.status));
+        }
+        chunks.push(value);
+      }
+    } catch (err) {
+      if (err instanceof GarminApiError) throw err;
+      throw this.fail(this.networkError(err, pathname));
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
   }
 
   /** Make sure a usable token exists (exchanging the key if needed) and describe it. */
   async ensureToken(force = false): Promise<{ expiresAt: string; keyExpiresAt: string | null }> {
     const token = await this.getToken(force);
     return { expiresAt: new Date(token.expiresAt * 1000).toISOString(), keyExpiresAt: this.keyExpiry(token) };
-  }
-
-  clearCache(): void {
-    this.cache.clear();
-    this.cacheBytes = 0;
   }
 
   status() {
@@ -334,8 +379,11 @@ export class GarminClient {
     return left > RENEW_BEFORE_S || nowS - token.issuedAt < 600;
   }
 
-  private async getToken(force = false): Promise<Token> {
+  private async getToken(force = false, rejectedAccessToken?: string): Promise<Token> {
     if (!force && this.tokenUsable(this.token)) return this.token;
+    if (force && rejectedAccessToken && this.tokenUsable(this.token) && this.token.accessToken !== rejectedAccessToken) {
+      return this.token;
+    }
     if (this.authFailure && this.authFailure.until > this.now()) throw this.authFailure.error;
     if (!this.tokenPromise) {
       this.tokenPromise = (async () => {
@@ -445,13 +493,20 @@ export class GarminClient {
       await fs.rename(tmp, file);
     } catch (err) {
       await fs.rm(tmp, { force: true }).catch(() => undefined);
-      this.opts.logger?.warn({ err: err instanceof Error ? err.message : String(err) }, "Could not cache the Garmin token on disk");
+      this.opts.logger?.warn({ err: errorMessage(err) }, "Could not cache the Garmin token on disk");
     }
   }
 
   /** Authenticated GET with retries. Returns null for 204 No Content. */
   private async request(pathAndQuery: string, accept: string): Promise<Response | null> {
+    if (!pathAndQuery.startsWith("/") || pathAndQuery.startsWith("//")) {
+      throw this.fail(new GarminApiError(`Invalid Garmin API path: ${pathAndQuery}`, "bad_request"));
+    }
     const url = `${this.baseUrl}${pathAndQuery}`;
+    const baseOrigin = new URL(this.baseUrl).origin;
+    if (new URL(url).origin !== baseOrigin) {
+      throw this.fail(new GarminApiError(`Refusing cross-origin Garmin request: ${pathAndQuery}`, "bad_request"));
+    }
     const label = pathAndQuery.split("?")[0];
     let renewedToken = false;
     for (let attempt = 0; ; attempt++) {
@@ -482,7 +537,7 @@ export class GarminClient {
         // Revoked or expired early: get a new token from the key and retry once
         renewedToken = true;
         await res.body?.cancel().catch(() => undefined);
-        await this.getToken(true);
+        await this.getToken(true, token.accessToken);
         attempt--;
         continue;
       }

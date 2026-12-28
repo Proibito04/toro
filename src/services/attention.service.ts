@@ -12,6 +12,7 @@ import {
 import type { AiProvider } from "../providers/ai-provider.js";
 import { formatLocalNow, newId } from "../utils/ids.js";
 import type { Logger } from "../utils/logger.js";
+import { clip } from "../utils/text.js";
 import { formatClock, formatDuration } from "../utils/time.js";
 import type { ConversationService } from "./conversation.service.js";
 import { emailOriginOfMessage } from "./chat-reply.js";
@@ -29,10 +30,10 @@ import { senderLabel, type ChatMessage } from "./sender-contact.service.js";
  * - monitored: Smart Triage flagged it in a monitored chat
  * - context: the chat context update or the email listener found it (silent on board)
  */
-export type AttentionReason = "vip" | "mention" | "question" | "monitored" | "context";
-export type AttentionPriority = "urgent" | "normal";
+type AttentionReason = "vip" | "mention" | "question" | "monitored" | "context";
+type AttentionPriority = "urgent" | "normal";
 
-export interface IncomingChatMessage {
+interface IncomingChatMessage {
   platform: "telegram" | "whatsapp";
   conversation: ConversationRow;
   message: MessageRow;
@@ -98,7 +99,7 @@ export interface AttentionChangeEvent {
 }
 
 /** Edoardo dealt with a chat himself, so anything still queued to answer it is stale. */
-export interface ChatHandledEvent {
+interface ChatHandledEvent {
   conversation: ConversationRow;
   /** When he did it */
   at: string;
@@ -113,6 +114,8 @@ interface TrackInput {
   summary: string;
   reason?: "monitored" | "context" | "vip";
   priority?: AttentionPriority;
+  /** Triage finished a tagged request after a newer request became the reply target. */
+  lateTriageTag?: boolean;
 }
 
 export interface AttentionDigestNotification {
@@ -191,10 +194,6 @@ function sentByToro(message: Pick<MessageRow, "metadataJson">): boolean {
   } catch {
     return false;
   }
-}
-
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 function words(text: string): string[] {
@@ -302,6 +301,8 @@ export class AttentionService {
   private readonly listeners = new Set<(event: AttentionChangeEvent) => void>();
   private readonly handledListeners = new Set<(event: ChatHandledEvent) => void>();
   private ticking = false;
+  /** tick() evaluates one window at a time. Capture the first question that missed its prompt. */
+  private judging?: { id: string; late?: { message: MessageRow; reason: AttentionReason } };
   private readonly rules: ImportanceRulesStore;
   private messageHumanizer: MessageHumanizerService | null = null;
 
@@ -572,8 +573,8 @@ export class AttentionService {
    * tracks it in the unified attention ledger (1 row per chat) and emits a live board update.
    * `ping` also sends the instant ping of an urgent alert (never during quiet hours).
    */
-  trackNotified(input: TrackInput & { ping?: boolean }): string | null {
-    const itemId = this.track(input);
+  trackNotified(input: TrackInput & { ping?: boolean }, afterCommit?: Array<() => void>): string | null {
+    const itemId = this.track(input, afterCommit);
     if (itemId && input.ping) {
       void this.notify({
         itemId,
@@ -591,15 +592,49 @@ export class AttentionService {
     return itemId;
   }
 
-  private track(input: TrackInput): string | null {
+  private track(input: TrackInput, afterCommit?: Array<() => void>): string | null {
     if (this.isMuted(input.conversation)) return null;
 
+    const publish = (event: AttentionChangeEvent) => {
+      if (afterCommit) afterCommit.push(() => this.emit(event));
+      else this.emit(event);
+    };
     const reason = input.reason ?? "monitored";
     const priority: AttentionPriority = input.priority ?? (reason === "context" ? "normal" : "urgent");
     const first = this.followupMinutes[0];
     const nowIso = new Date(this.now()).toISOString();
 
     const open = this.findItem(input.conversation.id, "open");
+    if (input.lateTriageTag) {
+      if (!open) return null;
+      // The reminder check counts an owner message tied with the tag as an answer.
+      const firstMessageAt =
+        input.message.sentAt < open.firstMessageAt && !this.hasAnswered(input.conversation.id, input.message.sentAt)
+          ? input.message.sentAt
+          : open.firstMessageAt;
+      const upgrading = open.priority !== "urgent";
+      if (upgrading || open.firstMessageAt !== firstMessageAt) {
+        // Waking from a snooze leaves an urgent alert open with its deadline cleared.
+        const next = this.followupMinutes[open.followupsSent];
+        const dueAt = upgrading && !open.dueAt && !open.snoozedUntil && next !== undefined
+          ? new Date(Date.parse(input.message.sentAt) + next * 60_000).toISOString()
+          : open.dueAt;
+        // The same alert can become VIP or resume reminders after a snooze clears the deadline.
+        const followupStartedAt = open.followupStartedAt ?? (upgrading ? null : open.firstMessageAt);
+        this.database.db
+          .update(attentionItems)
+          .set({
+            priority: "urgent", firstMessageAt, followupStartedAt, dueAt,
+            // While snoozed, updatedAt is the cutoff for waking on a newer message below.
+            updatedAt: open.snoozedUntil ? open.updatedAt : nowIso,
+          })
+          .where(eq(attentionItems.id, open.id))
+          .run();
+        publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
+      }
+      // The older notice must not offer a control for the newer request.
+      return null;
+    }
     if (open) {
       const nextPriority = higherPriority(open.priority, priority);
       const patch: Partial<Omit<AttentionItemRow, "id" | "createdAt">> = {
@@ -617,7 +652,7 @@ export class AttentionService {
         patch.snoozedUntil = null;
       }
       this.update(open.id, patch);
-      this.emit({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
+      publish({ kind: "updated", itemId: open.id, conversationId: input.conversation.id });
       return open.id;
     }
 
@@ -644,7 +679,7 @@ export class AttentionService {
     if (priority === "urgent" && first !== undefined && dueMs !== null) {
       this.logFollowupStarted(input.conversation, first, dueMs);
     }
-    this.emit({ kind: "created", itemId: id, conversationId: input.conversation.id });
+    publish({ kind: "created", itemId: id, conversationId: input.conversation.id });
     return id;
   }
 
@@ -696,15 +731,6 @@ export class AttentionService {
     this.update(itemId, { snoozedUntil: null, dueAt: null });
     this.emit({ kind: "unsnoozed", itemId, conversationId: row.conversationId });
     return this.getItem(itemId);
-  }
-
-  listActive(): AttentionItemRow[] {
-    return this.database.db
-      .select()
-      .from(attentionItems)
-      .where(inArray(attentionItems.status, ["pending", "open"]))
-      .orderBy(asc(attentionItems.dueAt))
-      .all();
   }
 
   /** Enriched open items for rendering the live Alerts board (excludes muted/excluded chats). */
@@ -775,7 +801,7 @@ export class AttentionService {
         id: m.id,
         externalMsgId: m.externalMsgId,
         senderName: senderLabel(m),
-        content: clip(m.content, MAX_CHARS),
+        content: clip(m.content, MAX_CHARS, { append: "ellipsis" }),
         sentAt: m.sentAt,
       })),
       waitingMs: Math.max(0, nowMs - Date.parse(row.firstMessageAt)),
@@ -832,7 +858,7 @@ export class AttentionService {
       .map((m) => {
         const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "someone");
         const max = !isEmail ? MAX_CHARS : m.id === messageId ? 4000 : 1000;
-        return `[${m.sentAt}] ${who}: ${clip(m.content, max)}`;
+        return `[${m.sentAt}] ${who}: ${clip(m.content, max, { append: "ellipsis" })}`;
       })
       .join("\n");
 
@@ -908,7 +934,9 @@ export class AttentionService {
           this.emit({ kind: "answered", itemId: item.id, conversationId: item.conversationId, pingMessageIds: pingIds });
           continue;
         }
-        const anchor = Date.parse(item.notifiedAt ?? item.firstMessageAt);
+        // updatedAt: a snooze that ends or a newer question starts the 72h again
+        const anchor = Math.max(...[item.notifiedAt ?? item.firstMessageAt, item.updatedAt, item.snoozedUntil ?? ""]
+          .map((iso) => Date.parse(iso)).filter(Number.isFinite));
         if (Number.isFinite(anchor) && nowMs - anchor >= NORMAL_EXPIRE_MS) {
           const pingIds = item.pingMessageId ? [item.pingMessageId] : [];
           this.update(item.id, { status: "done", dueAt: null, snoozedUntil: null, pingMessageId: null });
@@ -928,12 +956,15 @@ export class AttentionService {
         )
         .orderBy(asc(attentionItems.dueAt))
         .all();
-      for (const item of due) {
+      for (const candidate of due) {
         try {
+          // A preceding notification may have waited while the owner snoozed or closed this one.
+          const item = this.getItem(candidate.id);
+          if (!item || item.status !== candidate.status || !item.dueAt || item.dueAt > nowIso) continue;
           if (item.status === "pending") await this.closeWindow(item);
           else await this.handleDueOpenItem(item);
         } catch (err) {
-          this.logger.error({ err, itemId: item.id }, "Attention check failed");
+          this.logger.error({ err, itemId: candidate.id }, "Attention check failed");
         }
       }
 
@@ -951,6 +982,7 @@ export class AttentionService {
     const pending = this.findItem(conversation.id, "pending");
     if (pending) {
       // The open window already collects every message of this chat until it closes.
+      if (this.judging?.id === pending.id) this.judging.late ??= { message, reason };
       const patch: Partial<Omit<AttentionItemRow, "id" | "createdAt">> = {};
       if (RANK[reason] > RANK[pending.reason as AttentionReason]) {
         patch.reason = reason;
@@ -1022,12 +1054,27 @@ export class AttentionService {
       if (allMedia) {
         summary = mediaSummary(waiting[waiting.length - 1].content);
       } else {
-        const decision = await this.classify(conversation, item.reason as AttentionReason, earlier, waiting);
+        this.judging = { id: item.id };
+        const check = this.judging;
+        let decision: AttentionDecision;
+        try {
+          decision = await this.classify(conversation, item.reason as AttentionReason, earlier, waiting);
+        } finally {
+          this.judging = undefined;
+        }
+        const { late } = check;
+        const current = this.getItem(item.id);
+        if (current?.status !== "pending" || current.messageId !== item.messageId || this.isMuted(conversation)) return;
+        if (this.hasAnswered(conversation.id, item.firstMessageAt)) {
+          this.update(item.id, { status: "answered", dueAt: null });
+          return;
+        }
         if (!decision.needs_reply) {
           this.update(item.id, { status: "ignored", dueAt: null });
           this.logger.info(
             `[timer] closed: nothing in "${conversation.title}" needs your answer (${waiting.length} message(s) checked)`
           );
+          if (late) this.openWindow(conversation, late.message, late.reason);
           return;
         }
         summary = decision.summary;
@@ -1167,10 +1214,11 @@ export class AttentionService {
 
     const steps = this.followupMinutes;
     const firstMsgMs = Date.parse(item.firstMessageAt);
-    const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : firstMsgMs;
+    const scheduleStartMs = item.followupStartedAt ? Date.parse(item.followupStartedAt) : firstMsgMs;
+    const notifiedMs = item.notifiedAt ? Date.parse(item.notifiedAt) : scheduleStartMs;
     // Overnight messages deferred to morning count follow-up steps from wake time, not sleep hours.
     const stepAnchorMs =
-      notifiedMs - firstMsgMs > this.config.ATTENTION_BURST_MS * 2 ? notifiedMs : firstMsgMs;
+      notifiedMs - scheduleStartMs > this.config.ATTENTION_BURST_MS * 2 ? notifiedMs : scheduleStartMs;
     const waitingMs = nowMs - firstMsgMs;
     const elapsedForStepsMs = Math.max(0, nowMs - stepAnchorMs);
     // After downtime several reminders can be overdue at once: send only the latest one.
@@ -1261,7 +1309,7 @@ export class AttentionService {
     const platform = this.platformName(conversation);
     const line = (m: ChatMessage, n?: number) => {
       const who = m.role === "user" ? "Edoardo (me)" : (senderLabel(m) ?? "someone");
-      return `${n !== undefined ? `#${n} ` : ""}[${m.sentAt}] ${who}: ${clip(m.content, MAX_CHARS)}`;
+      return `${n !== undefined ? `#${n} ` : ""}[${m.sentAt}] ${who}: ${clip(m.content, MAX_CHARS, { append: "ellipsis" })}`;
     };
 
     const systemPrompt = [
@@ -1327,7 +1375,7 @@ export class AttentionService {
       senderName: request ? senderLabel(request) : null,
       messages: input.waiting.map((m) => ({
         senderName: senderLabel(m),
-        content: clip(m.content, MAX_CHARS),
+        content: clip(m.content, MAX_CHARS, { append: "ellipsis" }),
         sentAt: m.sentAt,
       })),
       summary: input.summary,
@@ -1444,7 +1492,7 @@ export class AttentionService {
     );
   }
 
-  private insert(row: Omit<AttentionItemRow, "createdAt" | "updatedAt">): void {
+  private insert(row: Omit<AttentionItemRow, "createdAt" | "updatedAt" | "followupStartedAt">): void {
     const ts = new Date(this.now()).toISOString();
     this.database.db
       .insert(attentionItems)

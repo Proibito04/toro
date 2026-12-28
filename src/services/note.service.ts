@@ -1,8 +1,11 @@
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, getColumns, sql, type SQL } from "drizzle-orm";
+import type { NoteStatusFilter } from "../contracts/note.js";
 import type { ToroDatabase } from "../db/client.js";
 import { toSafeFtsQuery } from "../db/fts.js";
-import { notes, type NoteRow } from "../db/schema.js";
+import { notes, projects, type NoteRow } from "../db/schema.js";
+import { InvalidInputError, NotFoundError } from "../utils/errors.js";
 import { newId, nowIso, safeJsonParse } from "../utils/ids.js";
+import { clip, errorMessage } from "../utils/text.js";
 import { categoryKey, normalizeCategories, selectCategories } from "./categories.js";
 import { normalizeJournalDate } from "./dav/icalendar.js";
 
@@ -14,8 +17,7 @@ import { normalizeJournalDate } from "./dav/icalendar.js";
  * Notes are Edoardo's own writing. Facts Toro keeps about him are memories (memory.service.ts).
  */
 
-export type NoteStatus = "active" | "deleted";
-export type NoteStatusFilter = NoteStatus | "all";
+type NoteStatus = "active" | "deleted";
 /** me = Edoardo in a chat with Toro · app = his phone's notes app · toro = written by Toro */
 export type NoteSource = "me" | "app" | "toro" | "telegram" | "whatsapp" | "email" | "api" | "mcp";
 
@@ -42,7 +44,7 @@ export interface Note {
   updatedAt: string;
 }
 
-export interface NoteInput {
+interface NoteInput {
   title?: string;
   body?: string;
   tags?: string[];
@@ -55,7 +57,7 @@ export interface NoteInput {
   sourceConversationId?: string | null;
 }
 
-export interface NotePatch {
+interface NotePatch {
   title?: string;
   body?: string;
   tags?: string[];
@@ -65,7 +67,7 @@ export interface NotePatch {
   date?: string | null;
 }
 
-export interface NoteFilter {
+interface NoteFilter {
   /** Default "active" */
   status?: NoteStatusFilter;
   /** undefined = every category, null = uncategorized */
@@ -79,7 +81,7 @@ export interface NoteFilter {
   limit?: number;
 }
 
-export type NoteChangeKind = "created" | "updated" | "deleted" | "restored" | "external";
+type NoteChangeKind = "created" | "updated" | "deleted" | "restored" | "external";
 
 export interface NoteChange {
   kind: NoteChangeKind;
@@ -88,13 +90,10 @@ export interface NoteChange {
   origin: "local" | "sync";
 }
 
-/** Bad input (empty note, unreadable date): a 400 over the API */
-export class NoteInputError extends Error {
-  readonly statusCode = 400;
-}
+/** Bad input (empty note, unreadable date, unknown project): a 400 over the API */
+export class NoteInputError extends InvalidInputError {}
 
-export class NoteNotFoundError extends Error {
-  readonly statusCode = 404;
+export class NoteNotFoundError extends NotFoundError {
   constructor(id: string) {
     super(`Note not found: ${id}`);
   }
@@ -118,14 +117,14 @@ export function noteDisplayTitle(note: Pick<Note, "title" | "body">): string {
   if (note.title.trim()) return note.title.trim();
   const firstLine = note.body.split("\n").find((l) => l.trim())?.trim() ?? "";
   if (!firstLine) return "(empty note)";
-  return firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine;
+  return clip(firstLine, 80);
 }
 
 function normalizeDate(value: string | null | undefined): string | null {
   try {
     return normalizeJournalDate(value);
   } catch (err) {
-    throw new NoteInputError(err instanceof Error ? err.message : String(err));
+    throw new NoteInputError(errorMessage(err));
   }
 }
 
@@ -196,10 +195,18 @@ export class NoteService {
     return note;
   }
 
+  /** The project can be removed while a chat works on it. The note would then lose it without anyone noticing. */
+  requireProject(id: string): void {
+    if (!this.database.db.select({ id: projects.id }).from(projects).where(eq(projects.id, id)).get()) {
+      throw new NoteInputError("Unknown project. It may have been removed.");
+    }
+  }
+
   create(input: NoteInput, origin: NoteChange["origin"] = "local"): Note {
     const title = input.title?.trim() ?? "";
     const body = input.body?.replace(/\s+$/, "") ?? "";
     if (!title && !body.trim()) throw new NoteInputError("A note needs a title or a body");
+    if (input.projectId != null) this.requireProject(input.projectId);
     const ts = nowIso();
     const row: NoteRow = {
       id: newId("note"),
@@ -225,6 +232,8 @@ export class NoteService {
   }
 
   list(filter: NoteFilter = {}): Note[] {
+    // An unknown project is an error (D2), not a project without notes
+    if (filter.projectId !== undefined) this.requireProject(filter.projectId);
     const conditions: SQL[] = [];
     const status = filter.status ?? "active";
     if (status !== "all") conditions.push(eq(notes.status, status));
@@ -233,7 +242,7 @@ export class NoteService {
       const key = categoryKey(projectSlugOfNotebook(filter.notebookSlug) ?? filter.notebookSlug);
       conditions.push(sql`EXISTS (SELECT 1 FROM json_each(${notes.tagsJson}) WHERE category_key(value) = ${key})`);
     }
-    if (filter.projectId) conditions.push(eq(notes.projectId, filter.projectId));
+    if (filter.projectId !== undefined) conditions.push(eq(notes.projectId, filter.projectId));
     if (filter.dated === true) conditions.push(sql`${notes.noteDate} IS NOT NULL`);
     if (filter.dated === false) conditions.push(sql`${notes.noteDate} IS NULL`);
     const tag = normalizeCategories(filter.tag ? [filter.tag] : [])[0];
@@ -242,41 +251,28 @@ export class NoteService {
     }
     const limit = filter.limit ?? 100;
 
-    // Full-text search: ranked ids first, then the other filters on those rows
-    let ranked: string[] | null = null;
     const query = filter.query?.trim();
     if (query) {
       const fts = toSafeFtsQuery(query, "OR");
       if (fts) {
-        ranked = (
-          this.database.sqlite
-            .prepare(`SELECT note_id AS id FROM notes_fts WHERE notes_fts MATCH ? ORDER BY bm25(notes_fts) LIMIT 500`)
-            .all(fts) as Array<{ id: string }>
-        ).map((r) => r.id);
-        if (ranked.length === 0) return [];
-        conditions.push(inArray(notes.id, ranked));
-      } else {
-        const like = `%${query.toLowerCase()}%`;
-        conditions.push(sql`(lower(${notes.title}) LIKE ${like} OR lower(${notes.body}) LIKE ${like})`);
+        // Filter before limiting, so a busy notebook cannot hide matches in another.
+        return this.database.db.select(getColumns(notes)).from(notes)
+          .innerJoin(sql`notes_fts`, sql`notes_fts.note_id = ${notes.id}`)
+          .where(and(...conditions, sql`notes_fts MATCH ${fts}`))
+          .orderBy(sql`notes_fts.rank`).limit(limit).all().map(toNote);
       }
+      const like = `%${query.toLowerCase()}%`;
+      conditions.push(sql`(lower(${notes.title}) LIKE ${like} OR lower(${notes.body}) LIKE ${like})`);
     }
 
-    const base = this.database.db.select().from(notes);
-    const where = conditions.length > 0 ? base.where(and(...conditions)) : base;
-    if (ranked) {
-      const order = new Map(ranked.map((id, i) => [id, i]));
-      return where
-        .all()
-        .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
-        .slice(0, limit)
-        .map(toNote);
-    }
+    const where = this.database.db.select().from(notes).where(and(...conditions));
     // rowid: notes written in the same millisecond keep the order they were written in
     return where.orderBy(desc(notes.updatedAt), sql`rowid DESC`).limit(limit).all().map(toNote);
   }
 
   update(id: string, patch: NotePatch, origin: NoteChange["origin"] = "local"): Note {
     const existing = this.require(id);
+    if (patch.projectId != null) this.requireProject(patch.projectId);
     const set: Partial<NoteRow> = { updatedAt: nowIso() };
     if (patch.title !== undefined) set.title = patch.title.trim();
     if (patch.body !== undefined) set.body = patch.body.replace(/\s+$/, "");

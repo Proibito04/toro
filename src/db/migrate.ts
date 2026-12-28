@@ -1,9 +1,11 @@
 import type Database from "better-sqlite3";
+import { migrateSearchLookups } from "./fts.js";
 import { categoryKey, selectCategories } from "../services/categories.js";
 import { migrateLearning } from "../automations/learning/schema.js";
-import { migrateTasks } from "../automations/tasks/schema.js";
 import { migrateSupervision } from "../automations/supervision/schema.js";
 import { migrateNavigation } from "../automations/navigation/budget.js";
+import { migrateSharedDedup } from "../automations/shared/dedup.js";
+import { nowIso } from "../utils/ids.js";
 import { storeSql } from "./automation-store.js";
 import { billingSql } from "./automation-billing.js";
 import { approvalSql } from "./automation-approvals.js";
@@ -93,6 +95,7 @@ CREATE TABLE IF NOT EXISTS project_links (
 CREATE UNIQUE INDEX IF NOT EXISTS project_links_proj_conv_idx
   ON project_links (project_id, conversation_id)
   WHERE conversation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS project_links_conversation_idx ON project_links (conversation_id);
 
 -- Natural-language chat<->project link requests awaiting Edoardo's choice (ambiguous chat or project)
 CREATE TABLE IF NOT EXISTS link_requests (
@@ -185,7 +188,6 @@ CREATE TABLE IF NOT EXISTS chat_exclusions (
   created_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS chat_exclusions_ext_idx ON chat_exclusions (source, external_id);
-CREATE INDEX IF NOT EXISTS messages_conv_sent_idx ON messages (conversation_id, sent_at);
 CREATE INDEX IF NOT EXISTS messages_sent_idx ON messages (sent_at);
 CREATE INDEX IF NOT EXISTS messages_role_sent_idx ON messages (role, sent_at DESC);
 
@@ -390,6 +392,22 @@ BEGIN
   DELETE FROM pending_email_attachments WHERE action_id = NEW.id;
 END;
 
+-- The one document of a WhatsApp proposal, under the same rules. Its name, size and hash are also in payload_json.
+CREATE TABLE IF NOT EXISTS pending_whatsapp_attachments (
+  action_id TEXT PRIMARY KEY REFERENCES pending_actions(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  content BLOB NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_pending_whatsapp_attachments AFTER UPDATE OF status ON pending_actions
+WHEN NEW.action_type = 'send_whatsapp_message' AND NEW.status NOT IN ('pending', 'approved')
+BEGIN
+  DELETE FROM pending_whatsapp_attachments WHERE action_id = NEW.id;
+END;
+
 -- Private-chat forum topics (subtopics): one fixed for reminders and one per followed project
 CREATE TABLE IF NOT EXISTS telegram_topics (
   id TEXT PRIMARY KEY,
@@ -446,6 +464,7 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS oauth_tokens_family_idx ON oauth_tokens (family_id);
+CREATE INDEX IF NOT EXISTS oauth_tokens_client_idx ON oauth_tokens (client_id, revoked, expires_at);
 
 -- Personal writing-style learning & humanizer tables (never purged by RetentionService)
 CREATE TABLE IF NOT EXISTS style_profiles (
@@ -511,21 +530,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   content
 );
 
-CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-  INSERT INTO messages_fts (message_id, conversation_id, sender_name, content)
-  VALUES (new.id, new.conversation_id, COALESCE(new.sender_name, ''), new.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-  DELETE FROM messages_fts WHERE message_id = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, sender_name ON messages BEGIN
-  DELETE FROM messages_fts WHERE message_id = old.id;
-  INSERT INTO messages_fts (message_id, conversation_id, sender_name, content)
-  VALUES (new.id, new.conversation_id, COALESCE(new.sender_name, ''), new.content);
-END;
-
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
   memory_id UNINDEXED,
   category,
@@ -579,21 +583,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS email_cache_fts USING fts5(
   subject,
   text_body
 );
-
-CREATE TRIGGER IF NOT EXISTS email_cache_ai AFTER INSERT ON email_cache BEGIN
-  INSERT INTO email_cache_fts (email_id, account_id, from_addr, to_addrs, subject, text_body)
-  VALUES (new.id, new.account_id, new.from_addr, new.to_addrs, new.subject, new.text_body);
-END;
-
-CREATE TRIGGER IF NOT EXISTS email_cache_ad AFTER DELETE ON email_cache BEGIN
-  DELETE FROM email_cache_fts WHERE email_id = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS email_cache_au AFTER UPDATE OF from_addr, to_addrs, subject, text_body ON email_cache BEGIN
-  DELETE FROM email_cache_fts WHERE email_id = old.id;
-  INSERT INTO email_cache_fts (email_id, account_id, from_addr, to_addrs, subject, text_body)
-  VALUES (new.id, new.account_id, new.from_addr, new.to_addrs, new.subject, new.text_body);
-END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS style_examples_fts USING fts5(
   example_id UNINDEXED,
@@ -681,6 +670,7 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   }
   sqlite.transaction(() => {
     migrateColumns(sqlite);
+    migrateSearchLookups(sqlite);
     // Automation state belongs to Toro. Liteque migrates only its own file.
     sqlite.exec(storeSql);
     migrateSupervision(sqlite);
@@ -691,8 +681,270 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
     sqlite.exec(reconciliationSql);
     migrateNavigation(sqlite);
     migrateLearning(sqlite);
-    migrateTasks(sqlite);
+    migrateSharedDedup(sqlite);
+    migrateRetireBilling(sqlite);
   }).immediate();
+}
+
+const OPEN_BILL_RUNS = "('queued', 'running', 'waiting_for_login', 'waiting_for_approval')";
+const RETIRED_BILL_REVISION = `(v.handler = 'bill' OR (json_valid(v.trigger_json) AND json_extract(v.trigger_json, '$.kind') = 'email'))`;
+
+/**
+ * Safe, strictly idempotent M1 retirement of dedicated utility-bill automations and `email` triggers.
+ * Preserves legacy tables (`automation_invoices`, `automation_bill_approvals`, `automation_reconciliations`),
+ * archived PDF files, and existing `uncertain` deliveries for owner reconciliation.
+ * Every statement predicates on pre-migration state so repeated startups modify 0 rows and emit 0 duplicate events.
+ */
+export function migrateRetireBilling(sqlite: Database.Database): void {
+  const ts = nowIso();
+
+  // 1. Settle already-executed open bill approvals and resolve their open runs to succeeded/share_sent.
+  const executed = sqlite
+    .prepare(
+      `SELECT b.action_id AS actionId, b.run_id AS runId
+       FROM automation_bill_approvals b
+       JOIN pending_actions p ON p.id = b.action_id
+       WHERE b.outcome IS NULL AND p.status = 'executed'`,
+    )
+    .all() as Array<{ actionId: string; runId: string }>;
+  for (const { actionId, runId } of executed) {
+    sqlite
+      .prepare(
+        `UPDATE automation_bill_approvals SET outcome = 'executed', settled_at = ?
+         WHERE action_id = ? AND outcome IS NULL`,
+      )
+      .run(ts, actionId);
+    sqlite
+      .prepare(
+        `UPDATE automation_attempts SET finished_at = ?, outcome = 'succeeded', result = 'share_sent'
+         WHERE run_id = ? AND finished_at IS NULL`,
+      )
+      .run(ts, runId);
+    sqlite
+      .prepare(
+        `UPDATE automation_runs
+         SET status = 'succeeded', result = 'share_sent', claim_token = NULL, lease_until = NULL, updated_at = ?
+         WHERE id = ? AND status IN ${OPEN_BILL_RUNS}`,
+      )
+      .run(ts, runId);
+    sqlite.prepare(`DELETE FROM automation_dispatches WHERE run_id = ?`).run(runId);
+  }
+
+  // 2. Flag unknown or in-flight deliveries for owner reconciliation (never drop or overwrite existing uncertain rows).
+  const uncertain = sqlite
+    .prepare(
+      `SELECT b.action_id AS actionId, b.run_id AS runId
+       FROM automation_bill_approvals b
+       LEFT JOIN pending_actions p ON p.id = b.action_id
+       WHERE b.outcome IS NULL AND (
+         p.id IS NULL
+         OR p.status = 'approved'
+         OR (p.status = 'failed' AND p.result_json IS NOT NULL AND json_valid(p.result_json) AND json_extract(p.result_json, '$.uncertain') = 1)
+       )`,
+    )
+    .all() as Array<{ actionId: string; runId: string }>;
+  for (const { actionId, runId } of uncertain) {
+    sqlite
+      .prepare(
+        `UPDATE automation_bill_approvals SET outcome = 'uncertain', settled_at = ?
+         WHERE action_id = ? AND outcome IS NULL`,
+      )
+      .run(ts, actionId);
+    sqlite
+      .prepare(
+        `UPDATE automation_attempts SET finished_at = ?, outcome = 'uncertain', result = 'delivery_uncertain'
+         WHERE run_id = ? AND finished_at IS NULL`,
+      )
+      .run(ts, runId);
+    sqlite
+      .prepare(
+        `UPDATE automation_runs
+         SET status = 'uncertain', result = 'delivery_uncertain', claim_token = NULL, lease_until = NULL, updated_at = ?
+         WHERE id = ? AND status IN ${OPEN_BILL_RUNS}`,
+      )
+      .run(ts, runId);
+    sqlite.prepare(`DELETE FROM automation_dispatches WHERE run_id = ?`).run(runId);
+  }
+
+  // 3. Settle already rejected, expired, or non-uncertain failed open bill approvals and mirror to open runs.
+  const settled = sqlite
+    .prepare(
+      `SELECT b.action_id AS actionId, b.run_id AS runId, p.status AS actionStatus, p.result_json AS resultJson
+       FROM automation_bill_approvals b
+       JOIN pending_actions p ON p.id = b.action_id
+       WHERE b.outcome IS NULL AND p.status IN ('rejected', 'expired', 'failed')`,
+    )
+    .all() as Array<{
+      actionId: string;
+      runId: string;
+      actionStatus: "rejected" | "expired" | "failed";
+      resultJson: string | null;
+    }>;
+  for (const { actionId, runId, actionStatus, resultJson } of settled) {
+    let dismissed = false;
+    if (actionStatus === "rejected" && resultJson) {
+      try {
+        dismissed = Boolean((JSON.parse(resultJson) as { dismissed?: unknown }).dismissed);
+      } catch {
+        dismissed = false;
+      }
+    }
+    if (dismissed) {
+      sqlite
+        .prepare(
+          `UPDATE automation_bill_approvals SET outcome = 'withdrawn', settled_at = ?
+           WHERE action_id = ? AND outcome IS NULL`,
+        )
+        .run(ts, actionId);
+      continue;
+    }
+    const mirrored =
+      actionStatus === "rejected"
+        ? { outcome: "rejected", status: "rejected", result: "owner_rejected" }
+        : actionStatus === "expired"
+          ? { outcome: "expired", status: "expired", result: "approval_expired" }
+          : { outcome: "failed", status: "failed", result: "send_not_started" };
+    sqlite
+      .prepare(
+        `UPDATE automation_bill_approvals SET outcome = ?, settled_at = ?
+         WHERE action_id = ? AND outcome IS NULL`,
+      )
+      .run(mirrored.outcome, ts, actionId);
+    sqlite
+      .prepare(
+        `UPDATE automation_attempts SET finished_at = ?, outcome = ?, result = ?
+         WHERE run_id = ? AND finished_at IS NULL`,
+      )
+      .run(ts, mirrored.status, mirrored.result, runId);
+    sqlite
+      .prepare(
+        `UPDATE automation_runs
+         SET status = ?, result = ?, claim_token = NULL, lease_until = NULL, updated_at = ?
+         WHERE id = ? AND status IN ${OPEN_BILL_RUNS}`,
+      )
+      .run(mirrored.status, mirrored.result, ts, runId);
+    sqlite.prepare(`DELETE FROM automation_dispatches WHERE run_id = ?`).run(runId);
+  }
+
+  // 4. Withdraw all remaining pending legacy bill actions (without touching generic automation_deliveries actions).
+  sqlite
+    .prepare(
+      `UPDATE pending_actions
+       SET status = 'rejected', resolved_at = ?, result_json = '{"dismissed":"bill_retired"}'
+       WHERE status = 'pending'
+         AND (
+           id IN (SELECT action_id FROM automation_bill_approvals)
+           OR (
+             requested_by = 'automation'
+             AND id NOT IN (SELECT action_id FROM automation_deliveries WHERE action_id IS NOT NULL)
+           )
+         )`,
+    )
+    .run(ts);
+  sqlite
+    .prepare(
+      `UPDATE automation_bill_approvals
+       SET outcome = 'withdrawn', settled_at = ?
+       WHERE outcome IS NULL`,
+    )
+    .run(ts);
+
+  // 5. Retire all bill handler and email-trigger definitions in automations.
+  sqlite
+    .prepare(
+      `UPDATE automations
+       SET enabled = 0, retired = 1, next_at = NULL, updated_at = ?
+       WHERE retired = 0
+         AND EXISTS (
+           SELECT 1 FROM automation_revisions v
+           WHERE v.automation_id = automations.id
+             AND v.revision = automations.revision
+             AND ${RETIRED_BILL_REVISION}
+         )`,
+    )
+    .run(ts);
+
+  // 6. Cancel remaining active/queued bill & email-trigger runs and clean auxiliary state.
+  const activeRetiredRuns = sqlite
+    .prepare(
+      `SELECT r.id
+       FROM automation_runs r
+       JOIN automation_revisions v ON v.automation_id = r.automation_id AND v.revision = r.revision
+       WHERE r.status IN ${OPEN_BILL_RUNS}
+         AND ${RETIRED_BILL_REVISION}
+         AND NOT EXISTS (
+           SELECT 1 FROM automation_bill_approvals b
+           WHERE b.run_id = r.id AND b.outcome = 'uncertain'
+         )`,
+    )
+    .pluck()
+    .all() as string[];
+
+  for (const runId of activeRetiredRuns) {
+    sqlite
+      .prepare(
+        `UPDATE automation_attempts SET finished_at = ?, outcome = 'retired', result = 'retired'
+         WHERE run_id = ? AND finished_at IS NULL`,
+      )
+      .run(ts, runId);
+    sqlite
+      .prepare(
+        `UPDATE automation_runs
+         SET status = 'cancelled', result = 'retired', claim_token = NULL, lease_until = NULL, updated_at = ?
+         WHERE id = ? AND status IN ${OPEN_BILL_RUNS}`,
+      )
+      .run(ts, runId);
+  }
+
+  // Delete dispatches and logins for all bill / email-trigger runs.
+  sqlite
+    .prepare(
+      `DELETE FROM automation_dispatches
+       WHERE run_id IN (
+         SELECT r.id FROM automation_runs r
+         JOIN automation_revisions v ON v.automation_id = r.automation_id AND v.revision = r.revision
+         WHERE ${RETIRED_BILL_REVISION}
+       )`,
+    )
+    .run();
+  sqlite
+    .prepare(
+      `DELETE FROM automation_logins
+       WHERE run_id IN (
+         SELECT r.id FROM automation_runs r
+         JOIN automation_revisions v ON v.automation_id = r.automation_id AND v.revision = r.revision
+         WHERE ${RETIRED_BILL_REVISION}
+       )`,
+    )
+    .run();
+
+  // Remove staged local bill import references.
+  sqlite.prepare(`DELETE FROM app_settings WHERE key LIKE 'automation-import:%'`).run();
+
+  // Settle open non-requested staged learning downloads for retired bill/email runs.
+  sqlite
+    .prepare(
+      `UPDATE automation_learning_downloads
+       SET state = CASE state WHEN 'armed' THEN 'no_effect' ELSE 'archived' END,
+           updated_at = ?
+       WHERE state IN ('armed', 'staged', 'verified')
+         AND run_id IN (
+           SELECT r.id FROM automation_runs r
+           JOIN automation_revisions v ON v.automation_id = r.automation_id AND v.revision = r.revision
+           WHERE ${RETIRED_BILL_REVISION}
+         )`,
+    )
+    .run(ts);
+
+  // Clear pending teach/learn flags on legacy download_bill workflows.
+  sqlite
+    .prepare(
+      `UPDATE automation_workflows
+       SET pending = NULL, pending_automation = NULL, pending_selection = NULL, updated_at = ?
+       WHERE task = 'download_bill'
+         AND (pending IS NOT NULL OR pending_automation IS NOT NULL OR pending_selection IS NOT NULL)`,
+    )
+    .run(ts);
 }
 
 function migrateColumns(sqlite: Database.Database): void {
@@ -729,6 +981,19 @@ function migrateColumns(sqlite: Database.Database): void {
   if (!reminderCols.has("contact_id")) {
     sqlite.exec("ALTER TABLE reminders ADD COLUMN contact_id TEXT");
   }
+  // Only a shortened month needs a separate day. Keep it out of the public ReminderRow.
+  if (!reminderCols.has("monthly_anchor_day")) {
+    sqlite.exec("ALTER TABLE reminders ADD COLUMN monthly_anchor_day INTEGER");
+  }
+  sqlite.exec(`
+    -- CalDAV echoes due times at whole-second precision, even on title-only edits.
+    CREATE TRIGGER IF NOT EXISTS reset_reminder_monthly_anchor AFTER UPDATE OF due_at, recurrence ON reminders
+    WHEN OLD.monthly_anchor_day IS NOT NULL
+      AND (unixepoch(NEW.due_at) IS NOT unixepoch(OLD.due_at) OR NEW.recurrence IS NOT OLD.recurrence)
+    BEGIN
+      UPDATE reminders SET monthly_anchor_day = NULL WHERE id = NEW.id;
+    END;
+  `);
 
   const emailCols = sqlite.prepare(`PRAGMA table_info(email_accounts)`).all() as Array<{
     name: string;
@@ -787,4 +1052,15 @@ function migrateColumns(sqlite: Database.Database): void {
   if (!attentionCols.has("ping_message_id")) {
     sqlite.exec(`ALTER TABLE attention_items ADD COLUMN ping_message_id INTEGER`);
   }
+  if (!attentionCols.has("followup_started_at")) {
+    sqlite.exec(`ALTER TABLE attention_items ADD COLUMN followup_started_at TEXT`);
+  }
+
+  // Existing queued messages start unclaimed, with their original window intact.
+  const triageCols = new Set(sqlite.prepare("SELECT name FROM pragma_table_info('triage_queue')").pluck().all());
+  if (!triageCols.has("lease_id")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN lease_id TEXT");
+  if (!triageCols.has("lease_until")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN lease_until INTEGER");
+  if (!triageCols.has("attempts")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+  if (!triageCols.has("retry_at")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN retry_at INTEGER");
+  if (!triageCols.has("batch_id")) sqlite.exec("ALTER TABLE triage_queue ADD COLUMN batch_id TEXT");
 }

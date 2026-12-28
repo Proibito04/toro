@@ -91,6 +91,11 @@ export const triageQueue = sqliteTable(
       .notNull()
       .references(() => messages.id, { onDelete: "cascade" }),
     enqueuedAt: text("enqueued_at").notNull(),
+    batchId: text("batch_id"),
+    leaseId: text("lease_id"),
+    leaseUntil: integer("lease_until"),
+    attempts: integer("attempts").notNull().default(0),
+    retryAt: integer("retry_at"),
   },
   (table) => [primaryKey({ columns: [table.linkId, table.messageId] })]
 );
@@ -122,6 +127,8 @@ export const attentionItems = sqliteTable("attention_items", {
   summary: text("summary").notNull().default(""),
   /** sentAt of the oldest message still waiting for Edoardo */
   firstMessageAt: text("first_message_at").notNull(),
+  /** Original start of a running reminder schedule when a late triage tag extends the wait. */
+  followupStartedAt: text("followup_started_at"),
   /** pending: when the collection window closes; open: when the next urgent follow-up is due */
   dueAt: text("due_at"),
   /** Hidden from the main waiting list until this ISO timestamp */

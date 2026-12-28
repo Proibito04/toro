@@ -6,11 +6,11 @@ export type StepOutcome = "proposed" | "attempted" | "verified" | "blocked";
 export type Actor = "agent" | "worker" | "owner";
 export type ControlState = "toro" | "pause_requested" | "paused" | "takeover_requested" | "owner" | "returning";
 export type ControlAction = "pause" | "resume" | "takeover" | "return" | "cancel" | "retry";
-export type RunState =
+type RunState =
   | "queued" | "running" | "waiting_site" | "waiting_model" | "owner" | "paused" | "retry" | "stalled" | "unverified"
   | "finished";
-export type Need = "login" | "approval" | "information" | "payment" | "takeover" | "review" | "teach";
-export type Wait = "queue" | "profile_lock" | "browser_slot" | "automation_paused" | "retry" | "site" | "model" | "owner";
+type Need = "login" | "approval" | "information" | "payment" | "takeover" | "review" | "teach";
+type Wait = "queue" | "profile_lock" | "browser_slot" | "automation_paused" | "retry" | "site" | "model" | "owner";
 
 /** How long each kind of operation may take before it counts as stalled. */
 export const DEADLINES = {
@@ -114,11 +114,10 @@ export interface Surroundings {
   /** Digest of the phone or web session that asks */
   client: string | null;
   link: string | null;
-  request: string | null;
   usesBrowser: boolean;
 }
 
-export interface Fact { code: string; label: string; at: string; ref: string }
+interface Fact { code: string; label: string; at: string; ref: string }
 
 export interface RunCard {
   id: string;
@@ -126,7 +125,7 @@ export interface RunCard {
   goal: string;
   mode: "preview" | "live";
   browser: boolean;
-  /** The task owner surface handles its own login, including when that surface is temporarily unavailable. */
+  /** Kept for dashboard and mobile clients. */
   task: boolean;
   /** Send it back with every control */
   revision: number;
@@ -148,11 +147,11 @@ export interface RunCard {
   attempts: number;
   result: { outcome: "success" | "failure" | "cancelled" | "unverified"; code: string | null; label: string; partial: boolean } | null;
   link: string | null;
-  /** The owner's page of the request behind this run: there he answers, approves and pays. Null = it has none. */
+  /** The procedure page when the owner is teaching this run. */
   request: string | null;
 }
 
-export interface Budget {
+interface Budget {
   mode: string | null;
   /** Navigation calls and reviews are parts of the model calls and share their limit */
   items: { id: string; label: string; used: number | null; limit: number | null }[];
@@ -264,7 +263,7 @@ function isLooping(events: EventRow[]): boolean {
 }
 
 /** The same rules as the owner's retry in /automations, and nothing whose effect is unknown. */
-export function canRetry(row: RunRow, events: EventRow[]): boolean {
+function canRetry(row: RunRow, events: EventRow[]): boolean {
   return (row.status === "failed" || row.status === "review") && !row.preview && !row.retired && !!row.enabled &&
     row.runRevision === row.currentRevision && !openEffect(events);
 }
@@ -338,7 +337,6 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
     return wait?.reason === "model" ? "waiting_model" : wait?.reason === "site" ? "waiting_site" : "running";
   })();
 
-  const evidence = steps(events).some((event) => event.outcome === "verified");
   const result = ((): RunCard["result"] => {
     if (isActive(row.status)) return null;
     const outcome = row.status === "succeeded" ? "success" : unverified ? "unverified"
@@ -347,7 +345,8 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
     const label = [unverified ? statusLabel("uncertain") : statusLabel(row.status),
       outcome === "success" || (row.status === "cancelled" && !receipt) ? null : resultLabel(code)]
       .filter(Boolean).join(". ");
-    return { outcome, code, label, partial: receipt || (outcome !== "success" && evidence) };
+    const partial = receipt || (outcome !== "success" && events.some(event => event.outcome === "verified"));
+    return { outcome, code, label, partial };
   })();
 
   const mine = row.controller !== null && row.controller === around.client;
@@ -374,13 +373,14 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
   })();
 
   const acting = session?.tabs.find((tab) => tab.acting);
+  const checkpoint = running && last ? last : recent.findLast(event => event.code === row.step);
   return {
     id: row.id,
     automationId: row.automationId,
     goal: row.goal,
     mode: row.preview ? "preview" : "live",
     browser: around.usesBrowser || session !== null,
-    task: row.handler === "browser_task",
+    task: false,
     revision: row.revision,
     seq: events.at(-1)?.seq ?? 0,
     status: row.status,
@@ -402,9 +402,8 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
       label: need === "review" ? resultLabel(code) ?? NEED_LABELS.review : NEED_LABELS[need],
     },
     wait,
-    step: running && last ? { ...fact(last), deadlineAt } : row.step ? {
-      ...(recent.findLast((event) => event.code === row.step) ? fact(recent.findLast((event) => event.code === row.step)!)
-        : { code: isCode(row.step) ? row.step : "step", label: stepLabel(row.step), at: row.updatedAt, ref: "" }),
+    step: checkpoint ? { ...fact(checkpoint), deadlineAt } : row.step ? {
+      code: isCode(row.step) ? row.step : "step", label: stepLabel(row.step), at: row.updatedAt, ref: "",
       deadlineAt: null,
     } : null,
     page: session ? { origin: acting ? acting.origin : session.origin, label: acting?.label ?? null } : null,
@@ -421,12 +420,12 @@ export function card(row: RunRow, events: EventRow[], around: Surroundings): Run
     attempts: row.attempts,
     result,
     link: around.link,
-    request: teaching && around.link ? new URL("/procedure", around.link).href : around.request,
+    request: teaching && around.link ? new URL("/procedure", around.link).href : null,
   };
 }
 
 /** Waiting = the queue, a retry, the owner or a pause. A step in progress is work. */
-function waited(row: RunRow, events: EventRow[], now: number): number {
+function waited(events: EventRow[], now: number): number {
   let total = 0;
   let from: number | null = null;
   let status: string = "queued";
@@ -453,8 +452,7 @@ function waited(row: RunRow, events: EventRow[], now: number): number {
 
 function adviceFor(view: RunCard): string | null {
   if (view.need?.kind === "teach") return "Apri le procedure per registrare i passaggi, metterli in pausa o restituire il controllo a Toro.";
-  if (view.task && view.need && !view.request) return "La pagina delle richieste non è disponibile. Controlla la configurazione di Toro.";
-  if (!view.task && view.need?.kind === "approval") return "Controlla la proposta su Telegram prima di confermare.";
+  if (view.need?.kind === "approval") return "Controlla la proposta prima di confermare.";
   if (view.health.worker === "lost") return "Toro riprova da solo quando scade il tempo del lavoro interrotto.";
   if (view.state === "stalled") {
     return view.allowed.includes("takeover") ? "Guarda la pagina, metti in pausa o prendi il controllo. L'azione in corso non viene ripetuta."
@@ -504,7 +502,7 @@ export function detail(
       objective: view.goal, verified, attempted: attempted && fact(attempted), next, reason, question, advice,
     },
     elapsedMs: Math.max(0, (finished ?? around.now) - time(row.createdAt)),
-    waitedMs: waited(row, events, finished ?? around.now),
+    waitedMs: waited(events, finished ?? around.now),
     budget,
     sessions,
     timeline: events.slice(-100).map((event) => ({

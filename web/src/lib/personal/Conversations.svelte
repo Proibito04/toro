@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { BellPlus, Search, Sparkles } from '@lucide/svelte';
+	import type { CreateReminderInput } from '../../../../src/contracts/reminder.js';
 	import { api, href } from '#lib/api.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -98,7 +99,7 @@
 		if (!reminder) return;
 		const sourceMessageId = reminder.id;
 		void request.run(async () => {
-			await api('/api/reminders', 'POST', { sourceMessageId, title: reminderTitle.trim() });
+			await api('/api/reminders', 'POST', { sourceMessageId, title: reminderTitle.trim() } satisfies CreateReminderInput);
 			reminder = undefined;
 			request.notice = 'Reminder added.';
 		});

@@ -1,6 +1,10 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Check, Clock, ListPlus, Pin, Plus, Search, Undo2 } from '@lucide/svelte';
+	import type { AppendToNoteInput, CreateNoteInput, NoteIdInput, UpdateNoteInput } from '../../../../src/contracts/note.js';
+	import type {
+		CreateReminderInput, ReminderIdInput, ReminderRecurrence, SnoozeReminderInput, UpdateReminderInput
+	} from '../../../../src/contracts/reminder.js';
 	import { api, href } from '#lib/api.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -19,6 +23,7 @@
 	let { section, focusId }: { section: PlannerSection; focusId?: string } = $props();
 	const request = new RequestState();
 	const limit = 500;
+	const repeats: ReminderRecurrence[] = ['none', 'daily', 'weekly', 'monthly'];
 	let rows = $state<RecordItem[]>([]);
 	let projects = $state<Project[]>([]);
 	let goals = $state<RecordItem[]>([]);
@@ -40,7 +45,9 @@
 	let selected = $state<RecordItem>();
 	let mode = $state<'edit' | 'quick' | 'snooze' | 'append' | 'delete'>();
 	let projectSlug = $state('');
-	let recurrence = $state('none');
+	// Empty keeps an older value that Toro no longer offers, such as "yearly"
+	let recurrence = $state<ReminderRecurrence | ''>('none');
+	let oldRepeat = $derived(repeats.some(r => r === (selected?.recurrence ?? 'none')) ? undefined : selected?.recurrence);
 	let undo = $state<{ path: string; updatedAt: string; nextReminderId?: string }>();
 	let pageTitle = $derived(mode === 'quick' ? 'Quick add reminders' : mode === 'snooze' ? 'Snooze reminder'
 		: mode === 'append' ? 'Append to note' : mode === 'delete' ? 'Delete ' + name + '?'
@@ -48,7 +55,7 @@
 
 	function open(item?: RecordItem) {
 		selected = item;
-		recurrence = item?.recurrence ?? 'none';
+		recurrence = repeats.find(r => r === (item?.recurrence ?? 'none')) ?? '';
 		projectSlug = item ? (projects.find(p => p.id === item.projectId)?.slug ?? '') : project;
 		request.error = request.notice = '';
 		mode = 'edit';
@@ -104,7 +111,7 @@
 		mutate(async () => {
 			const path = '/api/mobile/reminders/' + uri(item.id);
 			if (item.status === 'cancelled') {
-				await api(base + '/' + uri(item.id) + '/reopen', 'POST', {});
+				await api(base + '/' + uri(item.id) + '/reopen', 'POST', {} satisfies Omit<ReminderIdInput, 'id'>);
 			} else {
 				const result = await api<RecordItem & {completed?: RecordItem; nextReminder?: RecordItem}>(
 					path + '/' + op, 'POST', { updatedAt: item.updatedAt });
@@ -125,8 +132,8 @@
 				return caption(name) + ' deleted.';
 			}
 			if (mode === 'snooze' || mode === 'append') {
-				await api(path + '/' + mode, 'POST', mode === 'append'
-					? { text: get('text') } : { until: new Date(get('until')).toISOString() });
+				await api(path + '/' + mode, 'POST', mode === 'append' ? { text: get('text') } satisfies Omit<AppendToNoteInput, 'id'>
+					: { until: new Date(get('until')).toISOString() } satisfies Omit<SnoozeReminderInput, 'id'>);
 				return mode === 'append' ? 'Note extended.' : 'Reminder snoozed.';
 			}
 			if (mode === 'quick') {
@@ -140,12 +147,28 @@
 			const oldProject = projects.find(p => p.id === selected?.projectId)?.slug;
 			const tags = get('tags').split(',').map(t => t.trim()).filter(t => t &&
 				(!oldProject || oldProject === projectSlug || t.toLowerCase() !== oldProject.toLowerCase()));
-			const payload = reminder ? {
-				notes: body, recurrence, categories: tags, goalId: get('goalId') || undefined,
-				dueAt: get('date') ? new Date(get('date')).toISOString() : null
-			} : note ? {
-				body, tags, date: get('date') === selected?.date?.slice(0, 10) ? selected.date : get('date') || null
-			} : goal ? {
+			if (reminder) {
+				// Null keeps the reminder without a project. New categories can still choose one if it had none
+				const retagged = selected && !oldProject && tags.join('\n') !== (selected.categories ?? []).join('\n');
+				const fields = {
+					title, notes: body, recurrence: recurrence || undefined, categories: tags,
+					projectSlug: projectSlug || (retagged ? undefined : null),
+					dueAt: get('date') ? new Date(get('date')).toISOString() : null
+				} satisfies Omit<UpdateReminderInput, 'id'>;
+				// Only the form of a new reminder has a goal
+				await api(path, selected ? 'PATCH' : 'POST', selected ? fields
+					: { ...fields, goalId: get('goalId') || undefined } satisfies CreateReminderInput);
+				return 'Reminder saved.';
+			}
+			if (note) {
+				await api(path, selected ? 'PATCH' : 'POST', {
+					title, body, tags, projectSlug: projectSlug || null,
+					// The form shows only the day. The same day keeps the stored time
+					date: get('date') === selected?.date?.slice(0, 10) ? selected.date : get('date') || null
+				} satisfies CreateNoteInput & Omit<UpdateNoteInput, 'id'>);
+				return 'Note saved.';
+			}
+			const payload = goal ? {
 				description: body, priority: get('priority'), targetDate: get('date') || null,
 				...(selected && { status: get('status'), progressNotes: get('progress') })
 			} : { content: body, tags, category: get('category'), pinned: data.has('pinned') };
@@ -272,7 +295,7 @@
 					{#if !memory}
 						<Field.Field>
 							<Field.Label for="p-date">{note ? 'Journal date' : goal ? 'Target date' : 'Due date and time'}</Field.Label>
-							<Input id="p-date" type={reminder ? 'datetime-local' : 'date'} name="date" required={reminder && recurrence !== 'none'}
+							<Input id="p-date" type={reminder ? 'datetime-local' : 'date'} name="date" required={reminder && !!recurrence && recurrence !== 'none'}
 								value={reminder ? asLocalInput(selected?.dueAt) : (selected?.targetDate || selected?.date || '').slice(0, 10)} />
 						</Field.Field>
 					{/if}
@@ -284,7 +307,7 @@
 					{/if}
 					{#if reminder}
 						<div class="row">
-							<Choice label="Repeat" items={['none', 'daily', 'weekly', 'monthly']} bind:value={recurrence} />
+							<Choice label="Repeat" items={repeats} bind:value={recurrence} empty={oldRepeat && 'Keep ' + oldRepeat} />
 							{#if !selected && goals.length}
 								<Choice label="Goal" name="goalId" items={goals.map(g => ({value: g.id, label: g.title}))} empty="No goal" />
 							{/if}
@@ -324,7 +347,7 @@
 				<div class="row">
 					{#if mode === 'edit' && selected?.status === 'deleted'}
 						{const path = $derived(base + '/' + uri(selected.id) + '/restore')}
-						<Button disabled={request.busy} onclick={() => mutate(async () => { await api(path, 'POST', {}); return 'Note restored.'; })}>Restore note</Button>
+						<Button disabled={request.busy} onclick={() => mutate(async () => { await api(path, 'POST', {} satisfies Omit<NoteIdInput, 'id'>); return 'Note restored.'; })}>Restore note</Button>
 					{:else if mode !== 'edit' || !memory || !selected}
 						{#if note && selected && mode === 'edit'}<Button variant="outline" onclick={() => mode = 'append'} disabled={request.busy}>Append text</Button>{/if}
 						<Button type="submit" variant={mode === 'delete' ? 'destructive' : 'default'} disabled={request.busy}>

@@ -57,9 +57,9 @@ describe("occurrences", () => {
     expect(occurrences(daily, new Date("2026-12-24T08:00:00.500Z"))[0]).toBe("2026-12-25T08:00:00.000Z");
   });
 
-  it("has none for manual and email triggers", () => {
+  it("has none for manual and mail triggers", () => {
     expect(occurrences({ kind: "manual" }, new Date())).toEqual([]);
-    expect(occurrences({ kind: "email", account: "home", provider: "energy" }, new Date())).toEqual([]);
+    expect(occurrences({ kind: "mail", account: "home" }, new Date())).toEqual([]);
   });
 
   it("starts no timer", () => {
@@ -215,14 +215,14 @@ describe("tickCalendar", () => {
     }
   });
 
-  it("ignores retired, unscheduled, manual and email automations", () => {
+  it("ignores retired, unscheduled, manual and mail automations", () => {
     vi.setSystemTime(new Date("2026-12-23T12:00Z"));
     const { store, add, advance } = fakeStore();
     const due = "2026-12-23T11:00:00.000Z";
     add("retired", cron("0 * * * *"), { retired: true, nextAt: due });
     add("unscheduled", cron("0 * * * *"), { nextAt: null });
     add("manual", { kind: "manual" }, { nextAt: due });
-    add("email", { kind: "email", account: "home", provider: "energy" }, { nextAt: due });
+    add("mail", { kind: "mail", account: "home" }, { nextAt: due });
     tick(store);
     expect(advance).not.toHaveBeenCalled();
   });

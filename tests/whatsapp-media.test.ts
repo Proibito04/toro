@@ -17,11 +17,12 @@ import { CodexService } from "../src/services/codex.service.js";
 import type { TriageService } from "../src/services/triage.service.js";
 import { WhatsAppService, extractWhatsAppMessageText } from "../src/services/whatsapp.service.js";
 import { AttachmentService, attachmentDirectory } from "../src/services/attachment.service.js";
-import { extractWhatsAppMedia } from "../src/services/whatsapp-media.js";
+import { existingDownload, extractWhatsAppMedia } from "../src/services/whatsapp-media.js";
 import { WhatsAppMediaService, type WhatsAppMediaFetcher } from "../src/services/whatsapp-media.service.js";
 import { RetentionService } from "../src/services/retention.service.js";
 import { ToolRegistry, type ToolExecutionContext } from "../src/tools/registry.js";
 import { createToroMcpServer } from "../src/mcp/server.js";
+import { withOperations } from "./operations-fixture.js";
 
 const GROUP = "120363000000000001@g.us";
 const MEDIA_KEY = Buffer.alloc(32, 7);
@@ -85,7 +86,7 @@ describe("WhatsApp attachments", () => {
       fetchMedia,
       maxBytes: opts.maxBytes,
     });
-    const registry = new ToolRegistry({
+    const registry = new ToolRegistry(withOperations({
       conversationService,
       memoryService,
       emailService,
@@ -93,7 +94,7 @@ describe("WhatsApp attachments", () => {
       approvalService,
       whatsappService: whatsapp,
       whatsappMedia,
-    });
+    }));
     return {
       dbPath,
       config,
@@ -324,5 +325,29 @@ describe("WhatsApp attachments", () => {
     expect(result.messages).toBe(1);
     expect(result.downloads).toBe(1);
     expect(fs.existsSync(oldFile)).toBe(false);
+  });
+
+  it("rejects relative saved paths and aborts saving if the chat is excluded mid-download", async () => {
+    let releaseStream!: () => void;
+    const t = setup({
+      fetchMedia: async () => {
+        await new Promise<void>((resolve) => {
+          releaseStream = resolve;
+        });
+        return Readable.from([PNG]);
+      },
+    });
+    expect(existingDownload("relative.png", t.mediaDir)).toBeNull();
+
+    t.whatsapp.ingestMessage(photo("MID"), false);
+    const conv = t.conversationService.getConversationByExternalId("whatsapp", GROUP)!;
+    const [msg] = t.conversationService.getMessages(conv.id);
+
+    const downloadPromise = t.whatsappMedia.download(msg.id);
+    t.conversationService.excludeChat(conv.id);
+    releaseStream();
+
+    await expect(downloadPromise).rejects.toThrow(/Message not found/);
+    expect(fs.existsSync(t.mediaDir) ? fs.readdirSync(t.mediaDir) : []).toEqual([]);
   });
 });

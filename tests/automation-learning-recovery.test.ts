@@ -1,22 +1,30 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { expect, test, vi } from "vitest";
-import { createBillHandler } from "../src/automations/billing/index.js";
-import { exampleHistory } from "../src/automations/browser/index.js";
-import type { Execution } from "../src/automations/contracts.js";
 import { Learning, migrateLearning, type RecoveryRequest } from "../src/automations/learning/index.js";
-import { context, database, dir, fakeBridge, invoices, openDatabase } from "./automation-billing-harness.js";
+import { sha256, writeAtomicPrivateFile } from "../src/automations/shared/files.js";
+import { AutomationStore } from "../src/automations/store.js";
 import { describeLive, open, signIn } from "./automation-browser-live.js";
-import { agent, documents, learned, noRecovery, NOVEMBER, pdf, portal, recent, setup, workflow, numberOf } from "./automation-learning-harness.js";
+import {
+  context, database, dir, documents, learned, noRecovery, NOVEMBER,
+  numberOf, openDatabase, portal, recent, setup, workflow,
+} from "./automation-learning-harness.js";
+import { exampleCatalog } from "./automation-site-fixture.js";
 
-describeLive("interrupted bill downloads", () => {
+describeLive("interrupted document downloads", () => {
   test("a finished download survives the death of the process and is pressed once", async () => {
     const { learning, session } = await setup();
     await learned(learning, session);
-    const { ctx, guard } = context("run_1");
+    const store = new AutomationStore(database);
+    const { id } = store.create({
+      name: "Download", handler: "site_doc", version: 1, mode: "live", trigger: { kind: "manual" }, parameters: {},
+    }, null);
+    store.setState(id, 1, "resume");
+    const { id: runId } = store.admit(id, 1, "download");
+    const { ctx, guard } = context(runId);
     // The worker loses its lease between the download and the checkpoint
     const checkpoint = vi.spyOn(ctx, "checkpoint").mockImplementation((step) => {
-      if (step.endsWith("download_requested_bill")) throw new Error("killed");
+      if (step.endsWith("download_requested_item")) throw new Error("killed");
     });
     await expect(learning.download(ctx, session, noRecovery)).rejects.toThrow("killed");
     expect(checkpoint).toHaveBeenCalled();
@@ -28,26 +36,30 @@ describeLive("interrupted bill downloads", () => {
     migrateLearning(database.sqlite);
 
     const restarted = new Learning(database, path.join(dir, "learning"));
-    const approvals = fakeBridge();
-    const handler = createBillHandler({
-      database, archiveRoot: path.join(dir, "archive"), attachment: async () => null, approvals,
-      portal: { open: (next: Execution) => restarted.download(next, session, noRecovery), close: async () => {} },
-    });
-    expect(await handler.execute(context("run_1").ctx)).toMatchObject({ status: "waiting_for_approval" });
+    const recoveredCtx = context(runId).ctx;
+    // Recover from staged file without touching the closed browser or the remote portal
+    const recovered = await restarted.download(recoveredCtx, session, noRecovery);
+    expect(numberOf(recovered)).toBe("DOC-2026-0043");
     expect(documents()).toBe(1);
-    expect(invoices()).toHaveLength(1);
-    expect(approvals.propose).toHaveBeenCalledTimes(1);
+    const archive = path.join(dir, "archive");
+    const target = path.join(archive, "recovered.pdf");
+    expect(writeAtomicPrivateFile(archive, target, recovered)).toBe(sha256(recovered));
+    expect(readFileSync(target)).toEqual(recovered);
     expect(guard).toHaveBeenCalled();
-    // The archive has it now
+    // Only the finished run's copy can be swept. The learning run's file still has to stay.
+    const resumed = new AutomationStore(database);
+    resumed.finish(resumed.claim(resumed.due(1)[0], 60_000)!, { status: "succeeded", result: "archived" });
+    restarted.sweep();
+    expect(database.sqlite.prepare("SELECT state FROM automation_learning_downloads WHERE run_id=?").pluck().get(runId)).toBe("archived");
     await restarted.download(context("run_2").ctx, { download: async () => NOVEMBER.pdf } as never, noRecovery);
     await expect(restarted.download(context("run_3").ctx, session, noRecovery)).rejects.toThrow(/^browser_closed$/);
-    expect(readdirSync(staged).filter((name) => readFileSync(path.join(staged, name)).equals(exampleHistory().bills[1].pdf))).toHaveLength(1);
+    expect(readdirSync(staged).filter((name) => readFileSync(path.join(staged, name)).equals(exampleCatalog().documents[1].pdf))).toHaveLength(1);
   });
 
   test("an outage is retried with the same workflow, and a lost answer is never asked for twice", async () => {
     let mode: "ok" | "503" | "cut" | "hang" = "ok";
     let release = () => {};
-    const { learning, session, fixture } = await setup(exampleHistory(), (request, response) => {
+    const { learning, session, fixture } = await setup(exampleCatalog(), (request, response) => {
       if (!request.url?.includes(".pdf") || mode === "ok") return false;
       if (mode === "503") response.writeHead(503).end();
       else if (mode === "cut") response.destroy();
@@ -59,7 +71,7 @@ describeLive("interrupted bill downloads", () => {
       mode = outage;
       await expect(learning.download(context(`run_${outage}`).ctx, session, noRecovery).then(numberOf)).rejects.toThrow(/^portal_unavailable$/);
       mode = "ok";
-      expect(numberOf(await learning.download(context(`run_${outage}`).ctx, session, noRecovery))).toBe("FX-2026-0043");
+      expect(numberOf(await learning.download(context(`run_${outage}`).ctx, session, noRecovery))).toBe("DOC-2026-0043");
     }
 
     mode = "hang";
@@ -82,8 +94,8 @@ describeLive("interrupted bill downloads", () => {
   test("a sign-in that expires in the middle stops the replay, asks no model, and the same run finishes after it", async () => {
     let expire = false;
     const running: { fixture?: Awaited<ReturnType<typeof portal>> } = {};
-    const { learning, session, fixture } = await setup(exampleHistory(), (request) => {
-      if (expire && request.url === "/bills") running.fixture!.signOut();
+    const { learning, session, fixture } = await setup(exampleCatalog(), (request) => {
+      if (expire && request.url === "/documents") running.fixture!.signOut();
       return false;
     });
     running.fixture = fixture;
@@ -94,7 +106,7 @@ describeLive("interrupted bill downloads", () => {
     expect(recent(learning)[0]).toMatchObject({ failure: "login_required", nextAction: "sign_in", interventions: 1, modelCalls: 0 });
     expire = false;
     await signIn(session);
-    expect(numberOf(await learning.download(context("run_1").ctx, session, noRecovery))).toBe("FX-2026-0043");
+    expect(numberOf(await learning.download(context("run_1").ctx, session, noRecovery))).toBe("DOC-2026-0043");
     expect(documents()).toBe(1);
 
     // Also while an agent has the page: it loses it at once, and its verified steps are kept
@@ -108,7 +120,7 @@ describeLive("interrupted bill downloads", () => {
       await request.act("navigate", controls.find((item) => item.name === "account")!.ref).catch(() => {});
     })).rejects.toThrow(/^login_required$/);
     await expect(taken[0].snapshot()).rejects.toThrow(/^login_required$/);
-    expect(JSON.stringify(database.sqlite.prepare("SELECT * FROM automation_learning_runs").all())).not.toMatch(/Password|Codice|000000/);
+    expect(JSON.stringify(database.sqlite.prepare("SELECT * FROM automation_learning_runs").all())).not.toMatch(/Password|Code|000000/);
   });
 
   test("a version the owner withdraws as unsafe stops the run that is using it", async () => {
@@ -117,7 +129,7 @@ describeLive("interrupted bill downloads", () => {
     const { id, active } = workflow(learning);
     await expect(learning.download(context("run_1").ctx, session, noRecovery, {
       event: (step, outcome) => {
-        if (step === "open_bill_history" && outcome === "verified") learning.command("rollback", { workflowId: id, versionId: active!.id, unsafe: true });
+        if (step === "open_documents" && outcome === "verified") learning.command("rollback", { workflowId: id, versionId: active!.id, unsafe: true });
       },
     })).rejects.toThrow(/^version_revoked$/);
     expect(documents()).toBe(0);

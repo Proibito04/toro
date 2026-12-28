@@ -36,7 +36,7 @@ const NEUTRALIZE_SCHEMA: Record<string, unknown> = {
   },
 };
 
-export interface AnalyzeSummary {
+interface AnalyzeSummary {
   updatedProfiles: Array<{
     scopeType: StyleScopeType;
     scopeId: string;
@@ -46,7 +46,7 @@ export interface AnalyzeSummary {
   skippedScopes: string[];
 }
 
-export interface HoldoutEvalItem {
+interface HoldoutEvalItem {
   register: StyleRegister;
   chatTitle: string;
   contextText: string;
@@ -188,7 +188,21 @@ export class StyleAnalyzerService {
       schemaName: "style_profile_distill",
       model: this.modelOverride,
       timeoutMs: 120_000,
+      // The samples quote what other people wrote to Edoardo
+      untrusted: [...sampled, ...corrections].some((e) => e.platform === "email"),
     });
+
+    // Edoardo may have written the profile himself during the call. Not even `force` was about that text.
+    const current = this.store.getProfile(input.scopeType, input.scopeId);
+    if (current?.manualOverride && (!input.force || current.profileText !== existing?.profileText)) {
+      const updated = this.store.upsertProfile({
+        scopeType: input.scopeType,
+        scopeId: input.scopeId,
+        metrics,
+        sampleCount: examples.length,
+      });
+      return { profile: updated, skippedManualOverride: true };
+    }
 
     const profileText = out.profile_text.trim().slice(0, 2500);
     const saved = this.store.upsertProfile({
@@ -280,6 +294,7 @@ export class StyleAnalyzerService {
         schemaName: "style_edit_preference",
         model: this.modelOverride,
         timeoutMs: 60_000,
+        untrusted: row.platform === "email",
       });
 
       const pref = out.preference.trim().slice(0, 400);
@@ -331,6 +346,7 @@ export class StyleAnalyzerService {
         schemaName: "style_eval_neutralize",
         model: this.modelOverride,
         timeoutMs: 60_000,
+        untrusted: ex.platform === "email",
       });
 
       const neutralDraft = neutral.neutral_draft.trim();
